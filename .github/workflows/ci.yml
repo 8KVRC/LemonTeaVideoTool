@@ -1,0 +1,248 @@
+# CI (Windows)。CUDA の入ったリリースビルドは開発の PC で作る (docs/DEVELOPMENT.md の「配布物を作る」)。ここでは CPU のビルドと試験を確かめる。
+#
+# - quick: core・sync の試験 (FFmpeg なしで走る。数分)
+# - build-test: ワークスペース全体を --no-default-features (文字起こしは CPU) で作って試験。FFmpeg (deps/ffmpeg) はキャッシュする。
+#   素材 (testmedia) は scripts/gen_testmedia.ps1 -Small で作る。飛ばした試験の数を集計に出す (LTV_TEST_SKIP_LOG)
+# - clippy: 警告を出すだけ (失敗にしない)
+# - vulkan: 文字起こしの Vulkan 版のビルド。毎週と手動だけ (Vulkan SDK を入れるので長い)
+# - gpu: GPU を使う試験。自前のランナー (self-hosted, windows, gpu) で、main への push と手動だけ。フォークからの PR では走らない。
+#   ランナーを用意して、リポジトリの変数 GPU_RUNNER を 1 にするまでは飛ばす
+#
+# 依存の監査 (cargo deny) は deny.yml。アクションはコミットのハッシュで固定し、Dependabot (dependabot.yml) が上げる。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1' # 毎週月曜 03:17 (UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  # FFmpeg の ZIP の場所と SHA-256 (ふつうは scripts/fetch_ffmpeg.ps1 の固定値。別の ZIP を試すときだけリポジトリの変数で渡す)
+  FFMPEG_URL: ${{ vars.FFMPEG_URL }}
+  FFMPEG_SHA256: ${{ vars.FFMPEG_SHA256 }}
+
+jobs:
+  quick:
+    name: core・sync の試験
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml のもの)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: quick-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: quick-${{ runner.os }}-
+      - name: 試験
+        run: cargo test --locked --no-fail-fast -p lemonteavideo-core -p lemonteavideo-sync
+
+  build-test:
+    name: ビルドと試験 (CPU)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml のもの)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: FFmpeg のキャッシュ
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: deps/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/fetch_ffmpeg.ps1') }}-${{ vars.FFMPEG_SHA256 }}
+      - name: FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          # リポジトリが Private でも、リリースに添付した FFmpeg を取れるように (読むだけのトークン)
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $a = @()
+          if ($env:FFMPEG_URL) { $a += @('-Url', $env:FFMPEG_URL) }
+          if ($env:FFMPEG_SHA256) { $a += @('-Sha256', $env:FFMPEG_SHA256) }
+          ./scripts/fetch_ffmpeg.ps1 @a
+      - name: 環境の確認
+        shell: pwsh
+        run: ./scripts/setup_dev.ps1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: build-${{ runner.os }}-
+      - name: ビルド
+        run: cargo build --workspace --no-default-features --locked
+      - name: 試験の素材 (小さいもの)
+        shell: pwsh
+        run: ./scripts/gen_testmedia.ps1 -Small -Duration 20
+      - name: 試験
+        shell: pwsh
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+          # FFmpeg はあるはずなので、ないときは飛ばさずに失敗させる
+          LTV_TEST_REQUIRE: ffmpeg
+        run: cargo test --workspace --no-default-features --locked --exclude lemonteavideo-mcp --no-fail-fast
+      - name: 飛ばした試験の数
+        if: always()
+        shell: pwsh
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+        run: |
+          $lines = if (Test-Path $env:LTV_TEST_SKIP_LOG) { @(Get-Content $env:LTV_TEST_SKIP_LOG) } else { @() }
+          $out = @("### 飛ばした試験: $($lines.Count) 件")
+          foreach ($g in ($lines | Group-Object { ($_ -split "`t")[0] })) { $out += "- $($g.Name): $($g.Count) 件" }
+          if ($lines.Count -gt 0) {
+            $fence = '```'
+            $out += @('', '<details><summary>一覧</summary>', '', $fence) + @($lines | Sort-Object -Unique) + @($fence, '</details>')
+          }
+          $out | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $out | Write-Host
+
+  clippy:
+    name: clippy (警告だけ)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml のもの)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: FFmpeg のキャッシュ
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: deps/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/fetch_ffmpeg.ps1') }}-${{ vars.FFMPEG_SHA256 }}
+      - name: FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          # リポジトリが Private でも、リリースに添付した FFmpeg を取れるように (読むだけのトークン)
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $a = @()
+          if ($env:FFMPEG_URL) { $a += @('-Url', $env:FFMPEG_URL) }
+          if ($env:FFMPEG_SHA256) { $a += @('-Sha256', $env:FFMPEG_SHA256) }
+          ./scripts/fetch_ffmpeg.ps1 @a
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: clippy-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: clippy-${{ runner.os }}-
+      - name: clippy
+        run: cargo clippy --workspace --no-default-features --locked --all-targets
+
+  vulkan:
+    name: ビルド (文字起こしの Vulkan 版)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 150
+    env:
+      VULKAN_SDK_VERSION: 1.4.370.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml のもの)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: FFmpeg のキャッシュ
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: deps/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/fetch_ffmpeg.ps1') }}-${{ vars.FFMPEG_SHA256 }}
+      - name: FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          # リポジトリが Private でも、リリースに添付した FFmpeg を取れるように (読むだけのトークン)
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $a = @()
+          if ($env:FFMPEG_URL) { $a += @('-Url', $env:FFMPEG_URL) }
+          if ($env:FFMPEG_SHA256) { $a += @('-Sha256', $env:FFMPEG_SHA256) }
+          ./scripts/fetch_ffmpeg.ps1 @a
+      - name: Vulkan SDK
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'vulkansdk.exe'
+          Invoke-WebRequest -UseBasicParsing -OutFile $exe "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
+          & $exe --root "C:\VulkanSDK\$env:VULKAN_SDK_VERSION" --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK を入れられません' }
+          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_SDK_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "C:\VulkanSDK\$env:VULKAN_SDK_VERSION\Bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: ビルド
+        run: cargo build --release --locked -p lemonteavideo-editor -p lemonteavideo-cli --no-default-features --features lemonteavideo-editor/vulkan,lemonteavideo-cli/vulkan
+
+  gpu:
+    name: GPU の試験 (自前のランナー)
+    # ランナーがないと待ち続けるので、用意してからリポジトリの変数 GPU_RUNNER を 1 にする。
+    # フォークからの PR では走らせない (自前のランナーで他人のコードを動かさない)。main への push と手動だけ
+    if: github.repository_owner == '8KVRC' && vars.GPU_RUNNER == '1' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: [self-hosted, windows, gpu]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # checkout は git に入っていないもの (deps・testmedia) を消すので、毎回用意する
+      - name: FFmpeg
+        shell: pwsh
+        env:
+          # リポジトリが Private でも、リリースに添付した FFmpeg を取れるように (読むだけのトークン)
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $a = @()
+          if ($env:FFMPEG_URL) { $a += @('-Url', $env:FFMPEG_URL) }
+          if ($env:FFMPEG_SHA256) { $a += @('-Sha256', $env:FFMPEG_SHA256) }
+          ./scripts/fetch_ffmpeg.ps1 @a
+      - name: 環境の確認
+        shell: pwsh
+        run: ./scripts/setup_dev.ps1 -Full
+      - name: 試験の素材
+        shell: pwsh
+        run: ./scripts/gen_testmedia.ps1
+      - name: 試験 (配布と同じ機能で)
+        shell: pwsh
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+          LTV_TEST_REQUIRE: ffmpeg,testmedia
+        run: |
+          Remove-Item -ErrorAction SilentlyContinue $env:LTV_TEST_SKIP_LOG
+          cargo test --workspace --locked --exclude lemonteavideo-mcp --no-fail-fast
+      - name: 飛ばした試験の数
+        if: always()
+        shell: pwsh
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+        run: |
+          $n = if (Test-Path $env:LTV_TEST_SKIP_LOG) { @(Get-Content $env:LTV_TEST_SKIP_LOG).Count } else { 0 }
+          "### 飛ばした試験: $n 件" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY

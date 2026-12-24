@@ -1,0 +1,59 @@
+{
+  "format": "lemonteavideo.project",
+  "schema_version": 1,
+  "written_by": "lemonteavideo 0.1.0",
+  "name": "互換性テスト v1",
+  "next_id": 20,
+  "settings": { "width": 3840, "height": 2160, "frame_rate": "60", "sample_rate": 48000 },
+  "media": [
+    {
+      "id": "m1",
+      "path": "D:/rec/cam1.mkv",
+      "relative_path": "../rec/cam1.mkv",
+      "fingerprint": { "size": 123456789, "sample_hash": "0123456789abcdef" },
+      "info": {
+        "duration": "1200",
+        "video": { "stream_index": 0, "codec": "hevc", "width": 7680, "height": 4320, "frame_rate": "60", "pix_fmt": "yuv420p" },
+        "audio": [ { "stream_index": 1, "codec": "aac", "channels": 2, "sample_rate": 48000, "title": "Mic" } ]
+      },
+      "proxy": { "path": "D:/rec/Proxies/cam1_Proxy.mov", "origin": "auto" }
+    },
+    {
+      "id": "m2",
+      "path": "D:/rec/cam2.mkv",
+      "info": { "duration": "1180", "video": { "stream_index": 0, "codec": "hevc", "width": 7680, "height": 4320, "frame_rate": "60", "pix_fmt": "yuv444p" } }
+    }
+  ],
+  "sequences": [
+    {
+      "id": "s3",
+      "name": "ライブ マルチカメラ",
+      "kind": "multicam",
+      "settings": { "width": 3840, "height": 2160, "frame_rate": "60", "sample_rate": 48000 },
+      "angles": [
+        { "id": "a4", "name": "Cam 1", "media_id": "m1", "offset": "0", "audio": { "enabled": true } },
+        { "id": "a5", "name": "Cam 2", "media_id": "m2", "offset": "617/500", "audio": { "enabled": false, "gain_db": -6.0 } }
+      ]
+    },
+    {
+      "id": "s6",
+      "name": "ライブ編集",
+      "kind": "timeline",
+      "settings": { "width": 3840, "height": 2160, "frame_rate": "60", "sample_rate": 48000 },
+      "tracks": [
+        {
+          "id": "t7", "kind": "video", "name": "V1",
+          "clips": [
+            { "id": "c8", "source": { "type": "sequence", "sequence_id": "s3", "angle_id": "a4", "audio_mode": "mixed" }, "start": "0", "source_in": "0", "duration": "10" },
+            { "id": "c9", "source": { "type": "sequence", "sequence_id": "s3", "angle_id": "a5", "audio_mode": "mixed" }, "start": "10", "source_in": "10", "duration": "20" }
+          ]
+        },
+        { "id": "t10", "kind": "audio", "name": "A1", "clips": [] }
+      ],
+      "markers": [
+        { "id": "k11", "time": "0", "name": "オープニング" },
+        { "id": "k12", "time": "15", "name": "1曲目", "comment": "MC 含む" }
+      ]
+    }
+  ]
+}

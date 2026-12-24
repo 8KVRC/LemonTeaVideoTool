@@ -1,0 +1,43 @@
+# cargo deny (依存の監査) の設定。CI は .github/workflows/deny.yml (毎週と、Cargo.lock・Cargo.toml・この設定を変えたとき)。
+# 手元で: cargo install cargo-deny のあと cargo deny check
+[graph]
+# 配るのは Windows 64 ビットだけ
+targets = ["x86_64-pc-windows-msvc"]
+# 機能 cuda・vulkan の依存も見る
+all-features = true
+
+[advisories]
+# 脆弱性の報告 (RustSec)。取り下げられた版は警告だけ
+yanked = "warn"
+
+[licenses]
+# 2026-12-22 の依存 (339 個) のライセンス。足すときは配布の licenses (scripts/make_licenses.py) と
+# アプリの「ライセンスと謝辞」(crates/lemonteavideo-ui/src/credits.rs) で扱えるか確かめる
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+# 同じクレートの版が複数あるのは警告だけ (wgpu・windows まわりで避けられない)
+multiple-versions = "warn"
+wildcards = "deny"
+# ワークスペースの中のクレート (path の依存) は版を書かない
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

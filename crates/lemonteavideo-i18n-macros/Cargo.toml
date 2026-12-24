@@ -1,0 +1,17 @@
+[package]
+name = "lemonteavideo-i18n-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# lemonteavideo-i18n の tf! (差し込みのある文を、言語ごとの書式で作る)
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", default-features = false, features = ["parsing", "proc-macro"] }
+proc-macro2 = "1"
+serde_json.workspace = true

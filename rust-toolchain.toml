@@ -1,0 +1,8 @@
+# Rust のツールチェーン。開発の PC・CI とも、この指定で作る。
+# 2026-12-22 時点の stable は 1.100.1 (この版で作って試験が通ることを確かめた)。
+# 版の数字で固定すると、rustup が stable とは別のツールチェーンとして取り込み直す (この PC でも数百 MB のダウンロードになる) ため、
+# 今は stable のままにしている。固定するなら channel = "1.100.1" にする (docs/RELEASE_CHECK.md)
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

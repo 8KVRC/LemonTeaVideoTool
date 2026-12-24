@@ -1,0 +1,31 @@
+[package]
+name = "lemonteavideo-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# 動画編集と高速編集で共通の画面部品 (アイコン・フォント・謝辞など)
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+# persistence: ウィンドウの位置・大きさ・最大化を覚える (remember_window)
+eframe = { version = "0.38", features = ["persistence"] }
+png = "0.18"
+# 映像のフレームを画素ごとに作らずまとめて写す (rgba_image)。egui の Color32 を bytemuck で扱えるようにする
+bytemuck = "1"
+egui = { version = "0.38", default-features = false, features = ["bytemuck"] }
+lemonteavideo-media.workspace = true
+lemonteavideo-core.workspace = true
+
+# 画面の装置を開き直せないときの知らせ (gpu_recover)
+rfd = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+# 試験用に、画面の DirectX 12 の装置を取り外されたことにする (gpu_recover。wgpu-hal と同じ版)
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D12"] }
+
+[dev-dependencies]
+# gpu_errors のテストで GPU の装置を作る
+pollster = "1"

@@ -1,0 +1,6 @@
+/target/
+/deps/
+/testmedia/
+*.log
+/.mcp.json
+/dist/

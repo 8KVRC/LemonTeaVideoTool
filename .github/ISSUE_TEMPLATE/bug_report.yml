@@ -1,0 +1,48 @@
+name: 不具合の報告
+description: 動かない・落ちる・結果がおかしいとき
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 版
+      description: 起動時の選択画面か `lemonteavideo-cli --version` に出る版 (動作テスト版なら日付とコミットも)
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: 機能
+      options:
+        - 動画編集
+        - 高速編集
+        - 変換
+        - コマンドライン版
+        - MCP サーバー
+        - そのほか
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 環境
+      description: Windows の版、GPU とドライバーの版
+      placeholder: Windows 11 24H2 / GeForce RTX 4070 (ドライバー 581.xx)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現の手順
+      description: 何をしたら何が起きたか。素材の形式 (コーデック・解像度・フレームレート) も
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した動き
+  - type: textarea
+    id: logs
+    attributes:
+      label: 記録・画面
+      description: エラーの表示、落ちたときの記録、スクリーンショットなど

@@ -1,0 +1,11 @@
+[package]
+name = "lemonteavideo-plugin-testkit"
+description = "プラグインのホストの試験用の CLAP・OpenFX のプラグイン (この PC にない形式を確かめるため)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]

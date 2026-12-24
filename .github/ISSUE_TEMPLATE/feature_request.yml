@@ -1,0 +1,16 @@
+name: 要望
+description: 新しい機能・使い勝手の改善の提案
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: したいこと
+      description: どんな場面で、何をしたいか (今のやり方で困っていること)
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 案
+      description: こう動けばよい、という案があれば

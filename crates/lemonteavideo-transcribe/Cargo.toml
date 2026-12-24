@@ -1,0 +1,22 @@
+[package]
+name = "lemonteavideo-transcribe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# 配布するビルドは両方入れて、実行時に選ぶ (NVIDIA の対応世代は CUDA、ほかの GPU は Vulkan、どちらもだめなら CPU)
+default = ["cuda", "vulkan"]
+cuda = ["whisper-rs/cuda"]
+vulkan = ["whisper-rs/vulkan"]
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
+lemonteavideo-media.workspace = true
+whisper-rs = "0.16"
+thiserror.workspace = true
+ureq = "3"
+sha2 = "0.10"

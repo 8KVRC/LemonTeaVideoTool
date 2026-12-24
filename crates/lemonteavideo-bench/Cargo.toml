@@ -1,0 +1,31 @@
+[package]
+name = "lemonteavideo-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lemonteavideo-benchmark"
+path = "src/main.rs"
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
+lemonteavideo-media.workspace = true
+lemonteavideo-render.workspace = true
+lemonteavideo-ui.workspace = true
+anyhow.workspace = true
+eframe = "0.38"
+png = "0.18"
+rfd = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+
+# PC の情報 (CPU の名前・メモリ・Windows の版) と、計測の間のスリープの防止
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Power"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
