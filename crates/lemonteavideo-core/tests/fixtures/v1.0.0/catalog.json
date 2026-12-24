@@ -1,0 +1,889 @@
+{
+  "effect_kinds": [
+    {
+      "kind": "invert",
+      "key": "invert",
+      "text_only": false,
+      "values": {
+        "amount": 100.0
+      }
+    },
+    {
+      "kind": "threshold",
+      "key": "threshold",
+      "text_only": false,
+      "values": {
+        "threshold": 50.0,
+        "softness": 0.0,
+        "dark": 255.0,
+        "light": 4294967295.0
+      }
+    },
+    {
+      "kind": "posterize",
+      "key": "posterize",
+      "text_only": false,
+      "values": {
+        "levels": 4.0
+      }
+    },
+    {
+      "kind": "gradient_map",
+      "key": "gradient_map",
+      "text_only": false,
+      "values": {
+        "amount": 100.0,
+        "dark": 437125375.0,
+        "mid": 2591705855.0,
+        "light": 4294237439.0,
+        "use_mid": 1.0
+      }
+    },
+    {
+      "kind": "fill",
+      "key": "fill",
+      "text_only": false,
+      "values": {
+        "color": 4294967295.0,
+        "amount": 100.0
+      }
+    },
+    {
+      "kind": "noise",
+      "key": "noise",
+      "text_only": false,
+      "values": {
+        "amount": 50.0,
+        "size": 1.0,
+        "mono": 1.0,
+        "animate": 1.0,
+        "seed": 0.0
+      }
+    },
+    {
+      "kind": "block_noise",
+      "key": "block_noise",
+      "text_only": false,
+      "values": {
+        "amount": 60.0,
+        "size": 48.0,
+        "softness": 100.0,
+        "mono": 1.0,
+        "animate": 1.0,
+        "seed": 0.0
+      }
+    },
+    {
+      "kind": "scanlines",
+      "key": "scanlines",
+      "text_only": false,
+      "values": {
+        "spacing": 4.0,
+        "thickness": 50.0,
+        "amount": 50.0,
+        "scroll": 0.0,
+        "color": 255.0
+      }
+    },
+    {
+      "kind": "blur",
+      "key": "blur",
+      "text_only": false,
+      "values": {
+        "radius": 10.0
+      }
+    },
+    {
+      "kind": "directional_blur",
+      "key": "directional_blur",
+      "text_only": false,
+      "values": {
+        "length": 40.0,
+        "angle": 0.0
+      }
+    },
+    {
+      "kind": "radial_blur",
+      "key": "radial_blur",
+      "text_only": false,
+      "values": {
+        "amount": 20.0,
+        "x": 0.0,
+        "y": 0.0
+      }
+    },
+    {
+      "kind": "glow",
+      "key": "glow",
+      "text_only": false,
+      "values": {
+        "threshold": 60.0,
+        "radius": 20.0,
+        "intensity": 100.0,
+        "color": 4294967295.0
+      }
+    },
+    {
+      "kind": "sharpen",
+      "key": "sharpen",
+      "text_only": false,
+      "values": {
+        "amount": 50.0,
+        "radius": 2.0
+      }
+    },
+    {
+      "kind": "light_rays",
+      "key": "light_rays",
+      "text_only": false,
+      "values": {
+        "x": 0.0,
+        "y": 0.0,
+        "amount": 40.0,
+        "threshold": 70.0,
+        "intensity": 150.0,
+        "color": 4294967295.0
+      }
+    },
+    {
+      "kind": "mask",
+      "key": "mask",
+      "text_only": false,
+      "values": {
+        "shape": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "width": 600.0,
+        "height": 600.0,
+        "roundness": 0.0,
+        "feather": 40.0,
+        "invert": 0.0
+      }
+    },
+    {
+      "kind": "outline",
+      "key": "outline",
+      "text_only": false,
+      "values": {
+        "border": 8.0,
+        "color": 4294967295.0,
+        "opacity": 100.0,
+        "feather": 0.0,
+        "threshold": 50.0
+      }
+    },
+    {
+      "kind": "transform3d",
+      "key": "transform_3d",
+      "text_only": false,
+      "values": {
+        "rot_x": 0.0,
+        "rot_y": 0.0,
+        "distance": 2000.0,
+        "pivot_x": 0.0,
+        "pivot_y": 0.0
+      }
+    },
+    {
+      "kind": "tile",
+      "key": "tile",
+      "text_only": false,
+      "values": {
+        "count_x": 3.0,
+        "count_y": 3.0,
+        "mirror": 0.0,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+      }
+    },
+    {
+      "kind": "lens",
+      "key": "lens",
+      "text_only": false,
+      "values": {
+        "strength": 20.0
+      }
+    },
+    {
+      "kind": "ripple",
+      "key": "ripple",
+      "text_only": false,
+      "values": {
+        "x": 0.0,
+        "y": 0.0,
+        "amplitude": 12.0,
+        "wavelength": 60.0,
+        "phase": 0.0,
+        "radius": 0.0
+      }
+    },
+    {
+      "kind": "wave",
+      "key": "wave",
+      "text_only": false,
+      "values": {
+        "amplitude": 10.0,
+        "wavelength": 80.0,
+        "phase": 0.0
+      }
+    },
+    {
+      "kind": "mosaic",
+      "key": "mosaic",
+      "text_only": false,
+      "values": {
+        "size": 16.0
+      }
+    },
+    {
+      "kind": "rgb_split",
+      "key": "rgb_split",
+      "text_only": false,
+      "values": {
+        "length": 8.0,
+        "angle": 0.0
+      }
+    },
+    {
+      "kind": "edges",
+      "key": "edges",
+      "text_only": false,
+      "values": {
+        "amount": 100.0,
+        "invert": 1.0,
+        "mono": 1.0
+      }
+    },
+    {
+      "kind": "text_animate",
+      "key": "text_animate",
+      "text_only": true,
+      "values": {
+        "unit": 0.0,
+        "order": 0.0,
+        "progress": 100.0,
+        "spread": 30.0,
+        "ease": 1.0,
+        "move_x": 0.0,
+        "move_y": 40.0,
+        "scale": 100.0,
+        "rotation": 0.0,
+        "flip": 0.0,
+        "opacity": 0.0,
+        "random": 0.0,
+        "seed": 0.0,
+        "timing": 0.0,
+        "in_secs": 0.5,
+        "out_secs": 0.0,
+        "tint": 0.0,
+        "tint_color": 4292894975.0
+      }
+    },
+    {
+      "kind": "text_path",
+      "key": "text_path",
+      "text_only": true,
+      "values": {
+        "path": 0.0,
+        "radius": 300.0,
+        "angle": 0.0,
+        "tilt": 0.0,
+        "tracking": 0.0,
+        "distance": 2000.0,
+        "back_dim": 1.0,
+        "pitch": 0.0,
+        "side": 0.0,
+        "travel": 0.0,
+        "fit_lines": 0.0,
+        "bend": 0.0
+      }
+    },
+    {
+      "kind": "text_karaoke",
+      "key": "text_karaoke",
+      "text_only": true,
+      "values": {
+        "progress": 50.0,
+        "color": 1017184255.0,
+        "edge": 0.0,
+        "edge_color": 4294967295.0,
+        "feather": 2.0,
+        "wipe_unit": 0.0,
+        "direction": 0.0,
+        "timing": 0.0,
+        "lead_in": 0.0,
+        "lead_out": 0.0
+      }
+    },
+    {
+      "kind": "text_gradient",
+      "key": "text_gradient",
+      "text_only": true,
+      "values": {
+        "start_color": 4294967295.0,
+        "end_color": 4290789631.0,
+        "angle": 90.0,
+        "span": 1.0,
+        "target": 0.0
+      }
+    },
+    {
+      "kind": "text_border",
+      "key": "text_border",
+      "text_only": true,
+      "values": {
+        "color": 4294967295.0,
+        "border": 6.0
+      }
+    },
+    {
+      "kind": "text_backdrop",
+      "key": "text_backdrop",
+      "text_only": true,
+      "values": {
+        "backdrop": 0.0,
+        "dark": 4294967295.0,
+        "light": 255.0,
+        "threshold": 50.0,
+        "softness": 20.0
+      }
+    }
+  ],
+  "effect_keys": [
+    {
+      "name": "amount",
+      "kind": "num"
+    },
+    {
+      "name": "radius",
+      "kind": "num"
+    },
+    {
+      "name": "length",
+      "kind": "num"
+    },
+    {
+      "name": "angle",
+      "kind": "num"
+    },
+    {
+      "name": "x",
+      "kind": "num"
+    },
+    {
+      "name": "y",
+      "kind": "num"
+    },
+    {
+      "name": "width",
+      "kind": "num"
+    },
+    {
+      "name": "height",
+      "kind": "num"
+    },
+    {
+      "name": "feather",
+      "kind": "num"
+    },
+    {
+      "name": "roundness",
+      "kind": "num"
+    },
+    {
+      "name": "invert",
+      "kind": "toggle"
+    },
+    {
+      "name": "shape",
+      "kind": {
+        "choice": [
+          "楕円",
+          "四角"
+        ]
+      }
+    },
+    {
+      "name": "levels",
+      "kind": "num"
+    },
+    {
+      "name": "threshold",
+      "kind": "num"
+    },
+    {
+      "name": "softness",
+      "kind": "num"
+    },
+    {
+      "name": "dark",
+      "kind": "color"
+    },
+    {
+      "name": "mid",
+      "kind": "color"
+    },
+    {
+      "name": "light",
+      "kind": "color"
+    },
+    {
+      "name": "use_mid",
+      "kind": "toggle"
+    },
+    {
+      "name": "color",
+      "kind": "color"
+    },
+    {
+      "name": "size",
+      "kind": "num"
+    },
+    {
+      "name": "mono",
+      "kind": "toggle"
+    },
+    {
+      "name": "animate",
+      "kind": "toggle"
+    },
+    {
+      "name": "seed",
+      "kind": "num"
+    },
+    {
+      "name": "spacing",
+      "kind": "num"
+    },
+    {
+      "name": "thickness",
+      "kind": "num"
+    },
+    {
+      "name": "scroll",
+      "kind": "num"
+    },
+    {
+      "name": "intensity",
+      "kind": "num"
+    },
+    {
+      "name": "count_x",
+      "kind": "num"
+    },
+    {
+      "name": "count_y",
+      "kind": "num"
+    },
+    {
+      "name": "mirror",
+      "kind": "toggle"
+    },
+    {
+      "name": "offset_x",
+      "kind": "num"
+    },
+    {
+      "name": "offset_y",
+      "kind": "num"
+    },
+    {
+      "name": "rot_x",
+      "kind": "num"
+    },
+    {
+      "name": "rot_y",
+      "kind": "num"
+    },
+    {
+      "name": "distance",
+      "kind": "num"
+    },
+    {
+      "name": "pivot_x",
+      "kind": "num"
+    },
+    {
+      "name": "pivot_y",
+      "kind": "num"
+    },
+    {
+      "name": "amplitude",
+      "kind": "num"
+    },
+    {
+      "name": "wavelength",
+      "kind": "num"
+    },
+    {
+      "name": "phase",
+      "kind": "num"
+    },
+    {
+      "name": "strength",
+      "kind": "num"
+    },
+    {
+      "name": "unit",
+      "kind": {
+        "choice": [
+          "1 文字",
+          "単語",
+          "行"
+        ]
+      }
+    },
+    {
+      "name": "order",
+      "kind": {
+        "choice": [
+          "前から",
+          "後ろから",
+          "中央から",
+          "ばらばら"
+        ]
+      }
+    },
+    {
+      "name": "progress",
+      "kind": "num"
+    },
+    {
+      "name": "spread",
+      "kind": "num"
+    },
+    {
+      "name": "move_x",
+      "kind": "num"
+    },
+    {
+      "name": "move_y",
+      "kind": "num"
+    },
+    {
+      "name": "scale",
+      "kind": "num"
+    },
+    {
+      "name": "rotation",
+      "kind": "num"
+    },
+    {
+      "name": "flip",
+      "kind": "num"
+    },
+    {
+      "name": "opacity",
+      "kind": "num"
+    },
+    {
+      "name": "random",
+      "kind": "num"
+    },
+    {
+      "name": "path",
+      "kind": {
+        "choice": [
+          "円",
+          "円柱",
+          "円柱の中"
+        ]
+      }
+    },
+    {
+      "name": "tilt",
+      "kind": "num"
+    },
+    {
+      "name": "tracking",
+      "kind": "num"
+    },
+    {
+      "name": "ease",
+      "kind": {
+        "choice": [
+          "リニア",
+          "イーズアウト",
+          "イーズイン",
+          "イーズイン・アウト",
+          "行き過ぎて戻る"
+        ]
+      }
+    },
+    {
+      "name": "back_dim",
+      "kind": "toggle"
+    },
+    {
+      "name": "pitch",
+      "kind": "num"
+    },
+    {
+      "name": "side",
+      "kind": {
+        "choice": [
+          "両方",
+          "奥だけ",
+          "手前だけ"
+        ]
+      }
+    },
+    {
+      "name": "travel",
+      "kind": "num"
+    },
+    {
+      "name": "fit_lines",
+      "kind": "toggle"
+    },
+    {
+      "name": "bend",
+      "kind": "toggle"
+    },
+    {
+      "name": "edge_color",
+      "kind": "color"
+    },
+    {
+      "name": "edge",
+      "kind": "toggle"
+    },
+    {
+      "name": "start_color",
+      "kind": "color"
+    },
+    {
+      "name": "end_color",
+      "kind": "color"
+    },
+    {
+      "name": "span",
+      "kind": {
+        "choice": [
+          "文字全体",
+          "行ごと"
+        ]
+      }
+    },
+    {
+      "name": "target",
+      "kind": {
+        "choice": [
+          "塗り",
+          "縁取り",
+          "両方"
+        ]
+      }
+    },
+    {
+      "name": "border",
+      "kind": "num"
+    },
+    {
+      "name": "wipe_unit",
+      "kind": {
+        "choice": [
+          "滑らか",
+          "1 文字ずつ",
+          "単語ずつ"
+        ]
+      }
+    },
+    {
+      "name": "direction",
+      "kind": {
+        "choice": [
+          "左から",
+          "右から"
+        ]
+      }
+    },
+    {
+      "name": "timing",
+      "kind": {
+        "choice": [
+          "キーフレーム",
+          "クリップの長さに合わせる"
+        ]
+      }
+    },
+    {
+      "name": "lead_in",
+      "kind": "num"
+    },
+    {
+      "name": "lead_out",
+      "kind": "num"
+    },
+    {
+      "name": "in_secs",
+      "kind": "num"
+    },
+    {
+      "name": "out_secs",
+      "kind": "num"
+    },
+    {
+      "name": "tint",
+      "kind": "toggle"
+    },
+    {
+      "name": "tint_color",
+      "kind": "color"
+    },
+    {
+      "name": "backdrop",
+      "kind": {
+        "choice": [
+          "抜き文字",
+          "映像で塗る",
+          "下の明るさで色を変える"
+        ]
+      }
+    }
+  ],
+  "params": [
+    "x",
+    "y",
+    "scale",
+    "rotation",
+    "opacity",
+    "aspect_x",
+    "aspect_y",
+    "text_size",
+    "text_color",
+    "outline_width",
+    "outline_color",
+    "line_height",
+    "shadow_color",
+    "shadow_opacity",
+    "shadow_blur",
+    "shadow_distance",
+    "shadow_angle",
+    "key_color",
+    "key_tolerance",
+    "key_softness",
+    "key_spill",
+    "stabilize_strength",
+    "volume",
+    "pan_x",
+    "pan_y",
+    "exposure",
+    "contrast",
+    "saturation",
+    "temperature",
+    "tint",
+    "lift_cb",
+    "lift_cr",
+    "lift_luma",
+    "gamma_cb",
+    "gamma_cr",
+    "gamma_luma",
+    "gain_cb",
+    "gain_cr",
+    "gain_luma",
+    "lut_strength",
+    "curves",
+    "lut_file"
+  ],
+  "interps": [
+    "hold",
+    "linear",
+    "ease_in",
+    "ease_out",
+    "ease_in_out",
+    "bezier"
+  ],
+  "enums": {
+    "blend": [
+      "normal",
+      "add",
+      "screen",
+      "multiply",
+      "overlay",
+      "difference",
+      "lighten",
+      "darken"
+    ],
+    "transition": [
+      "cross_dissolve",
+      "dip_to_black",
+      "dip_to_white",
+      "wipe_right",
+      "wipe_left",
+      "wipe_down",
+      "wipe_up",
+      "push_left",
+      "push_right",
+      "glass_shatter",
+      "constant_power",
+      "constant_gain"
+    ],
+    "color_space": [
+      "bt709",
+      "bt601",
+      "bt2020",
+      "bt2020_pq",
+      "bt2020_hlg"
+    ],
+    "chroma": [
+      "yuv420",
+      "yuv422",
+      "yuv444"
+    ],
+    "bit_depth": [
+      "8",
+      "10"
+    ],
+    "audio_processing": [
+      "bit_perfect",
+      "float32",
+      "float64"
+    ],
+    "audio_layout": [
+      "mono",
+      "stereo",
+      "2.1",
+      "3.0",
+      "quad",
+      "5.0",
+      "5.1",
+      "6.1",
+      "7.1"
+    ],
+    "mastering_primaries": [
+      "display_p3",
+      "bt2020"
+    ],
+    "deinterlace": [
+      "off",
+      "quality",
+      "bob",
+      "ivtc",
+      "field_shift"
+    ],
+    "quality_method": [
+      "auto",
+      "bwdif",
+      "qtgmc"
+    ],
+    "input_space": [
+      "timeline",
+      "rec709",
+      "srgb",
+      "rec2020",
+      "p3_d65",
+      "rec2100_pq",
+      "rec2100_hlg",
+      "slog3_sgamut3_cine",
+      "slog3_sgamut3",
+      "log_c3",
+      "log_c4",
+      "vlog",
+      "flog",
+      "aces_cct",
+      "aces_cg",
+      "linear_rec709"
+    ]
+  }
+}

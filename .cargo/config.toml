@@ -1,0 +1,25 @@
+# リポジトリで共通の cargo の設定。PC ごとに違うもの (CUDA のホストのコンパイラーなど) はここに書かず、
+# 各自の %USERPROFILE%\.cargo\config.toml に書く (docs/DEVELOPMENT.md)。
+# libclang (bindgen 用) は C:\Program Files\LLVM なら自動で見つかる (ほかの場所なら環境変数 LIBCLANG_PATH)。
+# Vulkan SDK は、インストーラーが設定する環境変数 VULKAN_SDK を使う。
+[env]
+# FFmpeg LGPL 共有ビルド (deps/ffmpeg。scripts/fetch_ffmpeg.ps1 で展開する)
+FFMPEG_DIR = { value = "deps/ffmpeg", relative = true }
+
+# whisper.cpp の CUDA カーネル対象: 75 = RTX 20 系・GTX 16 系 (Turing)、86 = RTX 30 系 (Ampere。8.7 / 8.9 でも動く)、
+# 89 = RTX 40 系 (Ada)、120 = RTX 50 系 (Blackwell。PTX も入れて、この先の 12.x でも動くように)。
+# 120 だけだと RTX 40 系で文字起こしが強制終了した。対象外の GPU では CPU で文字起こしする (`lemonteavideo_transcribe::gpu_supported`)。
+# この値を変えたら `cargo clean -p whisper-rs-sys` で作り直す (whisper-rs-sys は環境変数の変化では作り直さない)
+CMAKE_CUDA_ARCHITECTURES = "75-real;86-real;89-real;120"
+
+# whisper.cpp の CPU の命令を、作る PC に合わせず AVX2 (と FMA・F16C・BMI2) までに固定する。合わせると、作った PC にあって使う PC にない命令
+# (AVX-512 など) で、文字起こしを始めたときにアプリごと落ちる。AVX2 のない CPU では始める前に断る (`lemonteavideo_transcribe::cpu_supported`)。
+# この値を変えたときも `cargo clean -p whisper-rs-sys` で作り直す
+GGML_NATIVE = "OFF"
+
+# whisper.cpp の Vulkan 版で、シェーダーを作る道具の入れ子のビルドを短いパスに移す (パスが 260 文字を超えて cl.exe が失敗するため)。
+# 中身は whisper-toolchain.cmake。cmake クレートだけが読む名前 (CMake 自身は CMAKE_TOOLCHAIN_FILE しか読まない)
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = ".cargo/whisper-toolchain.cmake", relative = true }
+
+# CUDA 付きの whisper.cpp は Visual Studio ジェネレーターだと CUDA 拡張が必要になるため Ninja でビルドする
+CMAKE_GENERATOR = "Ninja"

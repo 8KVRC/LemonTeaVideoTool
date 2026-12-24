@@ -1,0 +1,43 @@
+[package]
+name = "lemonteavideo-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lemonteavideo"
+path = "src/main.rs"
+
+[features]
+# 文字起こしの GPU (既定はどちらも入れて実行時に選ぶ)。`--no-default-features` で CPU だけにすると CUDA Toolkit・Vulkan SDK なしで作れる
+default = ["cuda", "vulkan"]
+cuda = ["lemonteavideo-transcribe/cuda", "lemonteavideo-mcp/cuda"]
+vulkan = ["lemonteavideo-transcribe/vulkan", "lemonteavideo-mcp/vulkan"]
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
+lemonteavideo-ui.workspace = true
+lemonteavideo-media.workspace = true
+lemonteavideo-render.workspace = true
+lemonteavideo-playback.workspace = true
+lemonteavideo-plugin.workspace = true
+anyhow.workspace = true
+eframe = "0.38"
+png = "0.18"
+rfd = "0.18"
+lemonteavideo-transcribe.workspace = true
+lemonteavideo-mcp = { path = "../lemonteavideo-mcp", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+# パネルの配置を変える (ドッキング。layout.rs)
+egui_dock = { version = "0.23", features = ["serde"] }
+
+# ユーザーのビデオフォルダの場所を読む (export_dest.rs)。自己テストで別窓の OS の窓を数える (main.rs の os_window_titles)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_System_SystemInformation"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"

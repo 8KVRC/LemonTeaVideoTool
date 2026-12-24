@@ -1,0 +1,307 @@
+{
+  "format": "lemonteavideo.project",
+  "schema_version": 1,
+  "written_by": "lemonteavideo 0.1.0",
+  "name": "テストライブ",
+  "next_id": 20,
+  "settings": {
+    "width": 3840,
+    "height": 2160,
+    "frame_rate": "60",
+    "sample_rate": 48000
+  },
+  "media": [
+    {
+      "id": "m1",
+      "path": "D:\\rec\\cam1.mov",
+      "relative_path": "../../../../testmedia/cam1.mov",
+      "fingerprint": {
+        "size": 244084095,
+        "sample_hash": "559721c513dcf5d5"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam1_Proxy.mov",
+        "relative_path": "../../../../testmedia/Proxies/cam1_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m2",
+      "path": "D:\\rec\\cam2.mov",
+      "relative_path": "../../../../testmedia/cam2.mov",
+      "fingerprint": {
+        "size": 243968892,
+        "sample_hash": "612f5b922e94625b"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam2_Proxy.mov",
+        "relative_path": "../../../../testmedia/Proxies/cam2_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m3",
+      "path": "D:\\rec\\cam3.mov",
+      "relative_path": "../../../../testmedia/cam3.mov",
+      "fingerprint": {
+        "size": 244005249,
+        "sample_hash": "de12e56e5963b3f9"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam3_Proxy.mov",
+        "relative_path": "../../../../testmedia/Proxies/cam3_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m4",
+      "path": "D:\\rec\\cam4.mov",
+      "relative_path": "../../../../testmedia/cam4.mov",
+      "fingerprint": {
+        "size": 244323925,
+        "sample_hash": "c158b40da6111a41"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam4_Proxy.mov",
+        "relative_path": "../../../../testmedia/Proxies/cam4_Proxy.mov",
+        "origin": "auto"
+      }
+    }
+  ],
+  "sequences": [
+    {
+      "id": "s5",
+      "name": "テストライブ",
+      "kind": "multicam",
+      "settings": {
+        "width": 3840,
+        "height": 2160,
+        "frame_rate": "60",
+        "sample_rate": 48000
+      },
+      "angles": [
+        {
+          "id": "a6",
+          "name": "cam1",
+          "media_id": "m1",
+          "offset": "0",
+          "audio": {
+            "enabled": true
+          }
+        },
+        {
+          "id": "a7",
+          "name": "cam2",
+          "media_id": "m2",
+          "offset": "3949/3200",
+          "audio": {
+            "enabled": true
+          }
+        },
+        {
+          "id": "a8",
+          "name": "cam3",
+          "media_id": "m3",
+          "offset": "7/2",
+          "audio": {
+            "enabled": true
+          }
+        },
+        {
+          "id": "a9",
+          "name": "cam4",
+          "media_id": "m4",
+          "offset": "24817/48000",
+          "audio": {
+            "enabled": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "s10",
+      "name": "テストライブ 編集",
+      "kind": "timeline",
+      "settings": {
+        "width": 3840,
+        "height": 2160,
+        "frame_rate": "60",
+        "sample_rate": 48000
+      },
+      "tracks": [
+        {
+          "id": "t11",
+          "kind": "video",
+          "name": "V1",
+          "clips": [
+            {
+              "id": "c12",
+              "source": {
+                "type": "sequence",
+                "sequence_id": "s5",
+                "angle_id": "a6",
+                "audio_mode": "mixed"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "5"
+            },
+            {
+              "id": "c14",
+              "source": {
+                "type": "sequence",
+                "sequence_id": "s5",
+                "angle_id": "a6",
+                "audio_mode": "mixed"
+              },
+              "start": "5",
+              "source_in": "5",
+              "duration": "5"
+            },
+            {
+              "id": "c15",
+              "source": {
+                "type": "sequence",
+                "sequence_id": "s5",
+                "angle_id": "a7",
+                "audio_mode": "mixed"
+              },
+              "start": "10",
+              "source_in": "10",
+              "duration": "4"
+            },
+            {
+              "id": "c16",
+              "source": {
+                "type": "sequence",
+                "sequence_id": "s5",
+                "angle_id": "a8",
+                "audio_mode": "mixed"
+              },
+              "start": "14",
+              "source_in": "14",
+              "duration": "19/2"
+            }
+          ]
+        },
+        {
+          "id": "t13",
+          "kind": "audio",
+          "name": "A1",
+          "clips": []
+        }
+      ],
+      "markers": [
+        {
+          "id": "k17",
+          "time": "0",
+          "name": "オープニング"
+        },
+        {
+          "id": "k18",
+          "time": "10",
+          "name": "1曲目"
+        }
+      ]
+    }
+  ],
+  "transcripts": [
+    {
+      "id": "tr19",
+      "media_id": "m1",
+      "range_start": "0",
+      "range_end": "10",
+      "language": "ja",
+      "model": "large-v3-turbo",
+      "segments": [
+        {
+          "start": "1",
+          "end": "5/2",
+          "text": "こんにちは"
+        },
+        {
+          "start": "4",
+          "end": "6",
+          "text": "誤認識",
+          "hidden": true
+        }
+      ]
+    }
+  ]
+}

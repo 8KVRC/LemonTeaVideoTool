@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- LemonTea Video Tool のアイコン: 紅茶のグラスに輪切りのレモン、湯気、再生の印 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2E3B57"/>
+      <stop offset="1" stop-color="#171E2C"/>
+    </linearGradient>
+    <linearGradient id="tea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F6A532"/>
+      <stop offset="0.55" stop-color="#D9731C"/>
+      <stop offset="1" stop-color="#9E4410"/>
+    </linearGradient>
+    <radialGradient id="surface" cx="0.45" cy="0.4" r="0.7">
+      <stop offset="0" stop-color="#FFD37A"/>
+      <stop offset="1" stop-color="#F2A23A"/>
+    </radialGradient>
+    <radialGradient id="flesh" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFF3A6"/>
+      <stop offset="1" stop-color="#FFD83A"/>
+    </radialGradient>
+  </defs>
+
+  <!-- 背景 -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- 湯気 -->
+  <g fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="14" stroke-linecap="round">
+    <path d="M168 168 C150 145 186 128 168 104 C154 86 176 72 170 60"/>
+    <path d="M222 160 C204 137 240 120 222 96 C208 78 230 64 224 52"/>
+  </g>
+
+  <!-- 受け皿 -->
+  <ellipse cx="238" cy="424" rx="176" ry="30" fill="#E9E2D6"/>
+  <ellipse cx="238" cy="418" rx="150" ry="20" fill="#FFFFFF" fill-opacity="0.35"/>
+
+  <!-- 取っ手 -->
+  <path d="M362 248 C418 238 438 300 400 336 C384 352 362 356 348 354"
+        fill="none" stroke="#F3EEE6" stroke-opacity="0.9" stroke-width="22" stroke-linecap="round"/>
+
+  <!-- グラスの中の紅茶 -->
+  <path d="M104 214 C104 336 156 410 238 410 C320 410 372 336 372 214 Z" fill="url(#tea)"/>
+  <!-- 紅茶の表面 -->
+  <ellipse cx="238" cy="214" rx="134" ry="28" fill="url(#surface)"/>
+  <!-- グラスの縁と映り込み -->
+  <ellipse cx="238" cy="214" rx="134" ry="28" fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="7"/>
+  <path d="M104 214 C104 336 156 410 238 410 C320 410 372 336 372 214"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="7"/>
+  <path d="M128 250 C130 310 152 356 186 382" fill="none" stroke="#FFFFFF" stroke-opacity="0.45"
+        stroke-width="12" stroke-linecap="round"/>
+
+  <!-- 再生の印 -->
+  <path d="M212 280 L212 352 L272 316 Z" fill="#FFFFFF" fill-opacity="0.92"
+        stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="10" stroke-linejoin="round"/>
+
+  <!-- 輪切りのレモン（縁に掛けたもの） -->
+  <g transform="translate(360 186) rotate(-18)">
+    <circle r="78" fill="#F2C21A"/>
+    <circle r="70" fill="#FFF8D8"/>
+    <circle r="62" fill="url(#flesh)"/>
+    <g stroke="#FFF8D8" stroke-width="6" stroke-linecap="round">
+      <line x1="0" y1="-60" x2="0" y2="60"/>
+      <line x1="-60" y1="0" x2="60" y2="0"/>
+      <line x1="-42" y1="-42" x2="42" y2="42"/>
+      <line x1="-42" y1="42" x2="42" y2="-42"/>
+    </g>
+    <circle r="9" fill="#FFF8D8"/>
+  </g>
+</svg>

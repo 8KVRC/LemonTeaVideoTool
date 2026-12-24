@@ -1,0 +1,33 @@
+[package]
+name = "lemonteavideo-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
+lemonteavideo-media.workspace = true
+lemonteavideo-plugin.workspace = true
+anyhow.workspace = true
+rayon = "1"
+ab_glyph = "0.2"
+# フォントの名前 (日本語・英語) とスタイルの読み取り (フォントの一覧。fontdb・ab_glyph と同じ版)
+ttf-parser = "0.25"
+# SVG の描画 (表示する大きさで描き直すので、大きくしても粗くならない)
+resvg = "0.51"
+ebur128 = "0.1"
+# GPU での合成 (画面の描画の eframe と同じ版にする)
+wgpu = "30"
+pollster = "1"
+
+# タイルに分けた書き出しで、タイルごとの名前付きパイプで FFmpeg に送る (tile_pipes.rs)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_IO", "Win32_Security"] }
+# CUDA と共有するテクスチャを DirectX 12 で作る (share.rs。wgpu-hal と同じ版)
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+
+[dev-dependencies]
+lemonteavideo-plugin-testkit = { path = "../lemonteavideo-plugin-testkit" }

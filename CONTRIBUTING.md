@@ -1,0 +1,50 @@
+# 貢献のしかた
+
+LemonTea Video Tool への issue・PR を歓迎します。作り方・試験のしかたは [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) にあります。
+
+## 決まっている方針
+
+| | 方針 |
+|---|---|
+| 正のリポジトリ | 今は作者の手元の開発用のリポジトリが正で、GitHub のリポジトリはそこから写したもの。受け入れた PR は手元に取り込んでから、次に写すときに GitHub に反映する (将来は GitHub を正にする予定) |
+| 書式 | `rustfmt` は CI で強制しない。ファイル全体に `cargo fmt` をかけない (差分が読めなくなる)。変えた所だけ周りに合わせる |
+| PR | AI が書いたコードも、人が書いたコードも受け付ける。どちらも下の「ライセンスへの同意」が要る |
+| リリースのビルド | CUDA 入りの配布物は作者の PC で作る。CI は CPU のビルドと試験・包む作業を確かめる |
+
+## ビルドと試験
+
+```powershell
+pwsh scripts/setup_dev.ps1                       # 足りないものを確かめる
+pwsh scripts/fetch_ffmpeg.ps1                    # FFmpeg (deps/ffmpeg)
+cargo build --workspace --no-default-features    # 最小のビルド (文字起こしは CPU。CUDA・Vulkan なし)
+cargo test --workspace --no-default-features --exclude lemonteavideo-mcp
+```
+
+配布と同じビルド (CUDA・Vulkan の文字起こし付き) と試験の素材の作り方は [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+PR の前に、変えたクレートの試験を流してください。共通のクレート (core・media・render・playback・plugin・ui) を変えたら全体の試験を流してください。
+
+## ライセンスへの同意
+
+このソフトは [Unlicense](LICENSE) (パブリックドメイン) で配っています。PR を出すと、その変更を Unlicense で
+パブリックドメインに捧げることに同意したことになります (PR のひな形のチェック欄で確かめます)。
+
+- 自分で書いたもの (または AI に書かせたもの) で、Unlicense で出してよいものだけを入れてください
+- ほかのソフトのコードを写さないでください。ライブラリを足すときは、ライセンスが `deny.toml` の許可の一覧に入っているか確かめ、
+  `crates/lemonteavideo-ui/src/credits.rs` (アプリの「ライセンスと謝辞」) にも足してください
+
+## 書き方の決まり
+
+- 文書・コードのコメント・コミットメッセージは日本語で書く
+- 画面の表記:
+  - 英語由来の記号 `( ) : + / ! ? %` は半角。英字の語のあとに空白を入れる
+  - 解像度に「p」を付けない (720)。1080 以上は K (2K / 2.5K / 4K / 8K)
+  - 画面の用語は「タイムライン」(シーケンスではない)、「グループ」(ネストではない)、「キュー」。ファイル・編集コマンド・MCP・コマンドライン版など外に出る名前は timeline (timeline_id など)
+  - ほかのサービス名・製品名を画面に出さない (「動画サイトへの投稿用」などと言い換える)。形式・コーデック・エンコーダーの名前と、書き出しの動画サイト向けの欄 (YouTube・niconico・X) はよい
+- プロジェクトファイル (`.ltvproj`) は 1.0.0 から、この先の版でも読めるようにする。形式を変えるときは [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md) の「互換性のルール」に従い、
+  `crates/lemonteavideo-core/tests/compat_v1.rs` の試験が通ることを確かめる
+- 新しい依存を足したら `crates/lemonteavideo-ui/src/credits.rs` にも足す
+
+## issue
+
+- 不具合: 版 (起動時の選択画面か `lemonteavideo-cli --version`)、Windows の版、GPU、再現の手順を書いてください
+- 脆弱性は issue に書かず、[SECURITY.md](SECURITY.md) の方法で知らせてください

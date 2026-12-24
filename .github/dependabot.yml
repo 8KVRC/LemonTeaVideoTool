@@ -1,0 +1,40 @@
+# Dependabot: 月に 1 回、まとめて上げる PR を作る。
+# eframe・egui・egui_dock・wgpu・windows・windows-sys は互いの版に縛られるので 1 つにまとめる (別々だとビルドが通らない)。
+# whisper-rs・ffmpeg-next は中の C / C++ (whisper.cpp・FFmpeg の版) と一緒に確かめるので、自動では上げない。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: whisper-rs
+      - dependency-name: whisper-rs-sys
+      - dependency-name: ffmpeg-next
+      - dependency-name: ffmpeg-sys-next
+    groups:
+      gui-gpu:
+        patterns:
+          - eframe
+          - egui
+          - egui_*
+          - egui-*
+          - epaint
+          - wgpu
+          - wgpu-*
+          - naga
+          - windows
+          - windows-sys
+          - windows-*
+      everything-else:
+        patterns:
+          - '*'
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns:
+          - '*'

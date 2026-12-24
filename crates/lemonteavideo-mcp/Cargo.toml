@@ -1,0 +1,25 @@
+[package]
+name = "lemonteavideo-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# 文字起こしの GPU (既定はどちらも入れて実行時に選ぶ)。`--no-default-features` で CPU だけにすると CUDA Toolkit・Vulkan SDK なしで作れる
+default = ["cuda", "vulkan"]
+cuda = ["lemonteavideo-transcribe/cuda"]
+vulkan = ["lemonteavideo-transcribe/vulkan"]
+
+[dependencies]
+lemonteavideo-core.workspace = true
+lemonteavideo-media.workspace = true
+lemonteavideo-render.workspace = true
+lemonteavideo-transcribe.workspace = true
+lemonteavideo-playback.workspace = true
+lemonteavideo-plugin.workspace = true
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

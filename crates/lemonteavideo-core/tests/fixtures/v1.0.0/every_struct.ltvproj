@@ -1,0 +1,4123 @@
+{
+  "format": "lemonteavideo.project",
+  "schema_version": 1,
+  "written_by": "LemonTea Video Tool 1.0.0",
+  "app_version": "1.0.0",
+  "min_app_version": "1.0.0",
+  "name": "全部の構造体",
+  "next_id": 100,
+  "settings": {
+    "width": 1920,
+    "height": 1080,
+    "frame_rate": "30000/1001",
+    "sample_rate": 96000,
+    "color_space": "bt2020_pq",
+    "chroma": "yuv422",
+    "bit_depth": "10",
+    "color_extended": true,
+    "color_working": "aces_cct",
+    "color_output": "clip",
+    "color_hdr_peak": 600.0,
+    "hdr_mastering": {
+      "primaries": "bt2020",
+      "max_nits": 1000.0,
+      "min_nits": 0.01,
+      "max_cll": 900,
+      "max_fall": 300
+    },
+    "color_groups": [
+      {
+        "id": "g1",
+        "name": "カメラ A",
+        "pre": {
+          "label": "ノード",
+          "mode": "parallel",
+          "off": true,
+          "mix": 0.5,
+          "exposure": 0.5,
+          "contrast": 1.2,
+          "pivot": 0.4,
+          "contrast_luma": true,
+          "saturation": 1.3,
+          "temperature": 0.1,
+          "tint": -0.1,
+          "kelvin": 500.0,
+          "kelvin_tint": 5.0,
+          "printer": [
+            1.0,
+            -1.0,
+            2.0
+          ],
+          "offset": {
+            "cb": 0.01,
+            "cr": -0.02,
+            "luma": 0.03
+          },
+          "wheels": {
+            "lift": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "gamma": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "gain": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            }
+          },
+          "log": {
+            "shadow": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "midtone": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "highlight": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "low": 0.3,
+            "high": 0.6
+          },
+          "curves": {
+            "luma": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "red": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "green": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "blue": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ]
+          },
+          "hue_curves": {
+            "hue_hue": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "hue_sat": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "hue_lum": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "lum_sat": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "sat_sat": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ]
+          },
+          "lut": {
+            "path": "D:\\rec\\look.cube",
+            "strength": 0.7
+          },
+          "qualifier": {
+            "kind": "rgb",
+            "ranges": [
+              {
+                "on": false,
+                "lo": 0.1,
+                "hi": 0.6,
+                "soft": 0.05
+              },
+              {
+                "lo": 0.2,
+                "hi": 0.7,
+                "soft": 0.1
+              },
+              {
+                "lo": 0.3,
+                "hi": 0.8,
+                "soft": 0.2
+              }
+            ],
+            "black": 0.1,
+            "white": 0.9,
+            "invert": true
+          },
+          "windows": [
+            {
+              "shape": "rect",
+              "x": 0.1,
+              "y": 0.2,
+              "w": 0.3,
+              "h": 0.4,
+              "rotation": 15.0,
+              "softness": 0.2,
+              "roundness": 0.3,
+              "invert": true
+            },
+            {
+              "shape": "polygon",
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.5,
+              "h": 0.5,
+              "softness": 0.1,
+              "points": [
+                [
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.5,
+                  0.0
+                ],
+                [
+                  0.5,
+                  0.5
+                ]
+              ]
+            }
+          ],
+          "input": "slog3_sgamut3",
+          "grain": {
+            "amount": 0.2,
+            "size": 2.0,
+            "color": 0.5
+          },
+          "curve_keys": [
+            {
+              "luma": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ],
+              "red": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ],
+              "green": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ],
+              "blue": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ]
+            }
+          ],
+          "lut_keys": [
+            "D:\\rec\\look2.cube"
+          ]
+        },
+        "post": {
+          "label": "ノード",
+          "mode": "parallel",
+          "off": true,
+          "mix": 0.5,
+          "exposure": 0.5,
+          "contrast": 1.2,
+          "pivot": 0.4,
+          "contrast_luma": true,
+          "saturation": 1.3,
+          "temperature": 0.1,
+          "tint": -0.1,
+          "kelvin": 500.0,
+          "kelvin_tint": 5.0,
+          "printer": [
+            1.0,
+            -1.0,
+            2.0
+          ],
+          "offset": {
+            "cb": 0.01,
+            "cr": -0.02,
+            "luma": 0.03
+          },
+          "wheels": {
+            "lift": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "gamma": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "gain": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            }
+          },
+          "log": {
+            "shadow": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "midtone": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "highlight": {
+              "cb": 0.01,
+              "cr": -0.02,
+              "luma": 0.03
+            },
+            "low": 0.3,
+            "high": 0.6
+          },
+          "curves": {
+            "luma": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "red": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "green": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "blue": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ]
+          },
+          "hue_curves": {
+            "hue_hue": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "hue_sat": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "hue_lum": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "lum_sat": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ],
+            "sat_sat": [
+              [
+                0.0,
+                0.1
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                0.9
+              ]
+            ]
+          },
+          "lut": {
+            "path": "D:\\rec\\look.cube",
+            "strength": 0.7
+          },
+          "qualifier": {
+            "kind": "rgb",
+            "ranges": [
+              {
+                "on": false,
+                "lo": 0.1,
+                "hi": 0.6,
+                "soft": 0.05
+              },
+              {
+                "lo": 0.2,
+                "hi": 0.7,
+                "soft": 0.1
+              },
+              {
+                "lo": 0.3,
+                "hi": 0.8,
+                "soft": 0.2
+              }
+            ],
+            "black": 0.1,
+            "white": 0.9,
+            "invert": true
+          },
+          "windows": [
+            {
+              "shape": "rect",
+              "x": 0.1,
+              "y": 0.2,
+              "w": 0.3,
+              "h": 0.4,
+              "rotation": 15.0,
+              "softness": 0.2,
+              "roundness": 0.3,
+              "invert": true
+            },
+            {
+              "shape": "polygon",
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.5,
+              "h": 0.5,
+              "softness": 0.1,
+              "points": [
+                [
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.5,
+                  0.0
+                ],
+                [
+                  0.5,
+                  0.5
+                ]
+              ]
+            }
+          ],
+          "input": "slog3_sgamut3",
+          "grain": {
+            "amount": 0.2,
+            "size": 2.0,
+            "color": 0.5
+          },
+          "curve_keys": [
+            {
+              "luma": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ],
+              "red": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ],
+              "green": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ],
+              "blue": [
+                [
+                  0.0,
+                  0.1
+                ],
+                [
+                  0.5,
+                  0.6
+                ],
+                [
+                  1.0,
+                  0.9
+                ]
+              ]
+            }
+          ],
+          "lut_keys": [
+            "D:\\rec\\look2.cube"
+          ]
+        }
+      }
+    ],
+    "edit_extended": true,
+    "non_drop_frame": true,
+    "loudness": {
+      "target_lufs": -14.0,
+      "peak_db": -1.0
+    },
+    "audio_processing": "float64",
+    "audio_priority": "m1",
+    "audio_layout": "5.1",
+    "audio_plugins": [
+      {
+        "id": "clap:master",
+        "name": "プラグイン",
+        "enabled": false,
+        "params": {
+          "gain": -6.0
+        },
+        "text": {
+          "path": "D:\\rec\\ir.wav"
+        },
+        "keyframes": {
+          "mix": [
+            {
+              "time": "1",
+              "value": 0.0,
+              "interp": "bezier",
+              "handles": [
+                0.25,
+                0.1,
+                0.75,
+                0.9
+              ]
+            },
+            {
+              "time": "2",
+              "value": 1.0,
+              "interp": "hold"
+            }
+          ]
+        },
+        "state": "AAEC",
+        "channel_mode": "pairs"
+      }
+    ]
+  },
+  "media": [
+    {
+      "id": "m1",
+      "path": "D:\\rec\\cam1.mov",
+      "relative_path": "cam1.mov",
+      "home_path": "E:\\cam1.mov",
+      "fingerprint": {
+        "size": 1234,
+        "sample_hash": "abcd"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "audio_streams": [
+            1,
+            2
+          ],
+          "codec": "prores",
+          "width": 1920,
+          "height": 1080,
+          "frame_rate": "30000/1001",
+          "pix_fmt": "yuva444p10le",
+          "vfr_suspected": true,
+          "alpha": "premultiplied",
+          "still": true,
+          "color_space": "bt2020_hlg",
+          "scan": {
+            "interlaced": "tff"
+          },
+          "sample_aspect": "4/3",
+          "hdr": {
+            "primaries": "display_p3",
+            "max_nits": 1000.0,
+            "min_nits": 0.005,
+            "max_cll": 800,
+            "max_fall": 200
+          }
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s24le",
+            "channels": 2,
+            "sample_rate": 48000,
+            "title": "マイク"
+          }
+        ],
+        "video_tracks": [
+          {
+            "stream_index": 3,
+            "codec": "hevc",
+            "width": 1280,
+            "height": 720,
+            "frame_rate": "25",
+            "pix_fmt": "yuv420p",
+            "scan": "progressive"
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam1_Proxy.mov",
+        "relative_path": "Proxies/cam1_Proxy.mov",
+        "home_path": "E:\\Proxies\\cam1_Proxy.mov",
+        "origin": "manual",
+        "source_fx": "bob",
+        "alpha": "matte"
+      },
+      "folder": "f2",
+      "fx": {
+        "deinterlace": "bob",
+        "field_order": "bff",
+        "pixel_aspect": "10/11",
+        "crop": {
+          "x": 2,
+          "y": 4,
+          "width": 640,
+          "height": 480
+        },
+        "plugins": [
+          {
+            "id": "ltv:nr",
+            "params": {
+              "level": 2
+            },
+            "output": {
+              "width": 640,
+              "height": 480,
+              "frame_rate": "60"
+            }
+          }
+        ],
+        "video_stream": 3,
+        "one_video_track": true,
+        "quality_method": "bwdif"
+      },
+      "imported_from": {
+        "files": [
+          "D:\\rec\\game.bin"
+        ]
+      }
+    }
+  ],
+  "timelines": [
+    {
+      "id": "s1",
+      "name": "グループ",
+      "kind": "group",
+      "settings": {
+        "width": 1920,
+        "height": 1080,
+        "frame_rate": "30000/1001",
+        "sample_rate": 96000,
+        "color_space": "bt2020_pq",
+        "chroma": "yuv422",
+        "bit_depth": "10",
+        "color_extended": true,
+        "color_working": "aces_cct",
+        "color_output": "clip",
+        "color_hdr_peak": 600.0,
+        "hdr_mastering": {
+          "primaries": "bt2020",
+          "max_nits": 1000.0,
+          "min_nits": 0.01,
+          "max_cll": 900,
+          "max_fall": 300
+        },
+        "color_groups": [
+          {
+            "id": "g1",
+            "name": "カメラ A",
+            "pre": {
+              "label": "ノード",
+              "mode": "parallel",
+              "off": true,
+              "mix": 0.5,
+              "exposure": 0.5,
+              "contrast": 1.2,
+              "pivot": 0.4,
+              "contrast_luma": true,
+              "saturation": 1.3,
+              "temperature": 0.1,
+              "tint": -0.1,
+              "kelvin": 500.0,
+              "kelvin_tint": 5.0,
+              "printer": [
+                1.0,
+                -1.0,
+                2.0
+              ],
+              "offset": {
+                "cb": 0.01,
+                "cr": -0.02,
+                "luma": 0.03
+              },
+              "wheels": {
+                "lift": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gamma": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gain": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                }
+              },
+              "log": {
+                "shadow": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "midtone": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "highlight": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "low": 0.3,
+                "high": 0.6
+              },
+              "curves": {
+                "luma": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "red": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "green": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "blue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "hue_curves": {
+                "hue_hue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_lum": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "lum_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "sat_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "lut": {
+                "path": "D:\\rec\\look.cube",
+                "strength": 0.7
+              },
+              "qualifier": {
+                "kind": "rgb",
+                "ranges": [
+                  {
+                    "on": false,
+                    "lo": 0.1,
+                    "hi": 0.6,
+                    "soft": 0.05
+                  },
+                  {
+                    "lo": 0.2,
+                    "hi": 0.7,
+                    "soft": 0.1
+                  },
+                  {
+                    "lo": 0.3,
+                    "hi": 0.8,
+                    "soft": 0.2
+                  }
+                ],
+                "black": 0.1,
+                "white": 0.9,
+                "invert": true
+              },
+              "windows": [
+                {
+                  "shape": "rect",
+                  "x": 0.1,
+                  "y": 0.2,
+                  "w": 0.3,
+                  "h": 0.4,
+                  "rotation": 15.0,
+                  "softness": 0.2,
+                  "roundness": 0.3,
+                  "invert": true
+                },
+                {
+                  "shape": "polygon",
+                  "x": 0.0,
+                  "y": 0.0,
+                  "w": 0.5,
+                  "h": 0.5,
+                  "softness": 0.1,
+                  "points": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.5
+                    ]
+                  ]
+                }
+              ],
+              "input": "slog3_sgamut3",
+              "grain": {
+                "amount": 0.2,
+                "size": 2.0,
+                "color": 0.5
+              },
+              "curve_keys": [
+                {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                }
+              ],
+              "lut_keys": [
+                "D:\\rec\\look2.cube"
+              ]
+            },
+            "post": {
+              "label": "ノード",
+              "mode": "parallel",
+              "off": true,
+              "mix": 0.5,
+              "exposure": 0.5,
+              "contrast": 1.2,
+              "pivot": 0.4,
+              "contrast_luma": true,
+              "saturation": 1.3,
+              "temperature": 0.1,
+              "tint": -0.1,
+              "kelvin": 500.0,
+              "kelvin_tint": 5.0,
+              "printer": [
+                1.0,
+                -1.0,
+                2.0
+              ],
+              "offset": {
+                "cb": 0.01,
+                "cr": -0.02,
+                "luma": 0.03
+              },
+              "wheels": {
+                "lift": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gamma": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gain": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                }
+              },
+              "log": {
+                "shadow": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "midtone": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "highlight": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "low": 0.3,
+                "high": 0.6
+              },
+              "curves": {
+                "luma": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "red": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "green": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "blue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "hue_curves": {
+                "hue_hue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_lum": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "lum_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "sat_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "lut": {
+                "path": "D:\\rec\\look.cube",
+                "strength": 0.7
+              },
+              "qualifier": {
+                "kind": "rgb",
+                "ranges": [
+                  {
+                    "on": false,
+                    "lo": 0.1,
+                    "hi": 0.6,
+                    "soft": 0.05
+                  },
+                  {
+                    "lo": 0.2,
+                    "hi": 0.7,
+                    "soft": 0.1
+                  },
+                  {
+                    "lo": 0.3,
+                    "hi": 0.8,
+                    "soft": 0.2
+                  }
+                ],
+                "black": 0.1,
+                "white": 0.9,
+                "invert": true
+              },
+              "windows": [
+                {
+                  "shape": "rect",
+                  "x": 0.1,
+                  "y": 0.2,
+                  "w": 0.3,
+                  "h": 0.4,
+                  "rotation": 15.0,
+                  "softness": 0.2,
+                  "roundness": 0.3,
+                  "invert": true
+                },
+                {
+                  "shape": "polygon",
+                  "x": 0.0,
+                  "y": 0.0,
+                  "w": 0.5,
+                  "h": 0.5,
+                  "softness": 0.1,
+                  "points": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.5
+                    ]
+                  ]
+                }
+              ],
+              "input": "slog3_sgamut3",
+              "grain": {
+                "amount": 0.2,
+                "size": 2.0,
+                "color": 0.5
+              },
+              "curve_keys": [
+                {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                }
+              ],
+              "lut_keys": [
+                "D:\\rec\\look2.cube"
+              ]
+            }
+          }
+        ],
+        "edit_extended": true,
+        "non_drop_frame": true,
+        "loudness": {
+          "target_lufs": -14.0,
+          "peak_db": -1.0
+        },
+        "audio_processing": "float64",
+        "audio_priority": "m1",
+        "audio_layout": "5.1",
+        "audio_plugins": [
+          {
+            "id": "clap:master",
+            "name": "プラグイン",
+            "enabled": false,
+            "params": {
+              "gain": -6.0
+            },
+            "text": {
+              "path": "D:\\rec\\ir.wav"
+            },
+            "keyframes": {
+              "mix": [
+                {
+                  "time": "1",
+                  "value": 0.0,
+                  "interp": "bezier",
+                  "handles": [
+                    0.25,
+                    0.1,
+                    0.75,
+                    0.9
+                  ]
+                },
+                {
+                  "time": "2",
+                  "value": 1.0,
+                  "interp": "hold"
+                }
+              ]
+            },
+            "state": "AAEC",
+            "channel_mode": "pairs"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s2",
+      "name": "マルチカメラ",
+      "kind": "multicam",
+      "settings": {
+        "width": 1920,
+        "height": 1080,
+        "frame_rate": "30000/1001",
+        "sample_rate": 96000,
+        "color_space": "bt2020_pq",
+        "chroma": "yuv422",
+        "bit_depth": "10",
+        "color_extended": true,
+        "color_working": "aces_cct",
+        "color_output": "clip",
+        "color_hdr_peak": 600.0,
+        "hdr_mastering": {
+          "primaries": "bt2020",
+          "max_nits": 1000.0,
+          "min_nits": 0.01,
+          "max_cll": 900,
+          "max_fall": 300
+        },
+        "color_groups": [
+          {
+            "id": "g1",
+            "name": "カメラ A",
+            "pre": {
+              "label": "ノード",
+              "mode": "parallel",
+              "off": true,
+              "mix": 0.5,
+              "exposure": 0.5,
+              "contrast": 1.2,
+              "pivot": 0.4,
+              "contrast_luma": true,
+              "saturation": 1.3,
+              "temperature": 0.1,
+              "tint": -0.1,
+              "kelvin": 500.0,
+              "kelvin_tint": 5.0,
+              "printer": [
+                1.0,
+                -1.0,
+                2.0
+              ],
+              "offset": {
+                "cb": 0.01,
+                "cr": -0.02,
+                "luma": 0.03
+              },
+              "wheels": {
+                "lift": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gamma": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gain": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                }
+              },
+              "log": {
+                "shadow": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "midtone": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "highlight": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "low": 0.3,
+                "high": 0.6
+              },
+              "curves": {
+                "luma": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "red": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "green": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "blue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "hue_curves": {
+                "hue_hue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_lum": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "lum_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "sat_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "lut": {
+                "path": "D:\\rec\\look.cube",
+                "strength": 0.7
+              },
+              "qualifier": {
+                "kind": "rgb",
+                "ranges": [
+                  {
+                    "on": false,
+                    "lo": 0.1,
+                    "hi": 0.6,
+                    "soft": 0.05
+                  },
+                  {
+                    "lo": 0.2,
+                    "hi": 0.7,
+                    "soft": 0.1
+                  },
+                  {
+                    "lo": 0.3,
+                    "hi": 0.8,
+                    "soft": 0.2
+                  }
+                ],
+                "black": 0.1,
+                "white": 0.9,
+                "invert": true
+              },
+              "windows": [
+                {
+                  "shape": "rect",
+                  "x": 0.1,
+                  "y": 0.2,
+                  "w": 0.3,
+                  "h": 0.4,
+                  "rotation": 15.0,
+                  "softness": 0.2,
+                  "roundness": 0.3,
+                  "invert": true
+                },
+                {
+                  "shape": "polygon",
+                  "x": 0.0,
+                  "y": 0.0,
+                  "w": 0.5,
+                  "h": 0.5,
+                  "softness": 0.1,
+                  "points": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.5
+                    ]
+                  ]
+                }
+              ],
+              "input": "slog3_sgamut3",
+              "grain": {
+                "amount": 0.2,
+                "size": 2.0,
+                "color": 0.5
+              },
+              "curve_keys": [
+                {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                }
+              ],
+              "lut_keys": [
+                "D:\\rec\\look2.cube"
+              ]
+            },
+            "post": {
+              "label": "ノード",
+              "mode": "parallel",
+              "off": true,
+              "mix": 0.5,
+              "exposure": 0.5,
+              "contrast": 1.2,
+              "pivot": 0.4,
+              "contrast_luma": true,
+              "saturation": 1.3,
+              "temperature": 0.1,
+              "tint": -0.1,
+              "kelvin": 500.0,
+              "kelvin_tint": 5.0,
+              "printer": [
+                1.0,
+                -1.0,
+                2.0
+              ],
+              "offset": {
+                "cb": 0.01,
+                "cr": -0.02,
+                "luma": 0.03
+              },
+              "wheels": {
+                "lift": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gamma": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gain": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                }
+              },
+              "log": {
+                "shadow": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "midtone": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "highlight": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "low": 0.3,
+                "high": 0.6
+              },
+              "curves": {
+                "luma": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "red": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "green": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "blue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "hue_curves": {
+                "hue_hue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_lum": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "lum_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "sat_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "lut": {
+                "path": "D:\\rec\\look.cube",
+                "strength": 0.7
+              },
+              "qualifier": {
+                "kind": "rgb",
+                "ranges": [
+                  {
+                    "on": false,
+                    "lo": 0.1,
+                    "hi": 0.6,
+                    "soft": 0.05
+                  },
+                  {
+                    "lo": 0.2,
+                    "hi": 0.7,
+                    "soft": 0.1
+                  },
+                  {
+                    "lo": 0.3,
+                    "hi": 0.8,
+                    "soft": 0.2
+                  }
+                ],
+                "black": 0.1,
+                "white": 0.9,
+                "invert": true
+              },
+              "windows": [
+                {
+                  "shape": "rect",
+                  "x": 0.1,
+                  "y": 0.2,
+                  "w": 0.3,
+                  "h": 0.4,
+                  "rotation": 15.0,
+                  "softness": 0.2,
+                  "roundness": 0.3,
+                  "invert": true
+                },
+                {
+                  "shape": "polygon",
+                  "x": 0.0,
+                  "y": 0.0,
+                  "w": 0.5,
+                  "h": 0.5,
+                  "softness": 0.1,
+                  "points": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.5
+                    ]
+                  ]
+                }
+              ],
+              "input": "slog3_sgamut3",
+              "grain": {
+                "amount": 0.2,
+                "size": 2.0,
+                "color": 0.5
+              },
+              "curve_keys": [
+                {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                }
+              ],
+              "lut_keys": [
+                "D:\\rec\\look2.cube"
+              ]
+            }
+          }
+        ],
+        "edit_extended": true,
+        "non_drop_frame": true,
+        "loudness": {
+          "target_lufs": -14.0,
+          "peak_db": -1.0
+        },
+        "audio_processing": "float64",
+        "audio_priority": "m1",
+        "audio_layout": "5.1",
+        "audio_plugins": [
+          {
+            "id": "clap:master",
+            "name": "プラグイン",
+            "enabled": false,
+            "params": {
+              "gain": -6.0
+            },
+            "text": {
+              "path": "D:\\rec\\ir.wav"
+            },
+            "keyframes": {
+              "mix": [
+                {
+                  "time": "1",
+                  "value": 0.0,
+                  "interp": "bezier",
+                  "handles": [
+                    0.25,
+                    0.1,
+                    0.75,
+                    0.9
+                  ]
+                },
+                {
+                  "time": "2",
+                  "value": 1.0,
+                  "interp": "hold"
+                }
+              ]
+            },
+            "state": "AAEC",
+            "channel_mode": "pairs"
+          }
+        ]
+      },
+      "tracks": [
+        {
+          "id": "t1",
+          "kind": "video",
+          "name": "V1",
+          "clips": []
+        },
+        {
+          "id": "t2",
+          "kind": "audio",
+          "name": "A1",
+          "angle": "t1",
+          "clips": []
+        }
+      ]
+    },
+    {
+      "id": "s3",
+      "name": "タイムライン",
+      "kind": "timeline",
+      "settings": {
+        "width": 1920,
+        "height": 1080,
+        "frame_rate": "30000/1001",
+        "sample_rate": 96000,
+        "color_space": "bt2020_pq",
+        "chroma": "yuv422",
+        "bit_depth": "10",
+        "color_extended": true,
+        "color_working": "aces_cct",
+        "color_output": "clip",
+        "color_hdr_peak": 600.0,
+        "hdr_mastering": {
+          "primaries": "bt2020",
+          "max_nits": 1000.0,
+          "min_nits": 0.01,
+          "max_cll": 900,
+          "max_fall": 300
+        },
+        "color_groups": [
+          {
+            "id": "g1",
+            "name": "カメラ A",
+            "pre": {
+              "label": "ノード",
+              "mode": "parallel",
+              "off": true,
+              "mix": 0.5,
+              "exposure": 0.5,
+              "contrast": 1.2,
+              "pivot": 0.4,
+              "contrast_luma": true,
+              "saturation": 1.3,
+              "temperature": 0.1,
+              "tint": -0.1,
+              "kelvin": 500.0,
+              "kelvin_tint": 5.0,
+              "printer": [
+                1.0,
+                -1.0,
+                2.0
+              ],
+              "offset": {
+                "cb": 0.01,
+                "cr": -0.02,
+                "luma": 0.03
+              },
+              "wheels": {
+                "lift": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gamma": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gain": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                }
+              },
+              "log": {
+                "shadow": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "midtone": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "highlight": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "low": 0.3,
+                "high": 0.6
+              },
+              "curves": {
+                "luma": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "red": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "green": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "blue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "hue_curves": {
+                "hue_hue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_lum": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "lum_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "sat_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "lut": {
+                "path": "D:\\rec\\look.cube",
+                "strength": 0.7
+              },
+              "qualifier": {
+                "kind": "rgb",
+                "ranges": [
+                  {
+                    "on": false,
+                    "lo": 0.1,
+                    "hi": 0.6,
+                    "soft": 0.05
+                  },
+                  {
+                    "lo": 0.2,
+                    "hi": 0.7,
+                    "soft": 0.1
+                  },
+                  {
+                    "lo": 0.3,
+                    "hi": 0.8,
+                    "soft": 0.2
+                  }
+                ],
+                "black": 0.1,
+                "white": 0.9,
+                "invert": true
+              },
+              "windows": [
+                {
+                  "shape": "rect",
+                  "x": 0.1,
+                  "y": 0.2,
+                  "w": 0.3,
+                  "h": 0.4,
+                  "rotation": 15.0,
+                  "softness": 0.2,
+                  "roundness": 0.3,
+                  "invert": true
+                },
+                {
+                  "shape": "polygon",
+                  "x": 0.0,
+                  "y": 0.0,
+                  "w": 0.5,
+                  "h": 0.5,
+                  "softness": 0.1,
+                  "points": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.5
+                    ]
+                  ]
+                }
+              ],
+              "input": "slog3_sgamut3",
+              "grain": {
+                "amount": 0.2,
+                "size": 2.0,
+                "color": 0.5
+              },
+              "curve_keys": [
+                {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                }
+              ],
+              "lut_keys": [
+                "D:\\rec\\look2.cube"
+              ]
+            },
+            "post": {
+              "label": "ノード",
+              "mode": "parallel",
+              "off": true,
+              "mix": 0.5,
+              "exposure": 0.5,
+              "contrast": 1.2,
+              "pivot": 0.4,
+              "contrast_luma": true,
+              "saturation": 1.3,
+              "temperature": 0.1,
+              "tint": -0.1,
+              "kelvin": 500.0,
+              "kelvin_tint": 5.0,
+              "printer": [
+                1.0,
+                -1.0,
+                2.0
+              ],
+              "offset": {
+                "cb": 0.01,
+                "cr": -0.02,
+                "luma": 0.03
+              },
+              "wheels": {
+                "lift": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gamma": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "gain": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                }
+              },
+              "log": {
+                "shadow": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "midtone": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "highlight": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "low": 0.3,
+                "high": 0.6
+              },
+              "curves": {
+                "luma": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "red": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "green": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "blue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "hue_curves": {
+                "hue_hue": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "hue_lum": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "lum_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ],
+                "sat_sat": [
+                  [
+                    0.0,
+                    0.1
+                  ],
+                  [
+                    0.5,
+                    0.6
+                  ],
+                  [
+                    1.0,
+                    0.9
+                  ]
+                ]
+              },
+              "lut": {
+                "path": "D:\\rec\\look.cube",
+                "strength": 0.7
+              },
+              "qualifier": {
+                "kind": "rgb",
+                "ranges": [
+                  {
+                    "on": false,
+                    "lo": 0.1,
+                    "hi": 0.6,
+                    "soft": 0.05
+                  },
+                  {
+                    "lo": 0.2,
+                    "hi": 0.7,
+                    "soft": 0.1
+                  },
+                  {
+                    "lo": 0.3,
+                    "hi": 0.8,
+                    "soft": 0.2
+                  }
+                ],
+                "black": 0.1,
+                "white": 0.9,
+                "invert": true
+              },
+              "windows": [
+                {
+                  "shape": "rect",
+                  "x": 0.1,
+                  "y": 0.2,
+                  "w": 0.3,
+                  "h": 0.4,
+                  "rotation": 15.0,
+                  "softness": 0.2,
+                  "roundness": 0.3,
+                  "invert": true
+                },
+                {
+                  "shape": "polygon",
+                  "x": 0.0,
+                  "y": 0.0,
+                  "w": 0.5,
+                  "h": 0.5,
+                  "softness": 0.1,
+                  "points": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.0
+                    ],
+                    [
+                      0.5,
+                      0.5
+                    ]
+                  ]
+                }
+              ],
+              "input": "slog3_sgamut3",
+              "grain": {
+                "amount": 0.2,
+                "size": 2.0,
+                "color": 0.5
+              },
+              "curve_keys": [
+                {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                }
+              ],
+              "lut_keys": [
+                "D:\\rec\\look2.cube"
+              ]
+            }
+          }
+        ],
+        "edit_extended": true,
+        "non_drop_frame": true,
+        "loudness": {
+          "target_lufs": -14.0,
+          "peak_db": -1.0
+        },
+        "audio_processing": "float64",
+        "audio_priority": "m1",
+        "audio_layout": "5.1",
+        "audio_plugins": [
+          {
+            "id": "clap:master",
+            "name": "プラグイン",
+            "enabled": false,
+            "params": {
+              "gain": -6.0
+            },
+            "text": {
+              "path": "D:\\rec\\ir.wav"
+            },
+            "keyframes": {
+              "mix": [
+                {
+                  "time": "1",
+                  "value": 0.0,
+                  "interp": "bezier",
+                  "handles": [
+                    0.25,
+                    0.1,
+                    0.75,
+                    0.9
+                  ]
+                },
+                {
+                  "time": "2",
+                  "value": 1.0,
+                  "interp": "hold"
+                }
+              ]
+            },
+            "state": "AAEC",
+            "channel_mode": "pairs"
+          }
+        ]
+      },
+      "tracks": [
+        {
+          "id": "t3",
+          "kind": "video",
+          "name": "V1",
+          "muted": true,
+          "gain_db": -3.0,
+          "locked": true,
+          "matte": {
+            "track_id": "t4",
+            "mode": "luma_inverted"
+          },
+          "clips": [
+            {
+              "id": "c1",
+              "source": {
+                "type": "media",
+                "media_id": "m1",
+                "stream_index": 3
+              },
+              "start": "0",
+              "source_in": "1",
+              "duration": "2",
+              "speed": "2",
+              "change_pitch": true,
+              "reverse": true,
+              "gain_db": -6.0,
+              "muted": true,
+              "disabled": true,
+              "transform": {
+                "x": 10.0,
+                "y": -20.0,
+                "scale": 1.5,
+                "rotation_deg": 30.0,
+                "opacity": 0.5,
+                "aspect_x": 0.9,
+                "aspect_y": 0.8
+              },
+              "stabilize": {
+                "smooth_secs": 1.5,
+                "zoom": 1.1,
+                "strength": 80.0
+              },
+              "color": {
+                "label": "ノード",
+                "mode": "parallel",
+                "off": true,
+                "mix": 0.5,
+                "exposure": 0.5,
+                "contrast": 1.2,
+                "pivot": 0.4,
+                "contrast_luma": true,
+                "saturation": 1.3,
+                "temperature": 0.1,
+                "tint": -0.1,
+                "kelvin": 500.0,
+                "kelvin_tint": 5.0,
+                "printer": [
+                  1.0,
+                  -1.0,
+                  2.0
+                ],
+                "offset": {
+                  "cb": 0.01,
+                  "cr": -0.02,
+                  "luma": 0.03
+                },
+                "wheels": {
+                  "lift": {
+                    "cb": 0.01,
+                    "cr": -0.02,
+                    "luma": 0.03
+                  },
+                  "gamma": {
+                    "cb": 0.01,
+                    "cr": -0.02,
+                    "luma": 0.03
+                  },
+                  "gain": {
+                    "cb": 0.01,
+                    "cr": -0.02,
+                    "luma": 0.03
+                  }
+                },
+                "log": {
+                  "shadow": {
+                    "cb": 0.01,
+                    "cr": -0.02,
+                    "luma": 0.03
+                  },
+                  "midtone": {
+                    "cb": 0.01,
+                    "cr": -0.02,
+                    "luma": 0.03
+                  },
+                  "highlight": {
+                    "cb": 0.01,
+                    "cr": -0.02,
+                    "luma": 0.03
+                  },
+                  "low": 0.3,
+                  "high": 0.6
+                },
+                "curves": {
+                  "luma": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "red": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "green": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "blue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                },
+                "hue_curves": {
+                  "hue_hue": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "hue_sat": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "hue_lum": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "lum_sat": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ],
+                  "sat_sat": [
+                    [
+                      0.0,
+                      0.1
+                    ],
+                    [
+                      0.5,
+                      0.6
+                    ],
+                    [
+                      1.0,
+                      0.9
+                    ]
+                  ]
+                },
+                "lut": {
+                  "path": "D:\\rec\\look.cube",
+                  "strength": 0.7
+                },
+                "qualifier": {
+                  "kind": "rgb",
+                  "ranges": [
+                    {
+                      "on": false,
+                      "lo": 0.1,
+                      "hi": 0.6,
+                      "soft": 0.05
+                    },
+                    {
+                      "lo": 0.2,
+                      "hi": 0.7,
+                      "soft": 0.1
+                    },
+                    {
+                      "lo": 0.3,
+                      "hi": 0.8,
+                      "soft": 0.2
+                    }
+                  ],
+                  "black": 0.1,
+                  "white": 0.9,
+                  "invert": true
+                },
+                "windows": [
+                  {
+                    "shape": "rect",
+                    "x": 0.1,
+                    "y": 0.2,
+                    "w": 0.3,
+                    "h": 0.4,
+                    "rotation": 15.0,
+                    "softness": 0.2,
+                    "roundness": 0.3,
+                    "invert": true
+                  },
+                  {
+                    "shape": "polygon",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "w": 0.5,
+                    "h": 0.5,
+                    "softness": 0.1,
+                    "points": [
+                      [
+                        0.0,
+                        0.0
+                      ],
+                      [
+                        0.5,
+                        0.0
+                      ],
+                      [
+                        0.5,
+                        0.5
+                      ]
+                    ]
+                  }
+                ],
+                "nodes": [
+                  {
+                    "label": "ノード",
+                    "mode": "parallel",
+                    "off": true,
+                    "mix": 0.5,
+                    "exposure": 0.5,
+                    "contrast": 1.2,
+                    "pivot": 0.4,
+                    "contrast_luma": true,
+                    "saturation": 1.3,
+                    "temperature": 0.1,
+                    "tint": -0.1,
+                    "kelvin": 500.0,
+                    "kelvin_tint": 5.0,
+                    "printer": [
+                      1.0,
+                      -1.0,
+                      2.0
+                    ],
+                    "offset": {
+                      "cb": 0.01,
+                      "cr": -0.02,
+                      "luma": 0.03
+                    },
+                    "wheels": {
+                      "lift": {
+                        "cb": 0.01,
+                        "cr": -0.02,
+                        "luma": 0.03
+                      },
+                      "gamma": {
+                        "cb": 0.01,
+                        "cr": -0.02,
+                        "luma": 0.03
+                      },
+                      "gain": {
+                        "cb": 0.01,
+                        "cr": -0.02,
+                        "luma": 0.03
+                      }
+                    },
+                    "log": {
+                      "shadow": {
+                        "cb": 0.01,
+                        "cr": -0.02,
+                        "luma": 0.03
+                      },
+                      "midtone": {
+                        "cb": 0.01,
+                        "cr": -0.02,
+                        "luma": 0.03
+                      },
+                      "highlight": {
+                        "cb": 0.01,
+                        "cr": -0.02,
+                        "luma": 0.03
+                      },
+                      "low": 0.3,
+                      "high": 0.6
+                    },
+                    "curves": {
+                      "luma": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "red": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "green": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "blue": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ]
+                    },
+                    "hue_curves": {
+                      "hue_hue": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "hue_sat": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "hue_lum": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "lum_sat": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ],
+                      "sat_sat": [
+                        [
+                          0.0,
+                          0.1
+                        ],
+                        [
+                          0.5,
+                          0.6
+                        ],
+                        [
+                          1.0,
+                          0.9
+                        ]
+                      ]
+                    },
+                    "lut": {
+                      "path": "D:\\rec\\look.cube",
+                      "strength": 0.7
+                    },
+                    "qualifier": {
+                      "kind": "rgb",
+                      "ranges": [
+                        {
+                          "on": false,
+                          "lo": 0.1,
+                          "hi": 0.6,
+                          "soft": 0.05
+                        },
+                        {
+                          "lo": 0.2,
+                          "hi": 0.7,
+                          "soft": 0.1
+                        },
+                        {
+                          "lo": 0.3,
+                          "hi": 0.8,
+                          "soft": 0.2
+                        }
+                      ],
+                      "black": 0.1,
+                      "white": 0.9,
+                      "invert": true
+                    },
+                    "windows": [
+                      {
+                        "shape": "rect",
+                        "x": 0.1,
+                        "y": 0.2,
+                        "w": 0.3,
+                        "h": 0.4,
+                        "rotation": 15.0,
+                        "softness": 0.2,
+                        "roundness": 0.3,
+                        "invert": true
+                      },
+                      {
+                        "shape": "polygon",
+                        "x": 0.0,
+                        "y": 0.0,
+                        "w": 0.5,
+                        "h": 0.5,
+                        "softness": 0.1,
+                        "points": [
+                          [
+                            0.0,
+                            0.0
+                          ],
+                          [
+                            0.5,
+                            0.0
+                          ],
+                          [
+                            0.5,
+                            0.5
+                          ]
+                        ]
+                      }
+                    ],
+                    "input": "slog3_sgamut3",
+                    "grain": {
+                      "amount": 0.2,
+                      "size": 2.0,
+                      "color": 0.5
+                    },
+                    "curve_keys": [
+                      {
+                        "luma": [
+                          [
+                            0.0,
+                            0.1
+                          ],
+                          [
+                            0.5,
+                            0.6
+                          ],
+                          [
+                            1.0,
+                            0.9
+                          ]
+                        ],
+                        "red": [
+                          [
+                            0.0,
+                            0.1
+                          ],
+                          [
+                            0.5,
+                            0.6
+                          ],
+                          [
+                            1.0,
+                            0.9
+                          ]
+                        ],
+                        "green": [
+                          [
+                            0.0,
+                            0.1
+                          ],
+                          [
+                            0.5,
+                            0.6
+                          ],
+                          [
+                            1.0,
+                            0.9
+                          ]
+                        ],
+                        "blue": [
+                          [
+                            0.0,
+                            0.1
+                          ],
+                          [
+                            0.5,
+                            0.6
+                          ],
+                          [
+                            1.0,
+                            0.9
+                          ]
+                        ]
+                      }
+                    ],
+                    "lut_keys": [
+                      "D:\\rec\\look2.cube"
+                    ]
+                  }
+                ],
+                "input": "slog3_sgamut3",
+                "grain": {
+                  "amount": 0.2,
+                  "size": 2.0,
+                  "color": 0.5
+                },
+                "group": "g1",
+                "curve_keys": [
+                  {
+                    "luma": [
+                      [
+                        0.0,
+                        0.1
+                      ],
+                      [
+                        0.5,
+                        0.6
+                      ],
+                      [
+                        1.0,
+                        0.9
+                      ]
+                    ],
+                    "red": [
+                      [
+                        0.0,
+                        0.1
+                      ],
+                      [
+                        0.5,
+                        0.6
+                      ],
+                      [
+                        1.0,
+                        0.9
+                      ]
+                    ],
+                    "green": [
+                      [
+                        0.0,
+                        0.1
+                      ],
+                      [
+                        0.5,
+                        0.6
+                      ],
+                      [
+                        1.0,
+                        0.9
+                      ]
+                    ],
+                    "blue": [
+                      [
+                        0.0,
+                        0.1
+                      ],
+                      [
+                        0.5,
+                        0.6
+                      ],
+                      [
+                        1.0,
+                        0.9
+                      ]
+                    ]
+                  }
+                ],
+                "lut_keys": [
+                  "D:\\rec\\look2.cube"
+                ]
+              },
+              "chroma_key": {
+                "color": "#00FF00",
+                "tolerance": 0.3,
+                "softness": 0.2,
+                "spill": 0.4
+              },
+              "keyframes": {
+                "opacity": [
+                  {
+                    "time": "1",
+                    "value": 0.0,
+                    "interp": "bezier",
+                    "handles": [
+                      0.25,
+                      0.1,
+                      0.75,
+                      0.9
+                    ]
+                  },
+                  {
+                    "time": "2",
+                    "value": 1.0
+                  }
+                ]
+              },
+              "transition_in": {
+                "kind": "cross_dissolve",
+                "duration": "1/2"
+              },
+              "transition_out": {
+                "kind": "dip_to_black",
+                "duration": "1/2"
+              },
+              "link": "c1",
+              "layout_base": {
+                "width": 1920,
+                "height": 1080,
+                "transform": {
+                  "x": 10.0,
+                  "y": -20.0,
+                  "scale": 1.5,
+                  "rotation_deg": 30.0,
+                  "opacity": 0.5,
+                  "aspect_x": 0.9,
+                  "aspect_y": 0.8
+                },
+                "text": [
+                  48.0,
+                  2.0,
+                  0.5,
+                  0.5
+                ],
+                "shadow": [
+                  4.0,
+                  5.0
+                ],
+                "underline": [
+                  3.0,
+                  4.0
+                ],
+                "ratio": 1.5,
+                "group": [
+                  1280,
+                  720
+                ],
+                "group_ratio": 1.25,
+                "effects": {
+                  "1.radius": 4.0
+                }
+              },
+              "effects": [
+                {
+                  "id": 1,
+                  "kind": "blur",
+                  "off": true,
+                  "values": {
+                    "radius": 10.0
+                  }
+                }
+              ],
+              "blend": "screen",
+              "video_plugins": [
+                {
+                  "id": "ofx:glow",
+                  "name": "プラグイン",
+                  "enabled": false,
+                  "params": {
+                    "gain": -6.0
+                  },
+                  "text": {
+                    "path": "D:\\rec\\ir.wav"
+                  },
+                  "keyframes": {
+                    "mix": [
+                      {
+                        "time": "1",
+                        "value": 0.0,
+                        "interp": "bezier",
+                        "handles": [
+                          0.25,
+                          0.1,
+                          0.75,
+                          0.9
+                        ]
+                      },
+                      {
+                        "time": "2",
+                        "value": 1.0,
+                        "interp": "hold"
+                      }
+                    ]
+                  },
+                  "state": "AAEC",
+                  "channel_mode": "pairs"
+                }
+              ]
+            },
+            {
+              "id": "c2",
+              "source": {
+                "type": "media",
+                "media_id": "m1"
+              },
+              "start": "2",
+              "source_in": "3",
+              "duration": "2",
+              "freeze": true
+            },
+            {
+              "id": "c3",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s2",
+                "angle_id": "t1",
+                "audio_mode": {
+                  "angle": "t2"
+                }
+              },
+              "start": "4",
+              "source_in": "0",
+              "duration": "2"
+            }
+          ]
+        },
+        {
+          "id": "t4",
+          "kind": "video",
+          "name": "V2",
+          "clips": [
+            {
+              "id": "c4",
+              "source": {
+                "type": "text",
+                "text": "縦書き",
+                "style": {
+                  "font": "YuGothB.ttc",
+                  "size": 90.0,
+                  "color": "#112233",
+                  "outline_color": "#445566",
+                  "outline_width": 3.0,
+                  "align": "right",
+                  "v_center": "ink",
+                  "x": 0.25,
+                  "y": 0.75,
+                  "line_height": 1.5,
+                  "shadow": {
+                    "color": "#778899",
+                    "blur": 6.0,
+                    "opacity": 0.6,
+                    "distance": 8.0,
+                    "angle": 120.0
+                  },
+                  "brightness": 2.0,
+                  "vertical": true,
+                  "parts": [
+                    {
+                      "id": 1,
+                      "color": "#AABBCC",
+                      "ranges": [
+                        [
+                          0,
+                          1
+                        ],
+                        [
+                          2,
+                          3
+                        ]
+                      ],
+                      "underline": true
+                    },
+                    {
+                      "id": 2,
+                      "color": "#DDEEFF80",
+                      "gradient": {
+                        "color": "#102030",
+                        "angle": 45.0
+                      },
+                      "ranges": [
+                        [
+                          1,
+                          2
+                        ]
+                      ]
+                    }
+                  ],
+                  "underline": {
+                    "width": 4.0,
+                    "gap": 6.0
+                  }
+                }
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "3",
+              "keyframes": {
+                "part2.color": [
+                  {
+                    "time": "0",
+                    "value": 4292346111.0
+                  },
+                  {
+                    "time": "1",
+                    "value": 255.0
+                  }
+                ],
+                "part2.end_color": [
+                  {
+                    "time": "0",
+                    "value": 255.0
+                  }
+                ],
+                "part2.angle": [
+                  {
+                    "time": "0",
+                    "value": 90.0
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "t5",
+          "kind": "audio",
+          "name": "A1",
+          "clips": [
+            {
+              "id": "c5",
+              "source": {
+                "type": "media",
+                "media_id": "m1",
+                "stream_index": 1
+              },
+              "start": "0",
+              "source_in": "1",
+              "duration": "2",
+              "loudness": {
+                "integrated_lufs": -16.0
+              },
+              "audio_transition_in": {
+                "kind": "constant_power",
+                "duration": "1/4"
+              },
+              "audio_transition_out": {
+                "kind": "constant_gain",
+                "duration": "1/4"
+              },
+              "link": "c1",
+              "channel_map": "direct",
+              "pan": {
+                "x": -50.0,
+                "y": 20.0,
+                "center": false
+              },
+              "audio_plugins": [
+                {
+                  "id": "clap:comp",
+                  "name": "プラグイン",
+                  "enabled": false,
+                  "params": {
+                    "gain": -6.0
+                  },
+                  "text": {
+                    "path": "D:\\rec\\ir.wav"
+                  },
+                  "keyframes": {
+                    "mix": [
+                      {
+                        "time": "1",
+                        "value": 0.0,
+                        "interp": "bezier",
+                        "handles": [
+                          0.25,
+                          0.1,
+                          0.75,
+                          0.9
+                        ]
+                      },
+                      {
+                        "time": "2",
+                        "value": 1.0,
+                        "interp": "hold"
+                      }
+                    ]
+                  },
+                  "state": "AAEC",
+                  "channel_mode": "pairs"
+                }
+              ]
+            }
+          ],
+          "audio_plugins": [
+            {
+              "id": "vst3:eq",
+              "name": "プラグイン",
+              "enabled": false,
+              "params": {
+                "gain": -6.0
+              },
+              "text": {
+                "path": "D:\\rec\\ir.wav"
+              },
+              "keyframes": {
+                "mix": [
+                  {
+                    "time": "1",
+                    "value": 0.0,
+                    "interp": "bezier",
+                    "handles": [
+                      0.25,
+                      0.1,
+                      0.75,
+                      0.9
+                    ]
+                  },
+                  {
+                    "time": "2",
+                    "value": 1.0,
+                    "interp": "hold"
+                  }
+                ]
+              },
+              "state": "AAEC",
+              "channel_mode": "pairs"
+            }
+          ]
+        }
+      ],
+      "markers": [
+        {
+          "id": "k1",
+          "time": "3",
+          "name": "ここ",
+          "comment": "説明",
+          "chapter": false,
+          "color": "#FF0000",
+          "duration": "2"
+        }
+      ]
+    }
+  ],
+  "folders": [
+    {
+      "id": "f1",
+      "name": "素材"
+    },
+    {
+      "id": "f2",
+      "name": "カメラ",
+      "parent": "f1"
+    }
+  ],
+  "transcripts": [
+    {
+      "id": "tr1",
+      "media_id": "m1",
+      "stream_index": 1,
+      "range_start": "1",
+      "range_end": "10",
+      "language": "ja",
+      "model": "turbo",
+      "segments": [
+        {
+          "start": "1",
+          "end": "2",
+          "text": "こんにちは",
+          "hidden": true
+        }
+      ]
+    }
+  ],
+  "collaboration": {
+    "media": [
+      "m1"
+    ],
+    "plugins": [
+      "clap:master"
+    ],
+    "fonts": [
+      "YuGothB.ttc"
+    ],
+    "luts": [
+      "D:\\rec\\look.cube"
+    ]
+  },
+  "lut_files": [
+    {
+      "path": "D:\\rec\\look.cube",
+      "relative_path": "look.cube",
+      "home_path": "E:\\look.cube"
+    }
+  ],
+  "view": {
+    "open_timelines": [
+      "s1"
+    ],
+    "current": "s1",
+    "selected_clips": [
+      "c1"
+    ],
+    "playheads": {
+      "s1": "3/2",
+      "s3": "601/60"
+    }
+  }
+}

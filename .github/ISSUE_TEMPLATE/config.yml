@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 脆弱性の報告
+    url: https://github.com/8KVRC/LemonTeaVideoTool/security/advisories/new
+    about: 脆弱性は公開の issue ではなく、非公開の報告で知らせてください (SECURITY.md)

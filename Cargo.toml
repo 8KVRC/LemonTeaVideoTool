@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lemonteavideo-core",
+    "crates/lemonteavideo-i18n",
+    "crates/lemonteavideo-i18n-macros",
+    "crates/lemonteavideo-sync",
+    "crates/lemonteavideo-media",
+    "crates/lemonteavideo-render",
+    "crates/lemonteavideo-playback",
+    "crates/lemonteavideo-cli",
+    "crates/lemonteavideo-fast",
+    "crates/lemonteavideo-convert",
+    "crates/lemonteavideo-bench",
+    "crates/lemonteavideo-transcribe",
+    "crates/lemonteavideo-mcp",
+    "crates/lemonteavideo-editor",
+    "crates/lemonteavideo-ui",
+    "crates/lemonteavideo-plugin",
+    "crates/lemonteavideo-plugin-testkit",
+    "plugins/ltv-samples",
+]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "Unlicense"
+authors = ["LemonKaju"]
+publish = false
+
+[workspace.dependencies]
+lemonteavideo-i18n = { path = "crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "crates/lemonteavideo-core" }
+lemonteavideo-sync = { path = "crates/lemonteavideo-sync" }
+lemonteavideo-media = { path = "crates/lemonteavideo-media" }
+lemonteavideo-render = { path = "crates/lemonteavideo-render" }
+lemonteavideo-playback = { path = "crates/lemonteavideo-playback" }
+# CUDA・Vulkan の文字起こしは使う側 (editor・cli・mcp) の機能 cuda・vulkan で入れる (既定はどちらも入る)。
+# `cargo build --workspace --no-default-features` なら CPU の文字起こしだけで、CUDA Toolkit・Vulkan SDK なしで作れる
+lemonteavideo-transcribe = { path = "crates/lemonteavideo-transcribe", default-features = false }
+lemonteavideo-ui = { path = "crates/lemonteavideo-ui" }
+lemonteavideo-plugin = { path = "crates/lemonteavideo-plugin" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+anyhow = "1"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# 画面のサーフェスの設定を合成のスレッドと重ならないようにする (vendor/README.md)
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }
