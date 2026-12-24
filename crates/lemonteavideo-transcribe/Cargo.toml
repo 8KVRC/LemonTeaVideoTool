@@ -19,4 +19,4 @@ lemonteavideo-media.workspace = true
 whisper-rs = "0.16"
 thiserror.workspace = true
 ureq = "3"
-sha2 = "0.10"
+sha2 = "0.11"
