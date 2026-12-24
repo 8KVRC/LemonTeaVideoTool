@@ -20,14 +20,14 @@ ttf-parser = "0.25"
 resvg = "0.51"
 ebur128 = "0.1"
 # GPU での合成 (画面の描画の eframe と同じ版にする)
-wgpu = "30"
+wgpu = "31"
 pollster = "1"
 
 # タイルに分けた書き出しで、タイルごとの名前付きパイプで FFmpeg に送る (tile_pipes.rs)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_IO", "Win32_Security"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_IO", "Win32_Security"] }
 # CUDA と共有するテクスチャを DirectX 12 で作る (share.rs。wgpu-hal と同じ版)
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
 
 [dev-dependencies]
 lemonteavideo-plugin-testkit = { path = "../lemonteavideo-plugin-testkit" }

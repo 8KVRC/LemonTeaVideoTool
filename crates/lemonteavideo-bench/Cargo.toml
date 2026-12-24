@@ -25,7 +25,7 @@ serde_json.workspace = true
 
 # PC の情報 (CPU の名前・メモリ・Windows の版) と、計測の間のスリープの防止
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Power"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Power"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"
