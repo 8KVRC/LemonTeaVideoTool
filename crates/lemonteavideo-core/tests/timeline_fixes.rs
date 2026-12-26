@@ -55,7 +55,7 @@ impl T {
         self.ed.apply(Command::SetTrackLock { timeline_id: self.s.clone(), track_id: track.into(), locked: true }).unwrap();
     }
     fn speed(&mut self, id: &str, num: i64, den: i64) {
-        self.ed.apply(Command::SetClipSpeed { timeline_id: self.s.clone(), clip_ids: vec![id.into()], speed: Rational::new(num, den), change_pitch: false, ripple: false, keep_duration: false }).unwrap();
+        self.ed.apply(Command::SetClipSpeed { timeline_id: self.s.clone(), clip_ids: vec![id.into()], speed: Rational::new(num, den), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap();
     }
 }
 

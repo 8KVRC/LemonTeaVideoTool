@@ -58,6 +58,9 @@ pub fn ui(ui: &mut egui::Ui, doc: &mut Doc, msg: &mut Option<String>, fp: &mut F
             n => {
                 ui.heading(tf!("{n} 個のクリップ"));
                 ui.label(RichText::new(tr!("どれか 1 つの端をドラッグすると、選んだクリップの長さをまとめて変えられます")).small().weak());
+                if ui.button(tr!("長さを指定... (Ctrl+R)")).on_hover_text(tr!("選んでいるクリップの長さを、時刻の形 (00:00:05:00) で入れてまとめて決めます")).clicked() {
+                    doc.open_length = true;
+                }
                 if ui.button(tr!("選択したクリップを削除")).clicked() {
                     r = doc.delete_selected().map(|_| ());
                 }
@@ -103,7 +106,13 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
         }
         heading(ui, clip_label(&doc.editor.project, &clip.source));
     });
-    ui.label(RichText::new(tf!("{}  {} 〜 {}  (長さ {})", track.name, fmt_tc(clip.start.as_f64(), fps), fmt_tc(clip.end().as_f64(), fps), fmt_tc(clip.duration.as_f64(), fps))).small());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{}  {}", track.name, tf!("{} 〜 {}", fmt_tc(clip.start.as_f64(), fps), fmt_tc(clip.end().as_f64(), fps)))).small());
+        let b = egui::Button::new(RichText::new(tf!("長さ {}", fmt_tc(clip.duration.as_f64(), fps))).small()).small();
+        if ui.add_enabled(!track.locked, b).on_hover_text(tr!("長さを、時刻の形 (00:00:05:00) で入れて決めます (Ctrl+R)")).clicked() {
+            doc.open_length = true;
+        }
+    });
     // タイルに分かれた大きな素材（16K など）は、並びと全体の大きさ
     if track.kind == TrackKind::Video {
         if let ClipSource::Media { media_id, .. } = &clip.source {
@@ -1141,7 +1150,7 @@ fn part_rows(ui: &mut egui::Ui, st: &mut TextStyle, text: &str, picked: Option<(
                     let on = st.parts[i].gradient.is_some();
                     let icon = egui::Button::new(icons::atom_sized(Icon::Gradient, 12.0, None)).selected(on).small();
                     if ui.add(icon).on_hover_text(tr!("グラデーション: 要素の色から、もう 1 つの色へ変えます")).clicked() {
-                        st.parts[i].gradient = (!on).then(|| TextPartGradient { color: second_color(&st.parts[i].color).into(), angle: 0.0 });
+                        st.parts[i].gradient = (!on).then(|| TextPartGradient { color: second_color(&st.parts[i].color).into(), ..Default::default() });
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(&title).truncate());
@@ -1160,6 +1169,15 @@ fn part_rows(ui: &mut egui::Ui, st: &mut TextStyle, text: &str, picked: Option<(
                 ui.label(tr!("向き")).on_hover_text(tr!("0° = 左から右、90° = 上から下、180° = 右から左、270° = 下から上"));
                 ui.add(crate::edit_widgets::value(&mut g.angle, 0.0..=359.0).speed(1.0).suffix("°"));
                 kb(ui, KP::TextPart(id, PartValue::Angle));
+            });
+            // くり返して流す（キーフレームを打たなくても、ずっと同じ速さで流れる）
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(tr!("くり返し")).on_hover_text(tr!("文字全体の端から端までに、要素の色 → 終わりの色 → 要素の色 を何回くり返すか。0 なら、要素の端から端までで 1 回だけ変わります"));
+                ui.add(crate::edit_widgets::value(&mut g.repeat, 0.0..=50.0).speed(0.05).max_decimals(2).suffix(tr!(" 回")));
+                let hint = tr!("くり返す模様が「向き」の方へ流れる速さ (1 秒に何回分)。マイナスなら逆向き、0 なら止まったままです。「くり返し」が 0 のときは使えません");
+                ui.label(tr!("流れ")).on_hover_text(hint);
+                ui.add_enabled(g.repeat > 0.0, crate::edit_widgets::value(&mut g.speed, -20.0..=20.0).speed(0.01).max_decimals(2).suffix(tr!(" 回/秒"))).on_hover_text(hint).on_disabled_hover_text(hint);
             });
         });
     }
@@ -1291,7 +1309,7 @@ mod tests {
             out.drop_without_applying_deltas();
             v
         };
-        let mut click = |frame: &mut dyn FnMut(&mut Doc, Vec<egui::Event>) -> Vec<(String, egui::Rect)>, d: &mut Doc, at: egui::Pos2| {
+        let click = |frame: &mut dyn FnMut(&mut Doc, Vec<egui::Event>) -> Vec<(String, egui::Rect)>, d: &mut Doc, at: egui::Pos2| {
             let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
             frame(d, vec![egui::Event::PointerMoved(at)]);
             frame(d, vec![button(true)]);
@@ -1316,10 +1334,11 @@ mod tests {
         let grad = |v: &[(String, egui::Rect)]| find(v, "+").left_center() - egui::vec2(24.0, 0.0);
         assert!(!v.iter().any(|t| t.0 == tr!("終わりの色")));
         click(&mut frame, &mut d, grad(&v));
-        assert_eq!(style(&d).parts[0].gradient, Some(TextPartGradient { color: "#FFFFFF".into(), angle: 0.0 }));
+        assert_eq!(style(&d).parts[0].gradient, Some(TextPartGradient { color: "#FFFFFF".into(), ..Default::default() }));
         let v = frame(&mut d, vec![]);
         let row = find(&v, tr!("終わりの色"));
         assert!(row.top() > find(&v, "+").bottom() && v.iter().all(|t| t.1.right() <= 300.0), "欄の幅に収まる: {v:?}");
+        assert!(find(&v, tr!("くり返し")).top() > row.bottom() && v.iter().any(|t| t.0 == tr!("流れ")), "{v:?}");
         click(&mut frame, &mut d, grad(&v));
         assert_eq!(style(&d).parts[0].gradient, None);
         // 長い文字でも、欄の幅に収まる

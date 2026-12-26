@@ -5,228 +5,10 @@
 //! AAC は CoreAudio AAC が使えればそれを優先する（引数は Mac 版の ffmpeg と同じ `-c:a aac_at`。実行は `exec` が受け持つ）。
 
 use lemonteavideo_media::cut::{StreamInfo, StreamKind};
+// 形式の一覧と音声の引数は、動画編集の書き出しと共通
+pub use lemonteavideo_media::formats::{AacEncoder, AudioFormat, FILL, Group, VIDEO_FORMATS, audio_args, audio_args_in, muxer_args, usual_kbps, vorbis_within, wav_codec, wav_label};
+use lemonteavideo_media::formats::{WAV_PCM, allowed};
 use std::path::{Path, PathBuf};
-
-/// 形式の分け方（会社名は使わない）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    Common,
-    Open,
-    Legacy,
-}
-
-impl Group {
-    /// 表示の順
-    pub const ORDER: [Group; 3] = [Group::Open, Group::Common, Group::Legacy];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Group::Common => tr!("大手規格"),
-            Group::Open => tr!("オープン"),
-            Group::Legacy => tr!("レガシー"),
-        }
-    }
-}
-
-/// 動画の出力の形式
-pub struct VideoFormat {
-    pub label: &'static str,
-    pub ext: &'static str,
-    pub group: Group,
-    pub desc: &'static str,
-    /// 入れてよいコーデック（None は何でも）
-    pub video: Option<&'static [&'static str]>,
-    pub audio: Option<&'static [&'static str]>,
-    pub subtitle: Option<&'static [&'static str]>,
-    /// 入れられない音声を変換するときの形式
-    pub audio_to: AudioFormat,
-}
-
-impl VideoFormat {
-    /// 音声 `codec` をそのまま入れられるか（MKV は PCM だけ、入らないものがある: Blu-ray・DVD の PCM など）
-    pub fn takes_audio(&self, codec: &str) -> bool {
-        if self.ext == "mkv" && codec.starts_with("pcm_") {
-            return WAV_PCM.contains(&codec) || ["pcm_s16be", "pcm_s24be", "pcm_s32be"].contains(&codec);
-        }
-        allowed(self.audio, codec)
-    }
-
-    /// 字幕 `codec` をそのまま入れられるか
-    pub fn takes_subtitle(&self, codec: &str) -> bool {
-        if self.ext == "mkv" { MKV_SUBTITLES.contains(&codec) } else { allowed(self.subtitle, codec) }
-    }
-}
-
-pub const VIDEO_FORMATS: &[VideoFormat] = &[
-    VideoFormat {
-        label: "MP4",
-        ext: "mp4",
-        group: Group::Common,
-        desc: nt!("普及した国際規格。動画サイトへの投稿やスマートフォンに"),
-        video: Some(&["h264", "hevc", "av1", "mpeg4", "vp9"]),
-        audio: Some(&["aac", "mp3", "ac3", "eac3", "opus", "flac", "alac"]),
-        subtitle: Some(&["mov_text"]),
-        audio_to: AudioFormat::Aac,
-    },
-    VideoFormat {
-        label: "MOV",
-        ext: "mov",
-        group: Group::Common,
-        desc: nt!("編集ソフトでよく使う形式。PCM (無圧縮) の音声も入れられる"),
-        video: Some(&["h264", "hevc", "prores", "mjpeg", "mpeg4", "dnxhd", "qtrle", "png", "rawvideo"]),
-        audio: Some(&["aac", "alac", "mp3", "ac3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_s16be", "pcm_s24be", "pcm_s32be", "pcm_f32be"]),
-        subtitle: Some(&["mov_text"]),
-        audio_to: AudioFormat::Aac,
-    },
-    VideoFormat {
-        label: "MKV",
-        ext: "mkv",
-        group: Group::Open,
-        desc: nt!("ほぼ何でも入れられる形式。複数の音声や字幕をまとめて保存するのに"),
-        video: None,
-        audio: None,
-        subtitle: None,
-        audio_to: AudioFormat::Flac,
-    },
-    VideoFormat {
-        label: "WebM",
-        ext: "webm",
-        group: Group::Open,
-        desc: nt!("Web ページに載せる形式。映像は VP8 / VP9 / AV1、音声は Opus / Vorbis"),
-        video: Some(&["vp8", "vp9", "av1"]),
-        audio: Some(&["opus", "vorbis"]),
-        subtitle: Some(&["webvtt"]),
-        audio_to: AudioFormat::Opus,
-    },
-    VideoFormat {
-        label: "WMV",
-        ext: "wmv",
-        group: Group::Legacy,
-        desc: nt!("古い Windows のソフト向け。映像は WMV / VC-1 だけ"),
-        video: Some(&["wmv1", "wmv2", "wmv3", "vc1"]),
-        audio: Some(&["wmav1", "wmav2", "wmapro"]),
-        subtitle: Some(&[]),
-        audio_to: AudioFormat::Wma,
-    },
-    VideoFormat {
-        label: "AVI",
-        ext: "avi",
-        group: Group::Legacy,
-        desc: nt!("古いソフト向け。H.263 以前の時代に使われていた"),
-        video: Some(&["mpeg4", "msmpeg4v2", "msmpeg4v3", "mjpeg", "rawvideo", "huffyuv"]),
-        audio: Some(&["mp3", "pcm_s16le", "ac3", "mp2"]),
-        subtitle: Some(&[]),
-        audio_to: AudioFormat::Mp3,
-    },
-];
-
-/// 音声の出力の形式（コマンドはユーザー指定のもの）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioFormat {
-    Opus,
-    Aac,
-    Flac,
-    Wav,
-    Wma,
-    Mp3,
-}
-
-impl AudioFormat {
-    /// 表示の順（グループの中もこの順）
-    pub const ALL: [AudioFormat; 6] = [AudioFormat::Flac, AudioFormat::Opus, AudioFormat::Wav, AudioFormat::Aac, AudioFormat::Wma, AudioFormat::Mp3];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            AudioFormat::Opus => "Opus",
-            AudioFormat::Aac => "AAC (.m4a)",
-            AudioFormat::Flac => "FLAC",
-            AudioFormat::Wav => "WAV",
-            AudioFormat::Wma => "WMA",
-            AudioFormat::Mp3 => "MP3",
-        }
-    }
-
-    /// 動画のコンテナに入れるときの表示名（拡張子を付けない）
-    pub fn name(self) -> &'static str {
-        match self {
-            AudioFormat::Aac => "AAC",
-            f => f.label(),
-        }
-    }
-
-    /// 変換したあとのコーデック（ffprobe の名前。コンテナに入れられるかを調べるのに使う）
-    pub fn codec(self) -> &'static str {
-        match self {
-            AudioFormat::Opus => "opus",
-            AudioFormat::Aac => "aac",
-            AudioFormat::Flac => "flac",
-            AudioFormat::Wav => "pcm_s16le",
-            AudioFormat::Wma => "wmav2",
-            AudioFormat::Mp3 => "mp3",
-        }
-    }
-
-    pub fn ext(self) -> &'static str {
-        match self {
-            AudioFormat::Opus => "opus",
-            AudioFormat::Aac => "m4a",
-            AudioFormat::Flac => "flac",
-            AudioFormat::Wav => "wav",
-            AudioFormat::Wma => "wma",
-            AudioFormat::Mp3 => "mp3",
-        }
-    }
-
-    pub fn group(self) -> Group {
-        match self {
-            AudioFormat::Wma | AudioFormat::Mp3 => Group::Legacy,
-            AudioFormat::Opus | AudioFormat::Flac => Group::Open,
-            _ => Group::Common,
-        }
-    }
-
-    pub fn desc(self) -> &'static str {
-        match self {
-            AudioFormat::Opus => tr!("非可逆。同じ大きさなら一番きれい。保存用のおすすめ"),
-            AudioFormat::Aac => tr!("非可逆。古いソフトやスマートフォンでも再生できる"),
-            AudioFormat::Flac => tr!("可逆 (無劣化)。保存用のおすすめ"),
-            AudioFormat::Wav => tr!("可逆 (無劣化・無圧縮)。どのソフトでも読める。編集の中間データに。ビット数は元の音声に合わせる (分からない・非可逆の音声は 16-Bit)"),
-            AudioFormat::Wma => tr!("非可逆。古い Windows のソフト向け"),
-            AudioFormat::Mp3 => tr!("非可逆。古い機器との互換性向け"),
-        }
-    }
-}
-
-/// AAC のエンコーダー（CoreAudio AAC が使えれば優先）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AacEncoder {
-    CoreAudio,
-    Fdk,
-    Ffmpeg,
-}
-
-impl AacEncoder {
-    pub fn label(self) -> &'static str {
-        match self {
-            AacEncoder::CoreAudio => "CoreAudio AAC 320kbps",
-            AacEncoder::Fdk => tr!("libfdk_aac (最高ビットレート)"),
-            AacEncoder::Ffmpeg => "FFmpeg AAC 320kbps (twoloop)",
-        }
-    }
-
-    /// 音声 `s` に使うもの: CoreAudio AAC は 2 チャンネルまで（それより多いとステレオに混ぜられる）なので、3 チャンネルからは FFmpeg の AAC
-    pub fn for_stream(self, s: &StreamInfo) -> AacEncoder {
-        if self == AacEncoder::CoreAudio && s.channels > 2 { AacEncoder::Ffmpeg } else { self }
-    }
-
-    /// 音声 `s` を変換するときの表示名（チャンネルが多いときは、その数に合わせたビットレート）
-    pub fn label_for(self, s: &StreamInfo) -> String {
-        match self.for_stream(s) {
-            AacEncoder::Ffmpeg if s.channels > 2 => format!("FFmpeg AAC {}kbps ({}ch)", 160 * s.channels, s.channels),
-            e => e.label().to_string(),
-        }
-    }
-}
 
 /// ストリームの扱い
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +42,20 @@ pub enum AudioMode {
     Convert(AudioFormat),
     /// 入れない
     Remove,
+    /// カスタムで、ffmpeg のエンコーダーと引数を自分で決めたもの (「libopus -b:a 192k」)
+    Raw(&'static str),
+}
+
+/// 使い回す文字列 (選んだエンコーダーの名前と引数。設定を写しやすい形で持つため)
+pub fn intern(s: &str) -> &'static str {
+    static ALL: std::sync::Mutex<std::collections::BTreeSet<&'static str>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut all = ALL.lock().unwrap();
+    if let Some(x) = all.get(s) {
+        return x;
+    }
+    let x: &'static str = Box::leak(s.to_string().into_boxed_str());
+    all.insert(x);
+    x
 }
 
 /// その音声の形式をそのコンテナに入れられるか
@@ -280,79 +76,6 @@ pub enum Target {
     Nothing,
 }
 
-/// AAC を作る引数
-pub fn aac_args(enc: AacEncoder, out_index: usize, channels: u32, rate: u32) -> Vec<String> {
-    let s = |v: &str| v.to_string();
-    let a = format!("-c:a:{out_index}");
-    let b = format!("-b:a:{out_index}");
-    match enc {
-        // 実際の符号化は exec（CoreAudioToolbox.dll）。モノラルなどで 320k が使えなければ近い値になる
-        AacEncoder::CoreAudio => vec![a, s("aac_at"), b, s("320k")],
-        AacEncoder::Fdk => {
-            // 上限は「サンプリング周波数の 6 倍 × チャンネル数」。48kHz ステレオ 576k、44.1kHz ステレオは切りの良い 512k
-            let ch = channels.max(1) as u64;
-            let br = match rate {
-                48000 => 288_000 * ch,
-                44100 => 256_000 * ch,
-                r => (6 * r as u64 * ch) / 8000 * 8000,
-            };
-            vec![a, s("libfdk_aac"), b, format!("{}k", br / 1000), s("-cutoff"), s("20000")]
-        }
-        // ffmpeg の AAC はモノラルの上限が 288k。3 チャンネルからは 1 チャンネル 160k
-        AacEncoder::Ffmpeg => vec![a, s("aac"), b, if channels == 1 { s("288k") } else { format!("{}k", 160 * channels.max(2)) }, s("-aac_coder"), s("twoloop")],
-    }
-}
-
-/// WAV にそのまま入る PCM
-const WAV_PCM: &[&str] = &["pcm_u8", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le", "pcm_alaw", "pcm_mulaw"];
-/// MKV に入る字幕
-const MKV_SUBTITLES: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "text", "dvd_subtitle", "dvb_subtitle", "hdmv_pgs_subtitle", "hdmv_text_subtitle", "arib_caption"];
-
-/// WAV にするときのコーデック: 元の音声のビット数に合わせる（PCM はそのまま、FLAC などはビット数で。分からない・非可逆なら 16-Bit）
-pub fn wav_codec(s: &StreamInfo) -> &'static str {
-    if s.codec.starts_with("pcm_") {
-        let le = s.codec.strip_suffix("be").map(|c| format!("{c}le")).unwrap_or_else(|| s.codec.clone());
-        if let Some(c) = WAV_PCM.iter().find(|c| **c == le) {
-            return c;
-        }
-    }
-    match s.bits {
-        17..=24 => "pcm_s24le",
-        25..=32 => "pcm_s32le",
-        _ => "pcm_s16le",
-    }
-}
-
-/// WAV のコーデックの表示（「WAV (24-Bit)」など）
-pub fn wav_label(codec: &str) -> String {
-    let b = match codec {
-        "pcm_u8" => "8-Bit",
-        "pcm_s24le" => "24-Bit",
-        "pcm_s32le" => "32-Bit",
-        "pcm_f32le" => tr!("32-Bit 浮動小数点"),
-        "pcm_f64le" => tr!("64-Bit 浮動小数点"),
-        "pcm_alaw" => "A-law",
-        "pcm_mulaw" => "μ-law",
-        _ => "16-Bit",
-    };
-    format!("WAV ({b})")
-}
-
-/// 音声の形式の引数（ストリーム `out_index` に対して。WAV は元の音声 `s` のビット数に合わせる）
-pub fn audio_args(f: AudioFormat, aac: AacEncoder, out_index: usize, src: &StreamInfo) -> Vec<String> {
-    let (channels, rate, wav) = (src.channels, src.sample_rate, wav_codec(src));
-    let c = format!("-c:a:{out_index}");
-    let b = format!("-b:a:{out_index}");
-    let s = |v: &str| v.to_string();
-    match f {
-        AudioFormat::Opus => vec![c, s("libopus"), b, s("192k")],
-        AudioFormat::Aac => aac_args(aac.for_stream(src), out_index, channels, rate),
-        AudioFormat::Flac => vec![c, s("flac"), s("-compression_level"), s("12")],
-        AudioFormat::Wav => vec![c, wav.to_string()],
-        AudioFormat::Wma => vec![c, s("wmav2"), b, s("320k")],
-        AudioFormat::Mp3 => vec![c, s("libmp3lame"), b, s("320k")],
-    }
-}
 
 /// 変換しないで取り出すときの拡張子（元のコーデックで決める）
 pub fn copy_ext(codec: &str) -> &'static str {
@@ -360,6 +83,7 @@ pub fn copy_ext(codec: &str) -> &'static str {
         "aac" | "alac" => "m4a",
         "opus" => "opus",
         "mp3" => "mp3",
+        "mp2" => "mp2",
         "flac" => "flac",
         "vorbis" => "ogg",
         "ac3" => "ac3",
@@ -368,10 +92,6 @@ pub fn copy_ext(codec: &str) -> &'static str {
         c if c.starts_with("pcm_") => "wav",
         _ => "mka",
     }
-}
-
-fn allowed(list: Option<&[&str]>, codec: &str) -> bool {
-    list.is_none_or(|l| l.contains(&codec))
 }
 
 /// 1 つの出力ファイルの計画
@@ -427,7 +147,7 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
             let conv_name = |af: AudioFormat, s: &StreamInfo| match af {
                 AudioFormat::Aac => aac.label_for(s),
                 AudioFormat::Wav => wav_label(wav_in(s)),
-                _ => af.label().to_string(),
+                _ => af.name().to_string(),
             };
             let mut args = head();
             let mut maps = Vec::new();
@@ -440,9 +160,10 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                     match s.kind {
                         StreamKind::Video if !video => Action::Drop(tr!("映像を入れない").into()),
                         StreamKind::Video if allowed(f.video, &s.codec) => Action::Copy,
-                        StreamKind::Video => Action::Refuse(tf!("映像 ({}) は {} に入れられません (映像の変換はまだできません)", s.codec, f.label)),
+                        StreamKind::Video => Action::Refuse(tf!("映像 ({}) は {} に入れられません。ほかのコンテナか、映像を作り直す「小さくして保存」などを選んでください", s.codec, f.label)),
                         StreamKind::Audio => match audio {
                             AudioMode::Remove => Action::Drop(tr!("音声を入れない").into()),
+                            AudioMode::Raw(r) => Action::Convert(r.split(' ').next().unwrap_or(r).into()),
                             AudioMode::Convert(af) if allowed(f.audio, af.codec()) => Action::Convert(conv_name(af, s)),
                             AudioMode::Convert(af) => Action::Refuse(tf!("{} は {} に入れられません", af.name(), f.label)),
                             AudioMode::Keep if f.takes_audio(&s.codec) => Action::Copy,
@@ -467,14 +188,22 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                         }
                         maps.extend(["-map".to_string(), format!("0:{}", s.index)]);
                         if s.kind == StreamKind::Audio {
-                            if matches!(act, Action::Convert(_)) {
+                            if let AudioMode::Raw(r) = audio {
+                                let r = split_args(r);
+                                codecs.extend([format!("-c:a:{a_out}"), r[0].clone()]);
+                                // 引数は、音声の全部に効く
+                                codecs.extend(r.into_iter().skip(1).filter(|_| a_out == 0));
+                            } else if matches!(act, Action::Convert(_)) {
                                 let to = if let AudioMode::Convert(af) = audio { af } else { f.audio_to };
                                 let mut s2 = s.clone();
                                 if to == AudioFormat::Wav {
                                     // コンテナに入れられないビット数なら 16-Bit に
                                     s2.codec = wav_in(s).to_string();
                                 }
-                                codecs.extend(audio_args(to, aac, a_out, &s2));
+                                codecs.extend(audio_args_in(f.ext, to, aac, a_out, &s2));
+                            } else if f.ext == "avi" && s.codec == "pcm_s16le" {
+                                // 中身は変えずに、抜けだけを埋める
+                                codecs.extend(audio_args_in(f.ext, AudioFormat::Wav, aac, a_out, s));
                             }
                             a_out += 1;
                         }
@@ -497,9 +226,8 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                     args.extend(maps);
                     args.extend(["-c", "copy"].map(String::from));
                     args.extend(codecs);
-                    if f.ext == "mp4" || f.ext == "mov" {
-                        args.extend(["-movflags", "+faststart"].map(String::from));
-                    }
+                    let picture = out.streams.iter().find(|(s, a)| s.kind == StreamKind::Video && *a == Action::Copy).map_or("", |(s, _)| s.codec.as_str());
+                    args.extend(muxer_args(f.ext, picture).iter().map(|a| a.to_string()));
                     args.push(OUT.into());
                     out.outputs.push(Output { ext: f.ext.into(), suffix: String::new(), args });
                 }
@@ -531,7 +259,7 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                                 Action::Convert(match af {
                                     AudioFormat::Aac => aac.label_for(s),
                                     AudioFormat::Wav => wav_label(wav_codec(s)),
-                                    _ => af.label().into(),
+                                    _ => af.name().into(),
                                 }),
                             ),
                             Target::Video { .. } | Target::Nothing => unreachable!(),
@@ -631,6 +359,7 @@ pub fn join_args(a: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lemonteavideo_media::formats::{LAYOUTS, aac_args};
 
     /// WAV の出力には、4 GB を超えたら RF64 にする指定を付ける（ほかの形式・自分で書いたときは付けない）
     #[test]
@@ -659,7 +388,7 @@ mod tests {
         let s = [st(0, StreamKind::Video, "mjpeg"), flac24];
         let mov = plan(&s, &[], Target::Video { format: 1, video: true, audio: AudioMode::Convert(AudioFormat::Wav) }, AacEncoder::Ffmpeg);
         assert!(mov.outputs[0].args.windows(2).any(|w| w == ["-c:a:0", "pcm_s24le"]));
-        let avi = plan(&s, &[], Target::Video { format: 5, video: true, audio: AudioMode::Convert(AudioFormat::Wav) }, AacEncoder::Ffmpeg);
+        let avi = plan(&s, &[], Target::Video { format: VIDEO_FORMATS.iter().position(|f| f.ext == "avi").unwrap(), video: true, audio: AudioMode::Convert(AudioFormat::Wav) }, AacEncoder::Ffmpeg);
         assert!(avi.outputs[0].args.windows(2).any(|w| w == ["-c:a:0", "pcm_s16le"]), "{:?}", avi.outputs);
     }
 
@@ -678,6 +407,31 @@ mod tests {
         let mkv = plan(&s, &[], Target::Video { format: 2, video: true, audio: AudioMode::Keep }, AacEncoder::CoreAudio);
         assert!(!mkv.outputs[0].args.iter().any(|x| x == "hvc1"));
         assert_eq!(p.outputs[0].ext, "mp4");
+    }
+
+    /// 形式ごとの、作れないチャンネルの数・サンプリング周波数の扱い
+    #[test]
+    fn sound_that_needs_care() {
+        let a = |f, channels, sample_rate| audio_args(f, AacEncoder::Ffmpeg, 1, &StreamInfo { channels, sample_rate, ..Default::default() }).join(" ");
+        assert_eq!(a(AudioFormat::Vorbis, 2, 96000), "-c:a:1 libvorbis -q:a:1 9");
+        assert_eq!(a(AudioFormat::Vorbis, 6, 48000), format!("-c:a:1 libvorbis -q:a:1 9 -filter:a:1 {LAYOUTS}"));
+        assert_eq!(a(AudioFormat::Opus, 6, 48000), format!("-c:a:1 libopus -b:a:1 192k -filter:a:1 {LAYOUTS}"));
+        assert_eq!((a(AudioFormat::Wma, 2, 44100), a(AudioFormat::Wma, 6, 176400)), ("-c:a:1 wmav2 -b:a:1 320k".into(), "-c:a:1 wmav2 -b:a:1 320k -ar:a:1 44100 -ac:a:1 2".into()));
+        let w = |channels, sample_rate| vorbis_within(0, &StreamInfo { channels, sample_rate, ..Default::default() }, 256).join(" ");
+        assert_eq!((w(1, 48000), w(6, 96000)), ("-c:a:0 libvorbis -b:a:0 192k -maxrate:a:0 192k".into(), "-c:a:0 libvorbis -b:a:0 256k -maxrate:a:0 256k -ar:a:0 48000 -ac:a:0 2".into()));
+        // AVI: 抜けを埋めて、エンコーダーが足す分を削る
+        let i = |f, sample_rate| audio_args_in("avi", f, AacEncoder::Ffmpeg, 0, &StreamInfo { channels: 2, sample_rate, codec: "pcm_s16le".into(), ..Default::default() }).join(" ");
+        assert_eq!(i(AudioFormat::Mp3, 96000), format!("-c:a:0 libmp3lame -b:a:0 320k -ar:a:0 48000 -filter:a:0 {FILL},atrim=start=0.023021"));
+        assert_eq!((i(AudioFormat::Mp2, 44100), i(AudioFormat::Wav, 48000)), (format!("-c:a:0 mp2 -b:a:0 384k -filter:a:0 {FILL},atrim=start=0.010907"), format!("-c:a:0 pcm_s16le -filter:a:0 {FILL}")));
+        let s = [st(0, StreamKind::Video, "h263"), st(1, StreamKind::Audio, "pcm_s16le")];
+        let p = plan(&s, &[], Target::Video { format: VIDEO_FORMATS.iter().position(|f| f.ext == "avi").unwrap(), video: true, audio: AudioMode::Keep }, AacEncoder::Ffmpeg);
+        assert!(p.streams[1].1 == Action::Copy && p.outputs[0].args.join(" ").ends_with(&format!("-c copy -c:a:0 pcm_s16le -filter:a:0 {FILL} -avoid_negative_ts disabled {OUT}")), "{:?}", p.outputs);
+        // Vorbis が入るのは、WebM と MKV だけ
+        let into: Vec<&str> = VIDEO_FORMATS.iter().filter(|f| allowed(f.audio, AudioFormat::Vorbis.codec())).map(|f| f.ext).collect();
+        assert_eq!(into, ["mkv", "webm"]);
+        let s = [st(0, StreamKind::Audio, "aac")];
+        let p = plan(&s, &[], Target::Audio(AudioFormat::Vorbis), AacEncoder::Ffmpeg);
+        assert!(p.outputs[0].ext == "ogg" && p.streams[0].1 == Action::Convert("Vorbis".into()), "{p:?}");
     }
 
     #[test]

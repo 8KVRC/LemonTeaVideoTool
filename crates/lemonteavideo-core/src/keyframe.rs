@@ -1350,11 +1350,16 @@ impl Clip {
     }
 
     /// 素材の中の時刻 `local`（秒）の、描くときの文字のスタイル。`text_style_at` に加えて、大きさにキーフレームがあれば下線の太さ・距離も
-    /// 同じ割合で変える（下線にはキーフレームを打てないので、字だけが大きくなって離れないように）
+    /// 同じ割合で変え（下線にはキーフレームを打てないので、字だけが大きくなって離れないように）、流れるグラデーションの進みを入れる
     pub fn text_look_at(&self, local: f64) -> Option<TextStyle> {
         let ClipSource::Text { style, .. } = &self.source else { return None };
         let mut st = self.text_style_at(local)?;
         st.scale_underline(st.size / style.size.max(0.1));
+        for g in st.parts.iter_mut().filter_map(|p| p.gradient.as_mut()).filter(|g| g.flows()) {
+            // 1 回分で同じ模様に戻るので、端数だけ
+            let v = (g.speed * local).rem_euclid(1.0);
+            g.shift = if v.is_finite() { v } else { 0.0 };
+        }
         Some(st)
     }
 

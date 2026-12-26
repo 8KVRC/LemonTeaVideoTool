@@ -177,7 +177,7 @@ fn speed_changed_clips_map_times() {
     ed.apply(Command::DeleteClip { timeline_id: tl.clone(), clip_id: audio_clip }).unwrap();
     // マルチカメラのネストのクリップを 200% に（cam2 は 3 秒遅れ）
     let clip_id = ed.project.sequence(&tl).unwrap().tracks[0].clips[0].id.clone();
-    ed.apply(Command::SetClipSpeed { timeline_id: tl.clone(), clip_ids: vec![clip_id], speed: Rational::integer(2), change_pitch: false, ripple: false, keep_duration: false }).unwrap();
+    ed.apply(Command::SetClipSpeed { timeline_id: tl.clone(), clip_ids: vec![clip_id], speed: Rational::integer(2), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap();
     let p = &ed.project;
     let seq = p.sequence(&tl).unwrap();
     let segs = transcript::placed_segments(p, seq, &Filter::default());
@@ -199,7 +199,7 @@ fn speed_changed_clips_map_times() {
         .unwrap()
         .created[0]
         .clone();
-    ed.apply(Command::SetClipSpeed { timeline_id: t2.clone(), clip_ids: vec![c], speed: Rational::new(1, 2), change_pitch: false, ripple: false, keep_duration: false }).unwrap();
+    ed.apply(Command::SetClipSpeed { timeline_id: t2.clone(), clip_ids: vec![c], speed: Rational::new(1, 2), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap();
     let p = &ed.project;
     let seq = p.sequence(&t2).unwrap();
     let segs = transcript::placed_segments(p, seq, &Filter::default());

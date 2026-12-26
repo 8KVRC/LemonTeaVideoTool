@@ -1,15 +1,16 @@
 //! ハードウェアデコードと GPU での縮小。経路は 3 つ:
 //! - CUDA（NVIDIA。NVDEC + scale_cuda）: 4:2:0 / 4:4:4。GPU の上で出力の形式（yuv420p / yuv444p）にもする。縮小は Lanczos
-//! - D3D12VA（+ scale_d3d12）: Radeon・Intel・NVIDIA。4:2:0（8・10 ビット）だけ。縮小は D3D12 のビデオプロセッサー
-//!   （FFmpeg に方法の指定がなく、補間はドライバーの実装しだい）
-//! - Vulkan（+ scale_vulkan）: 4:2:0（8・10 ビット）だけ。縮小は双線形（scale_vulkan で選べるのは双線形と最近傍だけ）
+//! - D3D12VA（+ `d3d12_read`）: Radeon・Intel・NVIDIA。4:2:0（8・10 ビット）だけ。縮小は自前の計算シェーダーで、Lanczos
+//!   （FFmpeg の scale_d3d12 = ドライバーの縮小は、Radeon で絵がたまに帯の形に壊れる）
+//! - Vulkan（+ scale_vulkan）: 4:2:0（8・10 ビット）だけ。縮小は双線形（scale_vulkan で選べるのは双線形と最近傍だけ）を、
+//!   半分ずつ重ねる。GPU の映像の専用回路で読める形式だけ（`on_video_engine`）
 //!
 //! どの経路も 8K のフレームを CPU に移さず、GPU の上で出力の大きさまで縮小してから取り出す。
 //! D3D12VA・Vulkan は縮小した形式（nv12 / p010）のまま取り出し、出力の形式への変換は CPU（小さくしたあとなので軽い）。
 //! 4:4:4 は D3D12VA・Vulkan では GPU で扱えない（D3D12VA は GPU でデコードしない、Vulkan は縮小・取り出しで失敗する）ので、次の経路へ回す。
 //!
-//! 使う経路は全機能共通の設定（設定ファイルの "decode_path"）: 自動（CUDA → D3D12VA → Vulkan の順に、装置を作れた経路）・
-//! 各経路だけ・CPU。CPU へ戻すのは 3 段: (1) `probe` で試験用の小さな動画を各経路でデコードし、使えない経路は環境設定で選べなくする
+//! 使う経路は全機能共通の設定（設定ファイルの "decode_path"）: 自動（CUDA → D3D12VA → Vulkan の順に、装置を作れた経路。Radeon は
+//! Vulkan を D3D12VA より先に。`auto_order`）・各経路だけ・CPU。CPU へ戻すのは 3 段: (1) `probe` で試験用の小さな動画を各経路でデコードし、使えない経路は環境設定で選べなくする
 //! （自動でも飛ばす） (2) 素材を開くときに装置を作れない・その形式を扱えないときは次の経路（最後は CPU） (3) 再生中に失敗したら
 //! その素材を CPU で開き直す（`VideoDecoder`）。
 //!
@@ -68,7 +69,7 @@ impl DecodePath {
     /// 試す順の GPU の経路（CPU なら空）
     pub fn order(self) -> &'static [HwKind] {
         match self {
-            DecodePath::Auto => &[HwKind::Cuda, HwKind::D3d12, HwKind::Vulkan],
+            DecodePath::Auto => auto_order(RENDER_GPU.lock().unwrap().as_ref().map(|g| g.1)),
             DecodePath::Cuda => &[HwKind::Cuda],
             DecodePath::D3d12 => &[HwKind::D3d12],
             DecodePath::Vulkan => &[HwKind::Vulkan],
@@ -84,6 +85,18 @@ impl DecodePath {
             DecodePath::Vulkan => Some(HwKind::Vulkan),
             _ => None,
         }
+    }
+}
+
+/// 自動で試す順。`vendor`: 合成に使う GPU のベンダーの番号（分からなければ None）。Radeon は Vulkan を先に: RX 7900 XTX で、ドライバーの縮小を
+/// 使う D3D12VA は絵がたまに壊れた（1 万 4 千枚に 24〜36 枚）が、Vulkan は 1 枚も壊れたことがない。自前の縮小にした D3D12VA（`d3d12_read`）も、
+/// 2 万枚を読んで 1 枚も壊れず、NVIDIA と同じ絵になったが、同じ日は前の読み方でも壊れなかったので、直ったとは言い切れない（2026-12-26 の
+/// 2 回目の結果）。Vulkan のほうが 2 割ほど遅い
+fn auto_order(vendor: Option<u32>) -> &'static [HwKind] {
+    const AMD: u32 = 0x1002;
+    match vendor {
+        Some(AMD) => &[HwKind::Cuda, HwKind::Vulkan, HwKind::D3d12],
+        _ => &[HwKind::Cuda, HwKind::D3d12, HwKind::Vulkan],
     }
 }
 
@@ -462,7 +475,7 @@ fn load_cuda_scaler() -> Result<bool> {
                 (*f.as_mut_ptr()).hw_frames_ctx = ffi::av_buffer_ref(fc);
                 LIVE.fetch_add(1, Ordering::Relaxed); // HwPipe の Drop で減る
                 let out = crate::video::OutFormat::Yuv420p;
-                let mut p = HwPipe { kind: HwKind::Cuda, codec: ptr::null(), device: ffi::av_buffer_ref(dev), graph: None, gpu_graph: None, out_w: 320, out_h: 180, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444: false, matrix: Default::default(), processed: 0, gpu, quick: false, stopgap: false };
+                let mut p = HwPipe { kind: HwKind::Cuda, codec: ptr::null(), device: ffi::av_buffer_ref(dev), graph: None, gains: Default::default(), gpu_graph: None, out_w: 320, out_h: 180, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444: false, matrix: Default::default(), processed: 0, gpu, quick: false, stopgap: false, #[cfg(windows)] own: Default::default() };
                 p.build_graph_as(&f, ff::Rational(1, 30), false).map(|_| true)
             };
             ffi::av_buffer_unref(&mut fc);
@@ -505,6 +518,8 @@ pub struct HwPipe {
     codec: *const ffi::AVCodec,
     device: *mut ffi::AVBufferRef,
     graph: Option<ff::filter::Graph>,
+    /// 16 ビットの RGBA で取り出したあとに掛ける数（`exact_rgb`）
+    gains: crate::exact_rgb::Gains,
     /// 共有の経路（`process_gpu`）の、GPU の上だけで縮小・形式の変換をするグラフ（CPU へは取り出さない）
     gpu_graph: Option<ff::filter::Graph>,
     out_w: u32,
@@ -525,6 +540,25 @@ pub struct HwPipe {
     quick: bool,
     /// 今のグラフは、準備が済むまでの、CPU で縮めるもの
     stopgap: bool,
+    /// D3D12VA のフレームの取り出し（`process_d3d12`）
+    #[cfg(windows)]
+    own: OwnRead,
+}
+
+/// D3D12VA のフレームの取り出しに使うもの
+#[cfg(windows)]
+struct OwnRead {
+    way: crate::d3d12_read::Way,
+    reader: Option<crate::d3d12_read::Reader>,
+    /// 取り出した NV12 / P010 の絵（使い回す）
+    taken: ff::frame::Video,
+}
+
+#[cfg(windows)]
+impl Default for OwnRead {
+    fn default() -> Self {
+        OwnRead { way: crate::d3d12_read::way(), reader: None, taken: ff::frame::Video::empty() }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -700,8 +734,19 @@ impl Drop for HwPipe {
     }
 }
 
+/// 経路 `kind` で、GPU の映像の専用回路で読む形式か。FFmpeg の Vulkan には、専用回路のない形式（FFV1・ProRes など）を GPU の計算
+/// （シェーダー）で読むものもあり、CPU よりずっと遅いうえに GPU を占有し続ける（RTX 5090 で 640x360 の FFV1 が 1 秒に 24 フレーム、
+/// CPU なら 300。4 本並べて途中で止めたら、GPU が応答しなくなって画面が映らなくなった。2026-12-25）ので使わない
+fn on_video_engine(id: ffi::AVCodecID, kind: HwKind) -> bool {
+    use ffi::AVCodecID::{AV_CODEC_ID_AV1, AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_VP9};
+    kind != HwKind::Vulkan || matches!(id, AV_CODEC_ID_H264 | AV_CODEC_ID_HEVC | AV_CODEC_ID_AV1 | AV_CODEC_ID_VP9)
+}
+
 /// コーデック `id` のデコーダーのうち、経路 `kind` に対応しているもの
 fn hw_decoder(id: ffi::AVCodecID, kind: HwKind) -> Option<*const ffi::AVCodec> {
+    if !on_video_engine(id, kind) {
+        return None;
+    }
     // SAFETY: FFmpeg に登録されているコーデックの一覧を読むだけ
     unsafe {
         let mut it = ptr::null_mut();
@@ -728,7 +773,7 @@ fn hw_decoder(id: ffi::AVCodecID, kind: HwKind) -> Option<*const ffi::AVCodec> {
 
 /// CUDA の縮小のフィルタ（Lanczos）`iw` x `ih` → `w` x `h`。scale_cuda は一度に縮められる倍率に上限がある（フィルタの幅 256。
 /// 8192 → 192 は通り、160 は断られる）。超えるとき（32K のタイルをサムネイルにするなど）は、先に出力の 8 倍まで縮めてから縮める
-pub(crate) fn cuda_scale(iw: u32, ih: u32, w: u32, h: u32, format: &str) -> String {
+pub fn cuda_scale(iw: u32, ih: u32, w: u32, h: u32, format: &str) -> String {
     const MAX: u32 = 42;
     let one = |w: u32, h: u32| format!("scale_cuda=w={w}:h={h}:interp_algo=lanczos:format={format}");
     let (mut w1, mut h1) = (w.max(1), h.max(1));
@@ -738,6 +783,20 @@ pub(crate) fn cuda_scale(iw: u32, ih: u32, w: u32, h: u32, format: &str) -> Stri
         s = format!("{},{s}", one(w1, h1));
     }
     s
+}
+
+/// Vulkan の縮小のフィルタ（双線形）`iw` x `ih` → `w` x `h`。双線形は 1 点につき元の 2 x 2 画素しか見ないので、一度に半分より小さくすると
+/// 間の画素を飛ばし、細かい模様がちらつく。半分ずつ重ねて縮める
+fn vulkan_scale(iw: u32, ih: u32, w: u32, h: u32) -> String {
+    let (mut cw, mut ch) = (iw, ih);
+    let mut steps = Vec::new();
+    while cw > w * 2 || ch > h * 2 {
+        let half = |c: u32, to: u32| if c > to * 2 { (c / 2).next_multiple_of(2) } else { c.max(to) };
+        (cw, ch) = (half(cw, w), half(ch, h));
+        steps.push((cw, ch));
+    }
+    steps.push((w, h));
+    steps.iter().map(|(w, h)| format!("scale_vulkan=w={w}:h={h}:scaler=bilinear")).collect::<Vec<_>>().join(",")
 }
 
 /// 8K より大きいフレーム（16K・32K のタイル）を NVDEC で読むときの、GPU のメモリの節約（docs/HIGH_RES_16K_32K.md の 6.14）。
@@ -830,7 +889,7 @@ impl HwPipe {
             }
             let keep444 = kind == HwKind::Cuda && (src.yuv444 || matches!(out.with_depth(false), crate::video::OutFormat::Yuv444p | crate::video::OutFormat::Yuv422p));
             LIVE.fetch_add(1, Ordering::Relaxed);
-            Some(HwPipe { kind, codec, device: dev, graph: None, gpu_graph: None, out_w, out_h, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444, matrix: Default::default(), processed: 0, gpu, quick: QUICK.with(|q| q.get()) && !PRIMARY.with(|p| p.get()), stopgap: false })
+            Some(HwPipe { kind, codec, device: dev, graph: None, gains: Default::default(), gpu_graph: None, out_w, out_h, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444, matrix: Default::default(), processed: 0, gpu, quick: QUICK.with(|q| q.get()) && !PRIMARY.with(|p| p.get()), stopgap: false, #[cfg(windows)] own: Default::default() })
         }
     }
 
@@ -854,12 +913,14 @@ impl HwPipe {
         unsafe { (*f.as_ptr()).format == self.kind.pix_fmt() as i32 }
     }
 
-    /// フィルタのグラフを作り、GPU の上のフレームを受ける buffer ソース "in" と buffersink "out" を置く。
-    /// グラフと、GPU の上のフレームの中身の形式（nv12 / p010 など）を返す
+    /// フィルタのグラフを作り、フレーム（GPU の上のものか、取り出した CPU のもの）を受ける buffer ソース "in" と buffersink "out" を置く。
+    /// グラフと、フレームの中身の形式（nv12 / p010 など）を返す
     fn new_graph(&self, f: &ff::frame::Video, tb: ff::Rational) -> Result<(ff::filter::Graph, String)> {
         let mut g = ff::filter::Graph::new();
         // スレッドの数（`cpu::filter_threads`）。グラフは素材 1 本ごとにあり、既定の自動（論理数 + 1）では層の数だけ増える
-        crate::cpu::set_graph_threads(&mut g, crate::cpu::filter_threads());
+        // RGB にするときは、正確な計算が重いので多めに（`exact_rgb`）
+        let n = crate::cpu::filter_threads();
+        crate::cpu::set_graph_threads(&mut g, if self.out.is_rgba() { crate::exact_rgb::threads(self.out_w, self.out_h).max(n) } else { n });
         // buffer ソースは「確保 → hw_frames_ctx を含むパラメーター設定 → 初期化」の順で作る必要がある
         // （Graph::add は確保と同時に初期化するため、HW 形式では失敗する）
         let sw_format = unsafe {
@@ -875,7 +936,8 @@ impl HwPipe {
             if par.is_null() {
                 return Err(MediaError::Other(tr!("av_buffersrc_parameters_alloc 失敗").into()));
             }
-            (*par).format = self.kind.pix_fmt() as i32;
+            let hw = self.is_hw_frame(f);
+            (*par).format = (*f.as_ptr()).format;
             (*par).width = f.width() as i32;
             (*par).height = f.height() as i32;
             (*par).time_base = ffi::AVRational { num: tb.numerator(), den: tb.denominator().max(1) };
@@ -896,13 +958,12 @@ impl HwPipe {
             if r < 0 {
                 return Err(MediaError::Other(tf!("buffer 初期化失敗 ({r})")));
             }
-            // GPU の上のフレームの中身の形式（nv12 / p010 など）
+            // GPU の上のフレームなら、その中身の形式（nv12 / p010 など）
             let fc = (*f.as_ptr()).hw_frames_ctx;
-            if fc.is_null() {
+            if hw && fc.is_null() {
                 return Err(MediaError::Other(tr!("hw_frames_ctx がありません").into()));
             }
-            let sw = (*((*fc).data as *const ffi::AVHWFramesContext)).sw_format;
-            let name = ffi::av_get_pix_fmt_name(sw);
+            let name = ffi::av_get_pix_fmt_name(if hw { (*((*fc).data as *const ffi::AVHWFramesContext)).sw_format } else { ff::format::Pixel::into(f.format()) });
             if name.is_null() {
                 return Err(MediaError::Other(tr!("フレームの形式が分かりません").into()));
             }
@@ -930,18 +991,23 @@ impl HwPipe {
 
     /// `stopgap`: CUDA のフレームを、縮めずに取り出して CPU で縮める
     fn build_graph_as(&mut self, f: &ff::frame::Video, tb: ff::Rational, stopgap: bool) -> Result<()> {
+        let hw = self.is_hw_frame(f);
         let (mut g, sw_format) = self.new_graph(f, tb)?;
         let tail = if self.out.is_rgba() {
             // RGB への変換行列は色空間に合わせる（ソフトウェア経路・合成後の YUV 変換と揃える）
-            format!("scale=in_color_matrix={}:in_range={}:out_range=pc,format={}", self.matrix.filter_name(), if self.full { "pc" } else { "tv" }, self.out.ff_name())
+            format!("scale=in_color_matrix={}:in_range={}:out_range=pc:flags={},format={}", self.matrix.filter_name(), if self.full { "pc" } else { "tv" }, crate::exact_rgb::FILTER_FLAGS, self.out.ff_name())
         } else {
             // フルレンジの素材は、フルレンジのまま取り出してから直す（`process`）
             format!("format={}", self.out.ff_name())
         };
+        // RGB にするフィルターに入る形式（下の `spec` の、縮めたあとの形式）
+        let mut before = sw_format.as_str();
         let (w, h) = (self.out_w, self.out_h);
         let (ew, eh) = (w.next_multiple_of(2), h.next_multiple_of(2));
         let fix = if (ew, eh) == (w, h) { String::new() } else { format!("scale=w={w}:h={h},") };
         let spec = match self.kind {
+            // 自前で縮小して取り出したあと（`process_d3d12`）
+            _ if !hw => format!("{fix}{tail}"),
             // GPU 上の縮小後の形式。素材か出力が 4:4:4 なら 4:4:4 のまま扱う
             HwKind::Cuda => {
                 // 10 ビットで読むときは途中も 16 ビット（p010 / yuv444p16）
@@ -951,23 +1017,27 @@ impl HwPipe {
                     (true, true) => "yuv444p16le",
                     (false, true) => "p010le",
                 };
+                before = mid;
                 if stopgap {
                     format!("hwdownload,format={sw_format},scale=w={w}:h={h}:flags=bicubic,format={mid},{tail}")
                 } else {
                     format!("{},hwdownload,format={mid},{tail}", cuda_scale(f.width(), f.height(), w, h, mid))
                 }
             }
-            // 形式は変えずに縮小して取り出し、出力の形式へは CPU で（縮小したあとなので軽い）。
-            // 縮小の方法: scale_d3d12 は D3D12 のビデオプロセッサー（ID3D12VideoProcessor）に任せる。FFmpeg に方法の指定はなく、
-            // 補間はドライバー（GPU のメーカー）の実装で決まる。scale_vulkan は双線形（選べるのは双線形と最近傍だけ。既定と同じものを明示）
+            // 形式は変えずに縮小して取り出し、出力の形式へは CPU で（縮小したあとなので軽い）。D3D12VA は、比べるときだけここを通る
+            // （1.0.0 と同じ読み方。普段は `process_d3d12`）
             // GPU の上の NV12・P010 は幅と高さが偶数でないと作れないので、奇数なら 1 つ大きくして、取り出してから合わせる
             HwKind::D3d12 => format!("scale_d3d12=w={ew}:h={eh},hwdownload,format={sw_format},{fix}{tail}"),
-            HwKind::Vulkan => format!("scale_vulkan=w={ew}:h={eh}:scaler=bilinear,hwdownload,format={sw_format},{fix}{tail}"),
+            HwKind::Vulkan => format!("{},hwdownload,format={sw_format},{fix}{tail}", vulkan_scale(f.width(), f.height(), ew, eh)),
         };
         g.output("in", 0)?.input("out", 0)?.parse(&spec).map_err(|e| MediaError::Other(format!("parse({spec}): {e}")))?;
         g.validate().map_err(|e| MediaError::Other(format!("validate: {e}")))?;
         self.graph = Some(g);
         self.stopgap = stopgap;
+        self.gains = match before.parse() {
+            Ok(px) if self.out == crate::video::OutFormat::Rgba64 => crate::exact_rgb::gains(px, self.out.pixel(), self.full, Some(self.matrix), false),
+            _ => Default::default(),
+        };
         Ok(())
     }
 
@@ -1045,6 +1115,33 @@ impl HwPipe {
         s.run(&sw, &mut small).is_ok() && is_blank(&small, self.out, self.full)
     }
 
+    /// D3D12VA のフレームを、自前で縮小して取り出す（`d3d12_read`）。続き（形式・奇数の大きさ）は CPU のフィルターで
+    #[cfg(windows)]
+    fn process_d3d12(&mut self, f: &ff::frame::Video, tb: ff::Rational, out: &mut ff::frame::Video) -> Result<()> {
+        let own = &mut self.own;
+        if own.reader.is_none() {
+            own.reader = Some(crate::d3d12_read::Reader::new(f)?);
+        }
+        own.reader.as_mut().unwrap().take(f, self.out_w.next_multiple_of(2), self.out_h.next_multiple_of(2), &mut own.taken)?;
+        // 空の絵は、形式を変える前に見分ける
+        if crate::d3d12_read::is_empty(&own.taken) {
+            return Err(MediaError::Other(tr!("GPU から取り出したフレームが空です (中身が全部 0)").into()));
+        }
+        // 時刻・色の印などを引き継ぐ
+        // SAFETY: どちらも生きているフレーム
+        let e = unsafe { ffi::av_frame_copy_props(own.taken.as_mut_ptr(), f.as_ptr()) };
+        if e < 0 {
+            return Err(ff::Error::from(e).into());
+        }
+        let taken = std::mem::replace(&mut own.taken, ff::frame::Video::empty());
+        if self.graph.is_none() {
+            self.build_graph(&taken, tb)?;
+        }
+        let done = run_graph(self.graph.as_mut().unwrap(), &taken, out);
+        self.own.taken = taken;
+        done
+    }
+
     /// GPU 上のフレームを縮小してシステムメモリへ取り出す
     pub fn process(&mut self, f: &ff::frame::Video, tb: ff::Rational, out: &mut ff::frame::Video) -> Result<()> {
         // 試験用: 環境変数 LEMONTEAVIDEO_HW_FAIL_AT=n で、この素材を GPU で処理する n 枚目を失敗にする（CPU で開き直す確認）
@@ -1058,12 +1155,20 @@ impl HwPipe {
         if self.stopgap && !scaler::working() {
             self.graph = None; // 準備が済んだので GPU の縮小に替える
         }
-        if self.graph.is_none() {
-            self.build_graph(f, tb)?;
+        #[cfg(windows)]
+        let own = self.kind == HwKind::D3d12 && self.own.way == crate::d3d12_read::Way::Own;
+        #[cfg(not(windows))]
+        let own = false;
+        if own {
+            #[cfg(windows)]
+            self.process_d3d12(f, tb, out)?;
+        } else {
+            if self.graph.is_none() {
+                self.build_graph(f, tb)?;
+            }
+            run_graph(self.graph.as_mut().unwrap(), f, out)?;
         }
-        let g = self.graph.as_mut().unwrap();
-        g.get("in").unwrap().source().add(f).map_err(|e| MediaError::Other(format!("source.add: {e}")))?;
-        g.get("out").unwrap().sink().frame(out).map_err(|e| MediaError::Other(format!("sink.frame: {e}")))?;
+        crate::exact_rgb::widen(out, self.gains, crate::cpu::convert_threads())?;
         if self.full && !self.out.is_rgba() {
             // フルレンジの素材の YUV はリミテッドにする（YUV のまま渡す先は、どれもリミテッドとして扱う）。縮小したあと CPU で:
             // GPU の上の colorspace_cuda は 8 ビットだけで、端数を切り捨てるので灰色の色差が 1 ずれる
@@ -1080,6 +1185,12 @@ impl HwPipe {
         }
         Ok(())
     }
+}
+
+/// フレーム `f` をグラフ `g` に通して、結果を `out` に
+fn run_graph(g: &mut ff::filter::Graph, f: &ff::frame::Video, out: &mut ff::frame::Video) -> Result<()> {
+    g.get("in").unwrap().source().add(f).map_err(|e| MediaError::Other(format!("source.add: {e}")))?;
+    g.get("out").unwrap().sink().frame(out).map_err(|e| MediaError::Other(format!("sink.frame: {e}")))
 }
 
 /// この FFmpeg に colorspace_cuda（GPU の上での範囲の変換。8 ビットだけ）があるか
@@ -1104,7 +1215,7 @@ fn fill_blank(f: &mut ff::frame::Video, out: crate::video::OutFormat, matrix: cr
 /// UHD 630 の D3D12VA で、縮小（scale_d3d12）したフレームが、たまに中身のないまま取り出された（Y・U・V が全部 0。
 /// 合成すると暗い緑一色になる）。本物の映像では色差が全部 0 にはならない（リミテッドレンジなら 16〜240）ので、
 /// 画面全体から 64 か所を見て、全部が「YUV が全部 0」から変換した値なら空とみなす。`full` はフルレンジの素材（リミテッドに
-/// 変換してあるので、色差の 0 は 16 (10 ビットなら 64) になっている）
+/// 変換してあるので、色差の 0 は 16 (10 ビットなら 64) になっている）。10 ビットから 8 ビットの 4:4:4 への変換では、0 が 1 になることがある
 fn is_blank(f: &ff::frame::Video, out: crate::video::OutFormat, full: bool) -> bool {
     let (w, h) = (f.width() as usize, f.height() as usize);
     if w < 8 || h < 8 {
@@ -1125,7 +1236,8 @@ fn is_blank(f: &ff::frame::Video, out: crate::video::OutFormat, full: bool) -> b
         })
     } else {
         let zero = match (full, b) {
-            (false, _) => 0,
+            (false, 1) => 1,
+            (false, _) => 4,
             (true, 1) => 17,
             (true, _) => 68,
         };
@@ -1135,7 +1247,7 @@ fn is_blank(f: &ff::frame::Video, out: crate::video::OutFormat, full: bool) -> b
     }
 }
 
-// SAFETY: デバイスとフィルターグラフは HwPipe が単独所有し、同時アクセスしない
+// SAFETY: デバイスとフィルターグラフ・取り出しの道具（`own`）は HwPipe が単独所有し、同時アクセスしない
 unsafe impl Send for HwPipe {}
 
 #[cfg(test)]
@@ -1186,10 +1298,164 @@ mod tests {
         assert_eq!(d.next_frame().unwrap().unwrap().data, gpu[1][1]);
     }
 
+    /// D3D12VA の自前の縮小: 同じ大きさなら CPU でデコードした絵と 1 ビットも違わず、縮めた絵は CPU の縮小（Lanczos）とほぼ同じ。10 ビット・
+    /// フルレンジ・奇数の大きさでも。何本同時に読んでも、いつも同じ絵になる
+    #[cfg(windows)]
+    #[test]
+    fn d3d12_scales_like_the_cpu() {
+        use crate::video::{OutFormat, VideoDecoder};
+        let Some(ff) = lemonteavideo_core::testsupport::ffmpeg_exe() else { return };
+        crate::init();
+        let dir = std::env::temp_dir().join(format!("ltv_d3d12_scale_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let whole = "testsrc2=s=1280x720:r=30:d=0.5";
+        let full = "testsrc2=s=1280x720:r=30:d=0.5,scale=out_range=pc,format=yuv420p";
+        let read = |p: &std::path::Path, w: u32, h: u32, out: OutFormat, kinds: &[HwKind]| -> Option<Vec<Vec<u8>>> {
+            let mut d = VideoDecoder::open_kinds(p, w, h, out, false, kinds).ok()?;
+            let mut v = Vec::new();
+            while let Some(f) = d.next_frame().unwrap() {
+                v.push(f.data);
+            }
+            (d.hw_kind() == kinds.first().copied()).then_some(v)
+        };
+        let mut tried = 0;
+        for (name, pix, src, range, own) in [("nv12", "yuv420p", whole, "tv", OutFormat::Yuv420p), ("p010", "p010le", whole, "tv", OutFormat::Yuv420p10), ("full", "yuv420p", full, "pc", OutFormat::Yuv420p)] {
+            let p = dir.join(format!("{name}.mp4"));
+            let args = ["-v", "error", "-y", "-f", "lavfi", "-i", src, "-pix_fmt", pix, "-c:v", "hevc_nvenc", "-color_range", range];
+            if !std::process::Command::new(&ff).args(args).arg(&p).stderr(std::process::Stdio::null()).status().unwrap().success() {
+                continue; // NVENC のない PC
+            }
+            for (w, h) in [(1280, 720), (640, 360), (426, 240), (321, 181), (160, 90)] {
+                for out in [OutFormat::Yuv420p, OutFormat::Yuv420p10, OutFormat::Yuv444p, OutFormat::Rgba] {
+                    // 試験が長くならないように、素材と違う形式は一部の大きさだけ
+                    if out != own && ![640, 321].contains(&w) {
+                        continue;
+                    }
+                    let Some(gpu) = read(&p, w, h, out, &[HwKind::D3d12]) else { continue };
+                    let cpu = read(&p, w, h, out, &[]).unwrap();
+                    assert_eq!((gpu.len(), cpu.len()), (15, 15));
+                    let deep = out.is_deep();
+                    let v = |d: &[u8]| -> Vec<i32> { if deep { d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as i32).collect() } else { d.iter().map(|v| *v as i32).collect() } };
+                    let (mut sum, mut worst, mut n) = (0u64, 0, 0u64);
+                    for (a, b) in gpu.iter().zip(&cpu) {
+                        assert_eq!(a.len(), b.len());
+                        for (a, b) in v(a).into_iter().zip(v(b)) {
+                            let d = a.abs_diff(b);
+                            (sum, worst, n) = (sum + d as u64, worst.max(d), n + 1);
+                        }
+                    }
+                    let mean = sum as f64 / n as f64 / if deep { 4.0 } else { 1.0 };
+                    // 要約: どの GPU で試しても同じになる
+                    let sum = gpu.iter().flatten().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+                    println!("{name} {w}x{h} {out:?}: 差の平均 {mean:.3} 最大 {worst} 要約 {sum:016x}");
+                    if (w, out) == (1280, own) && name != "full" {
+                        assert_eq!(worst, 0, "{name}: 同じ大きさなのに違う");
+                    }
+                    // 4:4:4・RGB は、色差を 4:2:0 のまま縮めてから広げるので、色の境目で CPU と違う（色が大きく狂っていないかだけを見る）
+                    let limit = if out.chroma_div() == (2, 2) { 0.5 } else { 5.0 };
+                    assert!(mean < limit, "{name} {w}x{h} {out:?}: {mean}");
+                    tried += 1;
+                }
+            }
+            // 4 本を同時に
+            let Some(one) = read(&p, 640, 360, own, &[HwKind::D3d12]) else { continue };
+            std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| (0..3).all(|_| read(&p, 640, 360, own, &[HwKind::D3d12]).as_ref() == Some(&one)))).collect();
+                assert!(all.into_iter().all(|t| t.join().unwrap()), "{name}: 同時に読むと違う絵になる");
+            });
+        }
+        println!("比べた組: {tried} ({:?})", gpu_name(HwKind::D3d12));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Vulkan の縮小は、一度に半分より小さくしない（双線形で元の画素を飛ばさないように）
+    #[test]
+    fn vulkan_scales_by_halves() {
+        let sizes = |iw, ih, w, h| -> Vec<(u32, u32)> {
+            vulkan_scale(iw, ih, w, h).split(',').map(|s| s.strip_prefix("scale_vulkan=w=").unwrap().strip_suffix(":scaler=bilinear").unwrap().split_once(":h=").map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap()).collect()
+        };
+        assert_eq!(sizes(7680, 4320, 3840, 2160), [(3840, 2160)]);
+        assert_eq!(sizes(7680, 4320, 960, 540), [(3840, 2160), (1920, 1080), (960, 540)]);
+        assert_eq!(sizes(7680, 4320, 1280, 720), [(3840, 2160), (1920, 1080), (1280, 720)]);
+        assert_eq!(sizes(1280, 720, 1280, 720), [(1280, 720)]);
+        assert_eq!(sizes(640, 360, 1280, 720), [(1280, 720)]);
+        for (iw, ih, w, h) in [(7680, 4320, 122, 70), (3840, 1600, 2, 2), (8192, 256, 128, 254)] {
+            let s = sizes(iw, ih, w, h);
+            let from = std::iter::once((iw, ih)).chain(s.iter().copied());
+            assert!(from.zip(&s).all(|(a, b)| a.0 <= b.0 * 2 + 2 && a.1 <= b.1 * 2 + 2 && b.0 % 2 == 0 && b.1 % 2 == 0), "{s:?}");
+            assert_eq!(s.last(), Some(&(w, h)));
+        }
+    }
+
+    /// D3D12VA の縮小: HDR（PQ・HLG）でも SDR でも、いろいろな色の四角の値が変わらない（NVIDIA は BT.2020 の印があると全部 0 になっていた）
+    #[cfg(windows)]
+    #[test]
+    fn d3d12_keeps_hdr_values() {
+        use crate::video::{OutFormat, VideoDecoder};
+        let Some(ff) = lemonteavideo_core::testsupport::ffmpeg_exe() else { return };
+        crate::init();
+        let dir = std::env::temp_dir().join(format!("ltv_d3d12_hdr_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 80x80 の四角を 16 x 8 個（Y 8 段 x U 4 段 x V 4 段）。10 ビットの値
+        let color = |i: usize| [[64u16, 150, 300, 450, 600, 750, 850, 940][i / 16], [64, 300, 512, 960][i / 4 % 4], [64, 300, 512, 960][i % 4]];
+        let (w, h) = (1280usize, 640usize);
+        let at = |x: usize, y: usize| color(y / 80 * 16 + x / 80);
+        let mut data: Vec<u8> = (0..w * h).flat_map(|i| (at(i % w, i / w)[0] << 6).to_le_bytes()).collect();
+        data.extend((0..w * h / 4).flat_map(|i| at(i % (w / 2) * 2, i / (w / 2) * 2)[1..].iter().flat_map(|v| (v << 6).to_le_bytes()).collect::<Vec<u8>>()));
+        std::fs::write(dir.join("p.yuv"), data.repeat(3)).unwrap();
+        for (name, trc, prim, space) in [
+            ("pq", "smpte2084", "bt2020", "bt2020nc"),
+            ("hlg", "arib-std-b67", "bt2020", "bt2020nc"),
+            ("wide", "bt2020-10", "bt2020", "bt2020nc"),
+            ("sdr", "bt709", "bt709", "bt709"),
+        ] {
+            let p = dir.join(format!("{name}.mp4"));
+            let tag = format!("setparams=range=tv:color_primaries={prim}:color_trc={trc}:colorspace={space}");
+            let args = ["-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "p010le", "-video_size", "1280x640", "-framerate", "30", "-i"];
+            let ok = std::process::Command::new(&ff).args(args).arg(dir.join("p.yuv")).args(["-vf", &tag, "-c:v", "hevc_nvenc", "-tune", "lossless", "-pix_fmt", "p010le"]).arg(&p).stderr(std::process::Stdio::null()).status().unwrap().success();
+            if !ok {
+                continue; // NVENC のない PC
+            }
+            let Ok(mut d) = VideoDecoder::open_kinds(&p, 640, 320, OutFormat::Yuv420p10, false, &[HwKind::D3d12]) else { continue };
+            for n in 0..3 {
+                let f = d.next_frame().unwrap().unwrap();
+                if n == 0 && d.hw_kind().is_none() {
+                    break; // D3D12VA のない PC
+                }
+                let v = |i: usize| u16::from_le_bytes([f.data[i * 2], f.data[i * 2 + 1]]) as i32;
+                for i in 0..128 {
+                    let (x, y) = (i % 16 * 40 + 20, i / 16 * 40 + 20);
+                    let c = y / 2 * 320 + x / 2;
+                    let got = [v(y * 640 + x), v(640 * 320 + c), v(640 * 320 * 5 / 4 + c)];
+                    assert!(got.iter().zip(color(i)).all(|(a, b)| (a - b as i32).abs() <= 1), "{name} {n}: {:?} → {got:?}", color(i));
+                }
+            }
+            assert_eq!(d.hw_kind(), Some(HwKind::D3d12), "{name}");
+            println!("{name}: D3D12VA の値は元のまま");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Vulkan で読むのは、GPU の映像の専用回路で読める形式だけ（FFV1 などを GPU の計算で読まない）
+    #[test]
+    fn vulkan_only_uses_the_video_engine() {
+        use ffi::AVCodecID::*;
+        crate::init();
+        for id in [AV_CODEC_ID_FFV1, AV_CODEC_ID_PRORES, AV_CODEC_ID_DPX, AV_CODEC_ID_MPEG4] {
+            assert!(hw_decoder(id, HwKind::Vulkan).is_none(), "{id:?}");
+        }
+        assert!(hw_decoder(AV_CODEC_ID_HEVC, HwKind::Vulkan).is_some() && hw_decoder(AV_CODEC_ID_H264, HwKind::Vulkan).is_some());
+        for kind in [HwKind::Cuda, HwKind::D3d12] {
+            assert!(hw_decoder(AV_CODEC_ID_FFV1, kind).is_none() && hw_decoder(AV_CODEC_ID_HEVC, kind).is_some());
+        }
+    }
+
     /// 自動では CUDA → D3D12VA → Vulkan の順。確かめで使えないと分かった経路は飛ばす。CPU は GPU を使わない
     #[test]
     fn order_skips_failed_probe() {
         assert_eq!(DecodePath::Auto.order(), &[HwKind::Cuda, HwKind::D3d12, HwKind::Vulkan]);
+        // Radeon は Vulkan を D3D12VA より先に
+        assert_eq!([auto_order(Some(0x1002)), auto_order(Some(0x8086)), auto_order(None)], [&[HwKind::Cuda, HwKind::Vulkan, HwKind::D3d12][..], DecodePath::Auto.order(), DecodePath::Auto.order()]);
         assert!(DecodePath::Cpu.order().is_empty());
         for p in DecodePath::ALL {
             assert_eq!(DecodePath::from_str(p.as_str()), p);

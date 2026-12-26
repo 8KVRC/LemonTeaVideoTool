@@ -12,6 +12,6 @@ publish.workspace = true
 proc-macro = true
 
 [dependencies]
-syn = { version = "2", default-features = false, features = ["parsing", "proc-macro"] }
+syn = { version = "3", default-features = false, features = ["parsing", "proc-macro"] }
 proc-macro2 = "1"
 serde_json.workspace = true

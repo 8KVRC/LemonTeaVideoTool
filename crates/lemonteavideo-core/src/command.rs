@@ -37,6 +37,22 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video: Option<crate::project::VideoInfo>,
     },
+    /// 素材のファイルの場所を変える（移した素材のつなぎ直し）。クリップ・同期・文字起こしはそのまま。`info`・`fingerprint`・`proxy` は
+    /// 新しいファイルを調べた結果で、GUI・MCP が渡す（`lemonteavideo_media::relink`。省略は今のまま）。並びの違うファイルなら、
+    /// クリップの使うストリームを「何本目の映像・音声か」で合わせる。種類（動画・画像・音声）の違うもの・使っている音声や映像のないものは断る
+    RelinkMedia {
+        media_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        info: Option<MediaInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<Fingerprint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<ProxyRef>,
+        /// 今のプロキシを外す（中身の違うファイルに変えたとき）
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear_proxy: bool,
+    },
     /// 素材をプロジェクトから外す（ファイルは消さない）。その素材の文字起こしも消す。
     /// どこかのタイムライン・グループ・マルチカメラに置かれている素材があれば、何も外さずに断る
     RemoveMedia {
@@ -291,9 +307,11 @@ pub enum Command {
     },
     /// クリップの速度（倍率。`SPEED_MIN`〜`SPEED_MAX`）と、音程も変えるか（`change_pitch`。false = 音程を保つ）を変える。
     /// 素材の中で使う範囲はそのままで、タイムライン上の長さが `元の長さ × 元の速度 / 新しい速度` に変わる（フレームに丸める）。
-    /// `clip_ids` はまとめて変えるクリップ（リンクした映像と音声など）。
+    /// `clip_ids` はまとめて変えるクリップ（リンクした映像と音声など）。リンクした映像と音声の頭がずれていれば（J カットなど）、映像の頭は
+    /// 動かさずに、音声を映像と合う位置に置く。
     /// 長くなって同じトラックの後ろのクリップに重なるとき: `ripple` なら同じトラックの後ろのクリップを長さの差だけずらす
-    /// （短くなったときは詰める）。そうでなければ後ろのクリップの手前までで切る（素材の終わりの側を使わなくなる）。
+    /// （短くなったときは詰める。`linked` なら、リンクした映像と音声はほかのトラックでも一緒に）。そうでなければ後ろのクリップの
+    /// 手前までで切る（素材の終わりの側を使わなくなる）。計算は `lengths::speed_plan`。
     /// `keep_duration` なら長さ・位置は変えず、速度だけ変える（素材の中で使う範囲が変わる。置いたクリップに速度を付けるとき）
     SetClipSpeed {
         timeline_id: String,
@@ -305,6 +323,26 @@ pub enum Command {
         ripple: bool,
         #[serde(default)]
         keep_duration: bool,
+        #[serde(default = "yes")]
+        linked: bool,
+    },
+    /// クリップの長さを値で決める（頭と速度はそのままで終わりを動かす。フレームに丸める）。計算は `lengths::plan`。`fit_speed` なら、
+    /// 素材の範囲はそのままで速度を変えて長さを合わせる（文字・静止画など速度のないものは終わりを動かす。`follow` の `roll` は使えない）。
+    /// `duration` は長さ（`relative` なら、今の長さに足す長さ。負なら短く）。素材の終わりなどで決めた長さにできないクリップは、できる所まで。
+    /// 映像のクリップがあれば映像の長さを決め、音声は映像と終わりがそろっているものだけ一緒に変える（`linked` ならリンクした相手も。
+    /// `clip_ids` に入れなくてよい）。`follow` は後ろのクリップの扱い（省略はマルチカメラのカットだけなら `roll`、ほかは `ripple`）
+    SetClipDuration {
+        timeline_id: String,
+        clip_ids: Vec<String>,
+        duration: Rational,
+        #[serde(default)]
+        relative: bool,
+        #[serde(default)]
+        follow: Option<crate::lengths::LengthFollow>,
+        #[serde(default = "yes")]
+        linked: bool,
+        #[serde(default)]
+        fit_speed: bool,
     },
     /// 逆再生（映像トラックの素材のクリップだけ。静止画 (freeze) は不可）。素材の範囲・長さは変えない
     SetClipReverse {
@@ -841,7 +879,7 @@ fn check_locked(p: &Project, cmd: &Command) -> CResult<()> {
         Command::DeleteClip { timeline_id, clip_id } | Command::SplitClip { timeline_id, clip_id, .. } | Command::TrimClip { timeline_id, clip_id, .. } => (timeline_id, vec![clip_id], None),
         Command::JoinClips { timeline_id, clip_id } | Command::SetClipAngle { timeline_id, clip_id, .. } | Command::InsertFreezeFrame { timeline_id, clip_id, .. } => (timeline_id, vec![clip_id], None),
         Command::MoveClip { timeline_id, clip_id, track_id, .. } => (timeline_id, vec![clip_id], track_id.as_deref()),
-        Command::MoveClips { timeline_id, clip_ids, .. } | Command::RippleDelete { timeline_id, clip_ids } => (timeline_id, clip_ids.iter().map(|s| s.as_str()).collect(), None),
+        Command::MoveClips { timeline_id, clip_ids, .. } | Command::RippleDelete { timeline_id, clip_ids } | Command::SetClipDuration { timeline_id, clip_ids, .. } => (timeline_id, clip_ids.iter().map(|s| s.as_str()).collect(), None),
         Command::TrimClips { timeline_id, trims } => (timeline_id, trims.iter().map(|t| t.clip_id.as_str()).collect(), None),
         Command::SwapClips { timeline_id, clip_a, clip_b, .. } => (timeline_id, vec![clip_a, clip_b], None),
         Command::AddClip { timeline_id, track_id, .. } | Command::CloseGap { timeline_id, track_id, .. } | Command::SwitchAngleAt { timeline_id, track_id, .. } | Command::SetMulticamAudioRange { timeline_id, track_id, .. } => (timeline_id, Vec::new(), Some(track_id)),
@@ -1188,6 +1226,10 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                     }
                 }
             }
+        }
+        Command::RelinkMedia { media_id, path, info, fingerprint, proxy, clear_proxy } => {
+            let at = p.media.iter().position(|m| &m.id == media_id).ok_or_else(|| nf("media", media_id))?;
+            out.unchanged = !crate::relink::apply(p, at, path, info.as_ref(), fingerprint.as_ref(), proxy.as_ref(), *clear_proxy).map_err(CommandError::Invalid)?;
         }
         Command::RemoveMedia { media_ids } => remove_media(p, media_ids)?,
         Command::AddFolder { name, parent } => {
@@ -2248,63 +2290,53 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 }
             }
         }
-        Command::SetClipSpeed { timeline_id, clip_ids, speed, change_pitch, ripple, keep_duration } => {
+        Command::SetClipSpeed { timeline_id, clip_ids, speed, change_pitch, ripple, keep_duration, linked } => {
             check_speed(*speed)?;
-            let s = seq_mut(p, timeline_id)?;
-            let fps = s.settings.frame_rate;
-            let frame = Rational::from_frames(1, fps);
-            let cuts = cut_transitions(s);
-            // 後ろのクリップから順に変える（ずらすときに、前のクリップのずらしが後ろの変更に重ならない）
-            let mut targets: Vec<(usize, Rational, String)> = Vec::new();
+            let s = p.sequence(timeline_id).ok_or_else(|| nf("timeline", timeline_id))?;
             for id in clip_ids {
                 let (ti, ci) = s.find_clip(id).ok_or_else(|| nf("clip", id))?;
-                if !targets.iter().any(|t| &t.2 == id) {
-                    targets.push((ti, s.tracks[ti].clips[ci].start, id.clone()));
-                }
-            }
-            targets.sort_by(|a, b| b.1.cmp(&a.1));
-            for (ti, _, id) in targets {
-                let t = &mut s.tracks[ti];
-                let ci = t.clips.iter().position(|c| c.id == id).unwrap();
-                let c = &t.clips[ci];
-                if c.freeze {
+                if s.tracks[ti].clips[ci].freeze {
                     return Err(CommandError::Invalid(tr!("静止画のクリップの速度は変えられません (長さはトリムで変えます)").into()));
                 }
-                let (start, old_end) = (c.start, c.end());
-                // 素材の中の長さが同じになる長さ（フレームに丸める。1 フレームより短くしない）
-                let exact = c.source_duration() / *speed;
-                let mut dur = Rational::from_frames(exact.to_frames_round(fps), fps).max(frame);
-                if c.speed == *speed || *keep_duration {
-                    dur = c.duration;
-                }
-                let next = t.clips.iter().filter(|o| o.id != id && o.start >= old_end).map(|o| o.start).min();
-                if *ripple {
-                    let delta = (start + dur) - old_end;
-                    if delta != Rational::ZERO {
-                        for o in t.clips.iter_mut().filter(|o| o.id != id && o.start >= old_end) {
-                            o.start = o.start + delta;
-                        }
-                    }
-                } else if let Some(n) = next {
-                    dur = dur.min(n - start);
-                }
-                let c = &mut t.clips[ci];
-                if c.reverse && c.speed != *speed {
+            }
+            if !*keep_duration {
+                let plan = crate::lengths::speed_plan(p, timeline_id, clip_ids, *speed, *ripple, *linked).ok_or_else(|| nf("timeline", timeline_id))?;
+                apply_length_plan(seq_mut(p, timeline_id)?, &plan)?;
+            }
+            let s = seq_mut(p, timeline_id)?;
+            for id in clip_ids {
+                let (ti, ci) = s.find_clip(id).ok_or_else(|| nf("clip", id))?;
+                let c = &mut s.tracks[ti].clips[ci];
+                if *keep_duration && c.reverse && c.speed != *speed {
                     // 逆再生は範囲の後ろから映すので、頭に映る所 (範囲の終わり) を変えずに、範囲の頭を合わせる
-                    let top = c.source_end();
-                    let si = (top - dur * *speed).max(Rational::ZERO);
+                    let si = (c.source_end() - c.duration * *speed).max(Rational::ZERO);
                     c.shift_keyframes(si - c.source_in);
                     c.source_in = si;
                 }
                 c.speed = *speed;
                 c.change_pitch = *change_pitch;
-                c.duration = dur;
-                t.sort_clips();
             }
-            if s.tracks.iter().any(|t| t.clips.windows(2).any(|w| w[1].start < w[0].end())) {
-                return Err(CommandError::Invalid(tr!("隣のクリップと重なります").into()));
+        }
+        Command::SetClipDuration { timeline_id, clip_ids, duration, relative, follow, linked, fit_speed } => {
+            use crate::lengths::{self, LengthBy, LengthFollow};
+            let s = p.sequence(timeline_id).ok_or_else(|| nf("timeline", timeline_id))?;
+            if let Some(id) = clip_ids.iter().find(|id| s.find_clip(id).is_none()) {
+                return Err(nf("clip", id));
             }
-            drop_broken_cuts(s, &cuts);
+            if !relative && *duration <= Rational::ZERO {
+                return Err(CommandError::Invalid(tr!("長さは正、開始位置は 0 以上にしてください").into()));
+            }
+            let by = if *relative { LengthBy::Add(*duration) } else { LengthBy::To(*duration) };
+            if *fit_speed && *follow == Some(LengthFollow::Roll) {
+                return Err(CommandError::Invalid(tr!("速度を変えて長さを合わせるときは、境目だけを動かすこと (roll) はできません").into()));
+            }
+            let follow = follow.unwrap_or_else(|| if *fit_speed { LengthFollow::Ripple } else { lengths::default_follow(p, timeline_id, clip_ids) });
+            let plan = lengths::plan(p, timeline_id, clip_ids, by, follow, *linked, *fit_speed).ok_or_else(|| nf("timeline", timeline_id))?;
+            if plan.moves.is_empty() {
+                out.unchanged = true;
+                return Ok(out);
+            }
+            apply_length_plan(seq_mut(p, timeline_id)?, &plan)?;
         }
         Command::AddMarker { timeline_id, time, name, comment } => {
             let id = p.alloc_id("k");
@@ -3321,6 +3353,59 @@ fn check_speed(speed: Rational) -> CResult<()> {
     if speed < SPEED_MIN || speed > SPEED_MAX {
         return Err(CommandError::Invalid(tf!("速度は {}%〜{}% にしてください", SPEED_MIN.as_f64() * 100.0, SPEED_MAX.as_f64() * 100.0)));
     }
+    Ok(())
+}
+
+/// 長さ・速度の見込み（`lengths::plan`・`lengths::speed_plan`）のとおりに、クリップとトラックのエフェクトのキーフレームを変える
+fn apply_length_plan(s: &mut Sequence, plan: &crate::lengths::LengthPlan) -> CResult<()> {
+    let cuts = cut_transitions(s);
+    let mut touched = std::collections::BTreeSet::new();
+    // 速度だけを先に変える（素材の範囲は同じなので、キーフレームは中身と一緒に伸び縮みする）
+    for x in &plan.speeds {
+        let (ti, ci) = s.find_clip(&x.clip_id).ok_or_else(|| nf("clip", &x.clip_id))?;
+        let c = &mut s.tracks[ti].clips[ci];
+        if x.source_in != c.source_in {
+            // 逆再生で、長さをフレームに丸めた分
+            c.shift_keyframes(x.source_in - c.source_in);
+        }
+        (c.speed, c.start, c.source_in, c.duration) = (x.speed, x.start, x.source_in, x.duration);
+    }
+    for m in &plan.moves {
+        let (ti, ci) = s.find_clip(&m.clip_id).ok_or_else(|| nf("clip", &m.clip_id))?;
+        let c = &mut s.tracks[ti].clips[ci];
+        let (ns, ni, nd) = (m.start.unwrap_or(c.start), m.source_in.unwrap_or(c.source_in), m.duration.unwrap_or(c.duration));
+        set_range(c, ns, ni, nd);
+        touched.insert(ti);
+    }
+    for ti in touched {
+        let t = &mut s.tracks[ti];
+        t.sort_clips();
+        if t.clips.iter().any(|c| c.start.is_negative() || c.duration <= Rational::ZERO) || t.clips.windows(2).any(|w| w[1].start < w[0].end()) {
+            return Err(CommandError::Invalid(tr!("隣のクリップと重なります").into()));
+        }
+    }
+    // トラックのエフェクトのキーフレームはタイムラインの時刻なので、音と一緒にずらす（後ろから。前の時刻は変わらない）
+    for (id, events) in &plan.shifts {
+        let Some(t) = s.tracks.iter_mut().find(|t| &t.id == id) else { continue };
+        for keys in t.audio_plugins.iter_mut().flat_map(|e| e.keyframes.values_mut()) {
+            for e in events.iter().rev() {
+                match e.scaled_from {
+                    None if e.by.is_negative() => close_keys(keys, e.at + e.by, e.at),
+                    from => {
+                        for k in keys.iter_mut() {
+                            if k.time >= e.at {
+                                k.time = k.time + e.by;
+                            } else if let Some(a) = from.filter(|a| k.time > *a) {
+                                // 速度を変えたクリップの上のものは、中身と同じだけ縮む・伸びる
+                                k.time = a + (k.time - a) * (e.at + e.by - a) / (e.at - a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop_broken_cuts(s, &cuts);
     Ok(())
 }
 

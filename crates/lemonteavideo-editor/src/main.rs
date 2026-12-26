@@ -41,11 +41,13 @@ mod inspector;
 mod labels;
 mod loudness_ui;
 mod launcher;
+mod length_ui;
 mod layout;
 mod media_ui;
 mod multicam_adjust;
 mod multicam_ui;
 mod package_ui;
+mod relink_ui;
 mod pan_ui;
 mod proxy_ui;
 mod source_ui;
@@ -73,6 +75,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const MEDIA_EXT: &[&str] = &["mov", "mp4", "mkv", "webm", "avi", "mxf", "m4v", "ts", "png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff", "avif", "heic", "heif", "jxl", "exr", "hdr", "svg", "wav", "mp3", "flac", "m4a", "aac", "ogg", "opus"];
+
+/// 素材として選べる拡張子（素材の読み込みのプラグイン (LTV) が読むものも）
+fn media_extensions() -> Vec<String> {
+    let mut exts: Vec<String> = MEDIA_EXT.iter().map(|s| s.to_string()).collect();
+    exts.extend(lemonteavideo_plugin::import::all_extensions().into_iter().filter(|e| !MEDIA_EXT.contains(&e.as_str())));
+    exts
+}
 
 /// 自己テスト: `lemonteavideo <proj> --autotest <out.png> [--at 秒]`
 /// 再生 → 分割 → 文字追加 → スクリーンショット → 終了
@@ -243,6 +252,14 @@ struct AutoTest {
     /// どれか 1 つの端を掴んだまま撮る: 末尾を縮める (`_tail.png`)・頭を縮める (`_head.png`)・隣で全部止まる (`_stop.png`)・3 組を付けて最後だけ伸ばす
     /// (はじめから動けない 2 組は置いていく。`_left.png`)・隣を削って伸ばす設定で境目を動かす (`_roll.png`・`_roll_head.png`)。描いた枠の両端、離したあとの位置、1 回の元に戻すで戻るかを毎回確かめる。最後に全部元に戻す。保存はしない)
     group_trim: bool,
+    /// 「長さを指定」の画面の確認 (`--autotest-length`。接した映像のクリップが 4 つ以上並ぶトラックの、頭の 3 つを選んで Ctrl+R で開き (`_open.png`)、
+    /// 2 秒と打って (`_typed.png`) Enter で決める。長さ・次のクリップの位置・1 回の「元に戻す」を確かめ、1 つだけ選んだインスペクターと
+    /// 右クリックのメニューも撮る (`_menu.png`)。最後に、速度を変えて 2 秒にする (`_speed.png`。素材の範囲は同じまま))
+    length: bool,
+    /// 見つからない素材の場所を直す画面の確認 (`--autotest-relink <探すフォルダ>`。素材が見つからないプロジェクトで使う。開いたときに出る窓 (`_open.png`)・素材を全部選んだ右クリック (`_menu.png`)・
+    /// ファイルのメニュー (`_file.png`)・フォルダから探した一覧 (`_list.png`) を撮り、まとめて直してプレビューを撮る (`_after.png`)。1 回の「元に戻す」で戻るのを
+    /// 確かめて、最後に、中身の違うファイルを指定したときの窓を撮る (`_ask.png`)。保存はしない)
+    relink: Option<PathBuf>,
     /// リンクしたクリップのずれの数字の確認 (`--autotest-link-offset`。映像と音声のある素材をタイムラインの最後に置き、音声だけ 5 フレーム後ろへ動かして撮る (`_frames.png`)
     /// → 編集拡張をオンにして ◆ / ◇ と重ならないか (`_ext.png`) → さらに 2.5 秒後ろへ (`_sec.png`) → 音声を右クリックして直す項目 (`_menu.png`)
     /// → 位置をそろえて数字が消えるか (`_aligned.png`)。最後に全部元に戻す。保存はしない)
@@ -468,6 +485,8 @@ struct App {
     fx: fx_ui::FxUi,
     export: export_ui::ExportUi,
     package: package_ui::PackageUi,
+    /// 見つからない素材の場所を直す画面
+    relink: relink_ui::RelinkUi,
     chapters: chapters_ui::ChaptersUi,
     /// マーカーの管理 (表と名前の一括適用)
     markers: marker_ui::MarkerUi,
@@ -517,6 +536,8 @@ struct App {
     prefs_page: usize,
     /// 環境設定の検索の言葉と、検索の結果から選んだ項目（`prefs_search::INDEX` の番号）
     prefs_query: String,
+    /// 環境設定のページを一番下まで送っておく (画面の確認用。`--prefs-bottom`)
+    prefs_bottom: bool,
     prefs_hit: Option<usize>,
     /// 環境設定の画面の下書き (開いたときの値, 編集中の値, テーマ)。「適用」で反映し、閉じたら捨てる (タイムライン設定と同じ)
     prefs_draft: Option<(prefs::Prefs, prefs::Prefs, egui::ThemePreference, Option<lemonteavideo_i18n::Lang>)>,
@@ -909,6 +930,7 @@ fn main() -> eframe::Result<()> {
     }
     // 落ちたとき・パニックしたときにクラッシュレポートを書く (次の起動で知らせる)
     lemonteavideo_media::crash::install(tr!("動画編集"));
+    lemonteavideo_media::proxy::load_spare_dir();
     // `--queue`: 書き出しのキューの画面だけを出す (動画編集の「キューに入れる」が立ち上げる)
     if args.iter().any(|a| a == "--queue") {
         return queue_app::run();
@@ -981,6 +1003,8 @@ fn main() -> eframe::Result<()> {
         release: args.iter().any(|a| a == "--autotest-release"),
         linked_trim: args.iter().any(|a| a == "--autotest-linked-trim"),
         group_trim: args.iter().any(|a| a == "--autotest-group-trim"),
+        length: args.iter().any(|a| a == "--autotest-length"),
+        relink: args.iter().position(|a| a == "--autotest-relink").and_then(|i| args.get(i + 1)).map(PathBuf::from),
         link_offset: args.iter().any(|a| a == "--autotest-link-offset"),
         sample_zoom: args.iter().any(|a| a == "--autotest-sample-zoom"),
         thumbs: args.iter().any(|a| a == "--autotest-thumbs"),
@@ -1048,6 +1072,8 @@ fn main() -> eframe::Result<()> {
             let show_shortcuts = std::env::args().any(|a| a == "--show-shortcuts");
             // `--show-cache-confirm`: 環境設定の「キャッシュ」の削除の確認を開いた状態で始める (画面の確認用。削除はしない)
             let cache_confirm = std::env::args().any(|a| a == "--show-cache-confirm");
+            // `--prefs-bottom`: 環境設定のページを一番下まで送っておく (画面の確認用)
+            let prefs_bottom = std::env::args().any(|a| a == "--prefs-bottom");
             // `--prefs-query 言葉`: 環境設定の検索の言葉を入れて始める (画面の確認用)
             let prefs_query = std::env::args().skip_while(|a| a != "--prefs-query").nth(1).unwrap_or_default();
             // レイアウトは利用者ごとに保存したものを使う (自己テストはいつも既定のレイアウト)
@@ -1073,7 +1099,7 @@ fn main() -> eframe::Result<()> {
             if let Some(at) = &autotest {
                 dialog_win::set_autotest_out(at.out.clone());
             }
-            let mut app = App { autotest, layout, prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, ..Default::default() };
+            let mut app = App { autotest, layout, prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, prefs_bottom, ..Default::default() };
             // プレビューの合成に画面と同じ GPU の装置を使う（出来た画像をそのまま貼る）
             if let Some(rs) = cc.wgpu_render_state.clone() {
                 // 受け取り先のない GPU のエラーで落とさない (記録して続ける)。プレビューの合成は別のスレッドで同じ装置を使うので、
@@ -1116,6 +1142,8 @@ fn main() -> eframe::Result<()> {
             }
             // `--export-audio-open`: 動画サイト向けの画面の「音声の詳細」を開いておく (表示の確認用)
             app.export.site_audio_open = std::env::args().any(|a| a == "--export-audio-open");
+            // `--export-list 名前`: 書き出しの画面のプルダウンを開いておく (`ExportUi::open_list`。表示の確認用)
+            app.export.open_list = std::env::args().skip_while(|a| a != "--export-list").nth(1).unwrap_or_default();
             // `--export-site "サイト,premium,short,hq,noaudio"`: 書き出しの画面を動画サイト向けにして選ぶ (youtube・niconico・x。--show-export の後で。表示の確認用)
             if let Some(s) = std::env::args().skip_while(|a| a != "--export-site").nth(1) {
                 app.export.open = true;
@@ -1285,7 +1313,7 @@ impl App {
             _ => tr!("そのほか"),
         };
         let mut text = String::from(
-            tr!("GPU でデコード・縮小する方法です。自動では CUDA → DirectX 12 → Vulkan の順に使えるものを使い、どれも使えないときは CPU で読みます。DirectX 12・Vulkan は 4:2:0 の素材だけ (4:4:4 は CPU など)。途中で失敗した素材は CPU で開き直します。内蔵 GPU で画面を描いているときは、自動では DirectX 12・Vulkan を使わず CPU で読みます (使うときは DirectX 12 か Vulkan を選んでください)。表示が崩れるときは CPU を選んでください。全機能共通の設定で、次に開く素材から効きます。"),
+            tr!("GPU でデコード・縮小する方法です。自動では CUDA → DirectX 12 → Vulkan の順 (AMD の GPU では Vulkan を DirectX 12 より先) に使えるものを使い、どれも使えないときは CPU で読みます。DirectX 12・Vulkan は 4:2:0 の素材だけ (4:4:4 は CPU など)。途中で失敗した素材は CPU で開き直します。内蔵 GPU で画面を描いているときは、自動では DirectX 12・Vulkan を使わず CPU で読みます (使うときは DirectX 12 か Vulkan を選んでください)。表示が崩れるときは CPU を選んでください。全機能共通の設定で、次に開く素材から効きます。"),
         );
         text.push_str(&tf!("
 画面の描画は Vulkan のときは Vulkan、それ以外は DirectX 12 (今: {})", running.map(api).unwrap_or("CPU")));
@@ -1422,6 +1450,7 @@ impl App {
                 self.autosaves = None;
                 self.apply_prefs();
                 self.auto_multicam();
+                self.ask_lost();
             }
         }
     }
@@ -1599,8 +1628,20 @@ impl App {
                     self.prefs.remember(path);
                 }
                 self.auto_multicam();
+                self.ask_lost();
             }
         }
+    }
+
+    /// 開いたプロジェクトに見つからない素材があれば、一覧の窓を出して、移した先のフォルダから探せるようにする
+    /// （協力者に渡した、素材本体のない環境は除く。`relink::lost`）。ほかの自己テストでは出さない
+    fn ask_lost(&mut self) {
+        if self.autotest.as_ref().is_some_and(|a| a.relink.is_none()) {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let ids: Vec<String> = lemonteavideo_core::relink::lost(&doc.editor.project, &|p| Path::new(p).exists()).iter().map(|m| m.id.clone()).collect();
+        self.relink.open(doc, &ids);
     }
 
     /// 環境設定で読み込みをオフにしている 16K・32K のものがないか。あれば案内の窓を出して false（今開いているものも、ファイル・自動保存もそのまま）
@@ -1973,10 +2014,7 @@ impl App {
                 ui.separator();
                 if ui.button(tr!("素材を読み込む...")).on_hover_text(tr!("動画・音声・画像をプロジェクトに追加 (ウィンドウへのドロップでも可)")).clicked() {
                     ui.close();
-                    // 素材の読み込みのプラグイン (LTV) が読む拡張子も選べるように足す
-                    let mut exts: Vec<String> = MEDIA_EXT.iter().map(|s| s.to_string()).collect();
-                    exts.extend(lemonteavideo_plugin::import::all_extensions().into_iter().filter(|e| !MEDIA_EXT.contains(&e.as_str())));
-                    if let Some(ps) = rfd::FileDialog::new().add_filter(tr!("素材"), &exts).add_filter(tr!("すべてのファイル"), &["*"]).pick_files() {
+                    if let Some(ps) = rfd::FileDialog::new().add_filter(tr!("素材"), &media_extensions()).add_filter(tr!("すべてのファイル"), &["*"]).pick_files() {
                         self.request_import(ps, ImportThen::Add);
                     }
                 }
@@ -1992,6 +2030,17 @@ impl App {
                     {
                         ui.close();
                         self.message = self.proxies.start(doc, None);
+                    }
+                    // 移した素材をまとめて直す (選んだものだけ・1 つずつは素材を右クリック)
+                    let lost = relink_ui::lost(&doc.editor.project);
+                    if ui
+                        .add_enabled(!lost.is_empty(), egui::Button::new(tf!("見つからない素材をフォルダから探す... ({})", lost.len())))
+                        .on_hover_text(tr!("移した素材・名前の変わった素材を、選んだフォルダの中 (下のフォルダも) から探して、まとめて場所を直す。選んだものだけ・1 つずつは素材を右クリック"))
+                        .on_disabled_hover_text(tr!("見つからない素材はありません"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.relink.pick_folder(ui.ctx(), doc, &lost);
                     }
                 }
                 if ui.add_enabled(self.doc.is_some(), egui::Button::new(tr!("書き出し... (Ctrl+E)"))).clicked() {
@@ -2313,6 +2362,9 @@ impl App {
         if !ctrl && pressed(egui::Key::O) {
             doc.mark_out();
         }
+        if ctrl && pressed(egui::Key::R) {
+            doc.open_length = true;
+        }
         if ctrl && pressed(egui::Key::T) {
             if let Err(e) = doc.add_text() {
                 msg = Some(e);
@@ -2470,6 +2522,12 @@ impl App {
                             *msg = Some(m);
                         }
                     }
+                    media_ui::MediaAction::PickFile(id) => {
+                        if let Some(m) = self.relink.pick_file(doc, &id) {
+                            *msg = Some(m);
+                        }
+                    }
+                    media_ui::MediaAction::FindInFolder(ids) => self.relink.pick_folder(ui.ctx(), doc, &ids),
                     media_ui::MediaAction::MakeMulticam(ids) => *make_multicam = Some(ids),
                     media_ui::MediaAction::MakeGroup(ids) => {
                         // タイムラインの設定は最初の映像素材に合わせる
@@ -2764,7 +2822,7 @@ impl App {
             painter.image(id, pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         if let Some(e) = doc.preview.error() {
-            painter.text(pic.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), Color32::RED);
+            lemonteavideo_ui::paint_error(&painter, pic, &e);
         }
         // 「プロキシ」の印: 表示中のフレームの合成に、プロキシで読んだ素材が 1 つでも含まれるときだけ (元素材が見つからず
         // プロキシで代わりに表示しているものも含む)。元素材だけで表示しているときは何も出さない
@@ -2931,6 +2989,7 @@ impl App {
         self.import_ask = None;
         // 前のプロジェクトの写し・ID を持っている画面
         self.package.leave_project();
+        self.relink.leave_project();
         self.export.leave_project();
         self.seq_settings = None;
         self.seq_settings_orig = None;
@@ -8292,6 +8351,204 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
+        if at.length {
+            use egui::Modifiers;
+            use lemonteavideo_core::TrackKind;
+            let key = |key: egui::Key, modifiers: Modifiers| vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }];
+            let spans = |doc: &Doc, names: &[String]| -> Vec<(f64, f64)> {
+                let s = doc.seq();
+                names.iter().filter_map(|id| s.find_clip(id)).map(|(t, c)| (s.tracks[t].clips[c].start.as_f64(), s.tracks[t].clips[c].end().as_f64())).collect()
+            };
+            let shot = |at: &AutoTest, tag: &str| {
+                let out = at.out.with_file_name(format!("{}_{tag}.png", at.out.file_stem().unwrap_or_default().to_string_lossy()));
+                ctx.request_screenshot(move |img| save_png(&out, &img));
+            };
+            match at.stage {
+                0 if el > 1.0 => {
+                    doc.set_playing(false);
+                    let row = doc.seq().tracks.iter().filter(|t| t.kind == TrackKind::Video).find(|t| t.clips.len() > 3 && t.clips[..4].windows(2).all(|w| w[0].end() == w[1].start));
+                    at.names = row.map(|t| t.clips[..4].iter().map(|c| c.id.clone()).collect()).unwrap_or_default();
+                    let Some(pick) = at.names.get(..3) else {
+                        println!("autotest: [長さを指定] 接した映像のクリップが 4 つ並ぶトラックがありません → NG");
+                        at.stage = 9;
+                        return;
+                    };
+                    let sel: Vec<String> = pick.iter().flat_map(|id| doc.linked_with(id)).collect();
+                    doc.selected = sel;
+                    at.memo = spans(doc, &at.names).into_iter().flat_map(|s| [s.0, s.1]).collect();
+                    at.play(vec![(0.3, key(egui::Key::R, Modifiers::COMMAND), Modifiers::COMMAND), (0.4, vec![], Modifiers::NONE)]);
+                    at.stage = 1;
+                }
+                1 if at.script_done(0.6) => {
+                    shot(at, "open");
+                    at.play(vec![(0.3, vec![egui::Event::Text("00:00:02:00".into())], Modifiers::NONE)]);
+                    at.stage = 2;
+                }
+                2 if at.script_done(0.6) => {
+                    shot(at, "typed");
+                    at.play(vec![(0.3, key(egui::Key::Enter, Modifiers::NONE), Modifiers::NONE)]);
+                    at.stage = 3;
+                }
+                3 if at.script_done(0.6) => {
+                    let (was, now) = (at.memo.clone(), spans(doc, &at.names));
+                    let multicam = doc.seq().find_clip(&at.names[0]).is_some_and(|(t, c)| doc.is_multicam_clip(&doc.seq().tracks[t].clips[c]));
+                    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+                    // マルチカメラのカットは境目だけ (4 つ目の終わりは同じ)、ほかは後ろがずれる (4 つ目の長さは同じ)
+                    let last = if multicam { was[7] } else { was[0] + 6.0 + was[7] - was[6] };
+                    let ok = now.len() == 4 && (0..3).all(|k| near(now[k].0, was[0] + 2.0 * k as f64) && near(now[k].1 - now[k].0, 2.0)) && near(now[3].0, was[0] + 6.0) && near(now[3].1, last);
+                    println!("autotest: [長さを指定] {} {was:?} → {now:?} ({}) → {}", if multicam { "境目だけ" } else { "ずらす" }, self.message, if ok { "OK" } else { "NG" });
+                    doc.undo();
+                    let back = spans(doc, &at.names).into_iter().flat_map(|s| [s.0, s.1]).collect::<Vec<_>>() == was;
+                    println!("autotest: [長さを指定] 1 回の元に戻す → {}", if back { "OK" } else { "NG" });
+                    at.stage = 4;
+                    at.start = Some(Instant::now());
+                }
+                4 if el > 0.5 => {
+                    let g = self.timeline.geom.clone().unwrap_or_default();
+                    let s = spans(doc, &at.names[1..2])[0];
+                    let row = doc.seq().find_clip(&at.names[1]).and_then(|(t, _)| g.row_y(&doc.seq().tracks[t].id)).unwrap_or(0.0);
+                    let p = egui::pos2(g.x_of((s.0 + s.1) / 2.0), row + 12.0);
+                    let press = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+                    doc.selected.clear();
+                    at.play(vec![(0.1, vec![ev_move(p)], Modifiers::NONE), (0.3, vec![press(true)], Modifiers::NONE), (0.4, vec![press(false)], Modifiers::NONE)]);
+                    at.stage = 5;
+                }
+                5 if at.script_done(0.6) => {
+                    shot(at, "menu");
+                    println!("autotest: [長さを指定] 右クリックで選んだもの {:?}", doc.selected);
+                    // メニューを閉じてから、3 つを選んで、速度を変えて合わせる画面を開く
+                    at.play(vec![(0.4, key(egui::Key::Escape, Modifiers::NONE), Modifiers::NONE), (0.5, vec![], Modifiers::NONE)]);
+                    at.stage = 6;
+                }
+                6 if at.script_done(0.5) => {
+                    doc.selected = at.names[..3].iter().flat_map(|id| doc.linked_with(id)).collect();
+                    (doc.open_length, doc.open_length_fit) = (true, true);
+                    at.play(vec![(0.4, vec![egui::Event::Text("2".into())], Modifiers::NONE)]);
+                    at.stage = 7;
+                }
+                7 if at.script_done(0.6) => {
+                    shot(at, "speed");
+                    at.play(vec![(0.3, key(egui::Key::Enter, Modifiers::NONE), Modifiers::NONE)]);
+                    at.stage = 8;
+                }
+                8 if at.script_done(0.6) => {
+                    let clips = |doc: &Doc| at.names[..3].iter().filter_map(|id| doc.seq().find_clip(id)).map(|(t, c)| doc.seq().tracks[t].clips[c].clone()).collect::<Vec<_>>();
+                    let now = clips(doc);
+                    doc.undo();
+                    let was = clips(doc);
+                    let two = lemonteavideo_core::Rational::integer(2);
+                    let ok = now.len() == 3 && now.iter().zip(&was).all(|(a, b)| a.duration == two && (a.source_in, a.source_duration()) == (b.source_in, b.source_duration()));
+                    let speeds = now.iter().map(|c| speed_ui::percent_label(c.speed)).collect::<Vec<_>>();
+                    println!("autotest: [長さを指定] 速度を変えて 2 秒に {speeds:?} ({}) → {}", self.message, if ok { "OK" } else { "NG" });
+                    at.stage = 9;
+                }
+                9 => {
+                    at.done.store(true, std::sync::atomic::Ordering::Release);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 10;
+                }
+                _ => {}
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
+        if let Some(dir) = at.relink.clone() {
+            use egui::Modifiers;
+            let shot = |at: &AutoTest, tag: &str| {
+                let out = at.out.with_file_name(format!("{}_{tag}.png", at.out.file_stem().unwrap_or_default().to_string_lossy()));
+                ctx.request_screenshot(move |img| save_png(&out, &img));
+            };
+            let press = |p: egui::Pos2, button, pressed| vec![egui::Event::PointerButton { pos: p, button, pressed, modifiers: Modifiers::NONE }];
+            let esc = || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+            match at.stage {
+                0 if el > 1.5 => {
+                    doc.set_playing(false);
+                    at.names = relink_ui::lost(&doc.editor.project);
+                    println!("autotest: [場所を直す] 見つからない素材 {} 個、開いたときの窓 {} ({})", at.names.len(), self.relink.is_open(), self.message);
+                    shot(at, "open");
+                    at.stage = 11;
+                    at.start = Some(Instant::now());
+                }
+                11 if el > 0.5 => {
+                    self.relink.leave_project();
+                    let row = at.names.first().and_then(|id| self.media.last_rects.iter().find(|r| r.0 == *id)).map(|r| r.1.center());
+                    let Some(p) = row else {
+                        println!("autotest: [場所を直す] 見つからない素材が一覧に見えません → NG");
+                        at.stage = 9;
+                        return;
+                    };
+                    self.media.select_many(at.names.clone());
+                    let right = egui::PointerButton::Secondary;
+                    at.play(vec![(0.1, vec![ev_move(p)], Modifiers::NONE), (0.3, press(p, right, true), Modifiers::NONE), (0.4, press(p, right, false), Modifiers::NONE)]);
+                    at.stage = 1;
+                }
+                1 if at.script_done(0.6) => {
+                    shot(at, "menu");
+                    let (p, left) = (egui::pos2(24.0, 14.0), egui::PointerButton::Primary);
+                    at.play(vec![(0.4, esc(), Modifiers::NONE), (0.6, vec![ev_move(p)], Modifiers::NONE), (0.8, press(p, left, true), Modifiers::NONE), (0.9, press(p, left, false), Modifiers::NONE)]);
+                    at.stage = 2;
+                }
+                2 if at.script_done(0.6) => {
+                    shot(at, "file");
+                    at.play(vec![(0.4, esc(), Modifiers::NONE)]);
+                    at.stage = 3;
+                }
+                3 if at.script_done(0.4) => {
+                    self.relink.start(ctx, doc, &at.names, dir);
+                    at.stage = 4;
+                    at.start = Some(Instant::now());
+                }
+                4 if el > 0.8 && self.relink.found_counts().is_some() => {
+                    println!("autotest: [場所を直す] 探した結果 (素材, 見つかった, チェック) {:?}", self.relink.found_counts());
+                    shot(at, "list");
+                    at.stage = 5;
+                    at.start = Some(Instant::now());
+                }
+                5 if el > 0.5 => {
+                    self.message = self.relink.fix(doc).unwrap_or_default();
+                    self.relink.leave_project();
+                    at.stage = 6;
+                    at.start = Some(Instant::now());
+                }
+                6 if el > 2.0 => {
+                    let left = relink_ui::lost(&doc.editor.project).len();
+                    println!("autotest: [場所を直す] {} → 見つからない素材 {left} 個 → {}", self.message, if left < at.names.len() { "OK" } else { "NG" });
+                    shot(at, "after");
+                    // 2 つ目の素材の新しいファイルを、最後に 1 つ目の素材に指定する (中身の違うファイル)
+                    let other = at.names.get(1).and_then(|id| doc.editor.project.media(id)).map(|m| m.path.clone());
+                    at.names.push(other.unwrap_or_default());
+                    at.stage = 7;
+                    at.start = Some(Instant::now());
+                }
+                7 if el > 0.5 => {
+                    doc.undo();
+                    let other = at.names.pop().unwrap_or_default();
+                    let back = relink_ui::lost(&doc.editor.project) == at.names;
+                    println!("autotest: [場所を直す] 1 回の元に戻す → {}", if back { "OK" } else { "NG" });
+                    if !other.is_empty() {
+                        let r = self.relink.use_file(doc, &at.names[0], Path::new(&other));
+                        println!("autotest: [場所を直す] 違うファイル {other} → {r:?}");
+                    }
+                    at.stage = 8;
+                    at.start = Some(Instant::now());
+                }
+                8 if el > 0.6 => {
+                    shot(at, "ask");
+                    at.stage = 9;
+                    at.start = Some(Instant::now());
+                }
+                9 if el > 0.5 => {
+                    at.done.store(true, std::sync::atomic::Ordering::Release);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 10;
+                }
+                _ => {}
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
         if at.group_trim {
             use egui::{pos2, vec2};
             use lemonteavideo_core::{ClipSource, Rational, TrackKind};
@@ -9468,26 +9725,9 @@ impl App {
         if forced && self.experience_shown {
             return;
         }
-        let mut chosen = None;
-        egui::Modal::new(egui::Id::unique("experience")).show(ctx, |ui| {
-            ui.set_width(620.0);
-            ui.heading(tf!("{} へようこそ", lemonteavideo_ui::APP_NAME));
-            ui.add_space(4.0);
-            ui.label(tr!("使い方に合わせて、はじめの設定を選んでください"));
-            ui.add_space(10.0);
-            for e in prefs::Experience::ALL {
-                ui.horizontal(|ui| {
-                    let b = egui::Button::new(RichText::new(e.label()).size(18.0).strong()).min_size(egui::vec2(140.0, 54.0));
-                    if ui.add(b).clicked() {
-                        chosen = Some(e);
-                    }
-                    ui.add(egui::Label::new(RichText::new(e.description()).size(11.0)).wrap());
-                });
-                ui.add_space(6.0);
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new(tr!("あとから環境設定でいつでも変えられます (環境設定の「初期化」で、この画面をもう一度出せます)")).small().weak());
-        });
+        // 変換で先に選んでいれば、聞き直さない
+        let before = if forced { None } else { self.prefs.take_convert_experience() };
+        let chosen = before.or_else(|| lemonteavideo_ui::experience::dialog(ctx));
         let Some(e) = chosen else { return };
         self.experience_shown = true;
         if forced && self.autotest.is_some() {
@@ -9838,7 +10078,7 @@ impl App {
                 });
                 ui.separator();
                 // 右: 選んだ項目の設定
-                egui::ScrollArea::vertical().id_salt("prefs-page").auto_shrink([false, false]).max_height(440.0).show(ui, |ui| ui.vertical(|ui| {
+                egui::ScrollArea::vertical().id_salt("prefs-page").auto_shrink([false, false]).max_height(520.0).stick_to_bottom(self.prefs_bottom).show(ui, |ui| ui.vertical(|ui| {
                     ui.set_width(520.0);
                     ui.label(RichText::new(lemonteavideo_i18n::tr(PREFS_PAGES[self.prefs_page.min(PREFS_PAGES.len() - 1)])).heading());
                     // 検索の結果から移ったとき: どの項目かを示す
@@ -10152,6 +10392,38 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                         });
                         note(ui, tr!("手動では、素材の右クリックの「プロキシを作成」か「ファイル > プロキシをまとめて作成」で作れます"));
                         ui.add_space(12.0);
+                        ui.label(RichText::new(tr!("素材の隣に書けないとき")).strong());
+                        ui.checkbox(&mut self.prefs.proxy_spare, tr!("別のフォルダに作る (既定)")).on_hover_text(
+                            tr!("素材の隣の Proxies フォルダに書けないとき (読み取り専用のカードやディスク、許可のない共有フォルダ、空きの足りないドライブなど) だけ使います
+オフ: 作らずに、作れなかったことを知らせます"),
+                        );
+                        ui.add_enabled_ui(self.prefs.proxy_spare, |ui| {
+                            ui.indent("proxy_spare", |ui| {
+                                let own = !self.prefs.proxy_spare_dir.trim().is_empty();
+                                let dir = if own { Some(PathBuf::from(self.prefs.proxy_spare_dir.trim())) } else { lemonteavideo_media::proxy::default_spare_dir() }.unwrap_or_default();
+                                let name = dir.display().to_string();
+                                ui.add(egui::Label::new(RichText::new(&name).monospace().small()).truncate()).on_hover_text(&name);
+                                ui.horizontal(|ui| {
+                                    if ui.button(tr!("フォルダを選ぶ...")).clicked() {
+                                        let mut dlg = rfd::FileDialog::new().set_title(tr!("プロキシを作るフォルダ"));
+                                        if dir.is_dir() {
+                                            dlg = dlg.set_directory(&dir);
+                                        }
+                                        if let Some(d) = dlg.pick_folder() {
+                                            self.prefs.proxy_spare_dir = d.to_string_lossy().into_owned();
+                                        }
+                                    }
+                                    if ui.add_enabled(own, egui::Button::new(tr!("既定に戻す"))).clicked() {
+                                        self.prefs.proxy_spare_dir.clear();
+                                    }
+                                    if ui.add_enabled(dir.is_dir(), egui::Button::new(tr!("フォルダを開く"))).on_disabled_hover_text(tr!("まだ何も作っていないので、フォルダがありません")).clicked() {
+                                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                                    }
+                                });
+                            });
+                        });
+                        note(ui, tr!("素材の中身で見分けるので、カードを差し替えて同じ名前の別の動画になっても、前のプロキシを間違えて使いません。いらなくなったものは、フォルダを開いて消せます"));
+                        ui.add_space(12.0);
                         ui.label(RichText::new(tr!("作り方")).strong());
                         note(
                             ui,
@@ -10306,6 +10578,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
             self.prefs.save();
             lemonteavideo_media::drive_queue::set_mode(lemonteavideo_media::drive_queue::ReadMode::from_str(&self.prefs.read_mode));
             lemonteavideo_media::hw::set_path(lemonteavideo_media::hw::DecodePath::from_str(&self.prefs.decode_path));
+            lemonteavideo_media::proxy::use_spare_dir(self.prefs.proxy_spare, &self.prefs.proxy_spare_dir);
             if self.prefs.audio_output_mode != before.audio_output_mode || self.prefs.audio_output_device != before.audio_output_device {
                 // 保存した設定で開き直す
                 let st = self.output_settings();
@@ -11517,6 +11790,7 @@ impl eframe::App for App {
                 self.prefs.save();
             }
             self.package.show(ctx, &mut self.message);
+            self.relink.show(ctx, doc, &mut self.message);
             self.chapters.show(ctx, doc, &mut self.message);
             self.markers.show(ctx, doc, &mut self.message);
             self.silence.show(ctx, doc, &mut self.message);

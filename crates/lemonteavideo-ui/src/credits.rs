@@ -63,6 +63,7 @@ pub const OTHERS: &[Component] = &[
     Component { name: "egui_dock", role: nt!("動画編集の画面のパネルの配置 (ドッキング)"), license: "MIT", url: "https://github.com/anhosh/egui_dock" },
     Component { name: "rfd", role: nt!("ファイルを開く・保存のダイアログ"), license: "MIT", url: "https://github.com/PolyMeilex/rfd" },
     Component { name: "serde / serde_json", role: nt!("プロジェクトファイルの読み書き"), license: "MIT / Apache-2.0", url: "https://serde.rs/" },
+    Component { name: "crc32fast", role: nt!("ZIP の検査の値 (CRC-32) の計算"), license: "MIT / Apache-2.0", url: "https://github.com/srijs/rust-crc32fast" },
     Component { name: "anyhow / thiserror", role: nt!("エラーの扱い"), license: "MIT / Apache-2.0", url: "https://github.com/dtolnay/anyhow" },
     Component { name: "sys-locale / syn / proc-macro2", role: nt!("画面の言語 (OS の表示言語の読み取り、訳した文の組み立て)"), license: "MIT / Apache-2.0", url: "https://github.com/1Password/sys-locale" },
     Component { name: "clap", role: nt!("コマンドライン版の引数"), license: "MIT / Apache-2.0", url: "https://github.com/clap-rs/clap" },

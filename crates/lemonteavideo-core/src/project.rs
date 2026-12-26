@@ -1945,7 +1945,8 @@ pub struct TextPart {
 }
 
 /// 要素のグラデーション（`TextPart::gradient`）: 要素の色から `color` へ。範囲は行ごとに、その行にある要素の字（下線も要素の色なら下線も）の
-/// 端から端までで、離れた字も通して 1 つのグラデーションになる
+/// 端から端までで、離れた字も通して 1 つのグラデーションになる。`repeat` があれば、文字全体の端から端までに 2 つの色をなめらかにくり返し、
+/// `speed` があればその模様が流れる
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct TextPartGradient {
     /// 終わりの色（"#RRGGBB" または "#RRGGBBAA"）
@@ -1953,6 +1954,23 @@ pub struct TextPartGradient {
     /// 向き（度。0 = 左 → 右、90 = 上 → 下）
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub angle: f64,
+    /// くり返しの回数（要素の色 → 終わりの色 → 要素の色 で 1 回）。0 ならくり返さない。範囲は文字全体（全部の行）の端から端までなので、
+    /// 同じ回数・向きの要素どうしは、模様がつながって見える
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub repeat: f64,
+    /// くり返す模様が `angle` の向きへ流れる速さ（1 秒に何回分。負なら逆向き。0 なら止まったまま）。`repeat` が 0 なら使わない
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub speed: f64,
+    /// 流れた量（何回分か）。描くときに `Clip::text_look_at` が入れる値で、ファイルには書かない
+    #[serde(skip)]
+    pub shift: f64,
+}
+
+impl TextPartGradient {
+    /// 模様が流れるか（時刻で色が変わるか）
+    pub fn flows(&self) -> bool {
+        self.repeat > 0.0 && self.speed != 0.0
+    }
 }
 
 /// 文字の下線（`TextStyle::underline`）。行の頭の字から終わりの字まで引く。色は上の字と同じか、`TextPart::underline` の要素の色。
@@ -3006,6 +3024,21 @@ impl Project {
     /// シーケンスの長さ（最後のクリップの終端）
     pub fn sequence_duration(&self, seq: &Sequence) -> Rational {
         seq.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| c.end()).max().unwrap_or(Rational::ZERO)
+    }
+
+    /// クリップの素材の長さ（伸ばせる限りがあるときだけ。文字・静止画・長さの分からない素材は None = いくらでも伸ばせる）
+    pub fn clip_source_len(&self, c: &Clip) -> Option<Rational> {
+        if c.freeze {
+            return None; // 1 枚のフレームを出し続けるだけなので、いくらでも伸ばせる
+        }
+        match &c.source {
+            ClipSource::Media { media_id, .. } => {
+                let info = self.media(media_id)?.info.as_ref()?;
+                if info.video.as_ref().is_some_and(|v| v.still) { None } else { Some(info.duration) }
+            }
+            ClipSource::Sequence { timeline_id, .. } => self.sequence(timeline_id).map(|s| self.sequence_duration(s)),
+            ClipSource::Text { .. } => None,
+        }
     }
 }
 

@@ -450,14 +450,14 @@ fn text_parts_and_their_colors() {
     let grad = |t: &mut T, v: PartValue, keys: Vec<Keyframe>| t.ed.apply(Command::SetClipKeyframes { timeline_id: t.s.clone(), clip_id: t.clip.clone(), param: Param::TextPart(1, v), keyframes: keys }).map(|_| ());
     assert!(grad(&mut t, PartValue::Angle, vec![k(0, 90.0)]).is_err());
     let mut st = style(&t);
-    st.parts[0].gradient = Some(TextPartGradient { color: "#00FF00".into(), angle: 0.0 });
+    st.parts[0].gradient = Some(TextPartGradient { color: "#00FF00".into(), ..Default::default() });
     text(&mut t, None, Some(st.clone())).unwrap();
     grad(&mut t, PartValue::Angle, vec![k(0, 0.0), k(10, 90.0)]).unwrap();
     grad(&mut t, PartValue::EndColor, vec![k(0, 0x00FF00FFu32 as f64), k(10, 0xFFFFFFFFu32 as f64)]).unwrap();
     let c = clip(&t, &t.clip.clone());
     let look = c.text_look_at(5.0).unwrap().parts[0].clone();
     // 5 秒の色は、上で書き込んだ白
-    assert_eq!((look.color.as_str(), look.gradient), ("#FFFFFF", Some(TextPartGradient { color: "#80FF80".into(), angle: 45.0 })));
+    assert_eq!((look.color.as_str(), look.gradient), ("#FFFFFF", Some(TextPartGradient { color: "#80FF80".into(), angle: 45.0, ..Default::default() })));
     let j = serde_json::to_value(&c).unwrap();
     assert!(j["keyframes"]["part1.end_color"].is_array() && j["keyframes"]["part1.angle"].is_array(), "{j}");
     assert_eq!(serde_json::from_value::<Clip>(j).unwrap(), c);
@@ -465,6 +465,28 @@ fn text_parts_and_their_colors() {
     text(&mut t, None, Some(st)).unwrap();
     let c = clip(&t, &t.clip.clone());
     assert_eq!(c.keyframes.keys().copied().collect::<Vec<_>>(), [Param::TextPart(1, PartValue::Color)]);
+}
+
+/// 流れるグラデーション: 進みは素材の中の時刻 × 速さ（1 回分で元に戻るので端数だけ）。くり返しか速さが 0 なら 0。ファイルには書かない
+#[test]
+fn flowing_gradient_moves_with_time() {
+    let mut t = setup();
+    let set = |t: &mut T, repeat: f64, speed: f64| {
+        let gradient = Some(TextPartGradient { color: "#00FF00".into(), repeat, speed, ..Default::default() });
+        let style = TextStyle { parts: vec![TextPart { id: 1, color: "#FF0000".into(), gradient, ranges: vec![[0, 1]], ..Default::default() }], ..Default::default() };
+        t.ed.apply(Command::SetClipText { timeline_id: t.s.clone(), clip_id: t.clip.clone(), text: None, style: Some(style) }).unwrap();
+        let c = clip(t, &t.clip.clone());
+        [0.0, 1.0, 1.5, 2.0, 7.5].map(|at| c.text_look_at(at).unwrap().parts[0].gradient.clone().unwrap().shift)
+    };
+    assert_eq!(set(&mut t, 2.0, 0.5), [0.0, 0.5, 0.75, 0.0, 0.75]);
+    assert_eq!(set(&mut t, 2.0, -0.25), [0.0, 0.75, 0.625, 0.5, 0.125]);
+    assert_eq!((set(&mut t, 0.0, 0.5), set(&mut t, 2.0, 0.0)), ([0.0; 5], [0.0; 5]));
+    assert_eq!(set(&mut t, 2.0, 1e308)[4], 0.0, "大きすぎる速さでも、数でないものにならない");
+    set(&mut t, 2.5, 0.5);
+    let c = clip(&t, &t.clip.clone());
+    let j = serde_json::to_value(&c).unwrap();
+    assert_eq!(j["source"]["style"]["parts"][0]["gradient"], serde_json::json!({"color": "#00FF00", "repeat": 2.5, "speed": 0.5}));
+    assert_eq!(serde_json::from_value::<Clip>(j).unwrap(), c);
 }
 
 /// 下線は大きさのキーフレームに合わせて太さ・距離も変わり、キーフレームを外しても見た目が変わらない

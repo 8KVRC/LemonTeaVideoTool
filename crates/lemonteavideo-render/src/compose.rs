@@ -264,6 +264,12 @@ impl Sources {
         self.rgba.get(media_id).is_some_and(|p| i < p.cursors.len())
     }
 
+    /// 開いたデコーダー・読んだ画像を、次のフレームの始めにすべて捨てる（`check_fx`）。素材のファイルの場所が変わったとき:
+    /// 素材の ID ごとに持っているので、捨てないと前のファイルの絵が残る
+    pub(crate) fn reopen(&mut self) {
+        self.fx_gen = u64::MAX;
+    }
+
     /// しばらく使わずに閉じた動画の素材（呼ぶと空にする）
     pub(crate) fn take_evicted(&mut self) -> Vec<String> {
         std::mem::take(&mut self.evicted)
@@ -780,7 +786,8 @@ impl Sources {
         if st.v_center.is_line() {
             return Ok(0.0);
         }
-        let key = format!("{text}\u{0}{st:?}\u{0}{xy:?}");
+        // 要素の色は関係ない（色が毎フレーム変わる文字でも使い回せるように）
+        let key = format!("{text}\u{0}{:?}\u{0}{xy:?}", lemonteavideo_core::TextStyle { parts: Vec::new(), ..st.clone() });
         if let Some(d) = self.ink_dys.get(&key) {
             return Ok(*d);
         }
@@ -793,7 +800,7 @@ impl Sources {
     }
 
     /// 表示比率 `xy`（[横, 縦]。1 ならそのまま）を掛けた形で描いた文字。`paint` は色送り・グラデーション・2 重の縁取り（`crate::textfx::paint`）。
-    /// 色送りの境が途中にある画像（毎フレーム変わる）は使い回さず、鍵の頭に `LIVE_TEXT` を付ける（GPU も使い回さない）
+    /// 毎フレーム変わる画像（色送りの境が途中にある・グラデーションが流れる）は使い回さず、鍵の頭に `LIVE_TEXT` を付ける（GPU も使い回さない）
     pub(crate) fn text_xy(&mut self, text: &str, st: &lemonteavideo_core::TextStyle, xy: [f64; 2], paint: Option<&crate::text::TextPaint>) -> Result<(String, Arc<RgbaImage>)> {
         // HDR のタイムライン: 色をタイムラインの色に（塗りは明るさ `brightness` の nits、縁取り・シャドウは SDR の白の基準）
         let (conv, pconv);
@@ -809,18 +816,18 @@ impl Sources {
         let mut key = if xy == [1.0, 1.0] { format!("{text}\u{0}{st:?}") } else { format!("{text}\u{0}{st:?}\u{0}{xy:?}") };
         if let Some(p) = paint {
             key = format!("{key}\u{0}{p:?}");
-            if p.is_live() {
-                let key = format!("{LIVE_TEXT}{key}");
-                if let Some(img) = self.live_texts.get(&key) {
-                    return Ok((key, img.clone()));
-                }
-                if self.live_texts.len() >= 16 {
-                    self.live_texts.clear();
-                }
-                let img = Arc::new(self.text.render_painted(text, st, xy, Some(p))?);
-                self.live_texts.insert(key.clone(), img.clone());
-                return Ok((key, img));
+        }
+        if paint.is_some_and(|p| p.is_live()) || crate::text::flows(st) {
+            let key = format!("{LIVE_TEXT}{key}");
+            if let Some(img) = self.live_texts.get(&key) {
+                return Ok((key, img.clone()));
             }
+            if self.live_texts.len() >= 16 {
+                self.live_texts.clear();
+            }
+            let img = Arc::new(self.text.render_painted(text, st, xy, paint)?);
+            self.live_texts.insert(key.clone(), img.clone());
+            return Ok((key, img));
         }
         if !self.texts.contains_key(&key) {
             // 数のほか、大きさの合計でも捨てる
@@ -936,6 +943,11 @@ impl Compositor {
             composed_frames: 0,
             prof: [0.0; 4],
         }
+    }
+
+    /// 素材のファイルの場所が変わった: 次のフレームで、素材をすべて開き直す
+    pub fn reopen_media(&mut self) {
+        self.src.reopen();
     }
 
     /// シーケンスの色空間を指定する（RGB での合成と YUV への変換に使う行列。既定は BT.709）
@@ -1358,7 +1370,76 @@ fn log_frame(media_id: &str, time: f64, f: Option<&lemonteavideo_media::video::F
     let b = f.format.sample_bytes();
     let n = (f.width as usize * f.height as usize * b * if f.format.is_rgba() { 4 } else { 1 }).min(f.data.len());
     let sum: u64 = f.data[..n].chunks_exact(b).map(|c| if b == 1 { c[0] as u64 } else { u16::from_le_bytes([c[0], c[1]]) as u64 }).sum();
-    eprintln!("FRAME {media_id} {time:.4} pts={:.4} {}x{} {:?} hash={:016x} mean={:.2}", f.pts_secs, f.width, f.height, f.format, h.finish(), sum as f64 / (n / b).max(1) as f64);
+    let (key, hash) = (format!("{media_id} {time:.4}"), format!("{:016x}", h.finish()));
+    let odd = if frame_ref().is_some_and(|r| r.odd(&key, &hash, f)) { format!(" ODD{}", black_part(f)) } else { String::new() };
+    eprintln!("FRAME {key} pts={:.4} {}x{} {:?} hash={hash} mean={:.2}{odd}", f.pts_secs, f.width, f.height, f.format, sum as f64 / (n / b).max(1) as f64);
+}
+
+/// `log_frame` で比べる正しい絵。環境変数 `LEMONTEAVIDEO_FRAME_REF=<ファイル>`（1 行に「素材 時刻 ハッシュ」）で指定する
+struct FrameRef {
+    right: std::collections::HashMap<String, String>,
+    /// 中身の違う絵を書くフォルダ（一覧の隣の odd）
+    dir: std::path::PathBuf,
+}
+
+fn frame_ref() -> Option<&'static FrameRef> {
+    static REF: std::sync::OnceLock<Option<FrameRef>> = std::sync::OnceLock::new();
+    REF.get_or_init(|| {
+        let path = std::path::PathBuf::from(std::env::var_os("LEMONTEAVIDEO_FRAME_REF")?);
+        let text = std::fs::read_to_string(&path).ok()?;
+        let right = text.lines().filter_map(|l| l.trim().rsplit_once(' ')).map(|(k, h)| (k.to_string(), h.to_string())).collect();
+        Some(FrameRef { right, dir: path.with_file_name("odd") })
+    })
+    .as_ref()
+}
+
+impl FrameRef {
+    /// 絵 `f`（`key` = 素材と時刻）が一覧と違うか。違えば、中身（YUV の値の並び）をファイルに書く（多すぎないように 24 枚まで）
+    fn odd(&self, key: &str, hash: &str, f: &lemonteavideo_media::video::Frame) -> bool {
+        let odd = self.right.get(key).is_some_and(|r| r != hash);
+        if odd && std::fs::create_dir_all(&self.dir).is_ok() && std::fs::read_dir(&self.dir).map_or(0, |d| d.count()) < 24 {
+            let _ = std::fs::write(self.dir.join(format!("{}_{hash}_{}x{}.yuv", key.replace(' ', "_"), f.width, f.height)), &f.data);
+        }
+        odd
+    }
+}
+
+/// `log_frame` で中身の違った絵の、真っ黒な所の印。GPU がまだ絵を描いていない所は、0 か、背景の黒（8 ビットで 16・128）のまま残る。
+/// 面（Y = 明るさ、C = 色差）と値ごとの、画素の数・列と行の範囲（64 より少なければ書かない）
+fn black_part(f: &lemonteavideo_media::video::Frame) -> String {
+    if f.format.is_rgba() || f.data.is_empty() {
+        return String::new();
+    }
+    let (w, h, b) = (f.width as usize, f.height as usize, f.format.sample_bytes());
+    let (dx, dy) = f.format.chroma_div();
+    let (cw, ch) = (w / dx, h / dy);
+    let (u, v) = (w * h, w * h + cw * ch);
+    // 8 ビットにした値。10 ビットの途中の値は 255
+    let at = |i: usize| match b {
+        1 => f.data[i],
+        _ => match u16::from_le_bytes([f.data[i * 2], f.data[i * 2 + 1]]) {
+            v if v % 4 == 0 => (v / 4) as u8,
+            _ => 255,
+        },
+    };
+    let mut o = String::new();
+    for (name, w, h, hit) in [
+        ("Y0", w, h, &(|i| at(i) == 0) as &dyn Fn(usize) -> bool),
+        ("Y16", w, h, &|i| at(i) == 16),
+        ("C0", cw, ch, &|i| at(u + i) == 0 && at(v + i) == 0),
+        ("C128", cw, ch, &|i| at(u + i) == 128 && at(v + i) == 128),
+    ] {
+        // 画素の数・左・右・上・下
+        let mut r = (0usize, usize::MAX, 0usize, usize::MAX, 0usize);
+        for i in (0..w * h).filter(|i| hit(*i)) {
+            let (x, y) = (i % w, i / w);
+            r = (r.0 + 1, r.1.min(x), r.2.max(x), r.3.min(y), r.4.max(y));
+        }
+        if r.0 >= 64 {
+            o += &format!(" {name}={},x{}-{},y{}-{}", r.0, r.1, r.2, r.3, r.4);
+        }
+    }
+    o
 }
 
 /// まとまりごとに描く文字（アニメーション・パス）のレイヤーか
@@ -1475,8 +1556,13 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
     let paint = src.text_paint(text, &st, xy, &l.fx, unit * k)?;
     let underlined = st.underline.as_ref().is_some_and(|u| u.width > 0.0);
     let joins = if underlined { crate::text::joins(&units, st.vertical) } else { Vec::new() };
-    // 文字の要素: 字の番号をまとまりの中の番号に直す。グラデーションは文字全体の中の位置で塗る
-    let unit_parts: Vec<Vec<lemonteavideo_core::TextPart>> = if st.parts.is_empty() { Vec::new() } else { units.iter().map(|u| lemonteavideo_core::text_parts::slice(&st.parts, u.start, u.text.chars().count())).collect() };
+    // 文字の要素: 字の番号をまとまりの中の番号に直す。グラデーションは文字全体の中の位置で塗る。
+    // まとまりに出てこない要素は空にする（その色だけが変わっても、まとまりの画像を使い回せるように。並びは変えない）
+    let slice = |u: &crate::text::TextUnit| -> Vec<lemonteavideo_core::TextPart> {
+        let own = lemonteavideo_core::text_parts::slice(&st.parts, u.start, u.text.chars().count());
+        own.into_iter().map(|p| if p.ranges.is_empty() && !(p.underline && underlined) { Default::default() } else { p }).collect()
+    };
+    let unit_parts: Vec<Vec<lemonteavideo_core::TextPart>> = if st.parts.is_empty() { Vec::new() } else { units.iter().map(slice).collect() };
     let boxes = src.text.part_boxes_xy(text, &st, xy)?;
     let mut unit_paints: Vec<Option<crate::text::TextPaint>> = Vec::with_capacity(units.len());
     for (i, u) in units.iter().enumerate() {
@@ -2588,7 +2674,7 @@ mod tests {
         c.src.target = crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt2020Pq);
         let style = |gradient: Option<TextPartGradient>| TextStyle { size: 80.0, outline_width: 0.0, parts: vec![TextPart { id: 1, color: "#808080".into(), gradient, ranges: vec![[0, 1]], ..Default::default() }], ..Default::default() };
         let Ok((_, plain)) = c.src.text_xy("■", &style(None), [1.0, 1.0], None) else { return };
-        let (_, img) = c.src.text_xy("■", &style(Some(TextPartGradient { color: "#A0A0A0".into(), angle: 0.0 })), [1.0, 1.0], None).unwrap();
+        let (_, img) = c.src.text_xy("■", &style(Some(TextPartGradient { color: "#A0A0A0".into(), ..Default::default() })), [1.0, 1.0], None).unwrap();
         assert!(!plain.deep && img.deep && img.data.len() == plain.data.len() * 2);
         let row = &img.data[(img.h / 2 * img.w) as usize * 8..][..img.w as usize * 8];
         let mut levels: Vec<u16> = row.chunks(8).filter(|p| p[6..8] == [255, 255]).map(|p| u16::from_le_bytes([p[0], p[1]])).filter(|v| *v > 0).collect();
@@ -2597,16 +2683,45 @@ mod tests {
         assert!(levels.len() > 25, "{levels:?}");
     }
 
+    /// 流れるグラデーションの文字は毎フレーム変わるので、描いた画像を貯めない。文字のアニメーションでは、流れる要素のないまとまりの画像は使い回す
+    #[test]
+    fn flowing_text_is_not_hoarded() {
+        use lemonteavideo_core::effects::{EffectKind, VideoEffect};
+        use lemonteavideo_core::{TextPart, TextPartGradient};
+        let mut c = comp(320, 180);
+        let style = |shift: f64| {
+            let gradient = Some(TextPartGradient { color: "#0000FF".into(), repeat: 2.0, speed: 0.5, shift, ..Default::default() });
+            TextStyle { size: 60.0, parts: vec![TextPart { id: 1, color: "#FF0000".into(), gradient, ranges: vec![[0, 2]], ..Default::default() }], ..Default::default() }
+        };
+        let Ok((key, a)) = c.src.text_xy("ab cd", &style(0.1), [1.0, 1.0], None) else { return };
+        let (_, b) = c.src.text_xy("ab cd", &style(0.4), [1.0, 1.0], None).unwrap();
+        assert!(key.starts_with(LIVE_TEXT) && a.data != b.data && c.src.texts.is_empty());
+        // 同じ時刻なら同じ画像（止めているときに描き直さない）
+        assert!(Arc::ptr_eq(&b, &c.src.text_xy("ab cd", &style(0.4), [1.0, 1.0], None).unwrap().1));
+        let mut anim = VideoEffect::new(EffectKind::TextAnimate, 1);
+        anim.set("unit", 1.0);
+        for shift in [0.1, 0.4, 0.7] {
+            let mut l = layer(LayerContent::Text { text: "ab cd".into(), style: style(shift) }, 1.0, None);
+            l.fx = vec![anim.clone()];
+            c.render_rgba(&[TrackFrame { track_id: "t".into(), layers: vec![l], matte: None }], &mut Vec::new()).unwrap();
+        }
+        assert_eq!(c.src.texts.len(), 1, "流れない単語 (cd) の 1 枚だけ");
+    }
+
     /// 要素の色・下線の付いた文字を、文字のアニメーションでまとまりごとに描いても、文字全体で描いた絵とほとんど同じ
     /// （範囲の番号がずれない・下線がまとまりの間や空白で途切れない・隣の縁取りが下線を切らない）
     #[test]
     fn unit_colors_and_underline_match_whole() {
         use lemonteavideo_core::effects::{EffectKind, VideoEffect};
         use lemonteavideo_core::{TextPart, TextPartGradient, TextUnderline};
-        // "#始まり>#終わり" はグラデーション
+        // "#始まり>#終わり" はグラデーション、"#始まり>>#終わり" はくり返して流れるグラデーション（途中の時刻）
         let part = |r: &[[usize; 2]], c: &str, underline: bool| {
             let (a, b) = c.split_once('>').map_or((c, None), |(a, b)| (a, Some(b)));
-            TextPart { color: a.into(), gradient: b.map(|b| TextPartGradient { color: b.into(), angle: 20.0 }), ranges: r.to_vec(), underline, ..Default::default() }
+            let gradient = b.map(|b| match b.strip_prefix('>') {
+                Some(b) => TextPartGradient { color: b.into(), angle: 20.0, repeat: 1.5, speed: 1.0, shift: 0.3 },
+                None => TextPartGradient { color: b.into(), angle: 20.0, ..Default::default() },
+            });
+            TextPart { color: a.into(), gradient, ranges: r.to_vec(), underline, ..Default::default() }
         };
         let (w, h) = (480usize, 270usize);
         let shot = |style: &TextStyle, fx: Vec<VideoEffect>| {
@@ -2621,6 +2736,7 @@ mod tests {
         border.set("border", 6.0);
         border.set("color", lemonteavideo_core::keyframe::pack_rgba([0, 0, 255, 255]));
         let line_grad = "#00FF00>#FF4000";
+        let line_flow = "#00FF00>>#FF4000";
         for (outline, color, vertical, fx) in [
             (0.0, "", false, vec![]),
             (6.0, "", false, vec![]),
@@ -2630,8 +2746,10 @@ mod tests {
             (0.0, line_grad, false, vec![]),
             (5.0, line_grad, false, vec![border]),
             (6.0, line_grad, true, vec![]),
+            (0.0, line_flow, false, vec![]),
+            (5.0, line_flow, true, vec![]),
         ] {
-            let second = if color == line_grad { "#FFFF00>#FF00FF" } else { "#FFFF00" };
+            let second = if color == line_grad { "#FFFF00>#FF00FF" } else if color == line_flow { "#FFFF00>>#FF00FF" } else { "#FFFF00" };
             let style = TextStyle {
                 size: if vertical { 44.0 } else { 70.0 },
                 outline_width: outline,

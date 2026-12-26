@@ -30,6 +30,7 @@ fn run_export(p: &Project, timeline: &str, out: &Path, ff: &Path, args: &[String
         chapters: false,
         gpu: None,
         frame_rate: None,
+        sdr: false,
     };
     export(p, &spec, |_| {}).unwrap().encoder_note.unwrap_or_default()
 }

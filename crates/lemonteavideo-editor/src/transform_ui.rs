@@ -97,8 +97,8 @@ impl TransformUi {
                             .iter()
                             .find(|e| e.kind == lemonteavideo_core::effects::EffectKind::TextBorder)
                             .map_or(0.0, |e| e.get("border").max(0.0).ceil());
-                        // 位置は大きさに関係ないので外す（ドラッグで動かすたびに描き直さないように）
-                        let key = format!("{text}\u{0}{:?}\u{0}{border}", TextStyle { x: 0.0, y: 0.0, ..style.clone() });
+                        // 位置・要素の色は大きさに関係ないので外す（ドラッグで動かすたび・色が変わるたびに測り直さないように）
+                        let key = format!("{text}\u{0}{:?}\u{0}{border}", TextStyle { x: 0.0, y: 0.0, parts: Vec::new(), ..style.clone() });
                         if !self.text_sizes.contains_key(&key) {
                             if self.text_sizes.len() > 256 {
                                 self.text_sizes.clear();

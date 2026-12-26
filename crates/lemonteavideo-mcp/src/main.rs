@@ -34,6 +34,7 @@ fn main() {
     lemonteavideo_media::dll_search::guard();
     // 落ちたとき・パニックしたときにクラッシュレポートを書く (標準出力には何も出さない)
     lemonteavideo_media::crash::install("MCP サーバー");
+    lemonteavideo_media::proxy::load_spare_dir();
     let stdin = std::io::stdin();
     let mut stdout = protocol_out();
     let mut server = tools::Server::default();

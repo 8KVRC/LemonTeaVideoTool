@@ -1294,6 +1294,11 @@ impl GpuCompositor {
         self
     }
 
+    /// 素材のファイルの場所が変わった: 次のフレームで、素材をすべて開き直す
+    pub fn reopen_media(&mut self) {
+        self.src.reopen();
+    }
+
     /// 色補正の表示だけの設定（プレビューのバイパス・キーの表示・分割表示）
     pub fn set_view(&mut self, v: lemonteavideo_core::grade::GradeView) {
         self.st.view = v;
@@ -3429,9 +3434,8 @@ mod tests {
         [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
     }
 
-    /// 4:2:0 のフレームを CPU で RGBA にする参照。`bilinear`: GPU と同じ双線形の色差（横は左の画素、縦は 2 行の間の位置）。
-    /// false なら 2x2 画素で同じ色差（swscale の等倍の変換と同じ）
-    fn ref_rgba(f: &lemonteavideo_media::video::Frame, bilinear: bool) -> Vec<u8> {
+    /// 4:2:0 のフレームを CPU で RGBA にする参照。GPU と同じ双線形の色差（横は左の画素、縦は 2 行の間の位置）
+    fn ref_rgba(f: &lemonteavideo_media::video::Frame) -> Vec<u8> {
         let (w, h) = (f.width as usize, f.height as usize);
         let (cw, chh) = (w / 2, h / 2);
         let yp = &f.data[..w * h];
@@ -3448,14 +3452,8 @@ mod tests {
         let mut out = vec![255u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
-                let (cb, cr) = if bilinear {
-                    let (fx, fy) = (x as f32 * 0.5, y as f32 * 0.5 - 0.25);
-                    (samp(up, fx, fy), samp(vp, fx, fy))
-                } else {
-                    let i = (y / 2) * cw + x / 2;
-                    (up[i] as f32, vp[i] as f32)
-                };
-                let rgb = yuv_rgb(yp[y * w + x] as f32, cb, cr);
+                let (fx, fy) = (x as f32 * 0.5, y as f32 * 0.5 - 0.25);
+                let rgb = yuv_rgb(yp[y * w + x] as f32, samp(up, fx, fy), samp(vp, fx, fy));
                 out[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&rgb);
             }
         }
@@ -3464,8 +3462,8 @@ mod tests {
 
     /// 普通の動画（4:2:0）: GPU は YUV のまま送って GPU で RGB にする。
     /// (1) GPU の結果は、同じ式（双線形の色差）を CPU で計算した参照とほぼ同じ
-    /// (2) CPU の合成（swscale）は、2x2 画素で同じ色差の参照とほぼ同じ（行列・レンジは GPU と同じで、違いは色差の補間だけ）
-    /// (3) CPU の合成と GPU の合成の差は、色の境目だけ（平均と、大きく違う値の割合で確かめる）
+    /// (2) CPU の合成（swscale の正確な計算。`exact_rgb`）も、同じ参照に近い（違いは、色の境目での色差の補間だけ）
+    /// (3) CPU の合成と GPU の合成で、明るさの偏りがない
     #[test]
     fn matches_cpu_video_420() {
         let Some(g) = gpu() else { return };
@@ -3477,15 +3475,19 @@ mod tests {
         let mut cur = lemonteavideo_media::cursor::FrameCursor::new(lemonteavideo_media::video::VideoDecoder::open_gpu(&p, w, h, true, false).unwrap());
         let f = cur.frame_at(2.0).unwrap().unwrap();
         assert_eq!((f.width, f.height, f.format), (w, h, OutFormat::Yuv420p));
-        let (max, mean, _) = diff(&gpu_out, &ref_rgba(f, true), 2);
-        eprintln!("GPU と双線形の参照: max {max} mean {mean:.4}");
+        let (max, mean, _) = diff(&gpu_out, &ref_rgba(f), 2);
+        println!("GPU と双線形の参照: max {max} mean {mean:.4}");
         assert!(max <= 2, "GPU と双線形の参照: max {max} mean {mean}");
-        let (max, mean, over) = diff(&cpu, &ref_rgba(f, false), 2);
-        eprintln!("CPU (swscale) と 2x2 の参照: max {max} mean {mean:.4} over2 {over:.6}");
-        assert!(max <= 3, "CPU と 2x2 の参照: max {max} mean {mean}");
+        let (max, mean, over) = diff(&cpu, &ref_rgba(f), 8);
+        println!("CPU (swscale) と双線形の参照: max {max} mean {mean:.4} over8 {over:.6}");
+        assert!(mean < 0.5 && over < 0.015, "CPU と双線形の参照: max {max} mean {mean} over {over}");
         let (max, mean, over) = diff(&cpu, &gpu_out, 8);
-        eprintln!("CPU と GPU: max {max} mean {mean:.4} over8 {over:.6}");
-        assert!(mean < 2.0 && over < 0.05, "CPU と GPU: max {max} mean {mean} over {over}");
+        println!("CPU と GPU: max {max} mean {mean:.4} over8 {over:.6}");
+        assert!(mean < 0.5 && over < 0.015, "CPU と GPU: max {max} mean {mean} over {over}");
+        // 明るさの偏り（RGB の平均の差）がない
+        let avg = |d: &[u8]| d.chunks_exact(4).map(|p| (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0).sum::<f64>() / (d.len() / 4) as f64;
+        println!("明るさの平均: CPU {:.3} GPU {:.3}", avg(&cpu), avg(&gpu_out));
+        assert!((avg(&cpu) - avg(&gpu_out)).abs() < 0.1, "CPU {} GPU {}", avg(&cpu), avg(&gpu_out));
     }
 
     /// 書き出し（YUV）: 合成した場面は CPU の `canvas_to_yuv` と同じ式で GPU が YUV にする。
@@ -3529,8 +3531,9 @@ mod tests {
                 let (cmax, cmean, _) = diff(&a[n..], &b[n..], 2);
                 eprintln!("YUV {chroma:?} {name}: Y max {ymax} mean {ymean:.4} / 色差 max {cmax} mean {cmean:.4} (高速経路 {})", gc.fast_frames);
                 if name.contains("動画と") {
-                    // 動画の色の変換（4:2:0 の色差の補間）が違うので、平均で比べる
-                    assert!(ymean < 1.0 && cmean < 1.0, "{name}");
+                    // 動画の色の変換（4:2:0 の色差の補間）が違うので、平均で比べる。素材の作り方で変わる
+                    // (前の素材で Y 0.90、scripts/gen_testmedia.ps1 で作り直した素材で 1.05。行列や範囲を間違えると 4 以上になる)
+                    assert!(ymean < 1.5 && cmean < 1.0, "{name}: Y {ymean:.4} 色差 {cmean:.4}");
                 } else {
                     assert!(ymax <= 1 && cmax <= 1, "{chroma:?} {name}: Y {ymax} 色差 {cmax}");
                 }

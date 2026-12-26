@@ -1,17 +1,17 @@
-﻿# RX 7900 XTX で、GPU で合成した書き出しの 30 フレームのうち 1 フレームだけ絵が違った件 (2026-12-23 のキット) を調べる。
-# check_fx.bat から呼ぶ。Windows 標準の PowerShell 5.1 で動くように書く (PowerShell 7 の書き方は使わない)。
+﻿# RX 7900 XTX で、DirectX 12 で読んだ絵がたまに帯の形に壊れる件 (2026-12-26 の結果) が、直した版で出なくなったかを確かめる。check_fx.bat から呼ぶ。
+# Windows 標準の PowerShell 5.1 で動くように書く (PowerShell 7 の書き方は使わない)。
 #
-# 同じ書き出し (色補正とエフェクト、10-bit、1920x1080) を、読み方・合成の仕方を変えて何度も繰り返し、フレームごとの中身を比べる。
-#   A   DirectX 12 で読む・GPU で合成 (違いが出たときと同じ)
-#   A2  A と同じで、読んだ素材の絵の中身 (ハッシュ) も記録する → 読み込みと合成のどちらの問題か分かる
-#   B   CPU で読む・GPU で合成
-#   C   DirectX 12 で読む・CPU で合成
-#   D   Vulkan で読む・GPU (Vulkan) で合成
-#   E   A と同じで、GPU への命令を細かく分けて出す
-#   F   A と同じで、長く (0〜8 秒) 書き出す
-# 違うフレームがあれば、その絵と正しい絵を PNG で、動画も RESULT_FX_images.zip に入れる。結果は RESULT_FX.txt。
-# この PC の設定は変えない (設定・キャッシュは展開したフォルダの work の中)。
-param([double]$Scale = 1.0, [string]$Only = '', [int]$TestBlank = 0)
+# 分かっていること: 8K の動画を 3840x2160 に縮めるのを GPU のドライバーに任せると、400 枚に 1 枚ほど、縦横を 64 に割った帯の形に暗く・明るくなる。
+# 同時に読んだ 2 本の素材に、同じ帯が出る。取り出し方を変えても減らず、Vulkan で読むと出ない。
+#
+# 同じ書き出し (0〜8 秒、1 回に約 600 枚) を、読み方を変えながら交互に繰り返し、読んだ絵の中身を 1 枚ずつ比べる。
+#   old   前の読み方 (1.0.0 と同じ。ドライバーの縮小)。今日も同じことが起きているかを見る
+#   new   DirectX 12 で読み、縮小はこのソフトの計算で行う
+#   auto  次の版の「自動」(AMD の GPU では Vulkan で読む)。合成は DirectX 12
+# 前の確かめと条件をそろえて、奇数の巡では合成の命令を細かく分け、偶数の巡では分けない。
+# 結果は RESULT_FX.txt と、違う絵の RESULT_FX_images.zip。この PC の設定は変えない (設定・キャッシュは展開したフォルダの work の中)。
+#   -Rounds 回数  -MaxMinutes この分数を過ぎたら切り上げ  -Only old,new (絞る)  -SelfTest (絵の違いの調べ方の確認。わざと 1 枚違うことにする)
+param([int]$Rounds = 12, [double]$MaxMinutes = 18, [string]$Only = '', [switch]$SelfTest)
 
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -20,11 +20,11 @@ $bin = Join-Path $root 'bin'
 $media = Join-Path $root 'media'
 $work = Join-Path $root 'work'
 $out = Join-Path $work 'out'
-$shots = Join-Path $work 'images'
-foreach ($d in @($work, $out, $shots, "$work\appdata", "$work\localappdata")) { New-Item -ItemType Directory -Force $d | Out-Null }
-# 前に実行した分の絵が混ざらないように (このフォルダの中の、自分で作ったものだけ)
-Get-ChildItem -File $shots | Remove-Item
-Get-ChildItem -File $out | Remove-Item
+$odd = Join-Path $work 'odd'
+$img = Join-Path $work 'images'
+foreach ($d in @($work, $out, $odd, $img, "$work\appdata", "$work\localappdata")) { New-Item -ItemType Directory -Force $d | Out-Null }
+# このフォルダの中の、前に自分で作ったものだけ
+Get-ChildItem -File $out, $odd, $img | Remove-Item
 $env:APPDATA = "$work\appdata"
 $env:LOCALAPPDATA = "$work\localappdata"
 $env:PATH = "$bin;$env:PATH"
@@ -34,6 +34,8 @@ Get-ChildItem env: | Where-Object { $_.Name -like 'LEMONTEAVIDEO_*' } | ForEach-
 $cli = Join-Path $bin 'lemonteavideo-cli.exe'
 $ffmpeg = Join-Path $bin 'ffmpeg.exe'
 $report = Join-Path $root 'RESULT_FX.txt'
+$zip = Join-Path $root 'RESULT_FX_images.zip'
+Remove-Item $zip, (Join-Path $work 'ref_*.txt') -ErrorAction SilentlyContinue
 $lines = New-Object System.Collections.Generic.List[string]
 $utf8bom = New-Object System.Text.UTF8Encoding($true)
 function Log([string]$s) {
@@ -42,8 +44,8 @@ function Log([string]$s) {
     [IO.File]::WriteAllLines($report, $lines, $utf8bom)
 }
 
-# 外のプログラムを実行する。$envs は一時的に設定する環境変数。作業フォルダは work\out
-function Run([string]$exe, [string[]]$argv, [hashtable]$envs = @{}, [int]$timeoutSec = 600) {
+# 外のプログラムを、終わるまで待って実行する (途中で止めると GPU の仕事が残ることがあるので、時間の上限は長くする)
+function Run([string]$exe, [string[]]$argv, [hashtable]$envs = @{}) {
     $so = Join-Path $work 'stdout.txt'
     $se = Join-Path $work 'stderr.txt'
     foreach ($k in $envs.Keys) { Set-Item "env:$k" ([string]$envs[$k]) }
@@ -54,7 +56,7 @@ function Run([string]$exe, [string[]]$argv, [hashtable]$envs = @{}, [int]$timeou
     try {
         $p = Start-Process -FilePath $exe -ArgumentList ($quoted -join ' ') -NoNewWindow -PassThru -WorkingDirectory $out -RedirectStandardOutput $so -RedirectStandardError $se
         $null = $p.Handle
-        if (-not $p.WaitForExit($timeoutSec * 1000)) { try { $p.Kill() } catch {} }
+        if (-not $p.WaitForExit(900000)) { try { $p.Kill() } catch {} }
         $p.WaitForExit()
         $code = $p.ExitCode
     } catch { [IO.File]::WriteAllText($se, "起動できません: $_") }
@@ -62,145 +64,35 @@ function Run([string]$exe, [string[]]$argv, [hashtable]$envs = @{}, [int]$timeou
     $o = ''; $e = ''
     if (Test-Path $so) { $o = [IO.File]::ReadAllText($so, [Text.Encoding]::UTF8) }
     if (Test-Path $se) { $e = [IO.File]::ReadAllText($se, [Text.Encoding]::UTF8) }
-    return @{ Out = $o; Err = $e; Code = $code; Secs = $sw.Elapsed.TotalSeconds }
+    return @{ Text = $o + "`n" + $e; Code = $code; Secs = $sw.Elapsed.TotalSeconds }
 }
 
-# 動画のフレームごとの中身 (MD5) の並び
-function FrameSums([string]$name) {
-    $r = Run $ffmpeg @('-hide_banner', '-v', 'error', '-y', '-i', $name, '-map', '0:v', '-f', 'framemd5', 'sums.txt')
-    $s = @()
-    if ($r.Code -eq 0) {
-        foreach ($l in [IO.File]::ReadAllLines((Join-Path $out 'sums.txt'))) { if (-not $l.StartsWith('#')) { $s += ($l -split ',')[-1].Trim() } }
-    }
-    return , $s
+# 記録の集まりから、絵ごとに一番多い中身を選ぶ (同じ読み方なら、正しい絵はいつも同じ)
+function Majority($logs) {
+    $count = @{}
+    foreach ($t in $logs) { foreach ($k in $t.Keys) { if (-not $count.ContainsKey($k)) { $count[$k] = @{} }; $h = $t[$k][0]; $count[$k][$h] = 1 + [int]$count[$k][$h] } }
+    $right = @{}
+    foreach ($k in $count.Keys) { $right[$k] = ($count[$k].GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key }
+    return $right
 }
 
-# 2 つの動画のフレームごとの PSNR (dB。同じなら 999)
-function FramePsnr([string]$a, [string]$b) {
-    $null = Run $ffmpeg @('-hide_banner', '-v', 'error', '-i', $a, '-i', $b, '-lavfi', '[0:v][1:v]psnr=stats_file=psnr.txt', '-f', 'null', '-')
-    $v = @()
-    $f = Join-Path $out 'psnr.txt'
-    if (Test-Path $f) {
-        foreach ($l in [IO.File]::ReadAllLines($f)) {
-            $m = [regex]::Match($l, 'psnr_avg:(\S+)')
-            if ($m.Success) { if ($m.Groups[1].Value -eq 'inf') { $v += 999.0 } else { $v += [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) } }
-        }
-        Remove-Item $f
-    }
-    return , $v
-}
-
-function SavePng([string]$video, [int]$frame, [string]$png) {
-    $null = Run $ffmpeg @('-hide_banner', '-v', 'error', '-y', '-i', $video, '-vf', "select=eq(n\,$frame)", '-frames:v', '1', (Join-Path $shots $png))
-}
-
-# 素材の絵の記録 (FRAME) を「素材 時刻」→ 中身 (絵がなければ none) の表に。進み具合の表示と同じ行に続くことがあるので、行の頭とは限らない
-function FrameLog([string]$err) {
-    $t = @{}
-    foreach ($m in [regex]::Matches($err, 'FRAME (\S+) (\S+) (none|pts=\S+ \S+ \S+ hash=\S+ mean=[\d.]+)')) {
-        $k = $m.Groups[1].Value + ' ' + $m.Groups[2].Value
-        $v = $m.Groups[3].Value
-        # 同じ時刻の絵を 2 回読んで中身が違えば、両方を残す
-        if (-not $t.ContainsKey($k)) { $t[$k] = $v } elseif (-not $t[$k].Contains($v)) { $t[$k] += ' / ' + $v }
-    }
-    return $t
-}
-
-$script:bad = 0        # 絵が違うフレームのあった書き出しの数
-$script:kept = 0       # ZIP に入れる動画の数
-$refs = [ordered]@{}   # 条件ごとの、多数の書き出しと同じ 1 本
-
-function RunCase($c) {
-    if ($Only -ne '' -and $Only -ne $c.Id) { return }
-    $n = [Math]::Max(2, [int][Math]::Round($c.N * $Scale))
-    Log ''
-    Log ("==== {0}: {1} ({2} 回)  ({3:HH:mm:ss})" -f $c.Id, $c.Name, $n, (Get-Date))
-    $files = @(); $sums = @(); $logs = @(); $fails = 0
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    for ($i = 1; $i -le $n; $i++) {
-        # 遅い PC でも終わるように、条件ごとの時間の上限
-        if ($i -gt 2 -and $sw.Elapsed.TotalSeconds -gt $c.Max) { Log ("   時間がかかるので {0} 回で切り上げます" -f ($i - 1)); break }
-        $f = "$($c.Id)_$i.mkv"
-        $envs = @{ LEMONTEAVIDEO_DECODE_PATH = $c.Path; LEMONTEAVIDEO_GPU_SPLIT = $c.Split }
-        if ($c.Log) { $envs['LEMONTEAVIDEO_FRAME_LOG'] = '1' }
-        $argv = @('export', $proj, '--from', $c.From, '--duration', $c.Len, '--size', 'fhd', '--args', '-c:v ffv1 -level 3 -an', '-o', (Join-Path $out $f))
-        if ($c.Cpu) { $argv += '--cpu-compose' }
-        $r = Run $cli $argv $envs
-        $text = $r.Out + "`n" + $r.Err
-        if ($i -eq 1) { foreach ($l in ($text -split "`r`n|`r|`n")) { if ($l -match '^\s*(合成:|合成した)') { Log "   $($l.Trim())" } } }
-        foreach ($l in ($text -split "`r`n|`r|`n")) { if ($l -match '失敗|開き直|panicked|[Ee]rror') { Log "   [$i 回目] $($l.Trim())" } }
-        $s = @()
-        if ($r.Code -eq 0 -and (Test-Path (Join-Path $out $f))) { $s = FrameSums $f }
-        if ($s.Count -eq 0) { $fails++; Log "   [$i 回目] 書き出せませんでした (終了コード $($r.Code))"; continue }
-        # 自己テスト: わざと 1 回分の 1 フレームを違うことにする
-        if ($TestBlank -gt 0 -and $i -eq 2 -and $c.Id -eq 'A') {
-            $null = Run $ffmpeg @('-hide_banner', '-v', 'error', '-y', '-i', $f, '-vf', "drawbox=color=black:t=fill:enable='eq(n\,$TestBlank)'", '-c:v', 'ffv1', '-level', '3', 'blank.mkv')
-            Move-Item -Force (Join-Path $out 'blank.mkv') (Join-Path $out $f)
-            $s = FrameSums $f
-        }
-        $files += $f; $sums += , $s
-        if ($c.Log) { $logs += , (FrameLog $r.Err) }
-        Write-Host ("   {0}/{1}  {2:N1} 秒" -f $i, $n, $r.Secs)
-    }
-    if ($files.Count -eq 0) { return }
-    # フレームごとに、いちばん多い中身を「ふつう」とする
-    $frames = ($sums | ForEach-Object { $_.Count } | Measure-Object -Maximum).Maximum
-    $usual = @()
-    for ($k = 0; $k -lt $frames; $k++) {
-        $usual += ($sums | ForEach-Object { if ($k -lt $_.Count) { $_[$k] } else { '-' } } | Group-Object | Sort-Object Count -Descending | Select-Object -First 1).Name
-    }
-    $odd = @()
-    $best = 0; $bestDiff = [int]::MaxValue
-    for ($i = 0; $i -lt $files.Count; $i++) {
-        $d = 0
-        for ($k = 0; $k -lt $frames; $k++) { if ($k -ge $sums[$i].Count -or $sums[$i][$k] -ne $usual[$k]) { $d++ } }
-        if ($d -gt 0) { $odd += $i }
-        if ($d -lt $bestDiff) { $bestDiff = $d; $best = $i }
-    }
-    Log ("   {0} 回、{1} フレームずつ、かかった時間 {2:N0} 秒。ほかと中身の違う書き出し: {3} 回{4}" -f $files.Count, $frames, $sw.Elapsed.TotalSeconds, $odd.Count, $(if ($fails) { "、失敗 $fails 回" } else { '' }))
-    foreach ($i in $odd) {
-        if ($i -eq $best) { continue }
-        $p = FramePsnr $files[$i] $files[$best]
-        $lo = @()
-        for ($k = 0; $k -lt $p.Count; $k++) { if ($p[$k] -lt 40) { $lo += $k } }
-        $min = ($p | Measure-Object -Minimum).Minimum
-        Log ("   [{0}] 一番低いフレーム {1:N2} dB、絵の違うフレーム (40 dB より下): {2}" -f $files[$i], $min, $(if ($lo.Count) { ($lo | Select-Object -First 12 | ForEach-Object { '{0} 番 ({1:N1} dB)' -f $_, $p[$_] }) -join '、' } else { 'なし (ごくわずかな違い)' }))
-        if ($lo.Count -gt 0) {
-            $script:bad++
-            if ($script:kept -lt 6) {
-                $script:kept++
-                foreach ($k in ($lo | Select-Object -First 3)) {
-                    SavePng $files[$i] $k ("{0}_{1:D3}_bad.png" -f [IO.Path]::GetFileNameWithoutExtension($files[$i]), $k)
-                    SavePng $files[$best] $k ("{0}_{1:D3}_good.png" -f [IO.Path]::GetFileNameWithoutExtension($files[$i]), $k)
-                }
-                # 長い書き出しは大きいので、違うフレームの前後だけにする
-                $st = [Math]::Max(0, $lo[0] - 5)
-                $null = Run $ffmpeg @('-hide_banner', '-v', 'error', '-y', '-i', $files[$i], '-vf', "trim=start_frame=${st}:end_frame=$($lo[0] + 6)", '-c:v', 'ffv1', '-level', '3', (Join-Path $shots ("{0}_from{1}.mkv" -f [IO.Path]::GetFileNameWithoutExtension($files[$i]), $st)))
-            }
-        }
-    }
-    # 読んだ素材の絵が、ほかの回と違うか
-    if ($logs.Count -gt 0) {
-        $keys = $logs | ForEach-Object { $_.Keys } | Sort-Object -Unique
-        $diff = 0
-        foreach ($key in $keys) {
-            $g = @($logs | ForEach-Object { if ($_.ContainsKey($key)) { $_[$key] } else { '(なし)' } } | Group-Object | Sort-Object Count -Descending)
-            if ($g.Count -gt 1) {
-                $diff++
-                if ($diff -le 12) { Log ("   読んだ絵の違い: {0}" -f $key); foreach ($x in ($g | Select-Object -First 4)) { Log ("      {0} 回: {1}" -f $x.Count, $x.Name) } }
-            }
-        }
-        Log ("   読んだ素材の絵 {0} 枚のうち、回によって中身の違うもの: {1} 枚" -f @($keys).Count, $diff)
-    }
-    # 多数と同じ 1 本だけ残す
-    $keep = "ref_$($c.Id).mkv"
-    Move-Item -Force (Join-Path $out $files[$best]) (Join-Path $out $keep)
-    foreach ($f in $files) { $x = Join-Path $out $f; if (Test-Path $x) { Remove-Item $x } }
-    if ($c.Len -eq '0.5') { $refs[$c.Id] = $keep }
+$cases = @(
+    @{ Id = 'old'; Name = 'DirectX 12: 前の読み方 (1.0.0 と同じ)'; Path = 'd3d12va'; Read = 'ffmpeg' },
+    @{ Id = 'new'; Name = 'DirectX 12: 縮小をこのソフトの計算にしたもの'; Path = 'd3d12va'; Read = 'own' },
+    @{ Id = 'auto'; Name = '次の版の「自動」'; Path = 'auto'; Read = 'own' }
+)
+$order = 'old', 'new', 'auto', 'new', 'auto', 'new'
+$byId = @{}
+foreach ($c in $cases) {
+    if (-not $c.From) { $c.From = '0' }
+    if (-not $c.Len) { $c.Len = '8' }
+    $c.Runs = 0; $c.Frames = 0; $c.Secs = 0.0; $c.Fails = 0; $c.Tags = @(); $c.Ref = ''; $c.Dev = ''
+    $c.Logs = New-Object System.Collections.Generic.List[object]
+    $byId[$c.Id] = $c
 }
 
 $started = Get-Date
-Log 'LemonTea Video Tool GPU の確かめ (色補正とエフェクトの 1 フレームの違い)'
+Log 'LemonTea Video Tool GPU の確かめ 3 (DirectX 12 の縮小を直した版)'
 Log ("開始 {0:yyyy-MM-dd HH:mm:ss}  フォルダ {1}" -f $started, $root)
 try {
     $os = Get-CimInstance Win32_OperatingSystem
@@ -214,46 +106,103 @@ $proj = Join-Path $media 'compose_fx_run.ltvproj'
 $fxText = [IO.File]::ReadAllText((Join-Path $media 'compose_fx.ltvproj'), [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($proj, $fxText.Replace('__MEDIA__', $media.Replace('\', '/')), (New-Object Text.UTF8Encoding($false)))
 
-$cases = @(
-    @{ Id = 'A'; Name = 'DirectX 12 で読む・GPU で合成 (違いが出たときと同じ)'; Path = 'd3d12va'; N = 25; Max = 210 },
-    @{ Id = 'A2'; Name = 'A と同じ・読んだ素材の絵も記録'; Path = 'd3d12va'; N = 25; Max = 210; Log = $true },
-    @{ Id = 'B'; Name = 'CPU で読む・GPU で合成'; Path = 'cpu'; N = 12; Max = 120; Log = $true },
-    @{ Id = 'C'; Name = 'DirectX 12 で読む・CPU で合成'; Path = 'd3d12va'; N = 8; Max = 120; Log = $true; Cpu = $true },
-    @{ Id = 'D'; Name = 'Vulkan で読む・GPU で合成'; Path = 'vulkan'; N = 12; Max = 120; Log = $true },
-    @{ Id = 'E'; Name = 'A と同じ・GPU への命令を細かく分ける'; Path = 'd3d12va'; N = 12; Max = 120; Split = '1' },
-    @{ Id = 'F'; Name = 'A と同じ・長い書き出し (0〜8 秒)'; Path = 'd3d12va'; N = 4; Max = 120; From = '0'; Len = '8'; Log = $true }
-)
-foreach ($c in $cases) {
-    if (-not $c.Split) { $c.Split = '0' }
-    if (-not $c.From) { $c.From = '4.5' }
-    if (-not $c.Len) { $c.Len = '0.5' }
-    RunCase $c
-}
-
-Log ''
-Log '==== 条件どうしの見比べ (ふつうは 40 dB 以上。読み方と合成の仕方でわずかに違うのは正しい)'
-$ids = @($refs.Keys)
-$base = if ($refs.Contains('C')) { 'C' } elseif ($ids.Count) { $ids[0] } else { '' }
-foreach ($id in $ids) {
-    if ($id -eq $base) { continue }
-    $p = FramePsnr $refs[$id] $refs[$base]
-    if ($p.Count -eq 0) { Log "   $id と ${base}: 比べられません"; continue }
-    $min = ($p | Measure-Object -Minimum).Minimum
-    $at = [array]::IndexOf($p, $min)
-    Log ("   {0} と {1}: 平均 {2:N2} dB、一番低いフレーム {3:N2} dB ({4} 番)" -f $id, $base, ($p | Measure-Object -Average).Average, $min, $at)
-    # いつも同じフレームが違うなら、上の「ほかの回との違い」には出ないので、ここで絵を残す
-    if ($min -lt 40) {
-        $script:bad++
-        SavePng $refs[$id] $at ("case_{0}_{1:D3}.png" -f $id, $at)
-        SavePng $refs[$base] $at ("case_{0}_{1:D3}.png" -f $base, $at)
+# 交互に繰り返す (温度やほかの仕事の影響が、どの取り出し方にも同じように入るように)
+$shown = @{}
+$sw = [Diagnostics.Stopwatch]::StartNew()
+for ($round = 1; $round -le $Rounds; $round++) {
+    if ($round -gt 2 -and $sw.Elapsed.TotalMinutes -gt $MaxMinutes) { Log ("時間がかかるので {0} 巡で切り上げます" -f ($round - 1)); break }
+    # 同じ読み方の結果が 3 回分たまったら、正しい絵の一覧を渡して、違う絵が出たらその中身も残す
+    foreach ($c in $cases) {
+        if ($c.Ref -or $c.Logs.Count -lt 3) { continue }
+        $right = Majority $c.Logs
+        $keys = @($right.Keys | Sort-Object)
+        if ($SelfTest) { $right[$keys[10]] = '0000000000000000' }
+        $c.Ref = Join-Path $work "ref_$($c.Id).txt"
+        [IO.File]::WriteAllLines($c.Ref, [string[]]@($keys | ForEach-Object { "$_ $($right[$_])" }))
+    }
+    foreach ($id in $order) {
+        $c = $byId[$id]
+        if ($Only -ne '' -and ($Only -split ',') -notcontains $id) { continue }
+        $f = "$id.mkv"
+        $split = '0'; if ($round % 2) { $split = '1' }
+        $tag = "$round 巡目・" + $(if ($split -eq '1') { '分ける' } else { '分けない' })
+        $envs = @{ LEMONTEAVIDEO_DECODE_PATH = $c.Path; LEMONTEAVIDEO_D3D12_READ = $c.Read; LEMONTEAVIDEO_GPU_SPLIT = $split; LEMONTEAVIDEO_FRAME_LOG = '1' }
+        if ($c.Ref) { $envs['LEMONTEAVIDEO_FRAME_REF'] = $c.Ref }
+        $r = Run $cli @('export', $proj, '--from', $c.From, '--duration', $c.Len, '--size', 'fhd', '--args', '-c:v ffv1 -level 3 -an', '-o', (Join-Path $out $f)) $envs
+        $text = $r.Text -split "`r`n|`r|`n"
+        if (-not $shown[$id]) { foreach ($l in $text) { if ($l -match '^\s*(合成:|デコード)') { Log ("   [{0}] {1}" -f $id, $l.Trim()) } }; $shown[$id] = $true }
+        foreach ($l in $text) { if ($l -match '失敗|開き直|応答がありません|panicked|[Ee]rror') { Log ("   [{0} {1} 巡目] {2}" -f $id, $round, $l.Trim()) } }
+        if ($r.Code -ne 0) { $c.Fails++; Log ("   [{0} {1} 巡目] 書き出せませんでした (終了コード {2})" -f $id, $round, $r.Code); continue }
+        $c.Runs++; $c.Secs += $r.Secs
+        # 素材の絵の記録 (FRAME) を「素材 時刻」→ 中身に。進み具合の表示と同じ行に続くことがあるので、行の頭とは限らない
+        $t = @{}
+        foreach ($x in [regex]::Matches($r.Text, 'FRAME (\S+) (\S+) pts=\S+ (\S+ \S+) hash=(\S+) mean=([\d.]+)( ODD[^\r\n]*)?')) {
+            $t[$x.Groups[1].Value + ' ' + $x.Groups[2].Value] = @($x.Groups[4].Value, $x.Groups[5].Value, $x.Groups[6].Value.Trim(), $x.Groups[3].Value)
+        }
+        if ($SelfTest -and $id -eq 'old' -and $round -eq 2 -and $t.Count -gt 3) { $t[@($t.Keys | Sort-Object)[3]][0] = 'ffffffffffffffff' }
+        $c.Frames += $t.Count
+        $c.Logs.Add($t)
+        $c.Tags += $tag
+        Remove-Item (Join-Path $out $f) -ErrorAction SilentlyContinue
+        Write-Host ("  {0,2}/{1} 巡目  {2,-8} {3,5:N1} 秒  {4}" -f $round, $Rounds, $id, $r.Secs, $tag)
     }
 }
 
+# 読み方ごとに、一番多い中身を正しい絵とする (同じ読み方なら、正しい絵はいつも同じ)
 Log ''
-if ($script:bad -gt 0) { Log ("まとめ: 絵の違うフレームが見つかりました ({0} 件)" -f $script:bad) } else { Log 'まとめ: 絵の違うフレームは見つかりませんでした' }
-$zip = Join-Path $root 'RESULT_FX_images.zip'
-Remove-Item $zip -ErrorAction SilentlyContinue
-# 違いがなくても、条件ごとの 1 枚を入れておく
-foreach ($id in $ids) { SavePng $refs[$id] 8 ("ref_{0}_008.png" -f $id) }
-try { Compress-Archive -Path (Join-Path $shots '*') -DestinationPath $zip -ErrorAction Stop; Log "画像: $zip" } catch { Log "画像をまとめられません: $_" }
+Log '==== 結果: 読んだ絵の中身'
+$bad = @{}
+foreach ($c in $cases) {
+    if (-not $c.Logs.Count) { continue }
+    $right = Majority $c.Logs
+    $mean = @{}
+    foreach ($t in $c.Logs) { foreach ($k in $t.Keys) { if (-not $mean.ContainsKey($k) -and $t[$k][0] -eq $right[$k]) { $mean[$k] = $t[$k][1] } } }
+    $list = @(); $n = 0
+    foreach ($t in $c.Logs) {
+        $n++
+        foreach ($k in ($t.Keys | Sort-Object)) { if ($t[$k][0] -ne $right[$k]) { $list += ("{0}  {1}  明るさ {2} (正しい絵 {3}) {4} ({5})" -f $c.Tags[$n - 1], $k, $t[$k][1], $mean[$k], $t[$k][2], $t[$k][3]) } }
+    }
+    $bad[$c.Id] = $list
+    # 開発用の PC で読んだ絵の一覧があれば、それとも比べる (GPU が違っても同じ絵になるか)
+    $dev = Join-Path $media "dev_$($c.Id).txt"
+    if (Test-Path $dev) {
+        $same = 0; $all = 0
+        foreach ($l in [IO.File]::ReadAllLines($dev)) { $i = $l.LastIndexOf(' '); if ($i -le 0) { continue }; $k = $l.Substring(0, $i); if ($right.ContainsKey($k)) { $all++; if ($right[$k] -eq $l.Substring($i + 1)) { $same++ } } }
+        $c.Dev = "開発用の PC の絵とまったく同じ $same / $all"
+    }
+}
+foreach ($c in $cases) {
+    if (-not $c.Logs.Count) { continue }
+    $list = @($bad[$c.Id])
+    Log ("{0}: {1} 回・{2} 枚のうち、中身の違う絵 {3} 枚  (1 回 {4:N1} 秒{5})  {6}" -f $c.Id, $c.Runs, $c.Frames, $list.Count, ($c.Secs / [Math]::Max(1, $c.Runs)), $(if ($c.Fails) { "、失敗 $($c.Fails) 回" } else { '' }), $c.Name)
+    if ($c.Dev) { Log "     $($c.Dev)" }
+    foreach ($l in ($list | Select-Object -First 40)) { Log "     $l" }
+    if ($list.Count -gt 40) { Log ("     … ほか {0} 枚" -f ($list.Count - 40)) }
+}
+Log ''
+Log 'まとめ (中身の違う絵の割合)'
+foreach ($c in $cases) {
+    if (-not $c.Logs.Count) { continue }
+    $n = @(0, 0); $all = @(0, 0)
+    for ($k = 0; $k -lt $c.Logs.Count; $k++) { $all[[int]($c.Tags[$k] -like '*分けない')] += $c.Logs[$k].Count }
+    foreach ($l in @($bad[$c.Id])) { if ($l) { $n[[int](($l -split '  ')[0] -like '*分けない')]++ } }
+    Log ("  {0,-8} {1:N3} %  合成の命令を細かく分ける {2} / {3}・分けない {4} / {5}" -f $c.Id, (100.0 * ($n[0] + $n[1]) / [Math]::Max(1, $c.Frames)), $n[0], $all[0], $n[1], $all[1])
+}
+
+# 違う絵: 全体の縮小と、はじめの 8 枚は中身そのまま (圧縮で変わらない形式)
+$dumps = @(Get-ChildItem $odd -Filter '*.yuv' | Sort-Object LastWriteTime)
+$n = 0
+foreach ($d in $dumps) {
+    $size = [regex]::Match($d.Name, '_(\d+x\d+)\.yuv$').Groups[1].Value
+    $in = @('-hide_banner', '-v', 'error', '-y', '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', $size, '-i', $d.FullName, '-frames:v', '1')
+    $null = Run $ffmpeg ($in + @('-vf', 'scale=1280:-2:flags=neighbor', (Join-Path $img ($d.BaseName + '.png'))))
+    if ($n -lt 8) { $null = Run $ffmpeg ($in + @('-c:v', 'ffv1', '-level', '3', (Join-Path $img ($d.BaseName + '.mkv')))) }
+    $n++
+    Remove-Item $d.FullName -ErrorAction SilentlyContinue
+}
+if (@(Get-ChildItem -File $img).Count) {
+    Compress-Archive -Path (Join-Path $img '*') -DestinationPath $zip -Force
+    Log ("中身の違う絵 {0} 枚を {1} に入れました" -f $n, $zip)
+} else { Log '中身の違う絵の画像はありません (RESULT_FX_images.zip は作りません)' }
+Remove-Item $proj -ErrorAction SilentlyContinue
 Log ("終了 {0:yyyy-MM-dd HH:mm:ss} (かかった時間 {1:N1} 分)" -f (Get-Date), ((Get-Date) - $started).TotalMinutes)

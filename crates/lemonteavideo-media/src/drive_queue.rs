@@ -100,6 +100,8 @@ pub enum Lane {
 struct Drive {
     key: String,
     seek_penalty: Option<bool>,
+    /// ネットワークのドライブ
+    remote: bool,
 }
 
 /// `path` を読む処理の並び（今の設定で）
@@ -122,8 +124,22 @@ pub fn is_hdd(path: &Path) -> Option<bool> {
     drive_of(path).seek_penalty
 }
 
+/// `path` が、手元の HDD にあるか。種類の分からない USB などのドライブは HDD とみなし、ネットワークのドライブは含めない
+/// (大きなファイルの写し方を決めるため。回線のほうが遅いことが多いので、HDD 向けの写し方は合わない)
+pub fn on_hdd(path: &Path) -> bool {
+    let d = drive_of(path);
+    d.seek_penalty != Some(false) && !d.remote
+}
+
+/// 2 つの場所が同じ HDD にあって、一方を読みながらもう一方に書くとヘッドが行き来するか。「読み方」の設定にはよらない
+pub fn same_hdd(a: &Path, b: &Path) -> bool {
+    on_hdd(a) && drive_of(a).key == drive_of(b).key
+}
+
 fn drive_of(path: &Path) -> Drive {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Drive>>> = OnceLock::new();
+    // 名前だけのファイル (「out.mov」) の親のフォルダは空になる。今いるフォルダのこと
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     let root = sys::volume_root(path).unwrap_or_else(|| fallback_root(path));
     let cache = CACHE.get_or_init(Default::default);
     if let Some(d) = cache.lock().unwrap().get(&root) {
@@ -132,6 +148,7 @@ fn drive_of(path: &Path) -> Drive {
     let d = sys::query(&root).unwrap_or_else(|| Drive {
         key: root.to_string_lossy().to_lowercase(),
         seek_penalty: None,
+        remote: true,
     });
     cache.lock().unwrap().insert(root, d.clone());
     d
@@ -414,6 +431,7 @@ mod sys {
             return Some(Drive {
                 key: name.to_lowercase(),
                 seek_penalty: None,
+                remote: false,
             });
         }
         let mut ret = 0u32;
@@ -473,7 +491,7 @@ mod sys {
                     .join("+")
             )
         };
-        Some(Drive { key, seek_penalty })
+        Some(Drive { key, seek_penalty, remote: false })
     }
 }
 
@@ -494,6 +512,23 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+
+    /// 同じ HDD かは、物理ディスクと種類で決める（この PC の実際のドライブで: SSD とネットワークの場所は同時に進める）
+    #[test]
+    fn same_hdd_needs_one_disk_with_a_head() {
+        let tmp = std::env::temp_dir();
+        assert_eq!(same_hdd(&tmp, &tmp.join("ないフォルダ").join("a.zip")), is_hdd(&tmp) != Some(false));
+        for d in ('C'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))).filter(|d| d.is_dir() && !drive_of(d).remote) {
+            println!("{}: HDD {:?} ({})、中で写すとき交互 {}、一時フォルダへは {}", d.display(), is_hdd(&d), drive_of(&d).key, same_hdd(&d, &d.join("a")), same_hdd(&d, &tmp));
+            assert_eq!(same_hdd(&d, &d.join("a")), is_hdd(&d) != Some(false));
+        }
+        // 名前だけのファイルの親は、今いるフォルダ
+        let here = std::env::current_dir().unwrap();
+        assert_eq!((on_hdd(Path::new("")), same_hdd(Path::new("a.mov"), Path::new("a.mov").parent().unwrap())), (on_hdd(&here), on_hdd(&here)));
+        assert_eq!(drive_of(Path::new("")).key, drive_of(&here).key);
+        let share = Path::new(r"\\localhost\ない共有\a.mov");
+        assert!(!same_hdd(share, share) && !same_hdd(share, &tmp));
+    }
 
     #[test]
     fn one_at_a_time_on_same_drive() {

@@ -159,10 +159,15 @@ fn v1_files_load_and_keep_their_fields() {
         assert!(!r.newer_than_app, "{name}");
         assert_eq!(r.original_version, 1, "{name}");
         let saved = io::to_string(&p);
-        let (p2, _) = io::load_from_str(&saved).unwrap();
+        let (mut p2, _) = io::load_from_str(&saved).unwrap();
+        // 保存した版の印だけは、今の版になる
+        (p2.written_by, p2.app_version, p2.min_app_version) = (p.written_by.clone(), p.app_version.clone(), p.min_app_version.clone());
         assert_eq!(p, p2, "{name}: 保存し直して開くと中身が変わる");
         let old: Value = serde_json::from_str(&text).unwrap();
-        let new: Value = serde_json::from_str(&saved).unwrap();
+        let mut new: Value = serde_json::from_str(&saved).unwrap();
+        for k in ["written_by", "app_version", "min_app_version"] {
+            new[k] = old[k].clone();
+        }
         let mut diff = Vec::new();
         superset(&old, &new, "", &mut diff);
         assert!(diff.is_empty(), "{name}: 保存し直すと、その版の項目が変わる:\n{}", diff.join("\n"));
@@ -643,7 +648,7 @@ fn every_struct() -> Value {
                             "source": { "type": "text", "text": "縦書き", "style": {
                                 "font": "YuGothB.ttc", "size": 90.0, "color": "#112233", "outline_color": "#445566", "outline_width": 3.0, "align": "right", "v_center": "ink", "x": 0.25, "y": 0.75,
                                 "line_height": 1.5, "shadow": { "color": "#778899", "blur": 6.0, "opacity": 0.6, "distance": 8.0, "angle": 120.0 }, "brightness": 2.0, "vertical": true,
-                                "parts": [{ "id": 1, "color": "#AABBCC", "ranges": [[0, 1], [2, 3]], "underline": true }, { "id": 2, "color": "#DDEEFF80", "gradient": { "color": "#102030", "angle": 45.0 }, "ranges": [[1, 2]] }],
+                                "parts": [{ "id": 1, "color": "#AABBCC", "ranges": [[0, 1], [2, 3]], "underline": true }, { "id": 2, "color": "#DDEEFF80", "gradient": { "color": "#102030", "angle": 45.0, "repeat": 2.5, "speed": -0.5 }, "ranges": [[1, 2]] }],
                                 "underline": { "width": 4.0, "gap": 6.0 }
                             } }
                         }]

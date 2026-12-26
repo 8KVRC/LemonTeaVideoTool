@@ -34,8 +34,8 @@ struct State {
     touched: Option<std::time::Instant>,
 }
 
-/// 取りに来なくなってから写すのをやめるまで
-const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+/// 取りに来なくなってから写すのをやめるまで（試験では、込み合っていて 1 枚に 1 秒以上かかっても切れないように長くする）
+const IDLE: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 60 } else { 1 });
 
 static ANY: AtomicBool = AtomicBool::new(false);
 

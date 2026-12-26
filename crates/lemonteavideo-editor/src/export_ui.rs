@@ -5,9 +5,12 @@
 use crate::export_queue::{self, JobKind, JobSettings, JobState, QueueJob};
 use crate::state::Doc;
 use eframe::egui::{self, RichText};
+use lemonteavideo_ui::codec_list::{Choice, KNOWN, args_row, pick};
 use lemonteavideo_ui::theme::Pal;
+use lemonteavideo_media::codecs::Codec;
 use lemonteavideo_media::coreaudio_aac as ca;
-use lemonteavideo_render::custom;
+use lemonteavideo_media::formats::{AudioFormat, Combo, Group, VIDEO_FORMATS, VideoFormat};
+use lemonteavideo_render::{custom, finish};
 use lemonteavideo_media::vram::DecodeMode;
 use lemonteavideo_render::presets::{self, Backend, PRESETS};
 use lemonteavideo_render::sites;
@@ -17,31 +20,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Size {
     Sequence,
-    Uhd,
-    Uhd8k,
+    P240,
+    P360,
+    P480,
+    /// 1280x720
+    Hd,
     Fhd,
     /// 2560x1440
     Qhd,
-    /// 1280x720
-    Hd,
+    Uhd,
+    Uhd8k,
 }
 
 impl Size {
-    /// プリセットの既定の大きさ（draft は 720。custom はタイムライン）
+    /// 呼び名のあるもの (小さい順)
+    const NAMED: [Size; 8] = [Size::P240, Size::P360, Size::P480, Size::Hd, Size::Fhd, Size::Qhd, Size::Uhd, Size::Uhd8k];
+
+    /// プリセットの既定の大きさ（draft は 720、legacy は 2K (AVI は 480、MPG は 240)。custom はタイムライン）
     fn default_for(p: Option<&presets::Preset>) -> Size {
-        match p.and_then(|p| p.default_size) {
-            Some((1280, 720)) => Size::Hd,
-            _ => Size::Sequence,
-        }
+        let class = p.and_then(|p| p.default_size);
+        Size::NAMED.into_iter().find(|z| class.is_some() && z.class() == class).unwrap_or(Size::Sequence)
     }
 
     /// 呼び名の枠（16:9 の横長）
     fn class(self) -> Option<(u32, u32)> {
         match self {
             Size::Sequence => None,
+            Size::P240 => Some((426, 240)),
+            Size::P360 => Some((640, 360)),
+            Size::P480 => Some((854, 480)),
             Size::Hd => Some((1280, 720)),
             Size::Fhd => Some((1920, 1080)),
             Size::Qhd => Some((2560, 1440)),
@@ -80,6 +90,8 @@ struct CustomFmt {
     /// 映像のエンコーダー（None なら AV1 の使えるもの。エンコーダーの確認が済んだら決める）
     video: Option<String>,
     video_args: String,
+    /// `video_args` の標準の値 (大きさなどで変わる)。欄が標準のままなら、追いかける
+    video_auto: String,
     audio: custom::Audio,
     audio_args: String,
     /// 一覧の絞り込み（コンテナ・映像・音声）
@@ -93,10 +105,33 @@ impl Default for CustomFmt {
             ext: custom::DEFAULT_EXT.into(),
             video: None,
             video_args: custom::recommended_video_args(UNRESOLVED_AV1),
+            video_auto: custom::recommended_video_args(UNRESOLVED_AV1),
             audio: custom::Audio::TimelinePcm,
             audio_args: String::new(),
             filter: Default::default(),
         }
+    }
+}
+
+impl CustomFmt {
+    /// よく使うコンテナのうちの、どれか (自分で選んだほかのコンテナなら None)
+    fn format(&self) -> Option<&'static VideoFormat> {
+        VIDEO_FORMATS.iter().find(|f| f.ext == self.ext && (custom::muxer_of(f, None) == self.muxer || custom::muxer_of(f, Some(Codec::Mpeg1)) == self.muxer))
+    }
+
+    fn codec(&self) -> Option<Codec> {
+        self.video.as_deref().and_then(Codec::from_encoder)
+    }
+
+    /// 書き出しに使う、ffmpeg の muxer の名前 (MPG は、映像で変わる)
+    fn muxer(&self) -> &str {
+        self.format().map_or(self.muxer.as_str(), |f| custom::muxer_of(f, self.codec()))
+    }
+
+    /// 音声の形式 (一覧の見出しの中のもの。ほかのエンコーダーなら None)
+    fn sound(&self) -> Option<AudioFormat> {
+        let custom::Audio::Encoder(e) = &self.audio else { return None };
+        AudioFormat::ALL.into_iter().find(|f| custom::sound_encoder(*f) == e || *f == AudioFormat::Aac && e == "aac")
     }
 }
 
@@ -132,13 +167,13 @@ enum BpCodec {
 }
 
 /// ビットパーフェクトの音声の入れ方 `c` を、出力の形式 (拡張子 `ext`) と素材の深度 `sample` で入れられるか
-/// (`bitperfect::fix_encoder_args` と同じ決まり: MP4 は FLAC だけ、MOV は PCM だけ、WavPack は MKV / MKA / WV だけ、WebM はどれも入らない)
+/// (`bitperfect::fix_encoder_args` と同じ決まり: MP4 は FLAC だけ、MOV は PCM だけ、WavPack は MKV / MKA / WV だけ、WebM・MPG はどれも入らない)
 fn bp_fits(c: BpCodec, ext: &str, sample: lemonteavideo_media::pcm_reader::PcmSample) -> bool {
     let ext = ext.to_ascii_lowercase();
     match c {
         BpCodec::Auto => true,
-        BpCodec::Pcm => !matches!(ext.as_str(), "mp4" | "m4v" | "webm" | "flac" | "wv"),
-        BpCodec::Flac => sample.flac_ok() && !matches!(ext.as_str(), "mov" | "webm" | "wav" | "wv"),
+        BpCodec::Pcm => !matches!(ext.as_str(), "mp4" | "m4v" | "webm" | "mpg" | "flac" | "wv"),
+        BpCodec::Flac => sample.flac_ok() && !matches!(ext.as_str(), "mov" | "webm" | "mpg" | "wav" | "wv"),
         BpCodec::WavPack => sample.wavpack_ok() && lemonteavideo_render::bitperfect::wavpack_ext_ok(&ext),
     }
 }
@@ -176,6 +211,9 @@ pub struct ExportUi {
     /// UHD 630 で、画面と同じ装置で書き出すと画面の描画が止まって終了した）
     pub use_gpu: bool,
     preset: usize,
+    /// legacy・web の形式 (「種類」)
+    legacy: Combo,
+    web: Combo,
     size: Size,
     range: Range,
     split: u32,
@@ -239,10 +277,10 @@ pub struct ExportUi {
     was_open: bool,
     /// ユーザーのビデオフォルダ（最初に使うときに調べる）
     videos: Option<Option<PathBuf>>,
-    /// プロキシ・色差を合わせ終えたプリセット（プリセットが変わったら draft_switch で合わせる）
+    /// プロキシ・色差・ビット深度を合わせ終えたプリセット（プリセットが変わったら `sync_preset` で合わせる）
     synced_preset: Option<usize>,
-    /// draft にしたときに自動で変えた (前の値, 変えた値)。draft から離れるとき、手で変えていなければ前の値に戻す
-    draft_auto: Option<(DraftOpts, DraftOpts)>,
+    /// draft・legacy にしたときに自動で変えた (前の値, 変えた値)。離れるとき、手で変えていなければ前の値に戻す
+    preset_auto: Option<(AutoOpts, AutoOpts)>,
     /// 形式「custom」の設定
     cf: CustomFmt,
     /// この ffmpeg で選べるコンテナ・エンコーダー（別スレッドで調べる。None なら確認中）
@@ -257,24 +295,33 @@ pub struct ExportUi {
     site: sites::Options,
     /// 動画サイト向けの画面の「音声の詳細」を、初めて出すときに開いておくか（既定は畳む。自己テストの画面の確認用）
     pub site_audio_open: bool,
+    /// 開いておくプルダウン (custom-muxer・custom-video・custom-audio・preset-combo。自己テストの画面の確認用)
+    pub open_list: String,
     /// ショート投稿を自動で合わせたときの (タイムライン, サイト, ショートに向くか)。変わったときだけ合わせ直す (その後は手で外せる)
     short_auto: Option<(String, sites::Site, bool)>,
 }
 
-/// draft で自動で合わせる設定: (プロキシから書き出す, 色差)
-type DraftOpts = (bool, Option<lemonteavideo_core::Chroma>);
+/// プリセットを選んだときに自動で合わせる設定: (プロキシから書き出す, 色差, ビット深度)
+type AutoOpts = (bool, Option<lemonteavideo_core::Chroma>, Option<lemonteavideo_core::BitDepth>);
 
-/// draft を選んだときの設定: プロキシから書き出すをオンに、色差が 4:2:0 でなければ (タイムラインの設定に任せていて
-/// タイムラインが 4:2:0 でない場合も) 4:2:0 に。すでに 4:2:0 ならそのまま（「タイムライン (4:2:0)」は変えない）。
-/// 4:2:0 はどのエンコーダー (NVENC / AMF / QSV / CPU) でも書き出せる
-fn draft_opts(cur: DraftOpts, seq_chroma: lemonteavideo_core::Chroma) -> DraftOpts {
-    let chroma = if cur.1.unwrap_or(seq_chroma) == lemonteavideo_core::Chroma::Yuv420 { cur.1 } else { Some(lemonteavideo_core::Chroma::Yuv420) };
-    (true, chroma)
+/// draft・legacy を選んだときの設定 (ほかのプリセットは None)。`seq` はタイムラインの色差・ビット深度。
+/// draft: プロキシから書き出すをオンに、色差が 4:2:0 でなければ (タイムラインの設定に任せていてタイムラインが 4:2:0 でない場合も) 4:2:0 に。
+/// すでに 4:2:0 ならそのまま（「タイムライン (4:2:0)」は変えない）。4:2:0 はどのエンコーダー (NVENC / AMF / QSV / CPU) でも書き出せる。
+/// legacy: 古い機器で再生できるのは 4:2:0 の 8 bpc だけなので、その 2 つを同じように
+fn auto_opts(preset: &str, cur: AutoOpts, seq: (lemonteavideo_core::Chroma, lemonteavideo_core::BitDepth)) -> Option<AutoOpts> {
+    use lemonteavideo_core::{BitDepth, Chroma};
+    let chroma = if cur.1.unwrap_or(seq.0) == Chroma::Yuv420 { cur.1 } else { Some(Chroma::Yuv420) };
+    let depth = if cur.2.unwrap_or(seq.1) == BitDepth::Eight { cur.2 } else { Some(BitDepth::Eight) };
+    match preset {
+        "draft" => Some((true, chroma, cur.2)),
+        "legacy" => Some((cur.0, chroma, depth)),
+        _ => None,
+    }
 }
 
-/// draft から離れるとき: draft が変えた値のままの項目だけ前の値に戻す（手で変えた項目はそのまま）
-fn leave_draft_opts(cur: DraftOpts, before: DraftOpts, set: DraftOpts) -> DraftOpts {
-    (if cur.0 == set.0 { before.0 } else { cur.0 }, if cur.1 == set.1 { before.1 } else { cur.1 })
+/// 離れるとき: 自動で変えた値のままの項目だけ前の値に戻す（手で変えた項目はそのまま）
+fn leave_auto(cur: AutoOpts, before: AutoOpts, set: AutoOpts) -> AutoOpts {
+    (if cur.0 == set.0 { before.0 } else { cur.0 }, if cur.1 == set.1 { before.1 } else { cur.1 }, if cur.2 == set.2 { before.2 } else { cur.2 })
 }
 
 /// 保存先のファイル名（一覧に出す）
@@ -288,6 +335,8 @@ impl Default for ExportUi {
             open: false,
             use_gpu: false,
             preset: 0,
+            legacy: Combo::Mp4,
+            web: Combo::Webm,
             size: Size::Sequence,
             range: Range::All,
             split: 0,
@@ -325,7 +374,7 @@ impl Default for ExportUi {
             was_open: false,
             videos: None,
             synced_preset: None,
-            draft_auto: None,
+            preset_auto: None,
             cf: CustomFmt::default(),
             caps: Arc::default(),
             checks: Arc::default(),
@@ -333,14 +382,17 @@ impl Default for ExportUi {
             site_mode: false,
             site: sites::Options::default(),
             site_audio_open: false,
+            open_list: String::new(),
             short_auto: None,
         }
     }
 }
 
 impl ExportUi {
-    /// プリセットを ID で選ぶ（自己テストの画面の確認用。custom も）
+    /// プリセットを ID で選ぶ（自己テストの画面の確認用。custom も。「legacy:avi」で種類も）
     pub fn select_preset(&mut self, id: &str) {
+        let (id, combo) = id.split_once(':').map_or((id, None), |(i, c)| (i, Combo::LEGACY.into_iter().find(|x| x.id() == c)));
+        self.legacy = combo.unwrap_or(self.legacy);
         if let Some(i) = PRESETS.iter().position(|p| p.id == id).or((id == CUSTOM_ID).then_some(CUSTOM)) {
             self.preset = i;
             self.audio = 0;
@@ -348,9 +400,60 @@ impl ExportUi {
         }
     }
 
-    /// 選んでいるプリセット（custom なら None）
+    /// 選んでいるプリセット（custom なら None）。legacy・web は、選んだ種類のもの
     fn preset_ref(&self) -> Option<&'static presets::Preset> {
-        PRESETS.get(self.preset)
+        let p = PRESETS.get(self.preset)?;
+        Some(match p.combo {
+            Some(Combo::Webm) => presets::variant(p, self.web),
+            Some(_) => presets::variant(p, self.legacy),
+            None => p,
+        })
+    }
+
+    /// 今の設定の映像が、大きさ・コマの数・色の決まっている古い形式か
+    fn old_codec(&self) -> Option<Codec> {
+        finish::old_codec(&self.encoder_args())
+    }
+
+    /// HDR・広い色域のタイムラインを SDR にして書き出すか (legacy。引数を直接指定したときは、そのとおりに)
+    fn to_sdr(&self) -> bool {
+        !self.custom && self.preset_ref().is_some_and(|p| p.id == "legacy")
+    }
+
+    /// 書き出す大きさ (None ならタイムラインの大きさ)。legacy の AVI・MPG は、昔の機器で再生できる大きさ (16 の倍数など)
+    fn dims(&self, seq: (u32, u32)) -> Option<(u32, u32)> {
+        match self.preset_ref().and_then(presets::old_combo) {
+            Some(c) => Some(c.size(self.size.class(), seq)),
+            None => self.size.dims(seq),
+        }
+    }
+
+    /// 解像度 `z` を選べない理由 (選べるなら None)。`old` は `old_codec`
+    fn size_refused(&self, z: Size, seq: (u32, u32), old: Option<Codec>) -> Option<String> {
+        let (w, h) = z.fit(seq).unwrap_or(seq);
+        if let Some(p) = self.preset_ref() {
+            let over = match presets::old_combo(p) {
+                Some(c) if z == Size::Sequence => c.over(seq),
+                _ => presets::over_max(p, (w, h)),
+            };
+            if over {
+                return Some(p.combo.unwrap_or(Combo::Mp4).size_reason().into());
+            }
+        } else if let Some((c, (most, name))) = old.and_then(|c| Some((c, c.most()?))) {
+            // 「タイムライン」は選べて、その形式の上限まで縮める
+            if z.class().is_some_and(|class| class.1 > most.1) {
+                return Some(tf!("{} で作れるのは {} までです", c.label(), name));
+            }
+        }
+        z.larger_than(seq).then(|| tf!("{w}x{h}: タイムラインより大きいので選べません"))
+    }
+
+    /// 一覧・履歴に出す、形式の名前 (「legacy AVI」など)
+    fn format_name(&self) -> String {
+        match self.preset_ref().and_then(presets::old_combo) {
+            Some(c) => format!("{} {}", Self::preset_id(self.preset), c.id().to_ascii_uppercase()),
+            None => Self::preset_id(self.preset).to_string(),
+        }
     }
 
     fn is_custom(&self) -> bool {
@@ -400,12 +503,15 @@ impl ExportUi {
     pub fn select_custom(&mut self, spec: &str) {
         let mut it = spec.split(',').map(str::trim);
         if let Some(m) = it.next().filter(|m| !m.is_empty()) {
-            self.cf.muxer = m.to_string();
-            self.cf.ext = String::new();
+            // よく使うものは拡張子で、ほかは ffmpeg の名前で (拡張子は、一覧を調べ終わってから決まる)
+            let known = VIDEO_FORMATS.iter().find(|f| f.ext == m);
+            self.cf.muxer = known.map_or(m, |f| custom::muxer_of(f, None)).to_string();
+            self.cf.ext = known.map_or("", |f| f.ext).to_string();
         }
         if let Some(v) = it.next().filter(|v| !v.is_empty()) {
             self.cf.video = Some(v.to_string());
             self.cf.video_args = custom::recommended_video_args(v);
+            self.cf.video_auto = self.cf.video_args.clone();
         }
         if let Some(a) = it.next().filter(|a| !a.is_empty()) {
             self.no_audio |= a == "none";
@@ -465,29 +571,17 @@ impl ExportUi {
         self.output = p.to_string();
     }
 
-    /// プリセットが変わったら、draft なら「プロキシから書き出す」をオン・色差を 4:2:0 に合わせる。
-    /// 選んだときに一度だけ合わせるので、その後に手で戻してもよい。draft から離れるときは、draft が変えたままの項目を前に戻す
-    fn sync_preset(&mut self, seq_chroma: lemonteavideo_core::Chroma) {
+    /// プリセットが変わったら、draft なら「プロキシから書き出す」をオン・色差を 4:2:0 に、legacy なら 4:2:0 の 8 bpc に合わせる。
+    /// 選んだときに一度だけ合わせるので、その後に手で戻してもよい。離れるときは、変えたままの項目を前に戻す
+    fn sync_preset(&mut self, seq: (lemonteavideo_core::Chroma, lemonteavideo_core::BitDepth)) {
         if self.synced_preset == Some(self.preset) {
             return;
         }
-        let cur = (self.use_proxy, self.chroma);
-        let next = if Self::preset_id(self.preset) == "draft" {
-            let set = draft_opts(cur, seq_chroma);
-            // 別のプリセットを経ずに draft を選び直したときは、最初の前の値を残す
-            let before = match self.draft_auto {
-                Some((b, _)) if self.synced_preset.is_some_and(|i| Self::preset_id(i) == "draft") => b,
-                _ => cur,
-            };
-            self.draft_auto = Some((before, set));
-            set
-        } else {
-            match self.draft_auto.take() {
-                Some((before, set)) => leave_draft_opts(cur, before, set),
-                None => cur,
-            }
-        };
-        (self.use_proxy, self.chroma) = next;
+        let cur = (self.use_proxy, self.chroma, self.bit_depth);
+        let cur = self.preset_auto.take().map_or(cur, |(before, set)| leave_auto(cur, before, set));
+        let set = auto_opts(Self::preset_id(self.preset), cur, seq);
+        self.preset_auto = set.map(|set| (cur, set));
+        (self.use_proxy, self.chroma, self.bit_depth) = set.unwrap_or(cur);
         self.synced_preset = Some(self.preset);
     }
 
@@ -548,7 +642,7 @@ impl ExportUi {
         };
         let caps = self.caps.lock().unwrap();
         let experimental = caps.as_ref().is_some_and(|c| c.experimental(video) || matches!(&cf.audio, custom::Audio::Encoder(e) if with_audio && c.experimental(e)));
-        custom::build(&cf.muxer, video, &presets::split_args(&cf.video_args), audio, experimental)
+        custom::build(cf.muxer(), video, &presets::split_args(&cf.video_args), audio, experimental)
     }
 
     /// 使う ffmpeg を変えたときに、使えるエンコーダーを調べ直す
@@ -629,13 +723,21 @@ impl ExportUi {
     #[allow(clippy::type_complexity)]
     fn check_params(&self, doc: &Doc, args: &[String]) -> (String, String, u32, u32, &'static str, u32, u32) {
         let s = &doc.seq().settings;
-        let (w, h) = self.size.dims((s.width, s.height)).unwrap_or((s.width, s.height));
-        let pix_fmt = self.chroma.unwrap_or(s.chroma).pix_fmt_depth(self.bit_depth.unwrap_or(s.bit_depth));
+        let ((w, h), _) = self.result(doc, args);
+        let old = finish::old_codec(args).is_some();
+        let pix_fmt = if old { "yuv420p" } else { self.chroma.unwrap_or(s.chroma).pix_fmt_depth(self.bit_depth.unwrap_or(s.bit_depth)) };
         let rate = s.sample_rate.max(1);
         let channels = lemonteavideo_render::mixer::mix_layout(&doc.editor.project, &doc.seq_id).channels() as u32;
         let ext = std::path::Path::new(self.output.trim()).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| self.cf.ext.clone());
         let key = format!("{}|{ext}|{w}x{h}|{pix_fmt}|{rate}|{channels}", presets::join_args(args));
         (key, ext, w, h, pix_fmt, rate, channels)
+    }
+
+    /// 引数 `args` で書き出したときの、できあがりの (大きさ, 1 秒のコマの数)
+    fn result(&self, doc: &Doc, args: &[String]) -> ((u32, u32), lemonteavideo_core::Rational) {
+        let s = &doc.seq().settings;
+        let want = self.dims((s.width, s.height)).unwrap_or((s.width, s.height));
+        finish::result(args, want, lemonteavideo_render::out_frame_rate(s.frame_rate, self.out_fps(doc)), s)
     }
 
     /// 書き出しに使う引数（ビットパーフェクトでは音声を素材のまま (PCM か FLAC) にする）
@@ -785,6 +887,7 @@ impl ExportUi {
                 self.cf.video = Some(v.to_string());
                 if self.cf.video_args == custom::recommended_video_args(UNRESOLVED_AV1) {
                     self.cf.video_args = custom::recommended_video_args(v);
+                    self.cf.video_auto = self.cf.video_args.clone();
                 }
             }
         }
@@ -798,8 +901,10 @@ impl ExportUi {
                 }
             }
         }
-        // 選んでいるエンコーダーが使えなければ、使えるものに切り替える（音声だけの形式では映像のエンコーダーを使わないので変えない）
-        if let Some(av) = avail.as_ref().filter(|_| !self.is_custom() && !self.audio_only()) {
+        // 選んでいるエンコーダーが使えなければ、使えるものに切り替える（音声だけの形式では映像のエンコーダーを使わないので変えない。
+        // legacy の AVI・MPG は、いつも CPU で作る）
+        let on_cpu = self.preset_ref().and_then(presets::old_combo).is_some();
+        if let Some(av) = avail.as_ref().filter(|_| !self.is_custom() && !self.audio_only() && !on_cpu) {
             if !av.contains(&self.backend) {
                 if let Some(b) = av.first() {
                     self.backend = *b;
@@ -807,8 +912,8 @@ impl ExportUi {
             }
         }
         let n_chapters = doc.seq().markers.iter().filter(|m| m.chapter).count();
-        let seq_chroma = doc.seq().settings.chroma;
-        self.sync_preset(seq_chroma);
+        let seq_color = (doc.seq().settings.chroma, doc.seq().settings.bit_depth);
+        self.sync_preset(seq_color);
         let mut open = self.open;
         crate::dialog_win::show(ctx, "export", tr!("書き出し"), [460.0, 420.0], true, &mut open, |ui| {
             if self.job.is_some() {
@@ -910,7 +1015,7 @@ impl ExportUi {
                     section(ui, tr!("ファイルの形式"));
                     egui::Grid::new("export-format").num_columns(2).min_col_width(LABEL_W).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label(tr!("形式"));
-                    let prev = self.preset;
+                    let (prev, prev_size) = (self.preset, Size::default_for(self.preset_ref()));
                     egui::ComboBox::from_id_salt("preset").selected_text(Self::preset_id(self.preset)).width(300.0).show_ui(ui, |ui| {
                         for (i, p) in PRESETS.iter().enumerate() {
                             ui.selectable_value(&mut self.preset, i, format!("{}  {}", p.id, lemonteavideo_i18n::tr(p.description)));
@@ -918,21 +1023,20 @@ impl ExportUi {
                         ui.selectable_value(&mut self.preset, CUSTOM, format!("{CUSTOM_ID}  {}", lemonteavideo_i18n::tr(CUSTOM_DESC)));
                     });
                     if prev != self.preset {
-                        // 拡張子を合わせる
-                        self.set_output_extension();
-                        self.audio = 0;
-                        // 解像度をプリセットの既定に（draft は 720、ほかはタイムライン）
-                        if self.size == Size::default_for(PRESETS.get(prev)) {
-                            self.size = Size::default_for(self.preset_ref());
-                        }
+                        self.format_changed(prev_size);
                         // draft ならプロキシから書き出す・4:2:0 に（同じフレームのうちに下の欄へ反映する）
-                        self.sync_preset(seq_chroma);
+                        self.sync_preset(seq_color);
                     }
                     ui.end_row();
                     ui.label("");
                     ui.label(RichText::new(lemonteavideo_i18n::tr(self.preset_ref().map(|p| p.description).unwrap_or(CUSTOM_DESC))).small().weak());
                     ui.end_row();
-                    if let Some(p) = self.preset_ref().filter(|p| !presets::is_audio_only(p)) {
+                    self.combo_row(ui);
+                    if let Some(p) = self.preset_ref().filter(|p| presets::old_combo(p).is_some()) {
+                        ui.label(tr!("エンコーダー"));
+                        ui.label(presets::backend_label(p, Backend::Cpu));
+                        ui.end_row();
+                    } else if let Some(p) = self.preset_ref().filter(|p| !presets::is_audio_only(p)) {
                         ui.label(tr!("エンコーダー"));
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("backend").width(230.0).selected_text(presets::backend_label(p, self.backend)).show_ui(ui, |ui| {
@@ -963,7 +1067,7 @@ impl ExportUi {
                         });
                         ui.end_row();
                     } else if self.is_custom() {
-                        self.custom_rows(ui, bitperfect);
+                        self.custom_rows(ui, doc, bitperfect);
                     }
                     });
                     if !audio_only {
@@ -973,21 +1077,41 @@ impl ExportUi {
                             ui.label(tr!("解像度"));
                             let s = &doc.seq().settings;
                             let seq_wh = (s.width, s.height);
-                            // タイムラインより大きい解像度は選べない（タイムラインやプリセットを変えて超えたら、タイムラインに戻す）
-                            if self.size.larger_than(seq_wh) {
-                                self.size = Size::Sequence;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut self.size, Size::Sequence, tf!("タイムライン ({})", crate::labels::resolution_label(s.width, s.height)));
-                                // 呼び名の枠にタイムラインの縦横比で収めた大きさ（縦長・4:3 などのタイムラインでも、プレビューと同じ絵になる）
-                                for z in [Size::Hd, Size::Fhd, Size::Qhd, Size::Uhd, Size::Uhd8k] {
-                                    let (cw, ch) = z.class().unwrap();
-                                    let (w, h) = z.fit(seq_wh).unwrap();
-                                    ui.add_enabled_ui(!z.larger_than(seq_wh), |ui| {
-                                        ui.radio_value(&mut self.size, z, crate::labels::resolution_label(cw, ch))
-                                            .on_hover_text(format!("{w}x{h}"))
-                                            .on_disabled_hover_text(tf!("{w}x{h}: タイムラインより大きいので選べません"));
-                                    });
+                            // 選べない解像度は、選べるものに戻す（タイムライン・形式を変えて、大きすぎるようになったとき）
+                            self.limit_size(seq_wh);
+                            let old = self.old_codec();
+                            let combo = self.preset_ref().and_then(presets::old_combo);
+                            ui.vertical(|ui| {
+                                let refused = self.size_refused(Size::Sequence, seq_wh, old);
+                                ui.add_enabled_ui(refused.is_none(), |ui| {
+                                    ui.radio_value(&mut self.size, Size::Sequence, tf!("タイムライン ({})", crate::labels::resolution_label(s.width, s.height)))
+                                        .on_disabled_hover_text(refused.unwrap_or_default());
+                                });
+                                ui.horizontal(|ui| {
+                                    // 呼び名の枠にタイムラインの縦横比で収めた大きさ（縦長・4:3 などのタイムラインでも、プレビューと同じ絵になる）
+                                    for z in Size::NAMED {
+                                        let (cw, ch) = z.class().unwrap();
+                                        let (w, h) = combo.map_or_else(|| z.fit(seq_wh).unwrap(), |c| c.size(z.class(), seq_wh));
+                                        let refused = self.size_refused(z, seq_wh, old);
+                                        ui.add_enabled_ui(refused.is_none(), |ui| {
+                                            ui.radio_value(&mut self.size, z, crate::labels::resolution_label(cw, ch)).on_hover_text(format!("{w}x{h}")).on_disabled_hover_text(refused.unwrap_or_default());
+                                        });
+                                    }
+                                });
+                                // 形式の上限に合わせて縮めること・黒い帯が付くこと
+                                if let Some(c) = old.filter(|_| combo.is_none()) {
+                                    let ((w, h), _) = self.result(doc, &self.encoder_args());
+                                    let want = self.dims(seq_wh).unwrap_or(seq_wh);
+                                    let mut notes = Vec::new();
+                                    if let Some((_, most)) = c.most().filter(|_| w + c.grid() <= want.0 || h + c.grid() <= want.1) {
+                                        notes.push(tf!("{} で作れるのは {} までです", c.label(), most));
+                                    }
+                                    if c == Codec::H261 {
+                                        notes.push(tr!("縦横比が違うので、余った所は黒い帯になります").to_string());
+                                    }
+                                    for n in notes {
+                                        ui.label(RichText::new(n).small().weak());
+                                    }
                                 }
                             });
                             ui.end_row();
@@ -997,44 +1121,72 @@ impl ExportUi {
                             if self.frame_rate.is_some_and(|r| r >= seq_fps) {
                                 self.frame_rate = None;
                             }
+                            // legacy の AVI・MPG は 30 fps まで。選んであった値が上限を超えるときは、割り切れる数まで減らした数にして見せる (選んだ値は残す)
+                            let over = |r: lemonteavideo_core::Rational| combo.filter(|c| c.most_fps().is_some_and(|m| r > m)).map(Combo::fps_reason);
+                            let shown = if over(self.frame_rate.unwrap_or(seq_fps)).is_some() { self.out_fps(doc) } else { self.frame_rate };
                             let label = |r: Option<lemonteavideo_core::Rational>| match r {
                                 None => tf!("タイムライン ({})", crate::labels::fps_label(seq_fps)),
                                 Some(r) => crate::labels::fps_label(r),
                             };
-                            egui::ComboBox::from_id_salt("export_fps").width(220.0).selected_text(label(self.frame_rate)).show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.frame_rate, None, label(None));
-                                for r in crate::labels::fps_presets() {
-                                    if r == seq_fps {
-                                        continue;
+                            egui::ComboBox::from_id_salt("export_fps").width(220.0).selected_text(label(shown)).show_ui(ui, |ui| {
+                                for r in std::iter::once(None).chain(crate::labels::fps_presets().map(Some)).filter(|r| *r != Some(seq_fps)) {
+                                    let refused = if r.is_some_and(|r| r > seq_fps) { Some(tr!("タイムラインより高いので選べません")) } else { over(r.unwrap_or(seq_fps)) };
+                                    if ui.add_enabled(refused.is_none(), egui::Button::selectable(shown == r, label(r))).on_disabled_hover_text(refused.unwrap_or_default()).clicked() {
+                                        self.frame_rate = r;
                                     }
-                                    ui.add_enabled_ui(r < seq_fps, |ui| {
-                                        ui.selectable_value(&mut self.frame_rate, Some(r), label(Some(r))).on_disabled_hover_text(tr!("タイムラインより高いので選べません"));
-                                    });
                                 }
                             })
                             .response
                             .on_hover_text(tr!("タイムラインより低くすると、その間隔の時刻のフレームを書き出します (フレームを間引きます)"));
                             ui.end_row();
+                            // コマの数の決まっている形式
+                            if let Some(c) = old {
+                                let want = lemonteavideo_render::out_frame_rate(seq_fps, self.out_fps(doc));
+                                let (_, made) = self.result(doc, &self.encoder_args());
+                                if (made.as_f64() / want.as_f64() - 1.0).abs() > 0.01 {
+                                    ui.label("");
+                                    ui.label(RichText::new(tf!("{} では {} fps にできないので、{} fps にします", c.label(), crate::labels::fps_decimal(want), crate::labels::fps_decimal(made))).small().weak());
+                                    ui.end_row();
+                                }
+                            }
+                            // 古い形式は 4:2:0 の 8 bpc だけ: 決まった形で押せなくする (選んだ値は残す)
+                            let why = tr!("この形式で書けるのは、4:2:0 の 8 bpc だけです");
                             ui.label(tr!("色差"));
                             ui.horizontal(|ui| {
                                 let seq_c = doc.seq().settings.chroma;
-                                ui.radio_value(&mut self.chroma, None, tf!("タイムライン ({})", seq_c.label()));
-                                for c in lemonteavideo_core::Chroma::ALL {
-                                    ui.radio_value(&mut self.chroma, Some(c), c.short()).on_hover_text(crate::labels::chroma_hint(c));
+                                let mut now = if old.is_some() { Some(lemonteavideo_core::Chroma::Yuv420) } else { self.chroma };
+                                ui.add_enabled_ui(old.is_none(), |ui| {
+                                    ui.radio_value(&mut now, None, tf!("タイムライン ({})", seq_c.label())).on_disabled_hover_text(why);
+                                    for c in lemonteavideo_core::Chroma::ALL {
+                                        ui.radio_value(&mut now, Some(c), c.short()).on_hover_text(crate::labels::chroma_hint(c)).on_disabled_hover_text(why);
+                                    }
+                                });
+                                if old.is_none() {
+                                    self.chroma = now;
                                 }
                             });
                             ui.end_row();
                             ui.label(tr!("ビット深度"));
                             ui.horizontal(|ui| {
                                 let seq_d = doc.seq().settings.bit_depth;
-                                ui.radio_value(&mut self.bit_depth, None, tf!("タイムライン ({})", seq_d.label()));
-                                for d in lemonteavideo_core::BitDepth::ALL {
-                                    ui.radio_value(&mut self.bit_depth, Some(d), d.label()).on_hover_text(crate::labels::depth_hint(d));
+                                let mut now = if old.is_some() { Some(lemonteavideo_core::BitDepth::Eight) } else { self.bit_depth };
+                                ui.add_enabled_ui(old.is_none(), |ui| {
+                                    ui.radio_value(&mut now, None, tf!("タイムライン ({})", seq_d.label())).on_disabled_hover_text(why);
+                                    for d in lemonteavideo_core::BitDepth::ALL {
+                                        ui.radio_value(&mut now, Some(d), d.label()).on_hover_text(crate::labels::depth_hint(d)).on_disabled_hover_text(why);
+                                    }
+                                });
+                                if old.is_none() {
+                                    self.bit_depth = now;
                                 }
                             });
                             ui.end_row();
                             let st = &doc.seq().settings;
-                            if st.color_space.is_hdr() && self.bit_depth.unwrap_or(st.bit_depth) == lemonteavideo_core::BitDepth::Eight {
+                            if st.color_space.is_hdr() && (old.is_some() || self.to_sdr()) {
+                                ui.label("");
+                                ui.label(RichText::new(tr!("HDR を普通の明るさの色に直します")).small().weak());
+                                ui.end_row();
+                            } else if st.color_space.is_hdr() && self.bit_depth.unwrap_or(st.bit_depth) == lemonteavideo_core::BitDepth::Eight {
                                 ui.label("");
                                 ui.colored_label(Pal::of(ui).warn(), lemonteavideo_i18n::tr(crate::labels::HDR_8BIT_NOTE));
                                 ui.end_row();
@@ -1327,14 +1479,6 @@ impl ExportUi {
                         ui.label(RichText::new(m).small());
                     }
                     let id = Self::preset_id(self.preset);
-                    let s = &doc.seq().settings;
-                    let too_big_for_h264 = id == "legacy" && {
-                        let (w, h) = self.size.dims((s.width, s.height)).unwrap_or((s.width, s.height));
-                        w > 4096 || h > 4096
-                    };
-                    if too_big_for_h264 {
-                        ui.colored_label(Pal::of(ui).warn(), tr!("H.264 (legacy) は 8K に対応していません"));
-                    }
                     // 手ブレ補正の動きの解析が足りない素材（このまま書き出すと、その所は補正なしになる）
                     let stab = lemonteavideo_render::stabilize::missing(&doc.editor.project, &doc.seq_id);
                     if !stab.is_empty() {
@@ -1353,10 +1497,10 @@ impl ExportUi {
                         ui.colored_label(Pal::of(ui).warn(), tf!("AV1 (NVENC) は {} に対応していません。4:2:0 にするか、ほかのエンコーダーを選んでください", chroma.short()));
                     } else if av1_444 {
                         ui.colored_label(Pal::of(ui).warn(), tf!("AV1 (web) は {} に対応していません。4:2:0 にするか master を選んでください", chroma.short()));
-                    } else if chroma != lemonteavideo_core::Chroma::Yuv420 && id == "legacy" {
+                    } else if chroma != lemonteavideo_core::Chroma::Yuv420 && id == "legacy" && self.old_codec().is_none() {
                         ui.colored_label(Pal::of(ui).warn(), tf!("H.264 の {} は再生できる環境が限られます (レガシー向けなら 4:2:0 を推奨)", chroma.short()));
                     }
-                    let no_encoder = !self.custom && !self.is_custom() && !self.audio_only() && avail.as_ref().is_some_and(|av| !av.contains(&self.backend));
+                    let no_encoder = !self.custom && !self.is_custom() && !self.audio_only() && self.preset_ref().and_then(presets::old_combo).is_none() && avail.as_ref().is_some_and(|av| !av.contains(&self.backend));
                     // custom: 組み合わせを実際に書き出して確かめる（合わなければ書き出さない）
                     let custom_check = self.is_custom().then(|| {
                         let pending = self.cf.video.is_none() && !self.custom;
@@ -1396,7 +1540,7 @@ impl ExportUi {
                         ui.colored_label(Pal::of(ui).warn(), tf!("書き出せません: {e}"));
                     }
                     crate::plugin_ui::post_export_section(ui);
-                    let can = !too_big_for_h264 && !av1_444 && !no_encoder && !bp_blocked && bp_format.is_none() && !custom_blocked && !self.output.trim().is_empty();
+                    let can = !av1_444 && !no_encoder && !bp_blocked && bp_format.is_none() && !custom_blocked && !self.output.trim().is_empty();
                     let (go, queue) = ui
                         .horizontal(|ui| {
                             let go = !self.queue_only && ui.add_enabled(can && self.job.is_none(), lemonteavideo_ui::theme::primary_button(ui, tr!("書き出す"))).on_disabled_hover_text(if self.job.is_some() { tr!("書き出し中です") } else { tr!("今の設定では書き出せません (理由は上に出ています)") }).clicked();
@@ -1426,18 +1570,27 @@ impl ExportUi {
         let mut rows: Vec<(&str, String)> = Vec::new();
         let fmt = match self.preset_ref() {
             Some(p) if presets::is_audio_only(p) => tf!("{} (音声のみ)", p.id),
-            Some(p) => format!("{}  {}", p.id, presets::backend_label(p, self.backend)),
-            None => format!("{CUSTOM_ID}  {}", self.cf.video.as_deref().unwrap_or("")),
+            Some(p) => format!("{}  {}", self.format_name(), presets::backend_label(p, if presets::old_combo(p).is_some() { Backend::Cpu } else { self.backend })),
+            None => {
+                let name = self.cf.video.as_deref().unwrap_or("AV1");
+                let video = self.cf.codec().map_or(name.to_string(), |c| format!("{} ({name})", c.label()));
+                format!("{CUSTOM_ID}  {}\n{video}", self.cf.format().map_or(self.cf.muxer.as_str(), |f| f.label))
+            }
         };
+        let args = self.encoder_args();
+        let old = finish::old_codec(&args).is_some();
         rows.push((tr!("形式"), if self.custom { tf!("{fmt} (ffmpeg の引数を直接)") } else { fmt }));
         if !audio_only {
-            let (w, h) = self.size.dims((st.width, st.height)).unwrap_or((st.width, st.height));
-            let fps = lemonteavideo_render::out_frame_rate(st.frame_rate, self.out_fps(doc));
-            let chroma = self.chroma.unwrap_or(st.chroma);
-            let depth = self.bit_depth.unwrap_or(st.bit_depth);
-            rows.push((tr!("映像"), format!("{} ({w}x{h})  {}\n{}  {}", crate::labels::resolution_label(w, h), crate::labels::fps_label(fps), chroma.short(), depth.label())));
+            let ((w, h), fps) = self.result(doc, &args);
+            // 古い形式は 4:2:0 の 8 bpc だけ
+            let chroma = if old { lemonteavideo_core::Chroma::Yuv420 } else { self.chroma.unwrap_or(st.chroma) };
+            let depth = if old { lemonteavideo_core::BitDepth::Eight } else { self.bit_depth.unwrap_or(st.bit_depth) };
+            // 呼び名のない大きさ (昔の機器に合わせた 720x400 など) は、縦横の数だけを
+            let (name, size) = (crate::labels::resolution_label(w, h), format!("{w}x{h}"));
+            let size = if name == size { size } else { format!("{name} ({size})") };
+            rows.push((tr!("映像"), format!("{size}  {}\n{}  {}", crate::labels::fps_label(fps), chroma.short(), depth.label())));
         }
-        let no_audio = presets::args_no_audio(&self.encoder_args());
+        let no_audio = presets::args_no_audio(&args);
         let audio = if no_audio {
             tr!("なし").to_string()
         } else if bitperfect {
@@ -1451,7 +1604,10 @@ impl ExportUi {
             }
         } else {
             let opts = self.preset_ref().map(|p| presets::audio_options_for(p, self.processing)).unwrap_or_default();
-            opts.get(self.audio).or(opts.first()).map(|o| o.0.to_string()).unwrap_or_else(|| tr!("custom の指定").into())
+            opts.get(self.audio).or(opts.first()).map(|o| o.0.to_string()).unwrap_or_else(|| match &self.cf.audio {
+                custom::Audio::TimelinePcm => format!("PCM ({})", custom::timeline_pcm(self.processing)),
+                custom::Audio::Encoder(e) => self.cf.sound().filter(|f| *f != AudioFormat::Wav).map_or(e.clone(), |f| format!("{} ({e})", f.name())),
+            })
         };
         rows.push((tr!("音声"), if no_audio { audio } else { format!("{audio}\n{} Hz  {}", st.sample_rate, st.audio_layout.label()) }));
         let secs = match self.range {
@@ -1510,43 +1666,99 @@ impl ExportUi {
         self.launch(doc, label, s);
     }
 
-    /// 書き出しのフレームレート（タイムラインより低いときだけ Some。音声だけの書き出しは None）
+    /// 形式 (プリセット・種類) を変えたとき: 拡張子・音声・解像度を合わせる。`prev_size` は、前の形式の既定の大きさ
+    fn format_changed(&mut self, prev_size: Size) {
+        self.set_output_extension();
+        self.audio = 0;
+        // 解像度を形式の既定に（draft は 720、legacy は 2K など、ほかはタイムライン。手で変えていれば、そのまま）
+        if self.size == prev_size {
+            self.size = Size::default_for(self.preset_ref());
+        }
+    }
+
+    /// legacy・web の「種類」: コンテナと映像と音声の組み合わせ (「変換」の「どこでも再生」「小さくして保存」と同じもの)
+    fn combo_row(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = PRESETS.get(self.preset).filter(|p| p.combo.is_some()) else { return };
+        let prev_size = Size::default_for(self.preset_ref());
+        let now = if p.combo == Some(Combo::Webm) { &mut self.web } else { &mut self.legacy };
+        let (was, all) = (*now, presets::combos(p));
+        ui.label(tr!("種類"));
+        open_for_shot(ui, &self.open_list, "preset-combo");
+        egui::ComboBox::from_id_salt("preset-combo").width(300.0).selected_text(now.label()).show_ui(ui, |ui| {
+            for c in all {
+                ui.selectable_value(now, *c, c.label());
+            }
+        });
+        ui.end_row();
+        let now = *now;
+        if let Some(h) = now.hint() {
+            ui.label("");
+            ui.label(RichText::new(h).small().weak());
+            ui.end_row();
+        }
+        if now != was {
+            self.format_changed(prev_size);
+        }
+    }
+
+    /// 解像度を、選べる範囲に戻す: タイムラインより大きければタイムラインに、プリセットの上限（legacy は 2K）を超えていればその上限に
+    fn limit_size(&mut self, seq: (u32, u32)) {
+        let old = self.old_codec();
+        let best = Size::default_for(self.preset_ref());
+        // 選べる中で、いちばん近いもの: 形式の既定 (上限) → タイムラインのまま
+        if let Some(z) = [self.size, best, Size::Sequence].into_iter().find(|z| self.size_refused(*z, seq, old).is_none()) {
+            self.size = z;
+        }
+    }
+
+    /// 書き出しのフレームレート（タイムラインより低いときだけ Some。音声だけの書き出しは None）。legacy の AVI・MPG は 30 fps まで
     fn out_fps(&self, doc: &Doc) -> Option<lemonteavideo_core::Rational> {
-        self.frame_rate.filter(|r| !self.audio_only() && *r < doc.seq().settings.frame_rate)
+        if self.audio_only() {
+            return None;
+        }
+        let seq = doc.seq().settings.frame_rate;
+        let r = lemonteavideo_render::out_frame_rate(seq, self.frame_rate);
+        let r = self.preset_ref().and_then(|p| finish::preset_rate(p, r)).unwrap_or(r);
+        (r < seq).then_some(r)
     }
 
     /// 今の設定から、書き出しの中身を決める（すぐ書き出すときもキューに入れるときも同じ）
     fn settings(&mut self, doc: &Doc) -> (String, JobSettings) {
         let seq = doc.seq();
         let st = &seq.settings;
-        let size = self.size.dims((st.width, st.height));
+        self.limit_size((st.width, st.height));
+        let size = self.dims((st.width, st.height));
+        let args = self.final_args(doc);
+        // 古い形式は 4:2:0 の 8 bpc だけ (画面にもそう出している)
+        let old = finish::old_codec(&args).is_some();
         let range = match self.range {
             Range::All => None,
             Range::InOut => Some((doc.in_point.unwrap_or(0.0), doc.out_point.unwrap_or(doc.duration()))),
         };
-        let (pw, ph) = size.unwrap_or((st.width, st.height));
-        let label = format!("{} → {} ({})", seq.name, file_name(&self.output), Self::preset_id(self.preset));
+        let ((pw, ph), fps) = self.result(doc, &args);
+        let label = format!("{} → {} ({})", seq.name, file_name(&self.output), self.format_name());
         let s = JobSettings {
             timeline_id: seq.id.clone(),
             output: PathBuf::from(self.output.trim()),
             decode: export_queue::decode_id(self.decode).into(),
             use_gpu: self.use_gpu,
             kind: JobKind::Normal {
-                encoder_args: self.final_args(doc),
+                encoder_args: args,
                 range,
                 size,
                 use_proxy: self.use_proxy,
-                chroma: self.chroma,
-                bit_depth: self.bit_depth,
+                chroma: if old { Some(lemonteavideo_core::Chroma::Yuv420) } else { self.chroma },
+                bit_depth: if old { Some(lemonteavideo_core::BitDepth::Eight) } else { self.bit_depth },
                 chapters: self.chapters,
                 audio_only: self.audio_only(),
                 frame_rate: self.out_fps(doc),
+                sdr: self.to_sdr(),
             },
             timeline_name: seq.name.clone(),
             duration: range.map(|(a, b)| b - a).unwrap_or(doc.duration()),
             width: pw,
             height: ph,
-            frame_rate: lemonteavideo_render::out_frame_rate(st.frame_rate, self.out_fps(doc)).as_f64(),
+            frame_rate: fps.as_f64(),
             sample_rate: st.sample_rate,
             channels: st.audio_layout.channels() as u32,
         };
@@ -1782,7 +1994,7 @@ impl ExportUi {
         // 縦型・正方形で 3 分以内のタイムラインは、自動でショート投稿にする（タイムライン・サイト・向くかどうかが変わったときだけ）
         // タイムラインの情報 (ビットパーフェクトを調べた結果はタイムラインの上の帯と使い回す)
         let checked = crate::bitperfect_ui::check(doc);
-        let source = sites::Source::of_checked(&doc.editor.project, &doc.seq().id, checked.as_deref());
+        let source = sites::source_checked(&doc.editor.project, &doc.seq().id, checked.as_deref());
         let fits = source.as_ref().is_some_and(|s| sites::short_fits(self.site.profile(), s));
         self.site.short = auto_short(&mut self.short_auto, (doc.seq().id.clone(), self.site.site, fits), self.site.short);
         let o = &mut self.site;
@@ -1986,8 +2198,54 @@ impl ExportUi {
         }
     }
 
-    /// 形式「custom」の欄: コンテナ・映像のエンコーダーと引数・音声のエンコーダーと引数
-    fn custom_rows(&mut self, ui: &mut egui::Ui, bitperfect: bool) {
+    /// 映像の形式 `c` に使うエンコーダー (この PC で使えるもの)
+    fn encoder_for(&self, c: Codec) -> String {
+        let avail = self.avail.lock().unwrap();
+        let of = custom::preset_of(c).and_then(|p| PRESETS.iter().position(|x| x.id == p.id)).and_then(|i| avail.as_ref()?.get(i));
+        custom::encoder_for(c, of.map(|v| v.as_slice()))
+    }
+
+    /// 映像の引数の標準の値 (今の大きさ・コマの数で)
+    fn video_standard(&self, doc: &Doc) -> String {
+        let enc = self.cf.video.as_deref().unwrap_or(UNRESOLVED_AV1);
+        let (size, rate) = self.result(doc, &["-c:v".to_string(), enc.to_string()]);
+        custom::video_args_for(enc, &self.cf.ext, size, rate)
+    }
+
+    /// custom の映像を選ぶ (引数は標準に)
+    fn choose_video(&mut self, doc: &Doc, enc: String) {
+        self.cf.video = Some(enc);
+        self.cf.video_args = self.video_standard(doc);
+        self.cf.video_auto = self.cf.video_args.clone();
+    }
+
+    /// custom の音声を選ぶ (引数は標準に)
+    fn choose_sound(&mut self, enc: &str) {
+        self.cf.audio = custom::Audio::Encoder(enc.to_string());
+        self.cf.audio_args = custom::recommended_audio_args(enc).to_string();
+    }
+
+    /// よく使うコンテナ `f` を選ぶ。選んであった映像・音声が入れられないなら、入れられる標準のものに
+    fn choose_format(&mut self, doc: &Doc, f: &VideoFormat) {
+        self.cf.muxer = custom::muxer_of(f, None).into();
+        self.cf.ext = f.ext.into();
+        if let Some(c) = self.cf.codec().filter(|c| !f.takes_video(*c)).and_then(|_| f.usual_video()) {
+            let enc = self.encoder_for(c);
+            self.choose_video(doc, enc);
+        }
+        let name = match (&self.cf.audio, self.cf.sound()) {
+            (custom::Audio::TimelinePcm, _) => Some(custom::timeline_pcm(self.processing)),
+            (_, s) => s.map(|s| s.codec()),
+        };
+        if name.is_some_and(|n| !f.takes_audio(n)) {
+            self.choose_sound(custom::sound_encoder(f.audio_to));
+        }
+        self.set_output_extension();
+    }
+
+    /// 形式「custom」の欄: コンテナ・映像のエンコーダーと引数・音声のエンコーダーと引数。一覧には、よく使うものを「変換」と同じ見出しと名前で先に出し、
+    /// その下に ffmpeg の全部を出す
+    fn custom_rows(&mut self, ui: &mut egui::Ui, doc: &Doc, bitperfect: bool) {
         let caps = self.caps.lock().unwrap().clone();
         let Some(caps) = caps else {
             ui.label(tr!("コンテナ"));
@@ -1998,112 +2256,161 @@ impl ExportUi {
             ui.end_row();
             return;
         };
+        let note = |ui: &mut egui::Ui, t: &str| drop(ui.label(RichText::new(t).small().weak()));
         // コンテナ
         ui.label(tr!("コンテナ"));
-        let muxers: Vec<(String, String)> = caps.muxers.iter().map(|m| (m.name.clone(), format!(".{}  {} ({})", m.ext(), m.long_name, m.name))).collect();
-        let cur = muxers.iter().find(|m| m.0 == self.cf.muxer).map(|m| m.1.clone()).unwrap_or_else(|| self.cf.muxer.clone());
-        if let Some(m) = pick(ui, "custom-muxer", &cur, &mut self.cf.filter[0], &muxers) {
-            if let Some(mx) = caps.muxer(&m) {
-                self.cf.muxer = m;
-                self.cf.ext = mx.ext().to_string();
-                self.set_output_extension();
+        let format = self.cf.format();
+        ui.vertical(|ui| {
+            let groups = Group::ORDER.map(|g| {
+                let of = VIDEO_FORMATS.iter().filter(|f| f.group == g).map(|f| Choice { key: format!("{KNOWN}{}", f.ext), label: f.label.into(), hint: lemonteavideo_i18n::tr(f.desc), refused: None });
+                (g.label(), of.collect())
+            });
+            let muxers: Vec<(String, String)> = caps.muxers.iter().map(|m| (m.name.clone(), format!(".{}  {} ({})", m.ext(), m.long_name, m.name))).collect();
+            let (key, cur) = match format {
+                Some(f) => (format!("{KNOWN}{}", f.ext), f.label.to_string()),
+                None => (self.cf.muxer.clone(), muxers.iter().find(|m| m.0 == self.cf.muxer).map(|m| m.1.clone()).unwrap_or_else(|| self.cf.muxer.clone())),
+            };
+            open_for_shot(ui, &self.open_list, "custom-muxer");
+            if let Some(m) = pick(ui, "custom-muxer", (&key, &cur), &mut self.cf.filter[0], &groups, tr!("ffmpeg のすべてのコンテナ"), &muxers) {
+                if let Some(f) = m.strip_prefix(KNOWN).and_then(|e| VIDEO_FORMATS.iter().find(|f| f.ext == e)) {
+                    self.choose_format(doc, f);
+                } else if let Some(mx) = caps.muxer(&m) {
+                    self.cf.ext = mx.ext().to_string();
+                    self.cf.muxer = m;
+                    self.set_output_extension();
+                }
             }
-        }
+            if let Some(f) = format {
+                note(ui, lemonteavideo_i18n::tr(f.desc));
+            }
+        });
         ui.end_row();
         // 映像
         ui.label(tr!("映像"));
         ui.vertical(|ui| {
-            let items: Vec<(String, String)> = caps.video.iter().map(|e| (e.name.clone(), enc_label(e))).collect();
+            let groups = Group::ORDER.map(|g| {
+                let of = Codec::ALL.into_iter().filter(|c| c.group() == g).map(|c| {
+                    let fits = format.is_none_or(|f| f.takes_video(c));
+                    let refused = if !fits { format.map(|f| tf!("{} に入れられません", f.label)) } else if !c.available() { Some(tr!("この PC では作れません").into()) } else { None };
+                    Choice { key: format!("{KNOWN}{}", c.id()), label: c.label().into(), hint: c.desc(), refused }
+                });
+                (g.codec_label(), of.collect())
+            });
+            let items: Vec<(String, String)> = caps.video.iter().map(|e| (e.name.clone(), e.label())).collect();
             let name = self.cf.video.clone().unwrap_or_default();
-            let cur = if name.is_empty() { tr!("AV1 (使えるエンコーダーを確認中)").to_string() } else { items.iter().find(|i| i.0 == name).map(|i| i.1.clone()).unwrap_or(name) };
-            if let Some(v) = pick(ui, "custom-video", &cur, &mut self.cf.filter[1], &items) {
-                self.cf.video_args = custom::recommended_video_args(&v);
-                self.cf.video = Some(v);
+            // 見出しの中のものを選んだときのエンコーダーなら、形式の名前で
+            let codec = self.cf.codec().filter(|c| self.encoder_for(*c) == name);
+            let (key, cur) = match codec {
+                _ if name.is_empty() => (String::new(), tr!("AV1 (使えるエンコーダーを確認中)").to_string()),
+                Some(c) => (format!("{KNOWN}{}", c.id()), format!("{}  ({name})", c.label())),
+                None => (name.clone(), items.iter().find(|i| i.0 == name).map(|i| i.1.clone()).unwrap_or(name)),
+            };
+            open_for_shot(ui, &self.open_list, "custom-video");
+            if let Some(v) = pick(ui, "custom-video", (&key, &cur), &mut self.cf.filter[1], &groups, tr!("ffmpeg のすべてのエンコーダー"), &items) {
+                let enc = match v.strip_prefix(KNOWN).and_then(|id| Codec::ALL.into_iter().find(|c| c.id() == id)) {
+                    Some(c) => self.encoder_for(c),
+                    None => v,
+                };
+                self.choose_video(doc, enc);
             }
-            args_row(ui, &mut self.cf.video_args, &custom::recommended_video_args(self.cf.video.as_deref().unwrap_or(UNRESOLVED_AV1)), tr!("映像の引数"));
+            // 標準のままの引数は、大きさなどを変えたら追いかける
+            let standard = self.video_standard(doc);
+            if self.cf.video_args == self.cf.video_auto {
+                self.cf.video_args = standard.clone();
+            }
+            args_row(ui, &mut self.cf.video_args, &standard, tr!("映像の引数"));
+            self.cf.video_auto = standard;
+            if let Some(c) = self.cf.codec() {
+                note(ui, c.desc());
+                let ((w, h), _) = self.result(doc, &self.encoder_args());
+                if c == Codec::Vvc && w.max(h) > 4096 {
+                    note(ui, tr!("8K の H.266 を作るには、空いているメモリが 14 GB ほど要ります"));
+                }
+            }
         });
         ui.end_row();
-        // 音声（ビットパーフェクトのときは下の欄で素材のまま）
-        if bitperfect {
-            return;
-        }
+        let legacy = self.cf.codec().is_some_and(|c| c.group() == Group::Legacy);
+        // 音声（ビットパーフェクトのときは下の欄で素材のまま）。
         // 「音声なし」と同じ状態を使う: 一覧の「なし」を選ぶとチェックが入り、チェックが入っている間はここを押せなくする
         // (下の引数の欄は残す。チェックを押したときに画面が動かないように)
         let silent = self.silent();
-        ui.add_enabled(!silent, egui::Label::new(tr!("音声")));
-        ui.add_enabled_ui(!silent, |ui| ui.vertical(|ui| {
-            const PCM: &str = "\u{1}pcm";
-            const NONE: &str = "\u{1}none";
-            let mut items: Vec<(String, String)> =
-                vec![(PCM.into(), tf!("PCM (タイムラインに合わせる: {})", custom::timeline_pcm(self.processing))), (NONE.into(), tr!("なし (映像だけ)").into())];
-            // 64-bit float の PCM は 32-bit float のタイムラインでは出さない (選んであったらタイムラインに合わせる PCM に戻す)
-            let f64_ok = presets::f64_audio_ok(self.processing);
-            if matches!(&self.cf.audio, custom::Audio::Encoder(e) if !f64_ok && presets::is_f64_pcm(e)) {
+        if !bitperfect {
+            ui.add_enabled(!silent, egui::Label::new(tr!("音声")));
+            ui.add_enabled_ui(!silent, |ui| ui.vertical(|ui| self.custom_sound(ui, &caps, format, silent))).response.on_disabled_hover_text(no_audio_why());
+            ui.end_row();
+        }
+        if legacy || !bitperfect && !silent && self.cf.sound().is_some_and(|f| f.group() == Group::Legacy) {
+            ui.label("");
+            note(ui, tr!("レガシーのコーデックは、品質が落ちる可能性が高いです"));
+            ui.end_row();
+        }
+    }
+
+    /// custom の音声の欄
+    fn custom_sound(&mut self, ui: &mut egui::Ui, caps: &custom::Caps, format: Option<&'static VideoFormat>, silent: bool) {
+        const PCM: &str = "\u{1}pcm";
+        const NONE: &str = "\u{1}none";
+        let note = |ui: &mut egui::Ui, t: &str| drop(ui.label(RichText::new(t).small().weak()));
+        // 64-bit float の PCM は 32-bit float のタイムラインでは出さない (選んであったらタイムラインに合わせる PCM に戻す)
+        let f64_ok = presets::f64_audio_ok(self.processing);
+        if matches!(&self.cf.audio, custom::Audio::Encoder(e) if !f64_ok && presets::is_f64_pcm(e)) {
+            self.cf.audio = custom::Audio::TimelinePcm;
+            self.cf.audio_args.clear();
+        }
+        let pcm = custom::timeline_pcm(self.processing);
+        let refused = |name: &str| format.filter(|f| !f.takes_audio(name)).map(|f| tf!("{} に入れられません", f.label));
+        let name = |f: AudioFormat| if f == AudioFormat::Wav { "PCM 16-bit" } else { f.name() };
+        let mut groups: Vec<(&str, Vec<Choice>)> = vec![("", vec![
+            Choice { key: PCM.into(), label: tf!("PCM (タイムラインに合わせる: {})", pcm), hint: "", refused: refused(pcm) },
+            Choice { key: NONE.into(), label: tr!("なし (映像だけ)").into(), hint: "", refused: None },
+        ])];
+        groups.extend(Group::ORDER.map(|g| {
+            let of = AudioFormat::ALL.into_iter().filter(|f| f.group() == g).map(|f| {
+                let hint = if f == AudioFormat::Wav { "" } else { f.desc() };
+                Choice { key: format!("{KNOWN}{}", f.codec()), label: name(f).into(), hint, refused: refused(f.codec()) }
+            });
+            (g.codec_label(), of.collect())
+        }));
+        let items: Vec<(String, String)> = caps.audio.iter().filter(|e| f64_ok || !presets::is_f64_pcm(&e.name)).map(|e| (e.name.clone(), e.label())).collect();
+        let (key, cur) = match (&self.cf.audio, self.cf.sound()) {
+            _ if silent => (NONE.to_string(), tr!("なし (映像だけ)").to_string()),
+            (custom::Audio::TimelinePcm, _) => (PCM.to_string(), groups[0].1[0].label.clone()),
+            (custom::Audio::Encoder(e), Some(f)) if custom::sound_encoder(f) == e => (format!("{KNOWN}{}", f.codec()), format!("{}  ({e})", name(f))),
+            (custom::Audio::Encoder(e), _) => (e.clone(), items.iter().find(|i| i.0 == *e).map(|i| i.1.clone()).unwrap_or_else(|| e.clone())),
+        };
+        open_for_shot(ui, &self.open_list, "custom-audio");
+        match pick(ui, "custom-audio", (&key, &cur), &mut self.cf.filter[2], &groups, tr!("ffmpeg のすべてのエンコーダー"), &items) {
+            Some(a) if a == NONE => self.no_audio = true,
+            Some(a) if a == PCM => {
                 self.cf.audio = custom::Audio::TimelinePcm;
                 self.cf.audio_args.clear();
             }
-            items.extend(caps.audio.iter().filter(|e| f64_ok || !presets::is_f64_pcm(&e.name)).map(|e| (e.name.clone(), enc_label(e))));
-            let key = match &self.cf.audio {
-                _ if silent => NONE.to_string(),
-                custom::Audio::TimelinePcm => PCM.to_string(),
-                custom::Audio::Encoder(e) => e.clone(),
-            };
-            let cur = items.iter().find(|i| i.0 == key).map(|i| i.1.clone()).unwrap_or(key);
-            match pick(ui, "custom-audio", &cur, &mut self.cf.filter[2], &items) {
-                Some(a) if a == NONE => self.no_audio = true,
-                Some(a) => {
-                    self.cf.audio = if a == PCM { custom::Audio::TimelinePcm } else { custom::Audio::Encoder(a.clone()) };
-                    self.cf.audio_args = custom::recommended_audio_args(&a).to_string();
-                }
-                None => {}
+            Some(a) => match a.strip_prefix(KNOWN).and_then(|id| AudioFormat::ALL.into_iter().find(|f| f.codec() == id)) {
+                Some(f) => self.choose_sound(custom::sound_encoder(f)),
+                None => self.choose_sound(&a),
+            },
+            None => {}
+        }
+        match &self.cf.audio {
+            custom::Audio::Encoder(e) if e == custom::COREAUDIO_AAC => aac_settings_ui(ui, &mut self.aac),
+            custom::Audio::Encoder(e) => {
+                let rec = custom::recommended_audio_args(e);
+                args_row(ui, &mut self.cf.audio_args, rec, tr!("音声の引数"));
             }
-            match &self.cf.audio {
-                custom::Audio::Encoder(e) if e == custom::COREAUDIO_AAC => aac_settings_ui(ui, &mut self.aac),
-                custom::Audio::Encoder(e) => {
-                    let rec = custom::recommended_audio_args(e);
-                    args_row(ui, &mut self.cf.audio_args, rec, tr!("音声の引数"));
-                }
-                custom::Audio::TimelinePcm => {
-                    ui.label(RichText::new(tr!("音声の内部処理の形式のまま書き出します (変換しない)")).small().weak());
-                }
-            }
-        }))
-        .response
-        .on_disabled_hover_text(no_audio_why());
-        ui.end_row();
+            custom::Audio::TimelinePcm => note(ui, tr!("音声の内部処理の形式のまま書き出します (変換しない)")),
+        }
+        if let Some(f) = self.cf.sound().filter(|f| *f != AudioFormat::Wav) {
+            note(ui, f.desc());
+        }
     }
 }
 
-/// エンコーダーの一覧の表示（試験的なものは印を付ける）
-fn enc_label(e: &custom::Encoder) -> String {
-    format!("{}  {}{}", e.name, e.long_name, if e.experimental { tr!(" (試験的)") } else { "" })
-}
-
-/// 引数の欄と「標準に戻す」
-fn args_row(ui: &mut egui::Ui, args: &mut String, recommended: &str, hint: &str) {
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(args).code_editor().hint_text(tf!("{hint} (空ならエンコーダーの既定)")).desired_width(300.0));
-        if ui.add_enabled(args.as_str() != recommended, egui::Button::new(tr!("標準に戻す")).small()).clicked() {
-            *args = recommended.to_string();
-        }
-    });
-}
-
-/// 一覧から選ぶ（絞り込みの欄つき）。選んだものの名前
-fn pick(ui: &mut egui::Ui, id: &str, selected: &str, filter: &mut String, items: &[(String, String)]) -> Option<String> {
-    let mut chosen = None;
-    egui::ComboBox::from_id_salt(id).width(300.0).height(420.0).selected_text(selected).truncate().show_ui(ui, |ui| {
-        ui.add(egui::TextEdit::singleline(filter).hint_text(tr!("絞り込み")).desired_width(f32::INFINITY));
-        let f = filter.to_lowercase();
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for (name, label) in items.iter().filter(|i| f.is_empty() || i.1.to_lowercase().contains(&f)) {
-                if ui.add(egui::Button::selectable(label == selected, label.as_str())).clicked() {
-                    chosen = Some(name.clone());
-                }
-            }
-        });
-    });
-    chosen
+/// 自己テストの画面の確認用: `list` (`--export-list`) が `id` のプルダウンなら、開いておく。窓の大きさが中身に合ってから開く
+/// (小さい窓で開くと、枠が小さいままになる)
+fn open_for_shot(ui: &egui::Ui, list: &str, id: &str) {
+    if list == id && ui.ctx().cumulative_frame_nr() > 300 {
+        egui::Popup::open_id(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(id)).with("popup"));
+    }
 }
 
 /// 書き出しの音量の仕上げ（全体の目標 LUFS とピーク）。タイムラインの設定に保存する（プレビューのリミッターにも使う）。
@@ -2207,6 +2514,7 @@ mod output_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lemonteavideo_core::BitDepth::{Eight, Ten};
     use lemonteavideo_core::Chroma::*;
 
     /// タイムラインより大きい解像度は選べず、選んであってもタイムラインの大きさで書き出す
@@ -2226,10 +2534,22 @@ mod tests {
         // 4:3 の 5760x4320: 8K の枠に収めると同じ大きさなので選べる
         assert_eq!(Size::Uhd8k.dims((5760, 4320)), Some((5760, 4320)));
         // 720 より小さいタイムライン: どれも選べない (タイムラインのみ)
-        for z in [Size::Hd, Size::Fhd, Size::Qhd, Size::Uhd, Size::Uhd8k] {
+        for z in [Size::P480, Size::Hd, Size::Fhd, Size::Qhd, Size::Uhd, Size::Uhd8k] {
             assert!(z.larger_than((640, 360)));
         }
         assert!(!Size::Sequence.larger_than((640, 360)));
+        // legacy は 2K まで。ほかのプリセットと custom には上限がない
+        let at = |id: &str| PRESETS.iter().position(|p| p.id == id).unwrap_or(CUSTOM);
+        let limited = |preset, size, seq| {
+            let mut u = ExportUi { preset, size, ..Default::default() };
+            u.limit_size(seq);
+            u.size.dims(seq).unwrap_or(seq)
+        };
+        for z in [Size::Sequence, Size::Fhd, Size::Qhd, Size::Uhd] {
+            assert_eq!(limited(at("legacy"), z, uhd), (1920, 1080));
+        }
+        assert_eq!((limited(at("legacy"), Size::Hd, uhd), limited(at("legacy"), Size::Sequence, (1080, 1920)), limited(at("legacy"), Size::Sequence, (2160, 3840))), ((1280, 720), (1080, 1920), (1080, 1920)));
+        assert_eq!((limited(at("master"), Size::Sequence, uhd), limited(at("web"), Size::Uhd, uhd), limited(CUSTOM, Size::Sequence, uhd)), (uhd, uhd, uhd));
     }
 
     /// ショート投稿: 向くタイムラインでは自動で入れ、手で外したら同じ条件のうちは外したまま。条件が変われば合わせ直す
@@ -2251,26 +2571,121 @@ mod tests {
 
     #[test]
     fn draft_turns_on_proxy_and_420() {
-        // 4:2:2 を選んでいた → 4:2:0 に、プロキシはオン
-        assert_eq!(draft_opts((false, Some(Yuv422)), Yuv420), (true, Some(Yuv420)));
+        let draft = |cur, seq| auto_opts("draft", cur, (seq, Ten)).unwrap();
+        // 4:2:2 を選んでいた → 4:2:0 に、プロキシはオン。ビット深度はそのまま
+        assert_eq!(draft((false, Some(Yuv422), None), Yuv420), (true, Some(Yuv420), None));
         // タイムラインに任せていて、タイムラインが 4:4:4 → 4:2:0 を選ぶ
-        assert_eq!(draft_opts((false, None), Yuv444), (true, Some(Yuv420)));
+        assert_eq!(draft((false, None, Some(Ten)), Yuv444), (true, Some(Yuv420), Some(Ten)));
         // タイムラインが 4:2:0 なら「タイムライン」のまま
-        assert_eq!(draft_opts((false, None), Yuv420), (true, None));
+        assert_eq!(draft((false, None, None), Yuv420), (true, None, None));
         // すでに 4:2:0・プロキシがオンなら変えない
-        assert_eq!(draft_opts((true, Some(Yuv420)), Yuv444), (true, Some(Yuv420)));
+        assert_eq!(draft((true, Some(Yuv420), None), Yuv444), (true, Some(Yuv420), None));
+        // legacy: 4:2:0 の 8 bpc に。タイムラインがそうなら「タイムライン」のまま。ほかのプリセットでは変えない
+        assert_eq!(auto_opts("legacy", (false, None, None), (Yuv444, Ten)), Some((false, Some(Yuv420), Some(Eight))));
+        assert_eq!(auto_opts("legacy", (true, None, Some(Ten)), (Yuv420, Eight)), Some((true, None, Some(Eight))));
+        assert_eq!(auto_opts("legacy", (false, None, None), (Yuv420, Eight)), Some((false, None, None)));
+        assert_eq!((auto_opts("master", (false, None, None), (Yuv444, Ten)), auto_opts(CUSTOM_ID, (false, None, None), (Yuv444, Ten))), (None, None));
     }
 
     #[test]
     fn leaving_draft_restores_only_untouched() {
-        let before = (false, Some(Yuv422));
-        let set = (true, Some(Yuv420));
+        let before = (false, Some(Yuv422), None);
+        let set = (true, Some(Yuv420), Some(Eight));
         // 何も触っていなければ前の値に
-        assert_eq!(leave_draft_opts(set, before, set), before);
-        // プロキシを手で切っていたら、そのまま (色差だけ戻す)
-        assert_eq!(leave_draft_opts((false, Some(Yuv420)), before, set), (false, Some(Yuv422)));
-        // 色差を手で 4:4:4 にしていたら、そのまま
-        assert_eq!(leave_draft_opts((true, Some(Yuv444)), before, set), (false, Some(Yuv444)));
+        assert_eq!(leave_auto(set, before, set), before);
+        // プロキシを手で切っていたら、そのまま (ほかは戻す)
+        assert_eq!(leave_auto((false, Some(Yuv420), Some(Eight)), before, set), (false, Some(Yuv422), None));
+        // 色差・ビット深度を手で変えていたら、そのまま
+        assert_eq!(leave_auto((true, Some(Yuv444), Some(Ten)), before, set), (false, Some(Yuv444), Some(Ten)));
+    }
+
+    /// legacy の種類: AVI は 480 の 30 fps、MPG は 240 の 30 fps まで。大きさは昔の機器で再生できるものに
+    #[test]
+    fn legacy_kinds_have_their_limits() {
+        let at = |id: &str| PRESETS.iter().position(|p| p.id == id).unwrap();
+        let ui = |legacy, size| ExportUi { preset: at("legacy"), legacy, size, ..Default::default() };
+        let k8 = (7680, 4320);
+        for (c, size, refused, dims, small) in [(Combo::Avi, Size::P480, Size::Hd, (720, 400), (624, 352)), (Combo::Mpg, Size::P240, Size::P360, (352, 198), (352, 198))] {
+            let mut u = ui(c, Size::Fhd);
+            assert_eq!((u.extension().to_string(), Size::default_for(u.preset_ref())), (c.id().to_string(), size));
+            assert!(u.size_refused(refused, k8, None).is_some_and(|r| r == c.size_reason()) && u.size_refused(Size::Sequence, k8, None).is_some() && u.size_refused(size, k8, None).is_none());
+            u.limit_size(k8);
+            assert_eq!((u.size, u.dims(k8)), (size, Some(dims)));
+            assert!(u.old_codec() == Some(c.codec()) && u.to_sdr());
+            // 小さいタイムライン
+            let mut u = ui(c, size);
+            u.limit_size((640, 360));
+            assert_eq!(u.dims((640, 360)), Some(small), "{c:?} {:?}", u.size);
+        }
+        // MP4 は今までどおり
+        let u = ui(Combo::Mp4, Size::Fhd);
+        assert_eq!((u.extension(), u.dims(k8), u.old_codec()), ("mp4", Some((1920, 1080)), None));
+        // 種類・プリセットを変える: 解像度は、手で変えていなければ、新しい既定に
+        let mut u = ui(Combo::Mp4, Size::Fhd);
+        let prev = Size::default_for(u.preset_ref());
+        u.legacy = Combo::Mpg;
+        u.format_changed(prev);
+        assert_eq!((u.size, u.format_name().as_str()), (Size::P240, "legacy MPG"));
+        let prev = Size::default_for(u.preset_ref());
+        u.preset = at("web");
+        u.format_changed(prev);
+        assert_eq!((u.size, u.extension(), u.format_name().as_str(), u.to_sdr()), (Size::Sequence, "webm", "web", false));
+        let mut u = ExportUi { size: Size::P360, ..ui(Combo::Avi, Size::P360) };
+        let prev = Size::default_for(u.preset_ref());
+        u.preset = at("master");
+        u.format_changed(prev);
+        assert_eq!(u.size, Size::P360);
+    }
+
+    /// custom: コンテナを選ぶと、入れられない映像・音声を、入れられる標準のものに替える。古い形式の大きさの上限
+    #[test]
+    fn custom_keeps_the_parts_together() {
+        let st = lemonteavideo_core::SequenceSettings { width: 7680, height: 4320, frame_rate: lemonteavideo_core::Rational::integer(60), ..Default::default() };
+        let mut ed = lemonteavideo_core::Editor::new(lemonteavideo_core::Project::new("t", st.clone()));
+        let s = ed.apply(lemonteavideo_core::command::Command::CreateTimeline { name: "tl".into(), settings: Some(st) }).unwrap().created[0].clone();
+        let mut doc = Doc::from_project(ed.project, None, false);
+        doc.seq_id = s;
+        let mut u = ExportUi { preset: CUSTOM, ..Default::default() };
+        let format = |ext: &str| VIDEO_FORMATS.iter().find(|f| f.ext == ext).unwrap();
+        let k8 = (7680, 4320);
+        *u.avail.lock().unwrap() = Some(PRESETS.iter().map(|_| vec![Backend::Amf]).collect());
+        u.choose_video(&doc, u.encoder_for(Codec::Hevc));
+        assert_eq!((u.cf.video.as_deref(), u.encoder_for(Codec::Av1).as_str()), (Some("hevc_amf"), "av1_amf"));
+        // MP4 に PCM は入れない。MKV に戻しても、選んだものはそのまま
+        u.choose_format(&doc, format("mp4"));
+        assert_eq!((u.cf.muxer(), u.cf.codec(), u.cf.sound()), ("mp4", Some(Codec::Hevc), Some(AudioFormat::Aac)));
+        u.choose_format(&doc, format("avi"));
+        assert_eq!((u.cf.video.as_deref(), u.cf.sound(), u.old_codec()), (Some("h263p"), Some(AudioFormat::Mp3), Some(Codec::H263)));
+        u.choose_video(&doc, u.encoder_for(Codec::Mpeg4));
+        assert!(u.cf.video_args.contains("-tag:v XVID") && !u.cf.video_args.contains("-r "), "{}", u.cf.video_args);
+        u.choose_format(&doc, format("wmv"));
+        assert_eq!((u.cf.muxer(), u.cf.video.as_deref(), u.cf.sound()), ("asf", Some("wmv3_mf"), Some(AudioFormat::Wma)));
+        // MPG: 映像に合わせて、入れ物の形を変える。最大ビットレートは大きさで決まる
+        u.choose_format(&doc, format("mpg"));
+        assert_eq!((u.cf.muxer(), u.cf.codec(), u.cf.sound()), ("vob", Some(Codec::H262), Some(AudioFormat::Mp2)));
+        assert!(u.cf.video_args.contains("-maxrate 80000k") && u.cf.video_args.contains("-g 30"), "{}", u.cf.video_args);
+        u.choose_video(&doc, u.encoder_for(Codec::Mpeg1));
+        assert_eq!((u.cf.muxer(), u.args_with(true).join(" ").ends_with("-c:a mp2 -b:a 384k -f mpeg")), ("mpeg", true));
+        for (z, max) in [(Size::P480, "-maxrate 60000k"), (Size::P360, "-maxrate 15000k"), (Size::P240, "-maxrate 15000k")] {
+            u.size = z;
+            assert!(u.video_standard(&doc).contains(max), "{z:?} {}", u.video_standard(&doc));
+        }
+        // 上限より大きい解像度は選べない。「タイムライン」は選べて、縮める
+        assert!(u.size_refused(Size::Qhd, k8, u.old_codec()).is_some_and(|r| r.contains("2K")) && u.size_refused(Size::Fhd, k8, u.old_codec()).is_none() && u.size_refused(Size::Sequence, k8, u.old_codec()).is_none());
+        u.size = Size::Uhd;
+        u.limit_size(k8);
+        assert_eq!((u.size, u.result(&doc, &u.encoder_args())), (Size::Sequence, ((1920, 1080), lemonteavideo_core::Rational::integer(60))));
+        // H.264 には、解像度の上限をかけない
+        u.choose_format(&doc, format("mp4"));
+        u.choose_video(&doc, u.encoder_for(Codec::H264));
+        assert!(Size::NAMED.into_iter().all(|z| u.size_refused(z, k8, u.old_codec()).is_none()) && !u.to_sdr());
+        // GPU も x264・x265 もない PC
+        *u.avail.lock().unwrap() = Some(PRESETS.iter().map(|_| vec![]).collect());
+        assert_eq!([Codec::H264, Codec::Hevc, Codec::Av1].map(|c| u.encoder_for(c)), ["libopenh264", "libkvazaar", "libsvtav1"]);
+        // ffmpeg の一覧から選んだ、ほかのものはそのまま
+        u.cf.video = Some("ffv1".into());
+        u.choose_format(&doc, format("mkv"));
+        assert_eq!((u.cf.video.as_deref(), u.cf.muxer(), u.old_codec()), (Some("ffv1"), "matroska", None));
     }
 
     #[test]
@@ -2284,11 +2699,12 @@ mod tests {
         assert_eq!(bp_auto("flac", S::S16), BpCodec::Flac);
         // 入れられるものがない: PCM (書き出す前に止める)
         assert_eq!(bp_auto("mp4", S::F32), BpCodec::Pcm);
+        assert!(!bp_fits(BpCodec::Pcm, "mpg", S::S16) && !bp_fits(BpCodec::Flac, "mpg", S::S16) && bp_fits(BpCodec::Pcm, "avi", S::S16));
         assert!(!bp_fits(BpCodec::Pcm, "mp4", S::F32) && !bp_fits(BpCodec::Flac, "webm", S::S16));
         assert!(!bp_fits(BpCodec::Flac, "mov", S::S24) && bp_fits(BpCodec::Flac, "mkv", S::S24));
         assert!(!bp_fits(BpCodec::WavPack, "mov", S::S24) && bp_fits(BpCodec::WavPack, "mka", S::S24));
         // 自動で選んだものは、書き出しの側の決まり (fix_encoder_args) でも通る
-        for ext in ["mov", "mkv", "mka", "mp4", "wv", "wav"] {
+        for ext in ["mov", "mkv", "mka", "mp4", "wv", "wav", "avi", "mpg"] {
             for smp in [S::S16, S::S24, S::S32, S::F32] {
                 let c = bp_auto(ext, smp);
                 if !bp_fits(c, ext, smp) {
@@ -2309,28 +2725,38 @@ mod tests {
         let mut e = ExportUi { chroma: Some(Yuv444), ..Default::default() };
         // custom から draft へ・draft から custom へも同じ
         e.preset = CUSTOM;
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (false, Some(Yuv444)));
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (false, Some(Yuv444)));
         e.preset = draft;
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (true, Some(Yuv420)));
         // 選んだ後に手で戻したら、次のフレームでも戻さない
         e.use_proxy = false;
         e.chroma = Some(Yuv422);
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (false, Some(Yuv422)));
         // master に戻す: 手で変えた値はそのまま
         e.preset = master;
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (false, Some(Yuv422)));
         // もう一度 draft → master: 触らなければ前の値に戻る
         e.preset = draft;
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (true, Some(Yuv420)));
         e.preset = master;
-        e.sync_preset(Yuv420);
+        e.sync_preset((Yuv420, Eight));
         assert_eq!((e.use_proxy, e.chroma), (false, Some(Yuv422)));
+        // legacy: 4:2:0 の 8 bpc に。draft へ移ると、前の値から合わせ直す
+        e.preset = PRESETS.iter().position(|p| p.id == "legacy").unwrap();
+        e.sync_preset((Yuv444, Ten));
+        assert_eq!((e.use_proxy, e.chroma, e.bit_depth), (false, Some(Yuv420), Some(Eight)));
+        e.preset = draft;
+        e.sync_preset((Yuv444, Ten));
+        assert_eq!((e.use_proxy, e.chroma, e.bit_depth), (true, Some(Yuv420), None));
+        e.preset = master;
+        e.sync_preset((Yuv444, Ten));
+        assert_eq!((e.use_proxy, e.chroma, e.bit_depth), (false, Some(Yuv422), None));
     }
 }

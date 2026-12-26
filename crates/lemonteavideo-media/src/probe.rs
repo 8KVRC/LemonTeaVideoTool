@@ -8,6 +8,12 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     probe_fx(path, crate::source_fx::lookup(path).as_ref())
 }
 
+/// 静止画か: 画像用のデマルチプレクサー（image2 / png_pipe / jpeg_pipe ...）で読まれたもの（`fmt_name` は、その名前）。
+/// AVIF・HEIF は動画と同じデマルチプレクサー（mov）で読まれるので、拡張子で静止画とする
+pub(crate) fn is_image(fmt_name: &str, path: &Path) -> bool {
+    fmt_name == "image2" || fmt_name.ends_with("_pipe") || matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("avif" | "heic" | "heif"))
+}
+
 /// `probe` の、素材の処理 `fx`（映像トラックの指定・手で指定したタイルの並び）で読むもの
 pub fn probe_fx(path: &Path, fx: Option<&lemonteavideo_core::SourceFx>) -> Result<MediaInfo> {
     let mut i = probe_stream(path, fx.and_then(|f| f.video_stream).map(|v| v as usize))?;
@@ -25,6 +31,51 @@ pub fn probe_fx(path: &Path, fx: Option<&lemonteavideo_core::SourceFx>) -> Resul
 pub fn video_streams(path: &Path) -> Result<Vec<VideoInfo>> {
     let i = probe_stream(path, None)?;
     Ok(if i.video_tracks.len() > 1 { i.video_tracks } else { i.video.into_iter().collect() })
+}
+
+/// 映像の、ふだんは使わない見せ方の情報（`picture_flags`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PictureFlags {
+    /// 時計回りに回して見せる角度（0・90・180・270。スマートフォンの縦撮りなど）。このアプリの動画編集は、回さずに読む
+    pub turn: i32,
+    /// 明るさがフルレンジ（0〜255）
+    pub full_range: bool,
+}
+
+/// 映像 `stream` のパケット: (キーフレームか, 大きさ)。短いファイル向け（全部を読む）
+pub fn packet_sizes(path: &Path, stream: usize) -> Result<Vec<(bool, u64)>> {
+    crate::init();
+    let mut input = ff::format::input(path)?;
+    Ok(input.packets().filter(|(s, _)| s.index() == stream).map(|(_, p)| (p.is_key(), p.size() as u64)).collect())
+}
+
+/// 映像の中身が 1 コマでも入っているか (見つかるまで読むだけなので、大きなファイルでもすぐ終わる)
+pub fn has_picture(path: &Path) -> bool {
+    crate::init();
+    let Ok(mut input) = ff::format::input(path) else { return false };
+    let found = input.packets().any(|(s, p)| s.parameters().medium() == ff::media::Type::Video && p.size() > 0);
+    found
+}
+
+/// 映像ストリーム `stream` の `PictureFlags`
+pub fn picture_flags(path: &Path, stream: usize) -> Result<PictureFlags> {
+    crate::init();
+    let ictx = ff::format::input(path)?;
+    let Some(st) = ictx.stream(stream) else { return Ok(PictureFlags::default()) };
+    // SAFETY: 開いている入力のストリームの項目と、その付属の情報を読むだけ
+    unsafe {
+        use ff::ffi;
+        let par = st.parameters();
+        let par = &*par.as_ptr();
+        let list = if par.coded_side_data.is_null() { &[][..] } else { std::slice::from_raw_parts(par.coded_side_data, par.nb_coded_side_data.max(0) as usize) };
+        let turn = list.iter().find(|d| d.type_ == ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX && d.size >= 36).map_or(0.0, |d| -ffi::av_display_rotation_get(d.data.cast()));
+        let turn = if turn.is_finite() { (turn / 90.0).round() as i32 * 90 } else { 0 };
+        let full = par.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG || (par.format >= 0 && {
+            let name = ffi::av_get_pix_fmt_name(std::mem::transmute::<i32, ffi::AVPixelFormat>(par.format));
+            !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes().starts_with(b"yuvj")
+        });
+        Ok(PictureFlags { turn: turn.rem_euclid(360), full_range: full })
+    }
 }
 
 /// 映像トラックか（カバーの画像・大きさの分からないものは除く）
@@ -45,7 +96,7 @@ pub fn probe_stream(path: &Path, video_stream: Option<usize>) -> Result<MediaInf
             }
         }
     }
-    let mut i = probe_input(path, video_stream, ff::format::input(path)?)?;
+    let mut i = probe_input(path, video_stream, crate::open_input(path)?)?;
     // SVG の大きさは描くときと同じ読み方で（FFmpeg は width・height のない SVG を 100x100 とする）
     if let Some(v) = i.video.as_mut().filter(|_| crate::svg::is_svg_path(path)) {
         if let Ok(t) = crate::svg::load(path) {
@@ -112,10 +163,8 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
     let best_video = crate::video::pick_video(&ictx, video_stream.map(|v| v as u32)).map(|s| s.index());
     // アルファマットのあるプロキシは、色の映像を透過付きとする
     let matte = crate::matte::file_of(&ictx, path).is_some();
-    // 静止画: 画像用のデマルチプレクサー（image2 / png_pipe / jpeg_pipe ...）で読まれたもの
     let fmt_name = ictx.format().name().to_string();
-    // AVIF・HEIF は動画と同じデマルチプレクサー（mov）で読まれるので、拡張子で静止画とする
-    let is_image_format = fmt_name == "image2" || fmt_name.ends_with("_pipe") || matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("avif" | "heic" | "heif"));
+    let is_image_format = is_image(&fmt_name, path);
     for st in ictx.streams() {
         let params = st.parameters();
         let medium = params.medium();
@@ -136,7 +185,7 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
                     Err(e) if Some(st.index()) == best_video => return Err(e.into()),
                     Err(_) => continue,
                 };
-                let r = rational(st.rate()).or_else(|| rational(st.avg_frame_rate())).unwrap_or(Rational::integer(30));
+                let r = frame_rate_of(&st).unwrap_or(Rational::integer(30));
                 // ミリ秒の時刻のコンテナ（.mkv）の 60/1.001 は、時刻から推し量ったフレームレートが 19001/317 のように半端になる。
                 // NTSC のフレームレートのごく近く（`near_ntsc`）なら正しい分数に（2997/100 のような小数で書いたものはそのまま）
                 let r = match lemonteavideo_core::time::near_ntsc(r) {
@@ -267,6 +316,20 @@ pub fn readable(path: &Path) -> bool {
     }
 }
 
+/// 映像のストリームの、1 秒のコマの数。MPG に入った MPEG-1・WMV に入った VC-1 では、FFmpeg が 2 倍の数 (フィールドの数) を言うので、
+/// 映像の見出しに書かれた数のほうを使う
+pub(crate) fn frame_rate_of(st: &ff::format::stream::Stream) -> Option<Rational> {
+    let (r, avg) = (rational(st.rate()), rational(st.avg_frame_rate()));
+    if matches!(st.parameters().id(), ff::codec::Id::MPEG1VIDEO | ff::codec::Id::VC1) {
+        // SAFETY: 入力が開いている間だけ読む
+        let written = rational(unsafe { (*st.parameters().as_ptr()).framerate }.into()).or(avg);
+        if written.zip(r).is_some_and(|(w, r)| (r.as_f64() / w.as_f64() - 2.0).abs() < 0.02) {
+            return written;
+        }
+    }
+    r.or(avg)
+}
+
 /// パケットを最後まで読んで長さを数える（入れ物に長さが書いていないとき）。各ストリームの最後のパケットの終わりの時刻
 /// （時刻がなければ、パケットの数 × 1 フレームの長さ）のうち長いもの。分からなければ None。
 /// 終わらないデマルチプレクサーに備えて、読むのは 30 秒・1000 万パケットまで
@@ -284,7 +347,7 @@ pub fn scan_duration(path: &Path) -> Option<Rational> {
         .streams()
         .map(|s| {
             let tb = rational(s.time_base()).map(|r| r.as_f64()).unwrap_or(0.0);
-            let fr = rational(s.rate()).or_else(|| rational(s.avg_frame_rate())).map(|r| r.as_f64()).filter(|f| *f > 0.0);
+            let fr = frame_rate_of(&s).map(|r| r.as_f64()).filter(|f| *f > 0.0);
             S { tb, start: None, end: 0.0, count: 0, frame: fr.map(|f| 1.0 / f).unwrap_or(0.0) }
         })
         .collect();
@@ -443,8 +506,10 @@ unsafe fn color_space_of(par: *const ff::ffi::AVCodecParameters) -> Option<lemon
         (_, 16, _) => Some(ColorSpace::Bt2020Pq),
         (_, 18, _) => Some(ColorSpace::Bt2020Hlg),
         (9, _, _) | (_, _, 9) | (_, _, 10) => Some(ColorSpace::Bt2020),
+        // 画素の値の意味を決めるのは行列。原色は BT.709 で、行列だけ BT.601 のものもある (小さく変換した映像など)
+        (_, _, 5 | 6) => Some(ColorSpace::Bt601),
         (1, _, _) | (_, _, 1) => Some(ColorSpace::Bt709),
-        (5 | 6, _, _) | (_, _, 5 | 6) => Some(ColorSpace::Bt601),
+        (5 | 6, _, _) => Some(ColorSpace::Bt601),
         _ => None,
     }
 }

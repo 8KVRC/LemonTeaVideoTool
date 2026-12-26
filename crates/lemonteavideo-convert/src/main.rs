@@ -1,9 +1,10 @@
-//! lemonteavideo-convert: 変換（動画・音声の形式をプリセットから簡単に変換）
+//! lemonteavideo-convert: 変換（動画・音声を、することを選んで簡単に変換）
 //!
 //! 使い方: lemonteavideo-convert <ファイル>...（またはウィンドウにドロップ）
-//! - 出力はコンテナ・映像・音声をそれぞれ選ぶ（入れられるものは `-c copy` で無劣化、入れられない音声は変換、入れられない映像は断る）。
-//!   映像や音声を入れないことも、音声だけ取り出すこともできる
-//! - 音声は Opus / AAC / FLAC / WAV / WMA / MP3 に変換。AAC は CoreAudio AAC が使えれば優先
+//! - 「動画サイトに投稿」「どこでも再生」などから、することを選ぶ。映像を作り直すか・そのまま写すか・何もしなくてよいかは、
+//!   ファイルごとに自動で決めて、できあがりの見込みを出す（計画は `make`、実行は `exec`、見込みは `estimate`、画面は `screen`）
+//! - 「形式だけ変える」「音声だけ取り出す」は映像を作り直さない（`-c copy` で無劣化。入れられない音声は変換、入れられない映像は断る）
+//! - 音声は Opus / AAC / FLAC / WAV / Vorbis / WMA / MP3 / MP2 に変換。AAC は CoreAudio AAC が使えれば優先
 //! - 複数のファイルをまとめて変換。保存先は元のファイルと同じフォルダか、選んだフォルダ（同じ名前があれば上書きせず名前を変える）
 //! - 上級者向けに、ffmpeg のコマンドを表示・自分で書ける
 
@@ -14,19 +15,25 @@
 #[macro_use]
 extern crate lemonteavideo_i18n;
 
+mod estimate;
 mod exec;
+mod look;
+mod make;
 mod plan;
+mod screen;
 mod settings;
 
-use eframe::egui::{self, Color32, RichText};
-use lemonteavideo_ui::theme::Pal;
-use lemonteavideo_media::cut::{StreamInfo, StreamKind};
-use plan::{AacEncoder, Action, AudioFormat, AudioMode, Group, Target, VIDEO_FORMATS};
+use eframe::egui;
+use estimate::{Estimate, Measuring};
+use look::Look;
+use make::{Decision, Fix, Kind, Make, Purpose, Quality, VideoMode, Want};
+use plan::{AacEncoder, AudioFormat, AudioMode, VIDEO_FORMATS};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-const MEDIA_EXT: &[&str] = &["mov", "mp4", "mkv", "webm", "avi", "wmv", "mxf", "m4v", "ts", "m2ts", "flv", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma"];
+const MEDIA_EXT: &[&str] = &["mov", "mp4", "mkv", "webm", "avi", "wmv", "mxf", "m4v", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "flv", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma"];
 
 /// 変換の状態
 #[derive(Clone, PartialEq)]
@@ -37,27 +44,74 @@ enum Status {
     Failed(String),
 }
 
+/// 1 つのファイルをどう変換するか。一括設定なら一覧の全部に、個別設定ならファイルごとに持つ
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Setup {
+    want: Want,
+    /// レターボックスを自動で削る
+    letterbox: bool,
+    /// 古い映像を自動で直す（オフなら、ファイルごとに選ぶ）
+    fix_auto: bool,
+    aac: AacEncoder,
+}
+
+impl Setup {
+    /// `before` から `after` で変えた項目だけを写す（いくつも選んで変えたとき、変えていない項目はファイルごとの値のまま）
+    fn take(&mut self, before: &Setup, after: &Setup) {
+        macro_rules! take {
+            ($($($f:ident).+),+) => { $(if before.$($f).+ != after.$($f).+ { self.$($f).+ = after.$($f).+; })+ };
+        }
+        take!(
+            want.purpose, want.site.site, want.site.account, want.site.short, want.site.high_quality, want.site.dither, want.site.no_audio, want.any_preset, want.web_preset, want.any_size, want.web_size, want.quality,
+            want.no_audio, want.keep, want.container, want.audio, want.sound, want.custom.container, want.custom.video, want.custom.audio, want.custom.size, want.custom.video_args, want.custom.audio_args, letterbox, fix_auto, aac
+        );
+        for (k, f) in self.want.fps.iter_mut().enumerate() {
+            if before.want.fps[k] != after.want.fps[k] {
+                *f = after.want.fps[k];
+            }
+        }
+        for (k, l) in self.want.limits.iter_mut().enumerate() {
+            if before.want.limits[k] != after.want.limits[k] {
+                *l = after.want.limits[k];
+            }
+        }
+    }
+}
+
+/// 一覧の 1 つ
 struct Item {
     path: PathBuf,
-    streams: Result<Vec<StreamInfo>, String>,
-    keep: Vec<bool>,
-    duration: f64,
+    /// 調べた結果（None は調べている途中）
+    look: Option<Result<Look, String>>,
+    /// 残すトラック。映像を作り直す用途（はじめは、いちばん良い映像と 1 本目の音声）と、写すだけの用途（はじめは全部）で別々に持つ
+    keep_make: Vec<bool>,
+    keep_copy: Vec<bool>,
+    /// 古い映像の直し方（手動のとき）と、このファイルのレターボックスを削るか
+    fix: Fix,
     status: Status,
+    /// 個別設定（まだ変えていなければ None で、一括設定と同じ）
+    own: Option<Setup>,
+    /// 個別設定で、設定を変えるために選んでいる（いくつでも）
+    picked: bool,
+    /// 測り終えた見込み（測ったときの設定と、その結果。測れなければ None）
+    measured: Option<(Make, Option<Estimate>)>,
 }
 
 impl Item {
-    fn load(path: PathBuf) -> Item {
-        let info = lemonteavideo_media::probe::probe(&path);
-        // 環境設定で読み込みをオフにしている 16K・32K の動画は、読めないファイルと同じ扱い (理由を出す)
-        let allowed = info.as_ref().map_or(Ok(()), |i| lemonteavideo_media::large::check_media(&path, i));
-        let streams = allowed.and_then(|_| lemonteavideo_media::cut::streams(&path).map_err(|e| e.to_string()));
-        let duration = info.map(|m| m.duration.as_f64()).unwrap_or(0.0);
-        let keep = streams.as_ref().map(|s| vec![true; s.len()]).unwrap_or_default();
-        Item { path, streams, keep, duration, status: Status::Waiting }
+    fn new(path: PathBuf) -> Item {
+        Item { path, look: None, keep_make: Vec::new(), keep_copy: Vec::new(), fix: Fix::AUTO, status: Status::Waiting, own: None, picked: false, measured: None }
     }
 
-    fn is_video(&self) -> bool {
-        self.streams.as_ref().is_ok_and(|s| s.iter().any(|s| s.kind == StreamKind::Video))
+    fn set_look(&mut self, l: Result<Look, String>) {
+        if let Ok(l) = &l {
+            self.keep_make = l.first_choice();
+            self.keep_copy = vec![true; l.streams.len()];
+        }
+        self.look = Some(l);
+    }
+
+    fn found(&self) -> Option<&Look> {
+        self.look.as_ref()?.as_ref().ok()
     }
 
     fn name(&self) -> String {
@@ -65,13 +119,18 @@ impl Item {
     }
 }
 
-/// コンテナ（入れ物の形式）
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Container {
-    /// 動画のコンテナ（`VIDEO_FORMATS` の番号）
-    Video(usize),
-    /// 音声だけのファイル（拡張子は音声の形式で決まる）
-    AudioOnly,
+/// ファイル 1 つですること
+enum Work {
+    /// ffmpeg の引数のとおりに（出力ごと）
+    Args(Vec<(PathBuf, Vec<String>)>),
+    /// 映像を作り直す
+    Make(Box<Make>, PathBuf),
+}
+
+struct Job {
+    item: usize,
+    work: Work,
+    seconds: f64,
 }
 
 struct Running {
@@ -82,7 +141,12 @@ struct Running {
     handle: Option<std::thread::JoinHandle<()>>,
     /// この回に始めたもの（`items` の番号）
     jobs: Vec<usize>,
+    /// 今のファイルを始めた時刻
+    since: (usize, Instant),
 }
+
+/// (映像, 音声) のエンコーダーの、名前と表示
+type Encoders = Arc<(Vec<(String, String)>, Vec<(String, String)>)>;
 
 struct App {
     /// 画面のサーフェスの設定に失敗したら、次のフレームで設定し直す (lemonteavideo_ui::gpu_errors)
@@ -92,24 +156,47 @@ struct App {
     /// 変換中に閉じるときの確認
     close: lemonteavideo_ui::close_guard::CloseGuard,
     items: Vec<Item>,
+    /// 裏で調べ終えたファイル
+    looked: Arc<Mutex<Vec<(PathBuf, Result<Look, String>)>>>,
+    /// 「変換する」を押したときに、まだ調べている途中のファイルがあったので、調べ終わったら始める
+    soon: bool,
+    /// 今、レターボックスを調べているファイルと、その結果 (調べ終わるまで None)
+    banding: Option<(PathBuf, Arc<Mutex<Option<Option<lemonteavideo_media::letterbox::Letterbox>>>>)>,
+    /// 選んでいるファイル（いくつも選んでいるときは、最後に選んだもの）
     selected: usize,
-    container: Container,
-    /// 映像を入れる（動画のコンテナのとき）
-    keep_video: bool,
-    audio: AudioMode,
-    aac: AacEncoder,
+    /// 一括設定
+    batch: Setup,
+    /// 個別設定にしている
+    each: bool,
+    /// 画面で変えている設定（一括設定か、選んでいるファイルの設定の写し。`screen` が描く前後で出し入れする）
+    now: Setup,
     aac_choices: Vec<AacEncoder>,
     ffmpeg: PathBuf,
+    /// 使う ffmpeg の映像と音声のエンコーダー (名前と表示。調べている途中は None)
+    encoders: Arc<Mutex<Option<Encoders>>>,
+    /// カスタムの、映像と音声の一覧の検索欄
+    search: [String; 2],
     /// 使う ffmpeg に libfdk_aac が入っていれば、その ffmpeg（調べている途中は None。入っていなければ Some(None)）
     fdk: Arc<Mutex<Option<Option<PathBuf>>>>,
     custom: bool,
     custom_text: String,
+    /// 「ffmpeg のコマンド」を開いておく（ベテラン・コマンドを自分で書くとき）
+    command_open: bool,
+    tracks_open: bool,
+    /// 自己テスト: 開いて撮るプルダウン (container / video / audio / preset) と、帯の絵 (bands)
+    open_list: String,
     /// 保存先を選んだフォルダにする（オフなら元のファイルと同じフォルダ）
     use_out_dir: bool,
     /// 選んだ保存先（オフにしても覚えておく）
     out_dir: PathBuf,
+    /// 見込みを測っているもの
+    measuring: Option<Measuring>,
+    /// 最後に設定が変わった時刻（続けて変えている間は測り始めない）
+    changed: Instant,
     running: Option<Running>,
     message: String,
+    /// まだ使い方（初心者・一般・ベテラン）を選んでいないので、選ぶ画面を出す
+    ask_experience: bool,
     autotest: Option<AutoTest>,
     /// 設定ファイルに書いてある (読んだ・書いた) 設定。変わったら書く。自己テストでは None (書かない)
     saved: Option<settings::Saved>,
@@ -118,9 +205,155 @@ struct App {
 struct AutoTest {
     out: PathBuf,
     run: bool,
+    /// 見込みを測り終えるまで待つ
+    estimate: bool,
+    /// 調べ終わる前に「変換する」を押す
+    early: bool,
     stage: u32,
-    start: std::time::Instant,
+    start: Instant,
     done: Arc<AtomicBool>,
+}
+
+/// コマンドラインで選んだこと（自己テスト用。書かなければ前回の設定）
+#[derive(Default)]
+struct Options {
+    files: Vec<PathBuf>,
+    autotest: Option<PathBuf>,
+    run: bool,
+    estimate: bool,
+    early: bool,
+    show_experience: bool,
+    /// 自己テストの窓の大きさ
+    window: Option<[f32; 2]>,
+    tracks: bool,
+    open_list: String,
+    command: bool,
+    custom: Option<String>,
+    out_dir: Option<PathBuf>,
+    /// 個別設定にして、ファイルに順に割り当てる用途（legacy,web,site など）
+    each: Vec<Purpose>,
+    /// (引数, 値)
+    rest: Vec<(String, String)>,
+}
+
+impl Options {
+    fn parse(args: impl Iterator<Item = String>) -> Options {
+        let mut o = Options::default();
+        let mut it = args;
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--autotest" => o.autotest = it.next().map(PathBuf::from),
+                // 自己テストで変換まで行う
+                "--autotest-run" => o.run = true,
+                // 自己テストで、できあがりの見込みを測り終えるまで待つ
+                "--autotest-estimate" => o.estimate = true,
+                "--autotest-early" => o.early = true,
+                "--show-experience" => o.show_experience = true,
+                "--autotest-window" => o.window = it.next().and_then(|s| s.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]))),
+                "--tracks" => o.tracks = true,
+                "--open-list" => o.open_list = it.next().unwrap_or_default(),
+                "--command" => o.command = true,
+                // 直接入力の引数（{入力} / {出力}.拡張子）
+                "--custom" => o.custom = it.next(),
+                // 保存先のフォルダ（設定には書かない）
+                "--out-dir" => o.out_dir = it.next().map(PathBuf::from),
+                "--each" => o.each = it.next().unwrap_or_default().split(',').filter_map(Purpose::from_id).collect(),
+                "--no-audio" | "--remake" => o.rest.push((a, String::new())),
+                // すること: site / legacy / web / custom / remux / audio
+                "--purpose"
+                // 動画サイト（niconico,premium,hq など）・web と legacy の形式 (webm / mp4 / mpg)・解像度 (original / 240 / 360 / 480 / 720 / 2k / 2.5k / 4k)・コマの数 (original / 60 / 60000/1001)・
+                // 画質 (fine / standard / small)・上限 (MB)・古い映像の直し (auto / manual)・レターボックス (on / off)
+                | "--site" | "--format" | "--size" | "--fps" | "--quality" | "--limit" | "--fix" | "--letterbox" | "--video-args" | "--audio-args"
+                // カスタムのコンテナ (mp4 / mkv など) と映像 (`make::VideoMode::id`。hevc / h264 / copy / none など)
+                | "--container" | "--video"
+                // コンテナ: mp4 / mov / mkv / webm / wmv / mpg / avi / audio（音声だけ）。映像を作り直さない用途になる。
+                // 前の書き方の audio-copy / opus / aac / flac / wav / wma / mp3 などは「音声だけ」+ 音声の指定
+                | "--target"
+                // 音声: keep / none / opus / aac / flac / wav / wma / mp3 / mp2。AAC のエンコーダー: coreaudio / fdk / ffmpeg
+                | "--audio" | "--aac" => {
+                    if let Some(v) = it.next() {
+                        o.rest.push((a, v));
+                    }
+                }
+                s if s.starts_with("--") => {}
+                s => o.files.push(PathBuf::from(s)),
+            }
+        }
+        o
+    }
+
+    fn apply(&self, app: &mut App) {
+        let audio_format = |t: &str| AudioFormat::ALL.into_iter().find(|f| settings::audio_key(*f) == t);
+        let w = &mut app.batch.want;
+        for (k, v) in &self.rest {
+            let v = v.as_str();
+            match k.as_str() {
+                "--purpose" => w.purpose = Purpose::from_id(v).unwrap_or(w.purpose),
+                "--site" => w.site = lemonteavideo_media::sites::Options::parse(v).unwrap_or(w.site),
+                "--format" => {
+                    if let (Some(p), Some(now)) = (w.purpose.presets().iter().copied().find(|p| p.id() == v), w.preset_mut()) {
+                        *now = p;
+                    }
+                }
+                "--size" => {
+                    if let Some(z) = w.purpose.sizes().iter().copied().find(|z| z.id() == v) {
+                        *(match w.purpose {
+                            Purpose::Web => &mut w.web_size,
+                            Purpose::Custom => &mut w.custom.size,
+                            _ => &mut w.any_size,
+                        }) = z;
+                    }
+                }
+                "--fps" => {
+                    if let (Some(f), Some(r)) = (settings::fps_from(v), w.rate_mut()) {
+                        *r = f;
+                    }
+                }
+                "--quality" => w.quality = Quality::ALL.into_iter().find(|q| q.id() == v).unwrap_or(w.quality),
+                "--limit" => {
+                    if let Some(l) = w.limit_mut() {
+                        *l = v.parse().ok();
+                    }
+                }
+                "--container" => w.custom.container = VIDEO_FORMATS.iter().position(|f| f.ext == v).unwrap_or(w.custom.container),
+                "--video" => w.custom.video = VideoMode::from_id(v).unwrap_or(w.custom.video),
+                "--video-args" => w.custom.video_args = Some(plan::intern(v)),
+                "--audio-args" => w.custom.audio_args = Some(plan::intern(v)),
+                "--fix" => app.batch.fix_auto = v != "manual",
+                "--letterbox" => app.batch.letterbox = v != "off",
+                "--no-audio" => w.no_audio = true,
+                "--remake" => w.keep = false,
+                "--target" => {
+                    if let Some(i) = VIDEO_FORMATS.iter().position(|f| f.ext == v) {
+                        (w.purpose, w.container) = (Purpose::Remux, i);
+                    } else {
+                        (w.purpose, w.sound) = (Purpose::Audio, audio_format(v));
+                    }
+                }
+                "--audio" => {
+                    let f = audio_format(v);
+                    w.audio = if v == "none" { AudioMode::Remove } else { f.map_or(AudioMode::Keep, AudioMode::Convert) };
+                    (w.custom.audio, w.sound) = (v.strip_prefix(make::RAW).map_or(w.audio, |e| AudioMode::Raw(plan::intern(e))), f);
+                }
+                "--aac" => app.batch.aac = match v {
+                    "coreaudio" => AacEncoder::CoreAudio,
+                    "fdk" => AacEncoder::Fdk,
+                    _ => AacEncoder::Ffmpeg,
+                },
+                _ => {}
+            }
+        }
+        if let Some(d) = &self.out_dir {
+            (app.use_out_dir, app.out_dir) = (true, d.clone());
+        }
+        if let Some(c) = &self.custom {
+            (app.custom, app.custom_text) = (true, c.clone());
+        }
+        app.command_open |= self.command || app.custom;
+        app.tracks_open |= self.tracks;
+        app.open_list = self.open_list.clone();
+        app.ask_experience |= self.show_experience;
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -130,48 +363,16 @@ fn main() -> eframe::Result<()> {
     lemonteavideo_ui::attach_parent_console();
     // 落ちたとき・パニックしたときにクラッシュレポートを書く (動画編集の次の起動で知らせる)
     lemonteavideo_media::crash::install(tr!("変換"));
-    let args: Vec<String> = std::env::args().collect();
-    let mut files = Vec::new();
-    let mut autotest = None;
-    let mut run = false;
-    let mut target = None;
-    let mut aac = None;
-    let mut custom = None;
-    let mut out_dir = None;
-    let mut video_opt = None;
-    let mut audio_opt = None;
-    let mut it = args.iter().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--autotest" => autotest = it.next().map(PathBuf::from),
-            // 自己テストで変換まで行う
-            "--autotest-run" => run = true,
-            // コンテナ: mp4 / mov / mkv / webm / wmv / avi / audio（音声だけ）。
-            // 前の書き方の audio-copy / opus / aac / flac / wav / wma / mp3 は「音声だけ」+ 音声の指定
-            "--target" => target = it.next().cloned(),
-            // 映像: copy / none
-            "--video" => video_opt = it.next().cloned(),
-            // 音声: keep / none / opus / aac / flac / wav / wma / mp3
-            "--audio" => audio_opt = it.next().cloned(),
-            // coreaudio / fdk / ffmpeg
-            "--aac" => aac = it.next().cloned(),
-            // 直接入力の引数（{入力} / {出力}.拡張子）
-            "--custom" => custom = it.next().cloned(),
-            // 保存先のフォルダ（設定には書かない）
-            "--out-dir" => out_dir = it.next().map(PathBuf::from),
-            s if s.starts_with("--") => {}
-            s => files.push(PathBuf::from(s)),
-        }
-    }
+    let args = Options::parse(std::env::args().skip(1));
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(Arc::new(lemonteavideo_ui::app_icon()))
-            .with_inner_size([1180.0, 860.0])
-            .with_title(tf!("{} - 変換(ベータ)", lemonteavideo_ui::APP_TITLE))
+            .with_inner_size(args.window.unwrap_or([1180.0, 860.0]))
+            .with_title(tf!("{} - 変換", lemonteavideo_ui::APP_TITLE))
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    lemonteavideo_ui::remember_window(&mut options, "convert", autotest.is_some());
+    lemonteavideo_ui::remember_window(&mut options, "convert", args.autotest.is_some());
     lemonteavideo_ui::wgpu_backend(&mut options);
     lemonteavideo_ui::gpu_recover::enable(tr!("変換"), None);
     eframe::run_native(
@@ -186,58 +387,23 @@ fn main() -> eframe::Result<()> {
             if let Some(rs) = &cc.wgpu_render_state {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("変換"));
             }
-            let mut app = App::new();
-            app.add(files);
-            let audio_format = |t: &str| AudioFormat::ALL.into_iter().find(|f| f.ext() == t || (t == "aac" && *f == AudioFormat::Aac));
-            if let Some(t) = target.as_deref() {
-                if let Some(i) = VIDEO_FORMATS.iter().position(|f| f.ext == t) {
-                    app.container = Container::Video(i);
-                } else if t == "audio" || t == "audio-copy" {
-                    app.container = Container::AudioOnly;
-                } else if let Some(f) = audio_format(t) {
-                    app.container = Container::AudioOnly;
-                    app.audio = AudioMode::Convert(f);
-                }
-            }
-            match video_opt.as_deref() {
-                Some("none") => app.keep_video = false,
-                Some("copy") => app.keep_video = true,
-                _ => {}
-            }
-            match audio_opt.as_deref() {
-                Some("keep") => app.audio = AudioMode::Keep,
-                Some("none") => app.audio = AudioMode::Remove,
-                Some(t) => {
-                    if let Some(f) = audio_format(t) {
-                        app.audio = AudioMode::Convert(f);
-                    }
-                }
-                None => {}
-            }
-            match aac.as_deref() {
-                Some("coreaudio") => app.aac = AacEncoder::CoreAudio,
-                Some("fdk") => app.aac = AacEncoder::Fdk,
-                Some("ffmpeg") => app.aac = AacEncoder::Ffmpeg,
-                _ => {}
-            }
-            if let Some(d) = out_dir {
-                app.use_out_dir = true;
-                app.out_dir = d;
-            }
-            if let Some(c) = custom {
-                app.custom = true;
-                app.custom_text = c;
+            let mut app = App::new(args.autotest.is_some());
+            args.apply(&mut app);
+            app.add(args.files.clone(), &cc.egui_ctx);
+            app.each |= !args.each.is_empty();
+            for (it, p) in app.items.iter_mut().zip(&args.each) {
+                it.own = Some(Setup { want: Want { purpose: *p, ..app.batch.want }, ..app.batch });
             }
             // 次からの変更だけを覚える (コマンドラインの指定はそのままでは書かない)。自己テストでは書かない
-            app.saved = autotest.is_none().then(|| app.remembered());
-            app.autotest = autotest.map(|out| AutoTest { out, run, stage: 0, start: std::time::Instant::now(), done: Default::default() });
+            app.saved = args.autotest.is_none().then(|| app.remembered());
+            app.autotest = args.autotest.clone().map(|out| AutoTest { out, run: args.run, estimate: args.estimate, early: args.early, stage: 0, start: Instant::now(), done: Default::default() });
             Ok(Box::new(app))
         }),
     )
 }
 
 impl App {
-    fn new() -> App {
+    fn new(autotest: bool) -> App {
         let ffmpeg = lemonteavideo_media::ffmpeg_exe::find();
         let mut aac_choices = Vec::new();
         if lemonteavideo_media::coreaudio_aac::available() {
@@ -246,6 +412,14 @@ impl App {
         aac_choices.push(AacEncoder::Ffmpeg);
         // 使う ffmpeg に libfdk_aac が入っているかを調べる（ffmpeg を動かして調べるので別スレッドで）。
         // ほかの ffmpeg は探さない（入っていなければ libfdk_aac は選択肢に出さない）
+        let encoders = Arc::new(Mutex::new(None));
+        let (e, exe) = (encoders.clone(), ffmpeg.clone());
+        std::thread::spawn(move || {
+            let (video, mut audio) = lemonteavideo_media::encoders::list(&exe);
+            audio.retain(|a| a.name != "libfdk_aac");
+            let names = |v: Vec<lemonteavideo_media::encoders::Encoder>| v.into_iter().map(|e| (e.name.clone(), e.label())).collect();
+            *e.lock().unwrap() = Some(Arc::new((names(video), names(audio))));
+        });
         let fdk = Arc::new(Mutex::new(None));
         let f = fdk.clone();
         let exe = ffmpeg.clone();
@@ -253,38 +427,67 @@ impl App {
             let has = lemonteavideo_media::ffmpeg_exe::describe(&exe).is_some_and(|i| i.fdk_aac);
             *f.lock().unwrap() = Some(has.then_some(exe));
         });
+        std::thread::spawn(|| exec::sweep(&std::env::temp_dir()));
         // 前回の設定 (無い・壊れた・今は使えない値は既定の値)
-        let s = settings::load_from(lemonteavideo_media::ffmpeg_exe::settings_file().as_deref(), &aac_choices);
+        let v = settings::read(lemonteavideo_media::ffmpeg_exe::settings_file().as_deref());
+        let experience = settings::experience_of(&v);
+        let s = settings::Saved::from_json(&v, &aac_choices);
+        let batch = Setup { want: s.want, letterbox: s.letterbox, fix_auto: s.fix_auto, aac: s.aac };
         App {
             surface_retry: Default::default(),
             gpu_recover: Default::default(),
             close: Default::default(),
             items: Vec::new(),
+            looked: Default::default(),
             selected: 0,
-            container: s.container,
-            keep_video: s.keep_video,
-            audio: s.audio,
-            aac: s.aac,
+            batch,
+            each: s.each,
+            now: batch,
             aac_choices,
             ffmpeg,
             fdk,
             custom: s.custom,
             custom_text: s.custom_text,
+            command_open: s.custom || experience == Some(lemonteavideo_ui::experience::Experience::Veteran),
+            tracks_open: false,
+            open_list: String::new(),
             use_out_dir: s.use_out_dir,
             out_dir: s.out_dir,
+            encoders,
+            search: Default::default(),
+            soon: false,
+            banding: None,
+            measuring: None,
+            changed: Instant::now(),
             running: None,
             message: String::new(),
+            ask_experience: experience.is_none() && !autotest,
             autotest: None,
             saved: None,
         }
     }
 
-    fn add(&mut self, files: Vec<PathBuf>) {
+    /// 一覧に足す。中身は裏で調べる（古い映像は少しデコードするので）
+    fn add(&mut self, files: Vec<PathBuf>, ctx: &egui::Context) {
+        let mut new = Vec::new();
         for f in files {
             if !self.items.iter().any(|i| i.path == f) {
-                self.items.push(Item::load(f));
+                self.items.push(Item::new(f.clone()));
+                new.push(f);
             }
         }
+        if new.is_empty() {
+            return;
+        }
+        self.message.clear();
+        let (looked, ctx) = (self.looked.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for p in new {
+                let l = look::look(&p);
+                looked.lock().unwrap().push((p, l));
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// 保存先のフォルダ（None なら元のファイルと同じフォルダ）
@@ -295,10 +498,11 @@ impl App {
     /// 今の設定のうち、次に開いたときに戻すもの
     fn remembered(&self) -> settings::Saved {
         settings::Saved {
-            container: self.container,
-            keep_video: self.keep_video,
-            audio: self.audio,
-            aac: self.aac,
+            want: self.batch.want,
+            letterbox: self.batch.letterbox,
+            fix_auto: self.batch.fix_auto,
+            aac: self.batch.aac,
+            each: self.each,
             custom: self.custom,
             custom_text: self.custom_text.clone(),
             use_out_dir: self.use_out_dir,
@@ -318,55 +522,204 @@ impl App {
         }
     }
 
+    /// 使い方（初心者・一般・ベテラン）を選んだ: まだ変えていない項目を、それに合わせる
+    fn choose_experience(&mut self, e: lemonteavideo_ui::experience::Experience) {
+        self.ask_experience = false;
+        self.command_open |= e == lemonteavideo_ui::experience::Experience::Veteran;
+        self.batch.fix_auto = settings::Saved::defaults(&self.aac_choices, Some(e)).fix_auto;
+        // 使い方だけを書く (はじめの値は、次に開いたときも使い方から決まる)
+        if self.saved.is_some() {
+            if let Some(p) = lemonteavideo_media::ffmpeg_exe::settings_file() {
+                let _ = settings::save_experience(&p, e);
+            }
+            self.saved = Some(self.remembered());
+        }
+    }
+
     fn fdk_path(&self) -> Option<PathBuf> {
         self.fdk.lock().unwrap().clone().flatten()
     }
 
-    /// そのファイルで作るもの
-    fn target(&self, it: &Item) -> Target {
-        match self.container {
-            Container::Video(format) if it.is_video() => Target::Video { format, video: self.keep_video, audio: self.audio },
-            // 音声だけ（音声のファイルは、コンテナに関係なく音声だけのファイルにする）
-            _ => match self.audio {
-                AudioMode::Keep => Target::AudioCopy,
-                AudioMode::Convert(f) => Target::Audio(f),
-                AudioMode::Remove => Target::Nothing,
-            },
+    /// そのファイルの設定
+    fn setup(&self, it: &Item) -> Setup {
+        it.own.filter(|_| self.each).unwrap_or(self.batch)
+    }
+
+    /// 画面で変えた設定（`before` から `now`）を、一括設定か、選んでいるファイルに入れる。変わったファイルは、もう一度変換できるようにする
+    fn put(&mut self, before: Setup) {
+        if self.now == before {
+            return;
+        }
+        self.changed = Instant::now();
+        self.message.clear();
+        if self.each && !self.items.is_empty() {
+            for it in self.items.iter_mut().filter(|i| i.picked) {
+                let mut own = it.own.unwrap_or(self.batch);
+                own.take(&before, &self.now);
+                it.own = Some(own);
+                it.status = Status::Waiting;
+            }
+        } else {
+            self.batch = self.now;
+            self.items.iter_mut().for_each(|i| i.status = Status::Waiting);
         }
     }
 
-    fn plan(&self, it: &Item) -> Option<plan::FilePlan> {
-        let s = it.streams.as_ref().ok()?;
-        Some(plan::plan(s, &it.keep, self.target(it), self.aac))
+    /// 一括設定と個別設定を切り替える。設定の変わるファイルは、もう一度変換できるようにする
+    fn set_each(&mut self, each: bool) {
+        if self.each == each {
+            return;
+        }
+        self.each = each;
+        self.changed = Instant::now();
+        self.message.clear();
+        for it in self.items.iter_mut().filter(|i| i.own.is_some_and(|o| o != self.batch)) {
+            it.status = Status::Waiting;
+        }
     }
 
-    /// 実行する内容: (入力, 出力, 引数, 長さ)
-    fn jobs(&self) -> Vec<(usize, Vec<(PathBuf, Vec<String>)>, f64)> {
+    /// ファイル `i` を選ぶ。個別設定では、Ctrl で足す・外す、Shift で前に選んだものからの範囲
+    fn pick(&mut self, i: usize, ctrl: bool, shift: bool) {
+        let n = self.items.len();
+        if i >= n {
+            return;
+        }
+        if self.each && ctrl {
+            self.items[i].picked = !self.items[i].picked;
+            // 1 つは選んでおく
+            match self.items.iter().position(|x| x.picked) {
+                Some(first) => self.selected = if self.items[i].picked { i } else { first },
+                None => (self.items[i].picked, self.selected) = (true, i),
+            }
+        } else if self.each && shift {
+            let (a, b) = (self.selected.min(i), self.selected.max(i));
+            self.items.iter_mut().enumerate().for_each(|(k, x)| x.picked = (a..=b).contains(&k));
+        } else {
+            self.selected = i;
+            self.items.iter_mut().enumerate().for_each(|(k, x)| x.picked = k == i);
+        }
+    }
+
+    /// 足した・外したあとも、選んでいるものが 1 つはあるようにする
+    fn keep_picked(&mut self) {
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        if !self.items.get(self.selected).is_none_or(|i| i.picked) {
+            match self.items.iter().position(|x| x.picked) {
+                Some(k) if self.each => self.selected = k,
+                _ => self.pick(self.selected, false, false),
+            }
+        }
+    }
+
+    /// そのファイルの直し方
+    fn fix(&self, it: &Item) -> Fix {
+        let s = self.setup(it);
+        Fix { letterbox: s.letterbox && it.fix.letterbox, ..if s.fix_auto { Fix::AUTO } else { it.fix } }
+    }
+
+    /// そのファイルですること（調べ終えていない・読めないファイルは None）
+    fn decide(&self, it: &Item) -> Option<Decision> {
+        let s = self.setup(it);
+        let keep = if s.want.makes() { &it.keep_make } else { &it.keep_copy };
+        // 一括設定では、設定に合わない素材を自動で調整する
+        Some(make::decide(it.found()?, keep, self.fix(it), &Want { adjust: !self.each, ..s.want }, s.aac))
+    }
+
+    /// 見込み: None はまだ、Some(None) は測れなかった
+    fn estimate(&self, it: &Item, m: &Make) -> Option<Option<Estimate>> {
+        if let Some((_, e)) = it.measured.as_ref().filter(|x| x.0 == *m) {
+            return Some(*e);
+        }
+        self.measuring.as_ref().filter(|x| x.path == it.path && x.make == *m)?.so_far().map(Some)
+    }
+
+    /// レターボックスを調べ終わるのを待っているか (削る設定で、映像を作り直すときだけ)
+    fn banding(&self, it: &Item) -> bool {
+        let s = self.setup(it);
+        s.letterbox && s.want.makes() && self.bands_left(it)
+    }
+
+    /// レターボックスを、これから調べる映像か (音声だけを取り出すときと、コマンドを自分で書くときは要らない)
+    fn bands_left(&self, it: &Item) -> bool {
+        !self.custom && self.setup(it).want.purpose != Purpose::Audio && it.found().and_then(|l| l.video.as_ref()).is_some_and(|v| !v.bands_known)
+    }
+
+    /// レターボックスを、一覧の順に 1 つずつ裏で調べる (一覧にはすぐ出し、見つかったら印と大きさを変える)
+    fn look_for_bands(&mut self, ctx: &egui::Context) {
+        if let Some((path, found)) = self.banding.take() {
+            let Some(b) = found.lock().unwrap().take() else {
+                self.banding = Some((path, found.clone()));
+                return;
+            };
+            if let Some(v) = self.items.iter_mut().filter(|i| i.path == path).find_map(|i| i.look.as_mut()?.as_mut().ok()?.video.as_mut()) {
+                (v.letterbox, v.bands_known) = (b, true);
+            }
+        }
+        if self.running.is_some() {
+            return;
+        }
+        // 待たれているものを先に
+        let left = |i: &&Item| self.bands_left(i);
+        let Some(it) = self.items.iter().filter(left).find(|i| self.banding(i)).or_else(|| self.items.iter().find(left)) else { return };
+        let Some((stream, seconds)) = it.found().and_then(|l| Some((l.video.as_ref()?.stream, l.seconds))) else { return };
+        let (path, found) = (it.path.clone(), Arc::new(Mutex::new(None)));
+        self.banding = Some((path.clone(), found.clone()));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // 調べている途中で落ちても、待たせ続けない
+            let b = std::panic::catch_unwind(|| look::bands(&path, stream, seconds)).unwrap_or_default();
+            *found.lock().unwrap() = Some(b);
+            ctx.request_repaint();
+        });
+    }
+
+    /// まだ調べている途中のファイルか (調べ終わらないと、することが決まらない)
+    fn unknown(&self, it: &Item) -> bool {
+        matches!(it.status, Status::Waiting | Status::Failed(_)) && (it.look.is_none() || self.banding(it))
+    }
+
+    /// 「変換する」: まだ調べている途中のファイルがあれば、調べ終わってから全部を始める
+    fn go(&mut self) {
+        self.soon = self.items.iter().any(|i| self.unknown(i));
+        if !self.soon {
+            self.start();
+        }
+    }
+
+    /// 変換するファイルか
+    fn waits(&self, it: &Item) -> bool {
+        matches!(it.status, Status::Waiting | Status::Failed(_)) && !self.banding(it) && if self.custom { true } else { self.decide(it).is_some_and(|d| matches!(d.kind, Kind::Copy | Kind::Make(_) | Kind::Raw(..)) && !d.plan.outputs.is_empty()) }
+    }
+
+    /// 実行する内容
+    fn jobs(&self) -> Vec<Job> {
         let mut taken: Vec<PathBuf> = Vec::new();
         let mut out = Vec::new();
-        for (i, it) in self.items.iter().enumerate() {
-            if !matches!(it.status, Status::Waiting | Status::Failed(_)) {
-                continue;
-            }
-            let mut v = Vec::new();
-            if self.custom {
+        for (i, it) in self.items.iter().enumerate().filter(|i| self.waits(i.1)) {
+            let seconds = it.found().map_or(0.0, |l| l.seconds);
+            let mut path = |suffix: &str, ext: &str| {
+                let p = plan::output_path(&it.path, self.out_dir(), suffix, ext, &taken);
+                taken.push(p.clone());
+                p
+            };
+            let work = if self.custom {
                 let args = plan::split_args(&plan::normalize(&self.custom_text));
                 let ext = plan::custom_ext(&args).unwrap_or_else(|| "mkv".into());
-                let o = plan::output_path(&it.path, self.out_dir(), "", &ext, &taken);
-                taken.push(o.clone());
+                let o = path("", &ext);
                 // {出力}.拡張子 の拡張子は output_path が付けるので、{出力} だけを置き換える
                 let args: Vec<String> = args.iter().map(|a| a.replace(&format!("{}.{ext}", plan::OUT), plan::OUT).replace(&format!("{}.{}", plan::OUT, ext.to_uppercase()), plan::OUT)).collect();
-                v.push((o.clone(), plan::fill(&args, &it.path, &o)));
-            } else if let Some(p) = self.plan(it) {
-                for o in &p.outputs {
-                    let path = plan::output_path(&it.path, self.out_dir(), &o.suffix, &o.ext, &taken);
-                    taken.push(path.clone());
-                    v.push((path.clone(), plan::fill(&o.args, &it.path, &path)));
+                Work::Args(vec![(o.clone(), plan::fill(&args, &it.path, &o))])
+            } else {
+                let Some(d) = self.decide(it) else { continue };
+                match d.kind {
+                    Kind::Make(m) => Work::Make(m, path(&d.plan.outputs[0].suffix, &d.plan.outputs[0].ext)),
+                    _ => Work::Args(d.plan.outputs.iter().map(|o| {
+                        let p = path(&o.suffix, &o.ext);
+                        (p.clone(), plan::fill(&o.args, &it.path, &p))
+                    }).collect()),
                 }
-            }
-            if !v.is_empty() {
-                out.push((i, v, it.duration));
-            }
+            };
+            out.push(Job { item: i, work, seconds });
         }
         out
     }
@@ -384,32 +737,50 @@ impl App {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new((jobs[0].0, 0.0)));
+        let progress = Arc::new(Mutex::new((jobs[0].item, 0.0)));
         let results = Arc::new(Mutex::new(Vec::new()));
-        for (i, _, _) in &jobs {
-            self.items[*i].status = Status::Waiting;
+        for j in &jobs {
+            self.items[j.item].status = Status::Waiting;
         }
         let (c, p, r) = (cancel.clone(), progress.clone(), results.clone());
         let ffmpeg = self.ffmpeg.clone();
         let fdk = self.fdk_path();
         let inputs: Vec<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
-        let numbers: Vec<usize> = jobs.iter().map(|j| j.0).collect();
+        let numbers: Vec<usize> = jobs.iter().map(|j| j.item).collect();
+        // 見込みを測るのはやめて、動いている 1 か所が終わってから始める (GPU のエンコードを重ねない。CPU だけで作る形式は、すぐ止まる)
+        let measuring = self.measuring.take().inspect(Measuring::stop);
+        let first = numbers[0];
         let handle = std::thread::spawn(move || {
-            for (i, outs, dur) in jobs {
+            if let Some(m) = measuring {
+                m.wait();
+            }
+            for j in jobs {
                 if c.load(Ordering::Relaxed) {
                     break;
                 }
+                let (i, input) = (j.item, &inputs[j.item]);
+                *p.lock().unwrap() = (i, 0.0);
                 r.lock().unwrap().push((i, Status::Running));
-                let n = outs.len() as f64;
                 let mut done = Vec::new();
                 let mut err = None;
-                for (k, (out, args)) in outs.into_iter().enumerate() {
-                    let res = exec::run(&ffmpeg, fdk.as_deref(), &inputs[i], &out, &args, dur, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n));
-                    match res {
-                        Ok(()) => done.push(out),
-                        Err(e) => {
-                            err = Some(e);
-                            break;
+                match j.work {
+                    Work::Make(m, out) => match exec::make(&ffmpeg, fdk.as_deref(), input, &out, &m, &c, &mut |v| *p.lock().unwrap() = (i, v)) {
+                        Ok(made) => {
+                            println!("{} → {} ({}{})", input.display(), out.display(), made.encoder, if made.redone > 0 { format!("、上限を超えたので {} 回作り直し", made.redone) } else { String::new() });
+                            done.push(out);
+                        }
+                        Err(e) => err = Some(e),
+                    },
+                    Work::Args(outs) => {
+                        let n = outs.len() as f64;
+                        for (k, (out, args)) in outs.into_iter().enumerate() {
+                            match exec::run(&ffmpeg, fdk.as_deref(), input, &out, &args, j.seconds, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n)) {
+                                Ok(()) => done.push(out),
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -419,12 +790,21 @@ impl App {
                 }));
             }
         });
-        self.running = Some(Running { cancel, progress, results, handle: Some(handle), jobs: numbers });
+        self.running = Some(Running { cancel, progress, results, handle: Some(handle), jobs: numbers, since: (first, Instant::now()) });
         self.message.clear();
     }
 
     fn poll(&mut self) {
+        for (p, l) in self.looked.lock().unwrap().drain(..) {
+            if let Some(it) = self.items.iter_mut().find(|i| i.path == p && i.look.is_none()) {
+                it.set_look(l);
+            }
+        }
         let Some(r) = self.running.as_mut() else { return };
+        let now = r.progress.lock().unwrap().0;
+        if r.since.0 != now {
+            r.since = (now, Instant::now());
+        }
         // 終わったかを先に見る（見たあとに最後の結果が届いて、受け取らずに捨てることがないように）
         let finished = r.handle.as_ref().is_some_and(|h| h.is_finished());
         for (i, s) in r.results.lock().unwrap().drain(..) {
@@ -448,130 +828,51 @@ impl App {
         }
     }
 
-    /// 出力の形式の欄（コンテナ・映像・音声のプルダウンを横に並べる）
-    fn format_row(&mut self, ui: &mut egui::Ui) {
-        let video_container = matches!(self.container, Container::Video(_));
-        ui.horizontal(|ui| {
-            // コンテナ
-            ui.label(RichText::new(tr!("コンテナ")).strong());
-            let shown = match self.container {
-                Container::Video(i) => VIDEO_FORMATS[i].label,
-                Container::AudioOnly => tr!("音声だけ"),
-            };
-            let w = combo_width(ui, VIDEO_FORMATS.iter().map(|f| format!("  {}", f.label)).chain([tr!("音声だけ").to_string()]));
-            egui::ComboBox::from_id_salt("container").width(w).height(COMBO_HEIGHT).selected_text(shown).show_ui(ui, |ui| {
-                for g in Group::ORDER {
-                    ui.label(RichText::new(g.label()).small().weak());
-                    for (i, f) in VIDEO_FORMATS.iter().enumerate().filter(|f| f.1.group == g) {
-                        ui.selectable_value(&mut self.container, Container::Video(i), format!("  {}", f.label)).on_hover_text(lemonteavideo_i18n::tr(f.desc));
-                    }
-                }
-                ui.separator();
-                ui.selectable_value(&mut self.container, Container::AudioOnly, tr!("音声だけ"))
-                    .on_hover_text(tr!("映像を入れず、音声だけのファイルにします。拡張子は音声の形式で決まります (AAC → .m4a、そのままなら元の形式: Opus → .opus など)。音声が複数あれば 1 つずつ別のファイルにします"));
-            });
-            ui.add_space(14.0);
-            // 映像
-            ui.label(RichText::new(tr!("映像")).strong());
-            ui.add_enabled_ui(video_container, |ui| {
-                let shown = if video_container && self.keep_video { tr!("そのまま (無劣化)") } else { tr!("入れない") };
-                let w = combo_width(ui, [tr!("そのまま (無劣化)"), tr!("入れない")].map(String::from));
-                egui::ComboBox::from_id_salt("video").width(w).height(COMBO_HEIGHT).selected_text(shown).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.keep_video, true, tr!("そのまま (無劣化)")).on_hover_text(tr!("映像は変換せずにコピーします。コンテナに入れられない映像のファイルは変換できません (映像の変換はまだできません)"));
-                    ui.selectable_value(&mut self.keep_video, false, tr!("入れない"));
-                });
-            });
-            ui.add_space(14.0);
-            // 音声
-            ui.label(RichText::new(tr!("音声")).strong());
-            let shown = match self.audio {
-                AudioMode::Keep => tr!("そのまま (無劣化)").to_string(),
-                AudioMode::Convert(f) if video_container => f.name().to_string(),
-                AudioMode::Convert(f) => f.label().to_string(),
-                AudioMode::Remove => tr!("入れない").to_string(),
-            };
-            let keep_hint = match self.container {
-                Container::Video(i) => tf!("変換しないでコピーします。{} に入れられない音声だけ {} に変換します", VIDEO_FORMATS[i].label, VIDEO_FORMATS[i].audio_to.name()),
-                Container::AudioOnly => tr!("変換しないで取り出します (無劣化)").to_string(),
-            };
-            let w = combo_width(ui, AudioFormat::ALL.into_iter().map(|f| format!("  {}", f.label())).chain([tr!("そのまま (無劣化)"), tr!("入れない")].map(String::from)));
-            egui::ComboBox::from_id_salt("audio").width(w).height(COMBO_HEIGHT).selected_text(shown).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.audio, AudioMode::Keep, tr!("そのまま (無劣化)")).on_hover_text(keep_hint);
-                for g in Group::ORDER {
-                    ui.label(RichText::new(g.label()).small().weak());
-                    for f in AudioFormat::ALL.into_iter().filter(|f| f.group() == g) {
-                        let fits = match self.container {
-                            Container::Video(i) => plan::audio_fits(i, f),
-                            Container::AudioOnly => true,
-                        };
-                        let text = format!("  {}", if video_container { f.name() } else { f.label() });
-                        let r = ui.add_enabled(fits, egui::Button::selectable(self.audio == AudioMode::Convert(f), text));
-                        let r = if fits { r.on_hover_text(f.desc()) } else { r.on_disabled_hover_text(tf!("{} に入れられません", shown_container(self.container))) };
-                        if r.clicked() {
-                            self.audio = AudioMode::Convert(f);
-                        }
-                    }
-                }
-                ui.separator();
-                ui.add_enabled(video_container, egui::Button::selectable(self.audio == AudioMode::Remove, tr!("入れない"))).clicked().then(|| self.audio = AudioMode::Remove);
-            })
-            .response
-            .on_hover_text(tr!("非可逆 (Opus / AAC / WMA / MP3) は、変換を繰り返すほど劣化します (写真の JPEG のように)。大きさを減らしたいとき向け。可逆 (FLAC / WAV) は劣化しません (PNG のように)。編集の中間データや品質重視向け"));
-            // AAC のエンコーダー
-            if self.uses_aac() {
-                ui.add_space(14.0);
-                ui.label(tr!("AAC のエンコーダー"));
-                let w = combo_width(ui, self.aac_choices.iter().map(|a| a.label().to_string()));
-                egui::ComboBox::from_id_salt("aac").width(w).height(COMBO_HEIGHT).selected_text(self.aac.label()).show_ui(ui, |ui| {
-                    for a in &self.aac_choices {
-                        ui.selectable_value(&mut self.aac, *a, a.label());
-                    }
-                });
+    /// できあがりの見込みを、裏で 1 つずつ測る
+    fn measure(&mut self, ctx: &egui::Context) {
+        if let Some(m) = self.measuring.take_if(|m| m.finished()) {
+            let e = m.so_far();
+            // 途中でやめて、まだ何も分かっていなければ、覚えない (同じ設定に戻したら、測り直す)
+            if let Some(it) = self.items.iter_mut().find(|i| i.path == m.path).filter(|_| e.is_some() || !m.stopped()) {
+                it.measured = Some((m.make.clone(), e));
             }
-        });
-        // コンテナを変えて、選んでいた音声の形式が入れられなくなったら「そのまま」に戻す
-        match (self.container, self.audio) {
-            (Container::Video(i), AudioMode::Convert(f)) if !plan::audio_fits(i, f) => self.audio = AudioMode::Keep,
-            (Container::AudioOnly, AudioMode::Remove) => self.audio = AudioMode::Keep,
-            _ => {}
         }
-        // 説明（1 行ずつ）
-        let mut notes = Vec::new();
-        if let Container::Video(i) = self.container {
-            notes.push(format!("{}: {}", VIDEO_FORMATS[i].label, lemonteavideo_i18n::tr(VIDEO_FORMATS[i].desc)));
+        if self.running.is_some() || self.custom || self.ask_experience {
+            return;
         }
-        if let AudioMode::Convert(f) = self.audio {
-            notes.push(format!("{}: {}", f.name(), f.desc()));
+        // 設定を変えたら、前の設定で測っているものはやめる
+        if let Some(m) = &self.measuring {
+            let wanted = self.items.iter().find(|i| i.path == m.path).and_then(|i| self.decide(i)).is_some_and(|d| matches!(&d.kind, Kind::Make(x) if **x == m.make));
+            if !wanted {
+                m.stop();
+            }
+            return;
         }
-        if self.uses_aac() {
-            notes.push(
-                match self.aac {
-                    AacEncoder::CoreAudio => tr!("AAC: この PC の CoreAudio AAC を使います (音声を取り出して符号化し、まとめ直します)。モノラルは CoreAudio AAC の上限の 256kbps になります"),
-                    AacEncoder::Fdk => tr!("AAC: libfdk_aac を使います (サンプリング周波数の 6 倍 × チャンネル数のビットレート)"),
-                    AacEncoder::Ffmpeg => tr!("AAC: FFmpeg の AAC を使います"),
-                }
-                .to_string(),
-            );
+        let next: Vec<(PathBuf, Make)> = self
+            .items
+            .iter()
+            .filter(|i| i.status == Status::Waiting && !self.banding(i))
+            .filter_map(|i| match self.decide(i)?.kind {
+                Kind::Make(m) if m.seconds > 0.5 && i.measured.as_ref().is_none_or(|x| x.0 != *m) => Some((i.path.clone(), *m)),
+                _ => None,
+            })
+            .collect();
+        // 続けて選び直している間は待つ
+        let wait = Duration::from_millis(500).saturating_sub(self.changed.elapsed());
+        if next.is_empty() || !wait.is_zero() {
+            if !next.is_empty() {
+                ctx.request_repaint_after(wait);
+            }
+            return;
         }
-        if video_container && self.items.iter().any(|i| i.streams.is_ok() && !i.is_video()) {
-            notes.push(tr!("音声のファイルは、コンテナに関係なく音声だけのファイルにします").into());
-        }
-        for n in notes {
-            ui.label(RichText::new(n).small().weak());
-        }
+        let light = next.len() > 4;
+        let (path, make) = next.into_iter().next().unwrap();
+        self.measuring = Some(Measuring::start(self.ffmpeg.clone(), path, make, light, ctx.clone()));
     }
 
+    /// AAC に変換する音声があるか（形式だけ変える・音声だけ取り出すとき）
     fn uses_aac(&self) -> bool {
-        self.items.iter().any(|it| {
-            let t = self.target(it);
-            match t {
-                Target::Audio(f) => f == AudioFormat::Aac,
-                Target::Video { audio: AudioMode::Convert(f), .. } => f == AudioFormat::Aac,
-                // そのまま: 入れられない音声があれば、コンテナの決まった形式に変換する
-                Target::Video { format, audio: AudioMode::Keep, .. } => VIDEO_FORMATS[format].audio_to == AudioFormat::Aac && self.plan(it).is_some_and(|p| p.streams.iter().any(|(s, a)| s.kind == StreamKind::Audio && matches!(a, Action::Convert(_)))),
-                _ => false,
-            }
-        })
+        self.items.iter().filter(|i| !self.each || i.picked).any(|it| self.decide(it).is_some_and(|d| d.plan.outputs.iter().any(|o| o.args.windows(2).any(|w| w[0].starts_with("-c:a") && matches!(w[1].as_str(), "aac" | "aac_at" | "libfdk_aac")))))
     }
 }
 
@@ -584,6 +885,12 @@ impl eframe::App for App {
     /// 最小化しているときの窓の大きさを覚えない
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         lemonteavideo_ui::save_window(storage);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(m) = self.measuring.take() {
+            m.close();
+        }
     }
 
     /// 最小化していても呼ばれる
@@ -602,238 +909,46 @@ impl eframe::App for App {
             }
         }
         if self.running.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         // libfdk_aac を調べ終えたら、使えるときだけ選択肢に足す。使えないのに選ばれていたら (--aac fdk) 最初の選択肢に戻す
         let checked = self.fdk.lock().unwrap().clone();
         match checked {
             Some(Some(_)) if !self.aac_choices.contains(&AacEncoder::Fdk) => {
-                let at = self.aac_choices.iter().position(|a| *a == AacEncoder::Ffmpeg).unwrap_or(self.aac_choices.len());
+                let at = self.aac_choices.len().saturating_sub(1);
                 self.aac_choices.insert(at, AacEncoder::Fdk);
             }
-            Some(None) if self.aac == AacEncoder::Fdk => {
-                self.aac = self.aac_choices[0];
+            Some(None) if self.batch.aac == AacEncoder::Fdk => {
+                self.batch.aac = self.aac_choices[0];
                 // 使えないので戻しただけ (選び直していない) なので、設定ファイルの libfdk_aac は残す
                 if let Some(s) = &mut self.saved {
-                    s.aac = self.aac;
+                    s.aac = self.batch.aac;
                 }
             }
             _ => {}
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() && self.running.is_none() {
-            self.add(dropped);
+            self.add(dropped, ctx);
         }
-        let busy = self.running.is_some();
-        egui::CentralPanel::default().show(root, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.heading(tf!("{} - 変換(ベータ)", lemonteavideo_ui::APP_NAME));
-                ui.label(RichText::new(tr!("動画・音声の形式をプリセットから簡単に変換します。ファイルをここへドロップするか「ファイルを追加...」で選んでください。同じ名前のファイルがあっても上書きはしません")).weak());
-                ui.add_space(6.0);
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button(tr!("ファイルを追加...")).clicked() {
-                            let all: Vec<&str> = MEDIA_EXT.to_vec();
-                            if let Some(f) = rfd::FileDialog::new().add_filter(tr!("動画・音声"), &all).add_filter(tr!("すべて"), &["*"]).pick_files() {
-                                self.add(f);
-                            }
-                        }
-                        if ui.button(tr!("一覧を空にする")).clicked() {
-                            self.items.clear();
-                            self.selected = 0;
-                        }
-                    });
-                });
-                // ---- ファイルの一覧 ----
-                ui.add_space(4.0);
-                let mut remove = None;
-                egui::Grid::new("files").striped(true).num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new(tr!("ファイル")).strong());
-                    ui.label(RichText::new(tr!("種類")).strong());
-                    ui.label(RichText::new(tr!("状態")).strong());
-                    ui.label("");
-                    ui.end_row();
-                    let prog = self.running.as_ref().map(|r| *r.progress.lock().unwrap());
-                    for (i, it) in self.items.iter().enumerate() {
-                        if ui.selectable_label(self.selected == i, it.name()).on_hover_text(it.path.to_string_lossy()).clicked() {
-                            self.selected = i;
-                        }
-                        ui.label(match &it.streams {
-                            Err(_) => tr!("読めません"),
-                            Ok(_) if it.is_video() => tr!("動画"),
-                            Ok(_) => tr!("音声"),
-                        });
-                        match &it.status {
-                            Status::Waiting => {
-                                let refused = if self.custom { None } else { self.plan(it).and_then(|p| p.refused) };
-                                match (&it.streams, refused) {
-                                    (Err(e), _) => ui.label(RichText::new(e).color(Pal::of(ui).err())),
-                                    (_, Some(r)) => ui.label(RichText::new(r).color(Pal::of(ui).warn())),
-                                    _ => ui.label(RichText::new(tr!("待ち")).weak()),
-                                };
-                            }
-                            Status::Running => {
-                                let p = prog.filter(|p| p.0 == i).map(|p| p.1).unwrap_or(0.0);
-                                ui.add(egui::ProgressBar::new(p as f32).desired_width(220.0).text(tf!("変換中 {:.0}%", p * 100.0)));
-                            }
-                            Status::Done(outs) => {
-                                let names: Vec<String> = outs.iter().map(|o| o.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-                                ui.label(RichText::new(tf!("済み: {}", names.join(", "))).color(Pal::of(ui).ok()));
-                            }
-                            Status::Failed(e) => {
-                                ui.label(RichText::new(tf!("失敗: {}", e.lines().last().unwrap_or(e))).color(Pal::of(ui).err())).on_hover_text(e.as_str());
-                            }
-                        }
-                        if !busy && ui.small_button(tr!("外す")).clicked() {
-                            remove = Some(i);
-                        }
-                        ui.end_row();
-                    }
-                });
-                if let Some(i) = remove {
-                    self.items.remove(i);
-                    self.selected = self.selected.min(self.items.len().saturating_sub(1));
-                }
-                if self.items.is_empty() {
-                    ui.label(RichText::new(tr!("まだファイルがありません")).weak());
-                }
-                ui.separator();
-                // ---- 出力の形式: コンテナ・映像・音声 ----
-                ui.add_enabled_ui(!busy, |ui| self.format_row(ui));
-                ui.separator();
-                // ---- 選択中のファイル ----
-                if let Some(it) = self.items.get(self.selected) {
-                    ui.label(RichText::new(tf!("選択中: {}", it.name())).strong());
-                    match &it.streams {
-                        Err(e) => {
-                            ui.label(RichText::new(e).color(Pal::of(ui).err()));
-                        }
-                        Ok(_) => {
-                            let p = self.plan(it);
-                            let mut toggle = None;
-                            egui::Grid::new("streams").striped(true).num_columns(4).spacing([14.0, 3.0]).show(ui, |ui| {
-                                if let Some(p) = &p {
-                                    for (k, (s, act)) in p.streams.iter().enumerate() {
-                                        let mut keep = it.keep.get(k).copied().unwrap_or(true);
-                                        if ui.add_enabled(!busy && !self.custom, egui::Checkbox::new(&mut keep, format!("{} {}", s.kind.label(), s.index))).changed() {
-                                            toggle = Some(k);
-                                        }
-                                        ui.label(&s.codec);
-                                        ui.label(RichText::new(&s.detail).small());
-                                        let color = match act {
-                                            Action::Copy => Pal::of(ui).ok(),
-                                            Action::Convert(_) => Pal::of(ui).info(),
-                                            Action::Drop(_) => ui.visuals().weak_text_color(),
-                                            Action::Refuse(_) => Pal::of(ui).warn(),
-                                        };
-                                        ui.label(RichText::new(if self.custom { tr!("(直接入力のコマンドに従う)").to_string() } else { act.label() }).color(color));
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                            if let Some(k) = toggle {
-                                let it = &mut self.items[self.selected];
-                                if let Some(v) = it.keep.get_mut(k) {
-                                    *v = !*v;
-                                }
-                            }
-                        }
-                    }
-                    ui.add_space(4.0);
-                }
-                // ---- ffmpeg のコマンド（上級者向け） ----
-                egui::CollapsingHeader::new(tr!("ffmpeg のコマンド (上級者向け)")).default_open(self.custom).show(ui, |ui| {
-                    if let Some(p) = self.items.get(self.selected).and_then(|it| self.plan(it)) {
-                        if !self.custom {
-                            for o in &p.outputs {
-                                let mut s = plan::shown(&plan::join_args(&o.args));
-                                ui.add(egui::TextEdit::multiline(&mut s).desired_rows(2).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                            }
-                        }
-                    }
-                    ui.add_enabled_ui(!busy, |ui| {
-                        let was = self.custom;
-                        ui.checkbox(&mut self.custom, tr!("コマンドを自分で書く (一覧の全部のファイルに使う)"));
-                        if self.custom && !was && self.custom_text.trim().is_empty() {
-                            // 今の設定のコマンドから始める
-                            self.custom_text = self
-                                .items
-                                .get(self.selected)
-                                .and_then(|it| self.plan(it))
-                                .and_then(|p| p.outputs.first().map(|o| {
-                                    let mut a = o.args.clone();
-                                    if let Some(l) = a.last_mut() {
-                                        *l = format!("{}.{}", plan::OUT, o.ext);
-                                    }
-                                    plan::shown(&plan::join_args(&a))
-                                }))
-                                .unwrap_or_else(|| plan::shown(&format!("-hide_banner -y -i {} -c copy {}.mkv", plan::IN, plan::OUT)));
-                        }
-                        if self.custom {
-                            ui.add(egui::TextEdit::multiline(&mut self.custom_text).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                            ui.label(
-                                RichText::new(tf!(
-                                    "入力は {in}、出力は {out}.拡張子 と書きます (出力は保存先のフォルダに元のファイルと同じ名前で作ります。同じ名前があれば上書きせず名前を変えます)。CoreAudio AAC は -c:a aac_at -b:a 320k と書きます (そのときは音声を -map 0:番号 で指定し、音声の加工はしないでください)",
-                                    in = plan::shown(plan::IN),
-                                    out = plan::shown(plan::OUT)
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        }
-                    });
-                });
-                ui.separator();
-                // ---- 保存先 ----
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.label(RichText::new(tr!("保存先")).strong());
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.use_out_dir, false, tr!("元のファイルと同じフォルダ"));
-                        ui.radio_value(&mut self.use_out_dir, true, tr!("次のフォルダ:"));
-                        let shown = if self.out_dir.as_os_str().is_empty() { tr!("(まだ選んでいません)").to_string() } else { self.out_dir.to_string_lossy().into_owned() };
-                        let missing = !self.out_dir.as_os_str().is_empty() && !self.out_dir.is_dir();
-                        let text = RichText::new(shown);
-                        let text = if missing { text.color(Pal::of(ui).err()) } else if self.use_out_dir { text } else { text.weak() };
-                        ui.label(text).on_hover_text(if missing { tr!("このフォルダはありません") } else { "" });
-                        if ui.button(tr!("選ぶ...")).clicked() {
-                            let mut d = rfd::FileDialog::new().set_title(tr!("保存先のフォルダ"));
-                            if self.out_dir.is_dir() {
-                                d = d.set_directory(&self.out_dir);
-                            }
-                            if let Some(f) = d.pick_folder() {
-                                self.out_dir = f;
-                                self.use_out_dir = true;
-                            }
-                        }
-                    });
-                    if self.use_out_dir && self.out_dir.as_os_str().is_empty() {
-                        ui.label(RichText::new(tr!("フォルダを選ぶまでは、元のファイルと同じフォルダに作ります")).small().weak());
-                    }
-                });
-                ui.separator();
-                // ---- 実行 ----
-                ui.horizontal(|ui| {
-                    if busy {
-                        if ui.button(tr!("中止")).clicked() {
-                            if let Some(r) = &self.running {
-                                r.cancel.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        ui.spinner();
-                    } else {
-                        let n = self.jobs().len();
-                        if ui.add_enabled(n > 0, egui::Button::new(RichText::new(tf!("変換する ({n} 個)")).size(16.0).color(egui::Color32::WHITE).strong()).fill(ui.visuals().selection.bg_fill).min_size(egui::vec2(160.0, 30.0))).clicked() {
-                            self.start();
-                        }
-                    }
-                    if !self.message.is_empty() {
-                        ui.label(&self.message);
-                    }
-                });
-                ui.add_space(12.0);
-                ui.label(RichText::new(format!("ffmpeg: {}", self.ffmpeg.display())).small().weak());
-            });
-        });
+        let before = self.custom;
+        self.screen(root);
+        if self.ask_experience {
+            if let Some(e) = lemonteavideo_ui::experience::dialog(ctx) {
+                self.choose_experience(e);
+            }
+        }
+        if before != self.custom {
+            // 変換し終えたものも、もう一度変換できるようにする
+            self.changed = Instant::now();
+            self.message.clear();
+            self.items.iter_mut().for_each(|i| i.status = Status::Waiting);
+        }
+        self.look_for_bands(ctx);
+        if self.soon {
+            self.go();
+        }
+        self.measure(ctx);
         self.save_settings();
         self.autotest(ctx);
     }
@@ -848,34 +963,64 @@ impl App {
     }
 
     fn autotest_step(&mut self, ctx: &egui::Context, at: &mut AutoTest) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(Duration::from_millis(100));
         let el = at.start.elapsed().as_secs_f64();
         match at.stage {
+            0 if at.early => {
+                self.go();
+                at.stage = 1;
+                println!("autotest: {} 個のうち {} 個を調べている途中で「変換する」", self.items.len(), self.items.iter().filter(|i| self.unknown(i)).count());
+            }
             0 if el > 1.5 => {
-                // libfdk_aac を調べ終えるまで待つ（最大 10 秒）
-                if self.fdk.lock().unwrap().is_none() && el < 10.0 {
+                // 調べ終えるまで待つ（libfdk_aac は最大 10 秒）
+                if self.items.iter().any(|i| i.look.is_none() || self.bands_left(i)) || self.fdk.lock().unwrap().is_none() && el < 10.0 {
+                    return;
+                }
+                let decided: Vec<(String, Option<Decision>, Option<Option<Estimate>>)> = self
+                    .items
+                    .iter()
+                    .map(|i| {
+                        let d = self.decide(i);
+                        let e = match d.as_ref().map(|d| &d.kind) {
+                            Some(Kind::Make(m)) => i.measured.as_ref().filter(|x| x.0 == **m).map(|x| x.1),
+                            _ => Some(None),
+                        };
+                        (i.name(), d, e)
+                    })
+                    .collect();
+                if at.estimate && decided.iter().any(|d| d.2.is_none()) {
                     return;
                 }
                 at.stage = 1;
-                for it in &self.items {
-                    if let Some(p) = self.plan(it) {
-                        for o in &p.outputs {
-                            println!("autotest: {} → {}", it.name(), plan::join_args(&o.args));
-                        }
-                        if let Some(r) = &p.refused {
-                            println!("autotest: {} は変換できない: {r}", it.name());
-                        }
+                for (name, d, e) in decided {
+                    let Some(d) = d else { continue };
+                    let what = match &d.kind {
+                        Kind::Ready(_) => "何もしない",
+                        Kind::Copy => "映像は写す",
+                        Kind::Make(_) | Kind::Raw(..) => "映像を作り直す",
+                        Kind::Refused => "できない",
+                    };
+                    println!("autotest: {name}: {what} {}", d.notes.iter().map(|n| n.text()).collect::<Vec<_>>().join(" / "));
+                    for o in &d.plan.outputs {
+                        println!("autotest: {name} → {}", plan::join_args(&o.args));
+                    }
+                    if let Some(r) = &d.plan.refused {
+                        println!("autotest: {name} は変換できない: {r}");
+                    }
+                    if let Some(Some(e)) = e {
+                        println!("autotest: {name} の見込み {:.1} MB・{:.1} 秒", e.bytes as f64 / 1e6, e.seconds);
                     }
                 }
                 if at.run {
+                    at.start = Instant::now();
                     self.start();
                 }
             }
-            1 if self.running.is_none() => {
+            1 if self.running.is_none() && !self.soon => {
                 at.stage = 2;
                 for it in &self.items {
                     match &it.status {
-                        Status::Done(o) => println!("autotest: 完了 {} → {:?}", it.name(), o),
+                        Status::Done(o) => println!("autotest: 完了 {} → {o:?} ({:.1} MB。全部で {el:.1} 秒)", it.name(), screen::size_of(o) as f64 / 1e6),
                         Status::Failed(e) => println!("autotest: 失敗 {}: {e}", it.name()),
                         _ => {}
                     }
@@ -894,25 +1039,6 @@ impl App {
     }
 }
 
-/// プルダウンを開いたときの高さの上限（全部の項目がスクロールせずに見えるように、大きくしておく）
-const COMBO_HEIGHT: f32 = 2000.0;
-
-/// プルダウンの幅: 選べるものの一番長い文字が最後まで見える幅（右の ▼ の分も足す）
-fn combo_width(ui: &egui::Ui, texts: impl IntoIterator<Item = String>) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let painter = ui.painter();
-    let text_w = texts.into_iter().map(|t| painter.layout_no_wrap(t, font.clone(), Color32::WHITE).size().x).fold(0.0, f32::max);
-    let sp = &ui.spacing();
-    text_w + sp.button_padding.x * 2.0 + sp.icon_width + sp.icon_spacing + sp.item_spacing.x + 4.0
-}
-
-fn shown_container(c: Container) -> &'static str {
-    match c {
-        Container::Video(i) => VIDEO_FORMATS[i].label,
-        Container::AudioOnly => tr!("音声だけ"),
-    }
-}
-
 fn save_png(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
     let f = std::io::BufWriter::new(std::fs::File::create(path)?);
     let [w, h] = img.resolution();
@@ -922,4 +1048,85 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
     let mut wr = enc.write_header().map_err(std::io::Error::other)?;
     let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
     wr.write_image_data(&bytes).map_err(std::io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 変えた項目だけを写す。どの項目も写せる (設定を足したときの書き忘れを見つける)
+    #[test]
+    fn takes_only_changes() {
+        let of = |s: settings::Saved| Setup { want: s.want, letterbox: s.letterbox, fix_auto: s.fix_auto, aac: s.aac };
+        let base = of(settings::Saved::defaults(&[AacEncoder::CoreAudio, AacEncoder::Ffmpeg], None));
+        let all = of(settings::tests::sample());
+        let mut x = base;
+        x.take(&base, &all);
+        assert_eq!(x, all);
+        // 変えていない項目は、もとの値のまま
+        let mut x = all;
+        x.take(&base, &Setup { want: Want { purpose: Purpose::Remux, ..base.want }, ..base });
+        assert_eq!(x, Setup { want: Want { purpose: Purpose::Remux, ..all.want }, ..all });
+    }
+
+    /// 一括設定と個別設定: 選んだファイルだけが変わり、切り替えて戻しても残る
+    #[test]
+    fn batch_and_each() {
+        let mut app = App::new(true);
+        app.batch = Setup { want: Want { purpose: Purpose::Any, ..Default::default() }, letterbox: true, fix_auto: true, aac: AacEncoder::Ffmpeg };
+        app.each = false;
+        for n in ["a", "b", "c", "d"] {
+            app.items.push(Item::new(n.into()));
+        }
+        let picked = |a: &App| a.items.iter().map(|i| if i.picked { 'o' } else { '.' }).collect::<String>();
+        let purposes = |a: &App| a.items.iter().map(|i| a.setup(i).want.purpose.id()).collect::<Vec<_>>().join(" ");
+        // 画面で変えたときと同じ流れ
+        fn edit(a: &mut App, f: impl Fn(&mut Setup)) {
+            a.now = a.setup(&a.items[a.selected]);
+            let before = a.now;
+            f(&mut a.now);
+            a.put(before);
+        }
+        app.keep_picked();
+        assert_eq!(picked(&app), "o...");
+        // 一括設定: 全部が変わる。Ctrl・Shift でも 1 つだけ選ぶ
+        app.items[1].status = Status::Done(vec![]);
+        edit(&mut app, |s| s.want.purpose = Purpose::Web);
+        assert_eq!(purposes(&app), "web web web web");
+        assert!(app.items[1].status == Status::Waiting, "設定を変えたら、もう一度変換できる");
+        app.pick(2, true, false);
+        assert_eq!((picked(&app).as_str(), app.selected), ("..o.", 2));
+        // 個別設定: 選んだものだけ。はじめは一括設定と同じ
+        app.set_each(true);
+        assert_eq!(purposes(&app), "web web web web");
+        edit(&mut app, |s| s.want.purpose = Purpose::Site);
+        app.pick(0, true, false);
+        assert_eq!((picked(&app).as_str(), app.selected), ("o.o.", 0));
+        app.items[1].status = Status::Done(vec![]);
+        // 用途の違う 2 つを選んで画質だけを変えても、用途はそれぞれのまま
+        edit(&mut app, |s| s.want.quality = Quality::Fine);
+        assert_eq!(purposes(&app), "web web site web");
+        assert_eq!(app.items.iter().map(|i| app.setup(i).want.quality == Quality::Fine).collect::<Vec<_>>(), [true, false, true, false]);
+        assert!(matches!(app.items[1].status, Status::Done(_)), "選んでいないものは、変換し終えたまま");
+        // Ctrl で外す。最後の 1 つは外れない
+        app.pick(0, true, false);
+        app.pick(2, true, false);
+        assert_eq!((picked(&app).as_str(), app.selected), ("..o.", 2));
+        // Shift は、前に選んだものからの範囲
+        app.pick(0, false, true);
+        assert_eq!(picked(&app), "ooo.");
+        // 一括設定に戻すと全部同じ。もう一度個別設定にすると、前に決めた設定に戻る
+        app.set_each(false);
+        assert_eq!(purposes(&app), "web web web web");
+        app.set_each(true);
+        assert_eq!(purposes(&app), "web web site web");
+        // 外したあとも、1 つは選んでいる
+        app.pick(3, false, false);
+        app.items.remove(3);
+        app.keep_picked();
+        assert_eq!((picked(&app).as_str(), app.selected), ("..o", 2));
+        app.items.clear();
+        app.keep_picked();
+        assert_eq!(app.selected, 0);
+    }
 }

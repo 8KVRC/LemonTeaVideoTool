@@ -652,6 +652,7 @@ fn find_clip<'a>(p: &'a Project, c: &Value) -> Result<(&'a lemonteavideo_core::T
 /// - patch_clip_color: 色補正の書いた項目だけを変える (今の color に重ねて set_clip_color にする)
 /// - patch_clip_text: 文字の書式の書いた項目だけを変える (今の style に重ねて set_clip_text にする)
 /// - add_clip・set_clip_text・patch_clip_text の文字の要素 (style.parts) の "find": その文字のあるところの ranges に直す
+/// - relink_media: ファイルを調べて、情報・指紋・プロキシを付ける。前と中身の違うファイルは、"allow_different": true のときだけ
 /// - set_clip_plugins・set_track_plugins・set_timeline_plugins (とタイムラインの設定の audio_plugins) の "state": "keep": 今のエフェクト (同じ ID の同じ順番のもの) の状態を保つ
 pub fn resolve_op(p: &Project, c: &Value) -> Result<Value> {
     let mut c = c.clone();
@@ -687,6 +688,18 @@ pub fn resolve_op(p: &Project, c: &Value) -> Result<Value> {
         Some("add_clip") if wants_find(&c["source"]["style"]) => {
             let text = c["source"]["text"].as_str().unwrap_or("").to_string();
             resolve_parts(&mut c["source"]["style"], &text)?;
+        }
+        Some("relink_media") => {
+            let id = s(&c, "media_id")?;
+            let m = p.media(id).with_context(|| format!("素材 {id} がありません"))?;
+            let ff = lemonteavideo_media::ffmpeg_exe::find();
+            let file = lemonteavideo_plugin::import::prepare_for(m, Path::new(s(&c, "path")?), &ff, &|f: &Path| lemonteavideo_media::probe::readable(f)).map_err(|e| anyhow!("{e}"))?;
+            let checked = lemonteavideo_media::relink::check(m, &file).map_err(|e| anyhow!("{e}"))?;
+            if !checked.matches() && !opt_bool(&c, "allow_different") {
+                let d = if checked.differences.is_empty() { "長さ・映像の大きさ・音声の数などは同じ".into() } else { checked.differences.join("、") };
+                bail!("{} は、素材 {id} の前のファイルと中身が違います ({d})。それでも使うなら allow_different: true を付けてください", file.display());
+            }
+            c = serde_json::to_value(lemonteavideo_media::relink::command(m, &checked))?;
         }
         Some("set_plugin_keyframes" | "patch_plugin_keyframes") => {
             // プラグインの一覧で、キーフレームを打てない値を断る (一覧にないプラグインは確かめられないので通す)
@@ -974,26 +987,9 @@ pub fn transcribe_command(p: &Project, a: &Value) -> Result<(Command, String)> {
     Ok((cmd, format!("{n} 行を文字起こししました ({:.1} 秒)", t0.elapsed().as_secs_f64())))
 }
 
-/// 書き出しの大きさ。呼び名 (4k・720 など) とプリセットの既定は、その枠にタイムラインの縦横比で収めた大きさ
-/// (GUI・CLI の書き出しと同じ `presets::fit_to_timeline`。縦長のタイムラインなら縦の枠)。WxH はそのまま (縦横比が違えば帯を付けて収める)
+/// 書き出しの大きさ (GUI・CLI の書き出しと同じ `presets::parse_size`)
 pub fn export_size(pr: &lemonteavideo_render::presets::Preset, size: Option<&str>, seq_size: (u32, u32)) -> Result<Option<(u32, u32)>> {
-    let class = |c: (u32, u32)| Some(lemonteavideo_render::presets::fit_to_timeline(c, seq_size));
-    let explicit = size.is_some();
-    let wh = match size.map(str::to_ascii_lowercase).as_deref() {
-        None => pr.default_size.and_then(class),
-        Some("timeline") => None,
-        Some("720") | Some("720p") | Some("hd") => class((1280, 720)),
-        Some("4k") | Some("uhd") | Some("2160p") => class((3840, 2160)),
-        Some("8k") | Some("4320p") => class((7680, 4320)),
-        Some("fhd") | Some("1080p") | Some("2k") => class((1920, 1080)),
-        Some("2.5k") | Some("qhd") | Some("1440p") => class((2560, 1440)),
-        Some(x) => {
-            let (w, h) = x.split_once('x').context("size は 4k / 8k / 2.5k / fhd / 720 / timeline / WxH")?;
-            Some((w.parse()?, h.parse()?))
-        }
-    };
-    // タイムラインより大きい解像度は断る (プリセットの既定ならタイムラインの大きさにする)
-    lemonteavideo_render::presets::limit_to_timeline(wh, seq_size, explicit).map_err(anyhow::Error::msg)
+    lemonteavideo_render::presets::parse_size(Some(pr), size, seq_size).map_err(|e| anyhow::anyhow!("size: {e}"))
 }
 
 /// 書き出しのエンコーダーの引数 (音声は GUI・CLI の書き出しと同じ既定: legacy は CoreAudio AAC が使えればそちら)
@@ -1009,6 +1005,8 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
     let (from, duration) = (opt_time(a, "from")?, opt_time(a, "duration")?);
     let preset = opt_s(a, "preset").unwrap_or("master");
     let pr = lemonteavideo_render::presets::find(preset).with_context(|| format!("プリセット {preset} がありません (master / legacy / web / draft / wav)"))?;
+    // 形式 (画面の「種類」)
+    let pr = opt_s(a, "format").map_or(Ok(pr), |f| lemonteavideo_render::presets::variant_by_name(pr, f)).map_err(|e| anyhow::anyhow!("format: {e}"))?;
     let mut encoder_args = export_encoder_args(pr);
     // 音声の PCM の深度 (master・wav。画面の「音声」と同じ選択肢)
     if let Some(ac) = opt_s(a, "audio_codec") {
@@ -1029,10 +1027,6 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
     let seq_id = s(a, "timeline_id")?;
     let seq_size = p.sequence(seq_id).map(|s| (s.settings.width, s.settings.height)).with_context(|| format!("タイムライン・グループ {seq_id} がありません"))?;
     let size = export_size(pr, opt_s(a, "size"), seq_size)?;
-    let (ow, oh) = size.unwrap_or(seq_size);
-    if (ow > 4096 || oh > 4096) && preset == "legacy" {
-        bail!("H.264 (legacy) は 4096 px を超える解像度に対応していません。master か web を使ってください");
-    }
     let range = match (from, duration) {
         (None, None) => None,
         (f, d) => {
@@ -1041,10 +1035,17 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
         }
     };
     // フレームレート (タイムラインより高い値は断る)
-    let frame_rate = match opt_s(a, "frame_rate") {
-        None => None,
-        Some(f) => lemonteavideo_render::parse_out_frame_rate(f, p.sequence(seq_id).unwrap().settings.frame_rate).map_err(|e| anyhow::anyhow!("frame_rate: {e}"))?,
+    let seq_fps = p.sequence(seq_id).unwrap().settings.frame_rate;
+    let frame_rate = opt_s(a, "frame_rate").map_or(Ok(None), |f| lemonteavideo_render::parse_out_frame_rate(f, seq_fps));
+    let frame_rate = frame_rate.and_then(|r| lemonteavideo_render::finish::limit_rate(Some(pr), r, seq_fps)).map_err(|e| anyhow::anyhow!("frame_rate: {e}"))?;
+    let chroma = match opt_s(a, "chroma") {
+        Some("444") => Some(lemonteavideo_core::Chroma::Yuv444),
+        Some("422") => Some(lemonteavideo_core::Chroma::Yuv422),
+        Some("420") => Some(lemonteavideo_core::Chroma::Yuv420),
+        _ => None,
     };
+    let bit_depth = a.get("bit_depth").and_then(Value::as_u64).and_then(|b| lemonteavideo_core::BitDepth::from_bits(b as u32));
+    let (chroma, bit_depth) = lemonteavideo_render::finish::default_color(Some(pr), chroma, bit_depth);
     let output = export_target(p, a)?;
     let spec = lemonteavideo_render::ExportSpec {
         timeline_id: seq_id.to_string(),
@@ -1062,17 +1063,13 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
         },
         cancel: None,
         chapters: a.get("chapters").and_then(Value::as_bool).unwrap_or(true),
-        chroma: match opt_s(a, "chroma") {
-            Some("444") => Some(lemonteavideo_core::Chroma::Yuv444),
-            Some("422") => Some(lemonteavideo_core::Chroma::Yuv422),
-            Some("420") => Some(lemonteavideo_core::Chroma::Yuv420),
-            _ => None,
-        },
-        bit_depth: a.get("bit_depth").and_then(Value::as_u64).and_then(|b| lemonteavideo_core::BitDepth::from_bits(b as u32)),
+        chroma,
+        bit_depth,
         // GPU で合成する（使えなければ CPU）。画面とは別に装置を作る
         // (音声だけの書き出しは合成しないので装置を作らない)
         gpu: if opt_bool(a, "cpu_compose") || audio_only { None } else { lemonteavideo_render::gpu::Gpu::headless().ok() },
         frame_rate,
+        sdr: pr.id == "legacy",
     };
     let t0 = std::time::Instant::now();
     let r = lemonteavideo_render::export(p, &spec, |_| {})?;
@@ -1203,6 +1200,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// relink_media: 中身が同じファイルならそのまま、違えば allow_different のときだけ。クリップは変わらず、取り消しで戻る
+    #[test]
+    fn relinks_moved_media() {
+        let dir = std::env::temp_dir().join(format!("ltv_mcp_relink_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("移した先")).unwrap();
+        // 16 ビット・モノラル・8000 Hz の WAV
+        let wav = |name: &str, secs: u32, v: i16| {
+            let p = dir.join(name);
+            let data: Vec<u8> = (0..secs * 8000).flat_map(|_| v.to_le_bytes()).collect();
+            let head: Vec<u8> = [&b"RIFF"[..], &(36 + data.len() as u32).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &[1, 0, 1, 0], &8000u32.to_le_bytes(), &16000u32.to_le_bytes(), &[2, 0, 16, 0], b"data", &(data.len() as u32).to_le_bytes()].concat();
+            std::fs::write(&p, [head, data].concat()).unwrap();
+            p
+        };
+        let (old, other) = (wav("a.wav", 2, 5), wav("別の曲.wav", 4, 9));
+        let mut e = Editor::new(Project::new("t", SequenceSettings::default()));
+        add_media(&mut e, &json!({"paths": [old]})).unwrap();
+        let id = e.project.media[0].id.clone();
+        let tl = e.apply(Command::CreateTimeline { name: "T".into(), settings: None }).unwrap().created[0].clone();
+        let track = e.apply(Command::AddTrack { timeline_id: tl.clone(), kind: TrackKind::Audio, name: "A".into() }).unwrap().created[0].clone();
+        commands(&mut e, json!([{"op": "add_clip", "timeline_id": tl, "track_id": track, "source": {"type": "media", "media_id": id}, "start": 0, "source_in": 0, "duration": 2}])).unwrap();
+        let clips = e.project.sequence(&tl).unwrap().tracks.clone();
+        let new = dir.join("移した先").join("曲.wav");
+        std::fs::rename(&old, &new).unwrap();
+        // 違うファイル: 違う所を答えて、何も変えない
+        let before = e.project.clone();
+        let m = commands(&mut e, json!([{"op": "relink_media", "media_id": id, "path": other}])).unwrap_err().to_string();
+        assert!(m.contains("allow_different") && m.contains("0:00:02.00 → 0:00:04.00"), "{m}");
+        for c in [json!({"op": "relink_media", "media_id": "m99", "path": new}), json!({"op": "relink_media", "media_id": id, "path": dir.join("ない.wav")}), json!({"op": "relink_media", "media_id": id})] {
+            assert!(commands(&mut e, json!([c])).is_err());
+        }
+        assert_eq!(e.project, before);
+        // 中身の同じファイル (名前が違っていても) と、決めて使う違うファイル
+        commands(&mut e, json!([{"op": "relink_media", "media_id": id, "path": new}])).unwrap();
+        assert_eq!((Path::new(&e.project.media[0].path), &e.project.media[0].info), (new.as_path(), &before.media[0].info));
+        commands(&mut e, json!([{"op": "relink_media", "media_id": id, "path": other, "allow_different": true}])).unwrap();
+        assert_eq!((Path::new(&e.project.media[0].path), e.project.media[0].info.as_ref().unwrap().duration), (other.as_path(), r(4)));
+        assert_eq!(e.project.sequence(&tl).unwrap().tracks, clips);
+        e.undo();
+        e.undo();
+        assert_eq!(e.project, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn base64_matches_reference() {
         assert_eq!(base64(b""), "");
@@ -1323,6 +1363,27 @@ mod tests {
         assert!(t.get().contains("\"color_working\":\"aces_cct\""));
         // 説明の COMMAND_REFERENCE にある名前 "aces_cct" も読める
         t.edit(json!([{"op": "patch_timeline_settings", "timeline_id": t.s, "settings": {"color_working": "timeline"}}, {"op": "patch_timeline_settings", "timeline_id": t.s, "settings": {"color_working": "aces_cct"}}])).unwrap();
+    }
+
+    /// クリップの長さを値で決める: 数でも分数の文字でも。relative なら今の長さに足す・引く。知らない follow は断る
+    #[test]
+    fn set_clip_duration_from_ai() {
+        let mut t = setup();
+        let c = t.media_clip(10, 10);
+        let set = |t: &mut T, v: Value| {
+            let mut cmd = json!({"op": "set_clip_duration", "timeline_id": t.s, "clip_ids": [c]});
+            cmd.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            t.edit(json!([cmd])).map(|_| t.c(&c).duration)
+        };
+        assert_eq!(set(&mut t, json!({"duration": 1.5})).unwrap(), Rational::new(3, 2));
+        assert_eq!(set(&mut t, json!({"duration": "-1/2", "relative": true, "follow": "stay", "linked": false})).unwrap(), Rational::ONE);
+        assert_eq!(set(&mut t, json!({"duration": 4, "follow": "roll"})).unwrap(), r(4));
+        assert!(set(&mut t, json!({"duration": 1, "follow": "nai"})).is_err());
+        assert!(set(&mut t, json!({"duration": 0})).is_err());
+        // 速度を変えて合わせる: 素材の範囲はそのまま
+        assert_eq!(set(&mut t, json!({"duration": 10, "fit_speed": true})).unwrap(), r(10));
+        assert_eq!((t.c(&c).speed, t.c(&c).source_duration()), (Rational::new(2, 5), r(4)));
+        assert!(set(&mut t, json!({"duration": 2, "fit_speed": true, "follow": "roll"})).is_err());
     }
 
     /// A20・A35・A37: キーフレームの時刻は速度・静止画を考えてタイムラインの時刻で出す
@@ -1564,6 +1625,10 @@ mod tests {
         assert_eq!(export_size(presets::find("draft").unwrap(), None, (640, 360)).unwrap(), None);
         let draft = presets::find("draft").unwrap();
         assert_eq!(export_size(draft, None, (1080, 1920)).unwrap(), Some((720, 1280)));
+        // legacy は 2K まで: 省けば縮め (小さいタイムラインはそのまま)、大きい指定は断る
+        let legacy = presets::find("legacy").unwrap();
+        assert_eq!((export_size(legacy, None, (3840, 2160)).unwrap(), export_size(legacy, None, (1280, 720)).unwrap()), (Some((1920, 1080)), None));
+        assert!(presets::max_error(legacy, (3840, 2160)).is_some_and(|e| e.contains("1920x1080")) && presets::max_error(legacy, (1080, 1920)).is_none() && presets::max_error(master, (7680, 4320)).is_none());
         let legacy = presets::find("legacy").unwrap();
         let ac = presets::audio_options(legacy)[0].1;
         let args = export_encoder_args(legacy);

@@ -2333,7 +2333,7 @@ mod tests {
         let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: Some(st) }).unwrap().created[0].clone();
         let v = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V1".into() }).unwrap().created[0].clone();
         let part = |id, a, b| TextPart { id, color: "#FF0000".into(), ranges: vec![[a, b]], ..Default::default() };
-        let style = TextStyle { parts: vec![part(1, 0, 2), TextPart { gradient: Some(TextPartGradient { color: "#0000FF".into(), angle: 0.0 }), ..part(2, 2, 3) }], ..Default::default() };
+        let style = TextStyle { parts: vec![part(1, 0, 2), TextPart { gradient: Some(TextPartGradient { color: "#0000FF".into(), ..Default::default() }), ..part(2, 2, 3) }], ..Default::default() };
         let c = ed.apply(Command::AddClip { timeline_id: s.clone(), track_id: v, source: ClipSource::Text { text: "abcd".into(), style }, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::integer(10), link: None }).unwrap().created[0].clone();
         let seq = ed.project.sequence(&s).unwrap();
         let (ti, ci) = seq.find_clip(&c).unwrap();

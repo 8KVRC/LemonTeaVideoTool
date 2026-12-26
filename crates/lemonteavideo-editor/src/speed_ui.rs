@@ -10,7 +10,7 @@ use crate::state::Doc;
 use crate::timeline_ui::fmt_tc;
 use eframe::egui::{self, RichText};
 use lemonteavideo_core::command::{Command, SPEED_MAX, SPEED_MIN};
-use lemonteavideo_core::{Clip, ClipSource, Rational, TrackKind};
+use lemonteavideo_core::{Clip, ClipSource, Rational, TrackKind, lengths};
 
 /// よく使う速度（%）
 const PRESETS: [f64; 7] = [25.0, 50.0, 75.0, 100.0, 150.0, 200.0, 400.0];
@@ -28,20 +28,13 @@ pub fn percent_label(speed: Rational) -> String {
 
 /// 速度を変えられるクリップか（文字と静止画は時間の中身がないので出さない）
 pub fn applies(doc: &Doc, clip: &Clip) -> bool {
-    if clip.freeze {
-        return false;
-    }
-    match &clip.source {
-        ClipSource::Text { .. } => false,
-        ClipSource::Media { media_id, .. } => !doc.editor.project.media(media_id).and_then(|m| m.info.as_ref()).and_then(|i| i.video.as_ref()).is_some_and(|v| v.still),
-        ClipSource::Sequence { .. } => true,
-    }
+    lengths::speed_applies(&doc.editor.project, clip)
 }
 
 /// 速度を変える（リンクしたクリップも）
 pub fn set_speed(doc: &mut Doc, clip_id: &str, speed: Rational, change_pitch: bool, ripple: bool) -> Result<(), String> {
     let ids = doc.linked_with(clip_id);
-    doc.apply(Command::SetClipSpeed { timeline_id: doc.seq_id.clone(), clip_ids: ids, speed, change_pitch, ripple, keep_duration: false }).map(|_| ())
+    doc.apply(Command::SetClipSpeed { timeline_id: doc.seq_id.clone(), clip_ids: ids, speed, change_pitch, ripple, keep_duration: false, linked: doc.linked }).map(|_| ())
 }
 
 /// インスペクターの「速度」
@@ -58,7 +51,7 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, kind: TrackKind) -
     let cur = clip.speed.as_f64() * 100.0;
     let mut v: f64 = ui.data(|d| d.get_temp(edit_id)).unwrap_or(cur);
     let mut target: Option<f64> = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let (lo, hi) = (SPEED_MIN.as_f64() * 100.0, SPEED_MAX.as_f64() * 100.0);
         let resp = ui.add(crate::edit_widgets::value(&mut v, lo..=hi).speed(1.0).suffix("%").max_decimals(2).update_while_editing(false)).on_hover_text(tf!(
             "{lo:.0}%〜{hi:.0}%。ドラッグか、クリックして数字を入れる (Enter で決定)\n100% より大きいと速く (短く)、小さいとゆっくり (長く) なります"
@@ -79,6 +72,9 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, kind: TrackKind) -
                 }
             }
         });
+        if ui.button(tr!("長さから決める...")).on_hover_text(tr!("クリップの長さを入れて、その長さになる速度にします (いくつか選んでいれば、まとめて)")).clicked() {
+            (doc.open_length, doc.open_length_fit) = (true, true);
+        }
     });
     // 音程（音のあるクリップ: 音声トラック・グループ、リンクした音声があるとき）
     let has_audio = kind == TrackKind::Audio || matches!(clip.source, ClipSource::Sequence { .. }) || doc.linked_with(&clip.id).len() > 1;
@@ -87,7 +83,7 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, kind: TrackKind) -
         if has_audio && ui.checkbox(&mut keep, tr!("音程を保つ")).on_hover_text(tr!("オン: 速さだけ変え、声や音の高さはそのまま\nオフ: テープを速く / 遅く回したように、速さに合わせて音の高さも変わる")).changed() {
             target = target.or(Some(cur));
         }
-        if ui.checkbox(&mut ripple, tr!("後ろのクリップをずらす")).on_hover_text(tr!("オン: 長さが変わった分だけ、同じトラックの後ろのクリップをずらす (短くなったときは詰める)\nオフ: 長くなって後ろのクリップに重なるときは、その手前までで切る")).changed() {
+        if ui.checkbox(&mut ripple, tr!("後ろのクリップをずらす")).on_hover_text(tr!("オン: 長さが変わった分だけ、同じトラックの後ろのクリップをずらす (短くなったときは詰める)。リンクした映像と音声は一緒にずれます\nオフ: 長くなって後ろのクリップに重なるときは、その手前までで切る")).changed() {
             ui.data_mut(|d| d.insert_temp(ripple_id, ripple));
         }
     });
@@ -118,6 +114,39 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, kind: TrackKind) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// リンクした音声の頭が映像より早くても (J カット)、映像と合ったまま。後ろの組も一緒にずれる。「リンク」がオフなら選んだものだけ
+    #[test]
+    fn linked_audio_keeps_in_sync() {
+        use lemonteavideo_core::MediaInfo;
+        let r = Rational::integer;
+        let mut d = Doc::new_empty();
+        let sid = d.seq_id.clone();
+        let info = MediaInfo { video_tracks: Vec::new(), duration: r(60), video: None, audio: vec![] };
+        let m = d.apply(Command::AddMedia { path: "x.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+        let track = [TrackKind::Video, TrackKind::Audio].map(|kind| d.apply(Command::AddTrack { timeline_id: sid.clone(), kind, name: "T".into() }).unwrap().created[0].clone());
+        // 素材の同じ時刻から (中身がタイムラインの時刻と同じ)
+        let mut put = |audio: usize, from: i64, to: i64, link: &str| {
+            let source = ClipSource::Media { media_id: m.clone(), stream_index: None };
+            let cmd = Command::AddClip { timeline_id: sid.clone(), track_id: track[audio].clone(), source, start: r(from), source_in: r(from), duration: r(to - from), link: Some(link.into()) };
+            d.apply(cmd).unwrap().created[0].clone()
+        };
+        let pairs = [(put(0, 10, 20, "a"), put(1, 8, 19, "a")), (put(0, 20, 30, "b"), put(1, 19, 30, "b"))];
+        let clip = |d: &Doc, id: &str| d.seq().find_clip(id).map(|(t, c)| d.seq().tracks[t].clips[c].clone()).unwrap();
+        d.linked = true;
+        for id in [&pairs[0].0, &pairs[0].1] {
+            set_speed(&mut d, id, r(2), false, true).unwrap();
+            for (v, a) in &pairs {
+                let (v, a) = (clip(&d, v), clip(&d, a));
+                assert_eq!((v.speed, v.local_time(v.start)), (a.speed, a.local_time(v.start)));
+            }
+            assert_eq!((clip(&d, &pairs[0].1).start, clip(&d, &pairs[1].0).start), (r(9), r(15)));
+            d.undo();
+        }
+        d.linked = false;
+        set_speed(&mut d, &pairs[0].0, r(2), false, true).unwrap();
+        assert_eq!((clip(&d, &pairs[0].1).speed, clip(&d, &pairs[1].0).start, clip(&d, &pairs[1].1).start), (r(1), r(15), r(19)));
+    }
 
     #[test]
     fn percent_labels() {

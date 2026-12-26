@@ -96,19 +96,22 @@ VCVARS_USER_VERSION = "14.44"
   - tests/ の試験はすべてこの形。src の中の単体試験には、まだ自前で `testmedia` のパスを組み立てているものがある (少しずつ移す)
 - 不安定な試験: `gpu::tests::tile_encode_lossless_matches_readback`・`proxy::tests::cpu_decode_one_at_a_time` は、落ちたら単独で流し直す
 - GUI の確かめは各 exe の `--autotest` (スクリーンショットを撮って終了する)
-- README の画像 (`docs/images`) も同じ仕組みで撮る。編集を加えずに 1 枚だけ撮るのは `--autotest-still`。横 1700 に縮め、画面の下の行に出るプロジェクトのパスは消してから入れる:
+- README の画像 (`docs/images`) も同じ仕組みで撮る。編集を加えずに 1 枚だけ撮るのは `--autotest-still`。横 1700 に縮め、画面の下の行に出るプロジェクトのパスは消してから入れる。
+  解像度の表記が 8K になるように、8K の素材を 8K のタイムラインに置いたプロジェクトで撮る:
   - `lemonteavideo.exe <プロジェクト> --autotest multicam.png --autotest-still --at 3 --zoom 65`
   - `lemonteavideo.exe <プロジェクト> --autotest color.png --autotest-still --at 6 --zoom 85 --layout-preset color --window 1900x1070` (色拡張がオンのタイムライン)
 - GPU の合成の確かめ用の環境変数:
   - `LEMONTEAVIDEO_GPU_SPLIT=<数>`: 1 回に GPU へ出す仕事の量 (100 万画素の単位。0 で分けない)。変えても絵は同じになる
   - `LEMONTEAVIDEO_GPU_LOSE_AT=<n>` / `LEMONTEAVIDEO_GPU_FAIL_AT=<n>`: n フレーム目の前に GPU の装置を失わせる / 失敗させる (書き出し・プレビュー・ベンチマーク)
   - `LEMONTEAVIDEO_FRAME_LOG=1`: 合成に渡した素材の絵ごとに、時刻と中身のハッシュを標準エラー出力に書く (絵が違うとき、読み込みと合成のどちらの問題かを調べる)
+  - `LEMONTEAVIDEO_FRAME_REF=<ファイル>`: 正しい絵の一覧 (1 行に「素材 時刻 ハッシュ」)。上の記録で違う絵が出たら、その中身を一覧の隣の `odd` フォルダに書く
+  - `LEMONTEAVIDEO_D3D12_READ=ffmpeg`: D3D12VA で読んだ絵を、自前の縮小 (`lemonteavideo-media/src/d3d12_read.rs`) でなく、1.0.0 と同じ FFmpeg の `scale_d3d12` で縮める (比べるとき)
 
 ### 協力者に頼む GPU の試験
 
 - `scripts/radeon_test/make_package.ps1`: NVIDIA 以外の GPU の PC で、読み込み・合成・書き出しなどを一通り確かめるキット
-- `scripts/radeon_test/make_fx_package.ps1`: 色補正とエフェクトの書き出しで 1 フレームだけ絵が違った件 (2026-12-23、RX 7900 XTX) を調べる小さなキット。
-  同じ書き出しを読み方・合成の仕方を変えて約 100 回繰り返し、違うフレームの絵を残す
+- `scripts/radeon_test/make_fx_package.ps1`: DirectX 12 で読んだ絵がたまに帯の形に壊れる件 (RX 7900 XTX) を調べる小さなキット。
+  同じ書き出しを読み方を変えながら交互に繰り返し、読んだ絵の中身を 1 枚ずつ比べて、違う絵を残す
 
 ## 配布物を作る
 

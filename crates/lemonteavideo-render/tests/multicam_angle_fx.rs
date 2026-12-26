@@ -136,7 +136,7 @@ fn inner_keyframes_use_nest_time_and_outer_speed() {
     // 外のクリップを 2 倍速に: タイムラインの 10 秒 = 中の 20 秒
     let outer = m.ed.project.sequence(&m.tl).unwrap().track(&m.vt).unwrap().clips[0].id.clone();
     let tl = m.tl.clone();
-    m.apply(Command::SetClipSpeed { timeline_id: tl, clip_ids: vec![outer], speed: Rational::integer(2), change_pitch: false, ripple: false, keep_duration: false });
+    m.apply(Command::SetClipSpeed { timeline_id: tl, clip_ids: vec![outer], speed: Rational::integer(2), change_pitch: false, ripple: false, keep_duration: false, linked: true });
     let (x, e) = x_at(&m, 10.0);
     assert!((x - 20.0).abs() < 1e-6 && (e - 0.4).abs() < 1e-6, "{x} {e}");
 }

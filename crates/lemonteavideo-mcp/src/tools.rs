@@ -32,7 +32,8 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - set_clip_reverse {timeline_id, clip_ids: [..], reverse: true|false}  逆再生 (映像トラックの素材のクリップだけ。素材の範囲 [source_in, source_in + duration × speed) を後ろから前へ映す。音は逆にしない。キーフレームの time は前向きの素材の時刻のまま)
 - set_clip_gain {timeline_id, clip_id, gain_db}
 - insert_freeze_frame {timeline_id, clip_id, at, duration, placement: "insert"|"above"}  映像のクリップの時刻 at のフレームを止めた静止画のクリップ (freeze) を duration の長さで作る。insert はすべてのトラックを at で切って後ろ (マーカーも) をずらし空いた所に、above はすぐ上の映像トラック (ふさがっていれば足す) に重ねる。created: 静止画のクリップ (above で足したトラックはその後ろ)
-- set_clip_speed {timeline_id, clip_ids: [..], speed ("2"・"1/2"・"3/2" など。1/10〜10), change_pitch? (既定 false = 音程を保つ), ripple? (既定 false), keep_duration? (既定 false)}  クリップの速度。素材の範囲はそのままでタイムライン上の長さが変わる (フレームに丸める)。リンクした映像と音声は clip_ids に両方入れる。リンク (get_timeline の「リンク」) は自動では辿らない。長くなって後ろのクリップに重なるとき、ripple なら同じトラックの後ろをずらし (短くなれば詰める)、そうでなければ後ろのクリップの手前までで切る。keep_duration なら長さを変えず速度だけ
+- set_clip_speed {timeline_id, clip_ids: [..], speed ("2"・"1/2"・"3/2" など。1/10〜10), change_pitch? (既定 false = 音程を保つ), ripple? (既定 false), keep_duration? (既定 false), linked? (既定 true)}  クリップの速度。素材の範囲はそのままでタイムライン上の長さが変わる (フレームに丸める)。リンクした映像と音声は clip_ids に両方入れる (リンク (get_timeline の「リンク」) は自動では辿らない)。頭がずれていても (J カットなど)、映像の頭は動かさずに音声を映像と合う位置に置くので、ずれない。長くなって後ろのクリップに重なるとき、ripple なら同じトラックの後ろをずらし (短くなれば詰める。linked なら、後ろのリンクした映像と音声はほかのトラックでも一緒に)、そうでなければ後ろのクリップの手前までで切る。keep_duration なら長さを変えず速度だけ
+- set_clip_duration {timeline_id, clip_ids: [..], duration, relative? (既定 false), follow?: "ripple"|"stay"|"roll", linked? (既定 true), fit_speed? (既定 false)}  クリップの長さを値で決める (いくつでもまとめて同じ長さに。頭と速度はそのままで終わりを動かす。フレームに丸める)。fit_speed: true なら、素材の範囲はそのままで、速度 (1/10〜10) を変えて長さを合わせる (リンクした音声も同じ速度に。文字・静止画は終わりを動かす。follow の roll は使えず、省略は ripple)。relative なら duration を今の長さに足す (負なら短く)。follow = 後ろのクリップ: ripple は同じトラックの後ろを長さの差だけずらす・詰める (リンクした映像と音声は一緒に)、stay は動かさない (短くすると隙間、長くすると次のクリップの手前まで)、roll は境目だけを動かす (接している隣を削る・伸ばす。中身がタイムラインの同じ時刻のままで音声とずれない)。省略はマルチカメラのカットだけなら roll、ほかは ripple。素材の終わりなどで足りないクリップは、できる所まで (エラーにしない。get_timeline で確かめる)。映像のクリップを入れれば、リンクした音声と終わりのそろった音声も変わる (linked: false なら clip_ids のものだけ)。カットをまたぐ長い音声は変えない
 - set_clip_loudness {timeline_id, clip_id, target: {integrated_lufs: -14} | null}  音声トラックのクリップのラウドネスを揃える (クリップの音を測って目標との差を掛ける。プレビューと書き出しの両方。ピークはクリップごとには抑えず、settings.loudness で全体をまとめて抑える)
 - set_clip_mute {timeline_id, clip_ids: [..], muted: true|false}  音声のミュート (音量の設定は残る)
 - set_clip_disabled {timeline_id, clip_ids: [..], disabled: true|false}  クリップを無効にする / 有効に戻す (置いたまま映像も音声も出さない。プレビュー・書き出しとも)
@@ -49,7 +50,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
     映像 kind: cross_dissolve / dip_to_black / dip_to_white / wipe_right / wipe_left / wipe_down / wipe_up / push_left / push_right / glass_shatter (ガラスが割れる)、音声 kind: constant_power / constant_gain。
     頭(in)は直前のクリップと隣接していれば切れ目を中心に切り替え、なければフェードイン。out はフェードアウト (後ろにクリップが接している所の out は、次のクリップの in として付く)。長さはクリップ (切れ目では前後の短い方) まで
 - 文字: add_clip の source に {"type":"text","text":"本文","style":{size, color:"#FFFFFF", outline_color, outline_width, align, v_center: "line"|"ink", x, y, font, shadow: {color:"#000000", blur, opacity, distance, angle}, brightness, vertical, parts, underline}} (brightness は HDR のタイムラインでの文字の白の明るさ nits。省略は 203) (v_center は縦の中心: line = 行の高さの真ん中 (既定) / ink = 描かれた字の上端〜下端の真ん中。数字・大文字だけを真ん中に置くとき) (font はフォントのフォルダのファイル名か絶対パス。.ttc の 2 つ目以降の書体は "YuGothM.ttc#1" のように #番号。空なら既定)
-    parts = 文字の要素 (一部の字だけの色): [{color: "#RRGGBB", find: "github" か ["/", "."] (その文字のあるところすべて) | ranges: [[始まり, 終わりの次], ..] (字の番号。0 から。改行も 1 文字), gradient?: {color: 終わりの色, angle?: 度 (0 = 左 → 右、90 = 上 → 下)} (color からの 2 色のグラデーション。行ごとに要素の端から端まで。下線もこの色なら下線の端から端まで), underline?: true (下線もこの色にする)}, ..]。離れた字も 1 つの要素にまとめられ、色には要素ごとにキーフレームを打てる (set_clip_keyframes の param "part{id}.color"。グラデーションは "part{id}.end_color"・"part{id}.angle" も。id は省くと 1 から付く)。重なる字は後ろの要素のもの
+    parts = 文字の要素 (一部の字だけの色): [{color: "#RRGGBB", find: "github" か ["/", "."] (その文字のあるところすべて) | ranges: [[始まり, 終わりの次], ..] (字の番号。0 から。改行も 1 文字), gradient?: {color: 終わりの色, angle?: 度 (0 = 左 → 右、90 = 上 → 下), repeat?: くり返しの回数, speed?: 流れる速さ} (color からの 2 色のグラデーション。行ごとに要素の端から端まで。下線もこの色なら下線の端から端まで。repeat が 0 より大きければ (50 まで)、文字全体の端から端までに color → 終わりの色 → color をなめらかにその回数くり返し、speed (1 秒に何回分。±20 まで。負なら逆向き) で angle の向きへ流れ続ける。例 repeat 1、speed 0.25 で 4 秒で一回り), underline?: true (下線もこの色にする)}, ..]。離れた字も 1 つの要素にまとめられ、色には要素ごとにキーフレームを打てる (set_clip_keyframes の param "part{id}.color"。グラデーションは "part{id}.end_color"・"part{id}.angle" も。id は省くと 1 から付く)。重なる字は後ろの要素のもの
     underline = 下線 {width, gap} (px。width = 太さ、gap = 字の下の基準の線から線の上の端まで。マイナスで字に重なる)。色は上の字と同じか、underline: true の要素の色
 - set_clip_text {timeline_id, clip_id, text?, style?}  style は書式全体の置き換え (省いた項目は既定の値に戻る。フォント・位置・縁取り・シャドウも)。一部だけ変えるなら patch_clip_text
 - patch_clip_text {timeline_id, clip_id, text?, style?: {変える項目だけ}}  (MCP からの操作だけの書き方) 今の書式 (get_timeline の「書式」) に style の項目を重ねる。null の項目は既定に戻す (例 {"shadow": null} でシャドウを外す)。parts は配列全体の置き換えで、書かなければ残る (text を変えると、変わった所に合わせて範囲がずれる)
@@ -106,6 +107,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 タイムラインとグループ (プロジェクトの中に素材・グループ・タイムラインがある。内部では sequence と呼ぶ。素材やグループをタイムラインに置く):
 - 素材のフォルダ (プロジェクトの中だけの分類): add_folder {name, parent?} / rename_folder {folder_id, name} / remove_folder {folder_id, contents?} (contents: true で中の素材・フォルダもいっしょに消す。置かれている素材が中にあれば断る。false (既定) は中身をひとつ上へ) / move_to_folder {media_ids?, folder_ids?, folder (null で一番上)}
 - 一覧の並び (手動の並びのとき。編集の中身は変わらない): reorder_media {media_ids, before? (この素材の前へ。省略で最後)} / reorder_timelines {timeline_ids, before?}
+- 素材のファイルの場所を変える (移した素材・見つからない素材): relink_media {media_id, path (新しいファイルの絶対パス), allow_different?}  クリップ・同期・文字起こしはそのまま。前と中身の違うファイルは、違う所を答えて断る (それでも使うなら allow_different: true)。プロキシも新しい場所の Proxies から探す
 - 素材を外す: remove_media {media_ids} (ファイルは消さない。その素材の文字起こしも消える。タイムラインなどに置かれている素材があれば断る)
 - create_group {name, media_ids, settings?}  素材を前から並べたグループを作る (映像 Video 1、音声 Audio 1〜)。本体 X.mov とアルファマット X.alpha.mov (白黒の映像) を一緒に渡すと、マットをトラックマットに設定して本体を透明にする
 - グループの音声は、音声トラックに同じグループのクリップを置くとそこで鳴る (映像トラックのクリップからは鳴らない。波形も見える)
@@ -307,19 +309,20 @@ pub fn list() -> Vec<Value> {
         }),
         json!({
             "name": "export_video",
-            "description": "タイムラインを動画に書き出す (時間がかかる。8K 素材 1 分で数分)。preset: master (HEVC+PCM, 既定) / legacy (H.264+AAC) / web (AV1+Opus) / draft (既定 720) / wav (音声のみの WAV。映像は書き出さない。4 GB を超えるときは RF64。size・chroma・bit_depth・chapters は使わない)。size: 4k / 8k / 2.5k / fhd / 720 / timeline / WxH (タイムラインより大きい解像度は断る。呼び名とプリセットの既定は、その大きさの枠にタイムラインの縦横比で収めた大きさ。縦長のタイムラインなら縦の枠。画面の書き出しと同じ)。音声は画面の書き出しと同じ既定 (legacy は CoreAudio AAC が使えればそれ)。画面の書き出しのあとのプラグインは実行しない。手ブレ補正の解析が足りなければ結果に出る。",
+            "description": "タイムラインを動画に書き出す (時間がかかる。8K 素材 1 分で数分)。preset: master (HEVC+PCM, 既定) / legacy (古い機器向け。画質が落ちる可能性が高い。format で mp4 (H.264+AAC。2K (1920x1080) まで、既定)・avi (MPEG-4 Part 2+MP3。480・30 fps まで)・mpg (MPEG-1+MP2。240・30 fps まで) を選ぶ: size・frame_rate を省けば上限まで下げ、上限より大きい指定は断る。HDR は SDR にする) / web (AV1+Opus) / draft (既定 720) / wav (音声のみの WAV。映像は書き出さない。4 GB を超えるときは RF64。size・chroma・bit_depth・chapters は使わない)。size: 8k / 4k / 2.5k / fhd / 720 / 480 / 360 / 240 / timeline / WxH (タイムラインより大きい解像度は断る。呼び名とプリセットの既定は、その大きさの枠にタイムラインの縦横比で収めた大きさ。縦長のタイムラインなら縦の枠。画面の書き出しと同じ)。音声は画面の書き出しと同じ既定 (legacy は CoreAudio AAC が使えればそれ)。画面の書き出しのあとのプラグインは実行しない。手ブレ補正の解析が足りなければ結果に出る。",
             "inputSchema": {"type": "object", "properties": {
                 "timeline_id": {"type": "string"}, "output": {"type": "string", "description": "絶対パス"},
                 "overwrite": {"type": "boolean", "description": "output が既にあっても置き換える (既定 false。プロジェクトの素材には書けない)"},
                 "preset": {"type": "string"}, "size": {"type": "string"},
+                "format": {"type": "string", "enum": ["mp4", "avi", "mpg", "webm"], "description": "legacy・web の形式 (legacy は mp4 (既定) / avi / mpg、web は webm。ほかの preset では断る)。output の拡張子も合わせる"},
                 "from": time.clone(), "duration": time,
                 "use_proxy": {"type": "boolean", "description": "プロキシから書き出す (下書き用、速い)"},
                 "audio_codec": {"type": "string", "enum": ["pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_f64le"], "description": "音声の PCM の深度 (master・wav のみ。既定 pcm_s16le。16 ビット以下はディザを掛ける。pcm_f64le は音声の内部処理が 32-bit float のタイムラインでは断る。タイムラインがビットパーフェクトなら素材と同じ深度になる)"},
                 "no_audio": {"type": "boolean", "description": "音声なし: 音声トラックを入れずに、映像だけを書き出す (既定 false。wav では断る。audio_codec は使わない)"},
                 "decode": {"type": "string", "enum": ["cpu", "auto", "gpu"], "description": "動画の素材を何で読むか。auto (既定、書き出し画面と同じ): 素材を開くたびに GPU のメモリ (VRAM) の空きを確かめ、合成の分を残して足りる間は GPU のデコーダー、足りなくなったら CPU (空きが分からない環境では CPU)。cpu: すべて CPU。gpu: すべて GPU のデコーダー (8K などが多いと VRAM が足りず遅くなることがある)。どの素材をどちらで読んだかは結果に出る"},
                 "chapters": {"type": "boolean", "description": "チャプター (マーカー) を動画に埋め込む (既定 true)"},
-                "chroma": {"type": "string", "enum": ["420", "422", "444"], "description": "色差の間引き (省略時はタイムライン設定)。422 / 444 は master / legacy のみ (NVENC の 422 は RTX 50 シリーズ以降)"},
-                "bit_depth": {"type": "integer", "enum": [8, 10], "description": "ビット深度 (省略時はタイムライン設定)。10 は master (HEVC) 推奨"},
+                "chroma": {"type": "string", "enum": ["420", "422", "444"], "description": "色差の間引き (省略時はタイムライン設定、legacy は 420)。422 / 444 は master / legacy のみ (NVENC の 422 は RTX 50 シリーズ以降)"},
+                "bit_depth": {"type": "integer", "enum": [8, 10], "description": "ビット深度 (省略時はタイムライン設定、legacy は 8)。10 は master (HEVC) 推奨"},
                 "frame_rate": {"type": "string", "description": "フレームレート (\"30\"・\"30000/1001\"・\"29.97\"。省略時はタイムライン設定)。タイムラインより高い値は断る"},
                 "cpu_compose": {"type": "boolean", "description": "GPU で合成しない (CPU で合成する)。既定は GPU (使えないときは CPU)"}
             }, "required": ["timeline_id", "output"]}
@@ -546,7 +549,7 @@ impl Server {
         }
         let missing: Vec<String> = io::missing_media(&p).iter().map(|m| format!("{} {}", m.id, m.path)).collect();
         if !missing.is_empty() {
-            note += &format!("見つからない素材: {}\n", missing.join(", "));
+            note += &format!("見つからない素材 (移した先が分かれば edit の relink_media で直せます): {}\n", missing.join(", "));
         }
         let editor = Editor::new(p);
         let t = ops::summary(&editor, &path.display().to_string())?;

@@ -13,6 +13,9 @@ updates:
       - dependency-name: whisper-rs-sys
       - dependency-name: ffmpeg-next
       - dependency-name: ffmpeg-sys-next
+      # 3.6 から暗号の部品が aws-lc (C とアセンブリ) に変わる。3.5 の中だけ上げる (crates/lemonteavideo-transcribe/Cargo.toml)
+      - dependency-name: ureq
+        versions: ['>=3.6']
     groups:
       gui-gpu:
         patterns:

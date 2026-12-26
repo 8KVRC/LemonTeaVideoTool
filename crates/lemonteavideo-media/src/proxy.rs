@@ -27,6 +27,9 @@ use std::sync::{Mutex, OnceLock};
 pub const SETTING_RESOLUTION: &str = "proxy_resolution";
 /// 環境設定の項目名: 音声（"compressed" / "lossless"）
 pub const SETTING_AUDIO: &str = "proxy_audio";
+/// 環境設定の項目名: 素材の隣に書けないときは別のフォルダに作るか（真偽。既定はオン）と、そのフォルダ（空なら `default_spare_dir`）
+pub const SETTING_SPARE: &str = "proxy_spare";
+pub const SETTING_SPARE_DIR: &str = "proxy_spare_dir";
 /// 作ったときの設定を書くタグ（Matroska のタグ）
 pub const TAG: &str = "LEMONTEAVIDEO_PROXY";
 /// 焼き込んだ素材の映像の処理の印（`SourceFx::signature`。処理があるときだけ書く）を書くタグ
@@ -120,6 +123,24 @@ impl ProxySettings {
     pub fn tag(&self) -> String {
         format!("resolution={};audio={}", self.resolution.as_str(), self.audio.as_str())
     }
+}
+
+/// 素材の隣に書けないときにプロキシを作るフォルダの既定（`%LOCALAPPDATA%\lemonteavideo\proxies`）
+pub fn default_spare_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join("proxies"))
+}
+
+/// 素材の隣に書けないときにプロキシを作るフォルダを決める（`on` が false なら作らない。`dir` が空なら既定のフォルダ）
+pub fn use_spare_dir(on: bool, dir: &str) {
+    let dir = if dir.trim().is_empty() { default_spare_dir() } else { Some(PathBuf::from(dir.trim())) };
+    lemonteavideo_core::io::set_spare_proxy_dir(dir.filter(|_| on));
+}
+
+/// 環境設定（全機能共通の設定ファイル）のとおりに `use_spare_dir`。プロキシを作る・探すアプリの始めに 1 回呼ぶ
+pub fn load_spare_dir() {
+    let on = crate::ffmpeg_exe::read_setting(SETTING_SPARE).and_then(|v| v.as_bool()).unwrap_or(true);
+    let dir = crate::ffmpeg_exe::read_setting(SETTING_SPARE_DIR).and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    use_spare_dir(on, &dir);
 }
 
 /// プロキシの解像度: 長辺を `long_side` に縮小し、短辺は縦横比に合わせる（縦長の素材も長辺で決める）。
@@ -904,7 +925,7 @@ fn fx_of_input(input: &Path) -> Option<String> {
 fn existing(input: &Path) -> Option<PathBuf> {
     let p = match fx_of_input(input) {
         None => lemonteavideo_core::io::find_conventional_proxy(input),
-        sig => Some(lemonteavideo_core::io::proxy_output_path(input, sig.as_deref())).filter(|p| p.is_file()),
+        sig => Some(lemonteavideo_core::io::proxy_output_path(input, sig.as_deref())).filter(|p| p.is_file()).or_else(|| lemonteavideo_core::io::find_spare_proxy(input, sig.as_deref())),
     }?;
     (!crate::matte::has_alpha(input) || crate::matte::has_alpha(&p)).then_some(p)
 }
@@ -915,17 +936,93 @@ pub fn carries_alpha(info: Option<&lemonteavideo_core::MediaInfo>, proxy: &Path)
     crate::matte::alpha_of_proxy(proxy)
 }
 
-/// やり直しても同じ失敗になる理由（空きがない・書き込めない）。別のエンコーダーで作り直さない
-fn hopeless(err: &str) -> Option<String> {
-    if err.contains("No space left on device") {
-        return Some(tr!("ドライブの空きが足りないので、プロキシを作れませんでした").into());
-    }
-    let denied = |l: &str| l.contains("Error opening output") && (l.contains("Permission denied") || l.contains("Read-only file system"));
-    err.lines().any(denied).then(|| tr!("プロキシを書き込めません (書き込みが許可されていないフォルダです)").into())
+/// やり直しても同じ失敗になる理由。別のエンコーダーで作り直さない
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hopeless {
+    /// ドライブの空きがない
+    Full,
+    /// 書き込めない
+    Denied,
 }
 
-/// 規約の場所（`<元ファイルのフォルダ>/Proxies/<名前>_Proxy.mkv`。`io::proxy_output_path`）に、`backend` でプロキシを作る。
-/// 規約の場所に既にあれば（以前の .mov・.mp4 も）、`force` でなければ作らない。`force` でも .mkv を作るだけで、以前のものは消さない。
+impl Hopeless {
+    fn text(self) -> &'static str {
+        match self {
+            Hopeless::Full => tr!("ドライブの空きが足りないので、プロキシを作れませんでした"),
+            Hopeless::Denied => tr!("プロキシを書き込めません (書き込みが許可されていないフォルダです)"),
+        }
+    }
+}
+
+fn hopeless(err: &str) -> Option<Hopeless> {
+    if err.contains("No space left on device") {
+        return Some(Hopeless::Full);
+    }
+    let denied = |l: &str| l.contains("Error opening output") && (l.contains("Permission denied") || l.contains("Read-only file system"));
+    err.lines().any(denied).then_some(Hopeless::Denied)
+}
+
+/// フォルダ `dir`（なければ作る）にファイルを書けるか
+fn check_writable(dir: &Path) -> std::io::Result<()> {
+    // 同じフォルダを同時に試しても取り合わないように、名前は毎回変える（消している途中のファイルと同じ名前では作れない）
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let had = dir.is_dir();
+    std::fs::create_dir_all(dir)?;
+    let test = dir.join(format!("write-test-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let r = std::fs::File::create(&test).map(|_| ());
+    let _ = std::fs::remove_file(&test);
+    if r.is_err() && !had {
+        let _ = std::fs::remove_dir(dir);
+    }
+    r
+}
+
+/// プロキシを作る場所: 素材の隣の `Proxies`（`io::proxy_output_path`）。そこに書けなければ（読み取り専用のカード・許可のない共有フォルダなど。
+/// `skip_beside` なら試さない）、環境設定で決めたフォルダ（`io::spare_proxy_path`）
+fn output_place(input: &Path, skip_beside: bool) -> std::result::Result<PathBuf, String> {
+    let fx = fx_of_input(input);
+    let beside = lemonteavideo_core::io::proxy_output_path(input, fx.as_deref());
+    let mut why = String::new();
+    if !skip_beside {
+        match check_writable(beside.parent().unwrap()) {
+            Ok(()) => return Ok(beside),
+            Err(e) => why = format!("{}: {} ({e})", beside.display(), Hopeless::Denied.text()),
+        }
+    }
+    let Some(spare) = lemonteavideo_core::io::spare_proxy_path(input, fx.as_deref()) else { return Err(why) };
+    check_writable(spare.parent().unwrap()).map_err(|e| format!("{}: {} ({e})", spare.display(), Hopeless::Denied.text()))?;
+    Ok(spare)
+}
+
+/// `out` に作っている間の印。同じ中身・同じ名前の素材が 2 つの書けないフォルダにあると、どちらも `io::spare_proxy_path` の同じ場所になるので、
+/// 途中のファイルを取り合わないように、ほかのスレッドが作り終わるまで待つ
+struct Making(PathBuf);
+
+static MAKING: (Mutex<Vec<PathBuf>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+impl Making {
+    /// (印, 待っている間にほかのスレッドが作ったか)
+    fn begin(out: &Path) -> (Making, bool) {
+        let mut v = MAKING.0.lock().unwrap();
+        let mut waited = false;
+        while v.iter().any(|p| p == out) {
+            waited = true;
+            v = MAKING.1.wait(v).unwrap();
+        }
+        v.push(out.to_path_buf());
+        (Making(out.to_path_buf()), waited && out.is_file())
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        MAKING.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != self.0);
+        MAKING.1.notify_all();
+    }
+}
+
+/// 規約の場所（`<元ファイルのフォルダ>/Proxies/<名前>_Proxy.mkv`。書けなければ環境設定のフォルダ。`output_place`）に、`backend` でプロキシを作る。
+/// 既にあれば（以前の .mov・.mp4 も）、`force` でなければ作らない。`force` でも .mkv を作るだけで、以前のものは消さない。
 /// `progress` には 0〜1 の進み具合を渡す。作れなければ、CPU でデコードし直す → CPU のエンコーダー → 音声を代わりの形式に、の順に試す
 pub fn create_on(ffmpeg: &Path, input: &Path, s: &ProxySettings, force: bool, backend: &Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> std::result::Result<Created, String> {
     if !force {
@@ -933,8 +1030,43 @@ pub fn create_on(ffmpeg: &Path, input: &Path, s: &ProxySettings, force: bool, ba
             return Ok(Created::Existing(p));
         }
     }
-    let out = lemonteavideo_core::io::proxy_output_path(input, fx_of_input(input).as_deref());
-    std::fs::create_dir_all(out.parent().unwrap()).map_err(|e| format!("{}: {e}", out.display()))?;
+    let out = output_place(input, false)?;
+    let (making, made) = Making::begin(&out);
+    if made {
+        return Ok(Created::Existing(out));
+    }
+    let r = create_at(ffmpeg, input, &out, s, backend, cancel, progress);
+    drop(making);
+    // 素材のドライブの空きが足りないときも、環境設定のフォルダに作る
+    match r {
+        Err(e) if hopeless(&e) == Some(Hopeless::Full) => create_spare(ffmpeg, input, s, &out, backend, cancel, progress, e),
+        r => r.map(|_| Created::Made(out)).map_err(|e| told(&e, input)),
+    }
+}
+
+/// `first` のドライブの空きが足りなかったもの（`err`）を、環境設定のフォルダに作る。そこも同じドライブなら作らない
+#[allow(clippy::too_many_arguments)]
+fn create_spare(ffmpeg: &Path, input: &Path, s: &ProxySettings, first: &Path, backend: &Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(f64), err: String) -> std::result::Result<Created, String> {
+    let drive = |p: &Path| std::path::absolute(p).unwrap_or(p.to_path_buf()).components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    match output_place(input, true) {
+        Ok(out) if drive(&out) != drive(first) => {
+            let (_making, made) = Making::begin(&out);
+            if made {
+                return Ok(Created::Existing(out));
+            }
+            create_at(ffmpeg, input, &out, s, backend, cancel, progress).map(|_| Created::Made(out.clone())).map_err(|e| told(&e, input))
+        }
+        _ => Err(told(&err, first)),
+    }
+}
+
+/// 作れなかった理由を、分かるものは短い言葉に
+fn told(err: &str, file: &Path) -> String {
+    hopeless(err).map_or_else(|| err.to_string(), |w| format!("{}: {}", file.display(), w.text()))
+}
+
+/// `create_on` の、`out` に作る所。失敗は ffmpeg の書いたまま（`hopeless` で見分ける）
+fn create_at(ffmpeg: &Path, input: &Path, out: &Path, s: &ProxySettings, backend: &Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> std::result::Result<(), String> {
     let info = crate::probe::probe(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let v = info.video.as_ref().ok_or_else(|| tf!("{}: 映像がありません", input.display()))?;
     // 素材の映像の処理（登録したもの）を焼き込む: 処理したあとの大きさ・フレームレートで作る
@@ -997,13 +1129,12 @@ pub fn create_on(ffmpeg: &Path, input: &Path, s: &ProxySettings, force: bool, ba
                 // アルファマットを先に置く（色のファイルだけがあると、透明にできないため）
                 if alpha.is_some() {
                     let matte = lemonteavideo_core::io::alpha_matte_path;
-                    if let Err(e) = put_in_place(&matte(&tmp), &matte(&out)) {
+                    if let Err(e) = put_in_place(&matte(&tmp), &matte(out)) {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e);
                     }
                 }
-                put_in_place(&tmp, &out)?;
-                return Ok(Created::Made(out));
+                return put_in_place(&tmp, out);
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -1013,8 +1144,8 @@ pub fn create_on(ffmpeg: &Path, input: &Path, s: &ProxySettings, force: bool, ba
                 if cancel.load(Ordering::Relaxed) {
                     return Err(tr!("中止しました").into());
                 }
-                if let Some(why) = hopeless(&e) {
-                    return Err(format!("{}: {why}", out.display()));
+                if hopeless(&e).is_some() {
+                    return Err(e);
                 }
                 last_err = e;
             }
@@ -1194,8 +1325,10 @@ pub fn create_split(ffmpeg: &Path, input: &Path, s: &ProxySettings, force: bool,
                 if cancel.load(Ordering::Relaxed) {
                     return Err(tr!("中止しました").into());
                 }
-                if let Some(why) = hopeless(&e) {
-                    return Err(format!("{}: {why}", input.display()));
+                match hopeless(&e) {
+                    Some(Hopeless::Full) => return create_spare(ffmpeg, input, s, &lemonteavideo_core::io::conventional_proxy_path(input), &first, cancel, progress, e),
+                    Some(Hopeless::Denied) => return Err(told(&e, input)),
+                    None => {}
                 }
                 eprintln!("プロキシを区間に分けて作れませんでした。分けずに作ります: {e}");
             }
@@ -1293,8 +1426,11 @@ fn try_split(ffmpeg: &Path, input: &Path, s: &ProxySettings, backends: &[Backend
     // j 番目の区間の映像の長さ（秒）
     let seg_len = |j: usize| bounds[j + 1] - if j == 0 { lead } else { bounds[j] };
 
-    let out = lemonteavideo_core::io::conventional_proxy_path(input);
-    std::fs::create_dir_all(out.parent().unwrap()).map_err(|e| format!("{}: {e}", out.display()))?;
+    let out = output_place(input, false)?;
+    let (_making, made) = Making::begin(&out);
+    if made {
+        return Ok(Some(Created::Existing(out)));
+    }
     let tmp = out.with_extension("partial.mkv");
     let parts: Vec<PathBuf> = (0..nseg).map(|j| out.with_extension(format!("part{j}.mkv"))).collect();
     let audio_tmp = out.with_extension("partaudio.mkv");
@@ -1541,6 +1677,43 @@ pub fn run_on(ffmpeg: &Path, args: &[String], total: f64, work: Option<crate::cp
     run_on_fed(ffmpeg, args, total, work, cancel, progress, None)
 }
 
+/// ffmpeg を実行し、標準出力 (`pipe:1`) を `read` に渡す。`read` が先に終われば ffmpeg も終わらせ、どちらかの失敗を返す
+pub fn run_piped(ffmpeg: &Path, args: &[String], cancel: &AtomicBool, read: &mut dyn FnMut(std::process::ChildStdout) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| tf!("ffmpeg を起動できません ({}): {e}", ffmpeg.display()))?;
+    crate::child::tie(&child);
+    let mut stderr = child.stderr.take().unwrap();
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let r = read(child.stdout.take().unwrap());
+    if r.is_err() {
+        // もう読まない (すでに終わっていれば、何も起きない)
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let err = err_thread.join().unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(tr!("中止しました").into());
+    }
+    let tail = err.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    match r {
+        Err(e) if tail.is_empty() => Err(e),
+        Err(e) => Err(format!("{e}\n{tail}")),
+        Ok(()) if !status.success() => Err(tf!("ffmpeg が失敗しました ({status}): {}", tail)),
+        Ok(()) => read_failure(&err).map_or(Ok(()), |l| Err(tf!("素材を最後まで読めませんでした: {l}"))),
+    }
+}
+
 /// ffmpeg の標準入力へ書く仕事（別のスレッドで動かす。中止の印を渡す）
 pub type Feeder = Box<dyn FnOnce(std::process::ChildStdin, &AtomicBool) -> std::result::Result<(), String> + Send>;
 
@@ -1577,6 +1750,8 @@ pub fn run_on_fed(ffmpeg: &Path, args: &[String], total: f64, work: Option<crate
         }
         _ => None,
     };
+    // はじめのうちは音声だけが先に進み、映像が始まると前の時刻に戻ることがあるので、いちばん進んだ所を出す
+    let mut most = 0.0f64;
     for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -1584,7 +1759,8 @@ pub fn run_on_fed(ffmpeg: &Path, args: &[String], total: f64, work: Option<crate
         }
         if let Some(v) = line.strip_prefix("out_time_us=") {
             if let Ok(us) = v.trim().parse::<i64>() {
-                progress(((us as f64 / 1e6) / total).clamp(0.0, 1.0));
+                most = most.max(((us as f64 / 1e6) / total).clamp(0.0, 1.0));
+                progress(most);
             }
         }
     }
@@ -1646,8 +1822,8 @@ mod tests {
 
     #[test]
     fn hopeless_errors() {
-        assert!(hopeless("av_interleaved_write_frame(): No space left on device").is_some());
-        assert!(hopeless("[out#0/matroska @ 0] Error opening output x.mkv: Permission denied").is_some());
+        assert_eq!(hopeless("av_interleaved_write_frame(): No space left on device"), Some(Hopeless::Full));
+        assert_eq!(hopeless("[out#0/matroska @ 0] Error opening output x.mkv: Permission denied"), Some(Hopeless::Denied));
         assert!(hopeless("[in#0 @ 0] Error opening input: Permission denied").is_none());
         assert!(hopeless("[hevc_nvenc @ 0] OpenEncodeSessionEx failed: out of memory").is_none());
     }
@@ -2057,6 +2233,23 @@ mod tests {
         args.extend(a);
         args.extend(["-f", "null", "-"].iter().map(|s| s.to_string()));
         assert!(ffmpeg_output(ff, &args).0);
+    }
+
+    /// 同じフォルダに同時に作り始めても、書けないことにならない（試したファイルは残らない）。フォルダを作れない所は書けない
+    #[test]
+    fn checks_the_folder_from_many_threads() {
+        let dir = std::env::temp_dir().join(format!("ltv_proxy_write_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("Proxies");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..200).for_each(|_| check_writable(&out).unwrap()));
+            }
+        });
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        std::fs::write(dir.join("file"), b"").unwrap();
+        assert!(check_writable(&dir.join("file")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 実際に作る（同梱の ffmpeg.exe があるときだけ）: 音声 3 本（24 ビット PCM・AAC・float PCM）の動画から、

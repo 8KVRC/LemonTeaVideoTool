@@ -160,6 +160,15 @@ impl Matrix {
         }
     }
 
+    /// 写真などの静止画の行列。絵に書かれているもの（`space` は `AVColorSpace` の番号）で、印がなければ、JPEG・WebP などの規格の BT.601
+    pub(crate) fn of_photo(space: i32) -> Matrix {
+        match space {
+            1 => Matrix::Bt709,
+            9 | 10 => Matrix::Bt2020,
+            _ => Matrix::Bt601,
+        }
+    }
+
     pub(crate) fn sws(self) -> i32 {
         (match self {
             Matrix::Bt709 => ff::ffi::SWS_CS_ITU709,
@@ -264,6 +273,8 @@ pub struct VideoDecoder {
     stream_kind: crate::hw::StreamKind,
     /// FFmpeg が GPU での準備に失敗してソフトウェアのデコードに切り替えた（経路がこの形式に対応していない）
     hw_unsupported: bool,
+    /// `hw` の経路で読めないときに、次に試す経路
+    kinds_left: Vec<crate::hw::HwKind>,
     /// ファイルに書かれた範囲がフルレンジか（QTGMC の経路で使う。ふつうの経路はフレームの印で決める）
     stream_full: bool,
     tb_raw: ff::Rational,
@@ -288,6 +299,9 @@ pub struct VideoDecoder {
     frame: ff::frame::Video,
     rgba: ff::frame::Video,
     matrix: Matrix,
+    /// YUV の静止画の行列（`Matrix::of_photo`）。動画の色はタイムラインの色空間のものとみなすが、写真をそうすると色が変わるので、
+    /// `set_matrix` でも変えない
+    photo: Option<Matrix>,
     fmt: OutFormat,
     /// 縮小を速さ優先（バイキュービック）にする。表示用（RGBA と GPU 合成用の YUV）
     fast_scale: bool,
@@ -431,7 +445,7 @@ impl VideoDecoder {
         let fx = crate::source_fx::lookup_stream(path, stream);
         let (alpha, src444, src422, src_deep) = {
             init();
-            let ictx = ff::format::input(path)?;
+            let ictx = crate::open_input(path)?;
             let st = pick_video(&ictx, fx.as_ref().and_then(|f| f.video_stream)).ok_or_else(|| MediaError::Other(tr!("映像ストリームがありません").into()))?;
             let pf = stream_pixel(&ictx, &st);
             let d = pf.descriptor();
@@ -548,7 +562,7 @@ impl VideoDecoder {
     #[allow(clippy::too_many_arguments)]
     fn open_single(path: &Path, max_w: u32, max_h: u32, fmt: OutFormat, fit: Fit, kinds: &[crate::hw::HwKind], fx: Option<&lemonteavideo_core::SourceFx>, extract: Option<usize>) -> Result<Self> {
         init();
-        let ictx = ff::format::input(path)?;
+        let ictx = crate::open_input(path)?;
         // 映像トラック: 素材に選んだもの（`SourceFx::video_stream`）か、いちばん良いもの
         let st = pick_video(&ictx, fx.and_then(|f| f.video_stream)).ok_or_else(|| MediaError::Other(tr!("映像ストリームがありません").into()))?;
         let idx = st.index();
@@ -560,7 +574,9 @@ impl VideoDecoder {
         let start_offset = crate::container_origin(&ictx);
         let tmap = crate::timemap::for_input(&ictx);
         let rate = st.avg_frame_rate();
-        let fps = if rate.denominator() != 0 && rate.numerator() != 0 { rate.numerator() as f64 / rate.denominator() as f64 } else { 30.0 };
+        let real = crate::probe::frame_rate_of(&st).unwrap_or(lemonteavideo_core::Rational::integer(30));
+        // 平均の書かれていない入れ物 (WMV) では、`real` から
+        let fps = crate::rational(rate).map_or(Some(real.as_f64()).filter(|f| (1.0..=480.0).contains(f)).unwrap_or(30.0), |r| r.as_f64());
         let params = st.parameters();
         // 1 本の HEVC の中のタイル: extradata（hvcC）をタイルのものにして、タイルの大きさで開く
         let extract = match extract {
@@ -580,11 +596,11 @@ impl VideoDecoder {
         };
         // 素材の映像の処理: 出す大きさ（画素の縦横比を正方形に）・フレームレートと、解除・クロップのフィルタ
         let fx = fx.filter(|f| !f.is_identity()).cloned();
-        let rate_raw = if st.rate().numerator() > 0 && st.rate().denominator() > 0 { st.rate() } else { rate };
+        let rate_raw = ff::Rational::new(real.num() as i32, real.den() as i32);
         let shape = lemonteavideo_core::source::StreamShape {
             width: w,
             height: h,
-            frame_rate: crate::rational(rate_raw).unwrap_or(lemonteavideo_core::Rational::integer(30)),
+            frame_rate: real,
         };
         let file_scan = unsafe {
             match (*params.as_ptr()).field_order as i32 {
@@ -682,7 +698,14 @@ impl VideoDecoder {
         let (w, h) = if fx.is_some() { (w, h) } else { (dec.width(), dec.height()) };
         // SAFETY: 開いているストリームの codecpar を読むだけ
         let stream_full = ictx.stream(idx).is_some_and(|s| unsafe { (*s.parameters().as_ptr()).color_range == ff::ffi::AVColorRange::AVCOL_RANGE_JPEG });
+        // YUV の静止画（JPEG・WebP など。PNG など RGB のものは行列を使わない）
+        let photo = ictx
+            .stream(idx)
+            .filter(|s| crate::probe::is_image(ictx.format().name(), path) && !is_rgb(stream_pixel(&ictx, s)))
+            // SAFETY: 開いているストリームの codecpar を読むだけ
+            .map(|s| Matrix::of_photo(unsafe { (*s.parameters().as_ptr()).color_space as i32 }));
         Ok(VideoDecoder {
+            kinds_left: hw.as_ref().and_then(|h| kinds.iter().position(|k| *k == h.kind())).map_or(Vec::new(), |i| kinds[i + 1..].to_vec()),
             hw,
             has_alpha,
             stream_kind,
@@ -706,7 +729,8 @@ impl VideoDecoder {
             eof_sent: false,
             frame: ff::frame::Video::empty(),
             rgba: ff::frame::Video::empty(),
-            matrix: Matrix::Bt709,
+            matrix: photo.unwrap_or_default(),
+            photo,
             fmt,
             fast_scale: fmt.is_rgba(),
             reopen: (path.to_path_buf(), max_w, max_h, fit),
@@ -744,7 +768,7 @@ impl VideoDecoder {
         let layout = crate::tiles::source_layout(path).ok_or_else(|| MediaError::Other(tr!("タイルの素材ではありません").into()))?;
         let (sub, orig) = layout.region(rect).ok_or_else(|| MediaError::Other(tf!("範囲 {}x{}+{}+{} がタイルの境目にそろっていません", rect.2, rect.3, rect.0, rect.1)))?;
         let src_deep = {
-            let ictx = ff::format::input(path)?;
+            let ictx = crate::open_input(path)?;
             let st = pick_video(&ictx, Some(sub.first().stream_index)).ok_or_else(|| MediaError::Other(tr!("映像ストリームがありません").into()))?;
             is_deep(stream_pixel(&ictx, &st))
         };
@@ -933,7 +957,9 @@ impl VideoDecoder {
     }
 
     /// RGBA で読むときの変換行列を指定する（最初のフレームを読む前に呼ぶ。既定は BT.709）
+    /// 静止画では、絵の行列のまま（`photo`）
     pub fn set_matrix(&mut self, m: Matrix) {
+        let m = self.photo.unwrap_or(m);
         if let Some(t) = self.tiles.as_mut() {
             for d in &mut t.decs {
                 d.set_matrix(m);
@@ -1063,20 +1089,22 @@ impl VideoDecoder {
             Err(e) if self.hw.is_some() && self.vs.is_none() => {
                 let k = self.hw_kind().unwrap();
                 let kind = k.label();
-                eprintln!("{kind} でのデコードに失敗したので、CPU で開き直します ({}): {e}", self.reopen.0.display());
                 // AV1 の GPU 用のデコーダー（FFmpeg の av1）はソフトウェアに切り替えられず、GPU が対応していないと最初からエラーになる
                 let av1 = self.dec.id() == ff::codec::Id::AV1 && self.hw_frames == 0;
+                // Vulkan がこの形式に対応していないだけなら、次の経路（Radeon の自動では DirectX 12）を試す。ほかは CPU で
+                let next = if (self.hw_unsupported || av1) && k == crate::hw::HwKind::Vulkan { std::mem::take(&mut self.kinds_left) } else { Vec::new() };
+                eprintln!("{kind} でのデコードに失敗したので、{} で開き直します ({}): {e}", next.first().map_or("CPU", |n| n.label()), self.reopen.0.display());
                 if self.hw_unsupported || av1 {
                     // 経路がこの形式に対応していないだけ: 経路は止めず、この形式だけ以後は CPU で読む。
                     // ほかにも GPU のデコーダーを開いているときは、GPU のメモリが足りなかっただけのことがあるので覚えない（今回だけ CPU で読む）
                     if crate::hw::live_count() <= 1 && crate::hw::mark_unsupported(k, self.stream_kind) {
-                        eprintln!("{kind} はこの形式 ({}) に対応していないので、このあと開くこの形式の素材は CPU で読みます", self.dec.id().name());
+                        eprintln!("{kind} はこの形式 ({}) に対応していないので、このあと開くこの形式の素材には使いません", self.dec.id().name());
                     }
                 } else if crate::hw::mark_runtime_failure(k) {
                     eprintln!("{kind} は、このあと開く素材には使いません");
                 }
                 let (path, w, h, fit) = self.reopen.clone();
-                let mut d = self.reopen_with(&path, w, h, fit, &[], Some(self.fx.as_ref().unwrap_or(&lemonteavideo_core::SourceFx::default())))?;
+                let mut d = self.reopen_with(&path, w, h, fit, &next, Some(self.fx.as_ref().unwrap_or(&lemonteavideo_core::SourceFx::default())))?;
                 d.matrix = self.matrix;
                 d.fast_scale = self.fast_scale;
                 d.hw_frames = self.hw_frames;
@@ -1084,7 +1112,8 @@ impl VideoDecoder {
                 let at = self.skip_until.or(self.last_t.map(|t| t + self.frame_dur)).unwrap_or(0.0);
                 d.seek(at)?;
                 *self = d;
-                self.next_frame_inner()
+                // 次の経路でも読めなければ、また開き直す（経路は減っていくので、最後は CPU）
+                if next.is_empty() { self.next_frame_inner() } else { self.next_frame_or_reopen() }
             }
             r => r,
         }
@@ -1310,7 +1339,7 @@ impl VideoDecoder {
 /// マルチカメラのタイルが、プレビューの合成のデコードしたフレームを使うとき（`lemonteavideo_render::tap`）。変換の準備は使い回す
 #[derive(Default)]
 pub struct ToRgba {
-    scaler: Option<((ff::format::Pixel, u32, u32, u32, u32, Matrix), ff::software::scaling::Context)>,
+    scaler: Option<((ff::format::Pixel, u32, u32, u32, u32, Matrix), Sws)>,
 }
 
 impl ToRgba {
@@ -1325,13 +1354,7 @@ impl ToRgba {
         let pix = f.format.pixel();
         let key = (pix, w, h, ow, oh, matrix);
         if self.scaler.as_ref().is_none_or(|(k, _)| *k != key) {
-            let mut sc = ff::software::scaling::Context::get(pix, w, h, ff::format::Pixel::RGBA, ow, oh, ff::software::scaling::Flags::BICUBIC)?;
-            if !f.format.is_rgba() {
-                unsafe {
-                    let coef = ff::ffi::sws_getCoefficients(matrix.sws());
-                    ff::ffi::sws_setColorspaceDetails(sc.as_mut_ptr(), coef, 0, coef, 1, 0, 1 << 16, 1 << 16);
-                }
-            }
+            let sc = Sws::new((pix, w, h), (ff::format::Pixel::RGBA, ow, oh), ff::software::scaling::Flags::BICUBIC, false, (!f.format.is_rgba()).then_some(matrix))?;
             self.scaler = Some((key, sc));
         }
         // 余白なしの並びを、FFmpeg のフレーム (行の余白あり) に写す
@@ -1423,11 +1446,26 @@ pub(crate) struct Sws {
     full: bool,
     /// フルレンジのまま変換し、あとでリミテッドに直す（`full_range::to_limited`。GPU の経路と同じ値になる）。値のバイト数
     limit: Option<usize>,
+    /// 分けるスレッドの数（1 = 分けない）と、16 ビット・float の RGB にしたあとに掛ける数（`exact_rgb`）
+    threads: usize,
+    pub(crate) gains: crate::exact_rgb::Gains,
 }
+
+// SAFETY: 中身は、この構造体だけが持つ文脈。使うのは 1 度に 1 つのスレッドから
+unsafe impl Send for Sws {}
 
 impl Sws {
     /// `full`: 入力がフルレンジ。出力は RGB か、リミテッドの YUV（8 ビットか 10 ビットで Y・U・V が別の面）。`matrix`: RGB に出すとき・RGB から YUV にするときの行列（None なら swscale の既定）
     pub(crate) fn new(src: (ff::format::Pixel, u32, u32), dst: (ff::format::Pixel, u32, u32), flags: ff::software::scaling::Flags, full: bool, matrix: Option<Matrix>) -> Result<Sws> {
+        let mut s = Self::plain(src, dst, flags, full, matrix)?;
+        if matches!(dst.0, ff::format::Pixel::RGBA64LE | ff::format::Pixel::GBRAPF32LE) {
+            s.gains = crate::exact_rgb::gains(src.0, dst.0, full, matrix, (src.1, src.2) != (dst.1, dst.2));
+        }
+        Ok(s)
+    }
+
+    /// `new` の、掛ける数（`gains`）を決める前のもの
+    pub(crate) fn plain(src: (ff::format::Pixel, u32, u32), dst: (ff::format::Pixel, u32, u32), flags: ff::software::scaling::Flags, full: bool, matrix: Option<Matrix>) -> Result<Sws> {
         // SAFETY: 作った文脈はこの構造体が単独で持ち、落とすときに解放する
         unsafe {
             let ptr = ff::ffi::sws_alloc_context();
@@ -1435,10 +1473,25 @@ impl Sws {
                 return Err(MediaError::Other(tr!("メモリが足りません").into()));
             }
             let limit = (full && matrix.is_none()).then(|| if dst.0.descriptor().is_some_and(|d| d.as_ptr().as_ref().is_some_and(|d| d.comp[0].depth > 8)) { 2 } else { 1 });
-            let s = Sws { ptr, src, dst, full, limit };
+            // 正確な計算は重いので、スレッドを分ける
+            let exact = is_rgb(dst.0) && !is_rgb(src.0);
+            let threads = if exact { crate::exact_rgb::threads(dst.1, dst.2) } else { 1 };
+            let s = Sws { ptr, src, dst, full, limit, threads, gains: Default::default() };
             let (sf, df): (ff::ffi::AVPixelFormat, ff::ffi::AVPixelFormat) = (src.0.into(), dst.0.into());
             // フルレンジの YUV は正しく丸める（既定の速い丸めでは、灰色の色差が 1 ずれるものがある）
             let flags = if limit.is_some() { flags | ff::software::scaling::Flags::ACCURATE_RND } else { flags };
+            let flags = if exact { flags | crate::exact_rgb::FLAGS } else { flags };
+            (*ptr).threads = threads as i32;
+            if exact && !matches!(src.0, ff::format::Pixel::YUVJ420P | ff::format::Pixel::YUVJ422P) {
+                // 色差の位置は、動画の規格の「左の画素、2 行の間」（GPU の合成と同じ）。swscale の既定は、JPEG と同じ「真ん中」
+                let (sw, sh) = src.0.descriptor().map_or((0, 0), |d| (d.log2_chroma_w(), d.log2_chroma_h()));
+                if sw == 1 {
+                    (*ptr).src_h_chr_pos = 0;
+                }
+                if sh == 1 {
+                    (*ptr).src_v_chr_pos = 128;
+                }
+            }
             (*ptr).flags = flags.bits() as _;
             (*ptr).src_format = sf as i32;
             (*ptr).src_w = src.1 as i32;
@@ -1448,7 +1501,8 @@ impl Sws {
             (*ptr).dst_h = dst.2 as i32;
             (*ptr).src_range = i32::from(full);
             (*ptr).dst_range = i32::from(limit.is_some());
-            let r = ff::ffi::sws_init_context(ptr, std::ptr::null_mut(), std::ptr::null_mut());
+            let init = || ff::ffi::sws_init_context(ptr, std::ptr::null_mut(), std::ptr::null_mut());
+            let r = if threads == 1 { init() } else { crate::cpu::with_new_threads_placed(init) };
             if r < 0 {
                 return Err(ff::Error::from(r).into());
             }
@@ -1469,12 +1523,21 @@ impl Sws {
         }
         // SAFETY: 入力・出力とも、文脈を作ったときの形式・大きさのフレーム
         unsafe {
-            let (i, o) = (&*input.as_ptr(), &mut *out.as_mut_ptr());
-            ff::ffi::sws_scale(self.ptr, i.data.as_ptr() as *const *const _, i.linesize.as_ptr(), 0, self.src.2 as i32, o.data.as_ptr(), o.linesize.as_ptr());
+            if self.threads == 1 {
+                let (i, o) = (&*input.as_ptr(), &mut *out.as_mut_ptr());
+                ff::ffi::sws_scale(self.ptr, i.data.as_ptr() as *const *const _, i.linesize.as_ptr(), 0, self.src.2 as i32, o.data.as_ptr(), o.linesize.as_ptr());
+            } else {
+                // スレッドを分けて動くのは、こちらだけ
+                let r = ff::ffi::sws_scale_frame(self.ptr, out.as_mut_ptr(), input.as_ptr());
+                if r < 0 {
+                    return Err(ff::Error::from(r).into());
+                }
+            }
         }
         if let Some(bytes) = self.limit {
             crate::full_range::to_limited(out, bytes, crate::cpu::filter_threads())?;
         }
+        crate::exact_rgb::widen(out, self.gains, crate::cpu::convert_threads())?;
         Ok(())
     }
 }
@@ -1510,6 +1573,56 @@ mod tests {
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2), "{m:?}: {got:?} / {want:?}");
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// 写真 (JPEG・WebP・AVIF) は、タイムラインの色空間が何でも、元の色のまま (PNG と同じ色)。JPEG・WebP は規格で BT.601 の色で、
+    /// タイムラインの BT.709 として読むと、赤が明るく、緑が暗くなっていた
+    #[test]
+    fn photos_keep_their_colors() {
+        let Some(ff) = ffmpeg_exe() else { return };
+        crate::init();
+        let dir = std::env::temp_dir().join(format!("ltv_photo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bars: [[u8; 3]; 5] = [[220, 40, 50], [30, 170, 60], [40, 60, 200], [230, 180, 150], [128; 3]];
+        let mut src = "color=c=black:size=640x360:rate=1:duration=1,format=gbrp".to_string();
+        for (i, c) in bars.iter().enumerate() {
+            src += &format!(",drawbox=x={}:w=128:h=360:color=0x{:02x}{:02x}{:02x}:t=fill", i * 128, c[0], c[1], c[2]);
+        }
+        let exact = "flags=accurate_rnd+full_chroma_int+full_chroma_inp";
+        let jpeg = format!("scale={exact}:out_color_matrix=bt601:out_range=pc,format=yuvj420p");
+        let avif = |m: &str, tag: &str| format!("scale={exact}:out_color_matrix={m}:out_range=tv,format=yuv420p,setparams=range=tv:colorspace={tag}");
+        let list: [(&str, String, &[&str]); 6] = [
+            ("a.png", "format=rgb24".into(), &[]),
+            ("a.jpg", jpeg.clone(), &["-q:v", "1", "-qmin", "1"]),
+            ("a.webp", "format=rgb24".into(), &["-c:v", "libwebp", "-quality", "100"]),
+            ("lossy.webp", format!("scale={exact}:out_color_matrix=bt601:out_range=tv,format=yuv420p"), &["-c:v", "libwebp", "-quality", "100"]),
+            ("a709.avif", avif("bt709", "bt709"), &["-c:v", "libaom-av1", "-crf", "8", "-still-picture", "1"]),
+            ("a601.avif", avif("bt601", "smpte170m"), &["-c:v", "libaom-av1", "-crf", "8", "-still-picture", "1"]),
+        ];
+        let mut tried = Vec::new();
+        for (name, vf, enc) in list {
+            let p = dir.join(name);
+            let ok = std::process::Command::new(&ff).args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &src, "-frames:v", "1", "-vf", &vf]).args(enc).arg(&p).stderr(std::process::Stdio::null()).status().unwrap();
+            if !ok.success() {
+                assert!(enc.contains(&"libaom-av1"), "{name} を作れません");
+                continue;
+            }
+            for m in [None, Some(Matrix::Bt709), Some(Matrix::Bt601), Some(Matrix::Bt2020)] {
+                let mut d = VideoDecoder::open(&p, 640, 360).unwrap();
+                if let Some(m) = m {
+                    d.set_matrix(m);
+                }
+                let f = d.next_frame().unwrap().unwrap();
+                for (i, c) in bars.iter().enumerate() {
+                    let o = (180 * 640 + i * 128 + 64) * 4;
+                    assert!(f.data[o..o + 3].iter().zip(c).all(|(a, b)| a.abs_diff(*b) <= 4), "{name} {m:?}: 帯 {i} が {:?} (元は {c:?})", &f.data[o..o + 3]);
+                }
+            }
+            tried.push(name);
+        }
+        println!("確かめた形式: {tried:?}");
+        assert!(tried.len() >= 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// プレビューの合成が読んだ YUV のフレーム (8 ビット、リミテッドレンジ) を `ToRgba` でタイルの大きさの RGBA にすると、
@@ -1640,7 +1753,7 @@ mod tests {
                                 let o = (r.height as usize / 2 * r.width as usize + (i * 2 + 1) * r.width as usize / 10) * 4;
                                 let got = &r.data[o..o + 3];
                                 // 作ったファイルの灰色の色差が 127 (1 ずれ) のものがあり、RGB では 2 ずれる。それに丸めの分
-                                assert!(got.iter().zip(c).all(|(a, b)| a.abs_diff(*b) <= 4), "{ctx}: 帯 {i} が {got:?} (元は {c:?})");
+                                assert!(got.iter().zip(c).all(|(a, b)| a.abs_diff(*b) <= 3), "{ctx}: 帯 {i} が {got:?} (元は {c:?})");
                             }
                         }
                     }

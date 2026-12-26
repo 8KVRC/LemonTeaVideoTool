@@ -38,6 +38,7 @@ fn spec(s: &str, out: &Path, args: &str) -> ExportSpec {
         chapters: false,
         gpu: None,
         frame_rate: None,
+        sdr: false,
     }
 }
 

@@ -13,10 +13,13 @@
 extern crate lemonteavideo_i18n;
 
 pub mod close_guard;
+pub mod codec_list;
 pub mod credits;
+pub mod experience;
 pub mod gpu_errors;
 pub mod gpu_recover;
 pub mod icons;
+pub mod labels;
 pub mod lang;
 pub mod scroll;
 pub mod theme;
@@ -317,6 +320,18 @@ pub fn paint_checker(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
 }
 
+/// 映像の枠 `rect` の中央に、映像を出せない理由を出す（折り返して、枠からはみ出さない）
+pub fn paint_error(painter: &egui::Painter, rect: egui::Rect, text: &str) {
+    let color = egui::Color32::from_rgb(255, 130, 120);
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(13.0), color, (rect.width() - 24.0).max(60.0));
+    job.halign = egui::Align::Center;
+    let g = painter.layout_job(job);
+    let at = egui::pos2(rect.center().x, rect.center().y - g.size().y / 2.0);
+    let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    p.rect_filled(g.rect.translate(at.to_vec2()).expand(6.0), 4.0, egui::Color32::from_black_alpha(170));
+    p.galley(at, g, color);
+}
+
 /// 時刻の直接入力の例（入力欄のヒントと、形式が違うときの案内に使う）
 pub const TIME_INPUT_HELP: &str = nt!("例: 1:02:03:15 (時:分:秒:フレーム)、1:02:03.5、90 (秒)、+10 / -2.5 (今の位置から)");
 
@@ -386,6 +401,23 @@ pub fn fmt_hms_ms(t: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 映像を出せない理由は、長くても枠の中に収まる
+    #[test]
+    fn errors_stay_inside_the_picture() {
+        use super::egui;
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(180.0, 100.0));
+        for text in ["短い", r"D:\撮影\2026-12-20\1 日目\cam1_long_name_0001.mov: ファイルが見つかりません", &"あ".repeat(400)] {
+            let out = ctx.run_ui(Default::default(), |ui| super::paint_error(ui.painter(), rect, text));
+            let shapes = out.shapes.clone();
+            out.drop_without_applying_deltas();
+            let g = shapes.iter().find_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((s.clip_rect, t.visual_bounding_rect())) } else { None }).unwrap();
+            assert!(rect.contains_rect(g.0), "{text}: {:?}", g.0);
+            assert!(g.1.left() >= rect.left() && g.1.right() <= rect.right(), "{text}: {:?}", g.1);
+            assert!((g.1.center() - rect.center()).length() < 8.0, "{text}: {:?}", g.1);
+        }
+    }
+
     /// タイムコードの入力: 29.97 は 1 秒 30 フレームで数え、ドロップフレームは飛ばした番号を引く
     #[test]
     fn timecode_ntsc_and_drop_frame() {

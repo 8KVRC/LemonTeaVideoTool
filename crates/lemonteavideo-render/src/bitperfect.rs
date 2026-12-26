@@ -467,6 +467,7 @@ pub fn fix_encoder_args(args: &mut Vec<String>, sample: PcmSample, output: &Path
     }
     match (ext.as_str(), codec) {
         ("mov", "flac") => bail!(tr!("MOV には FLAC の音声を入れられません。MKV か MP4 にするか、音声を PCM にしてください")),
+        ("mpg" | "mpeg" | "vob", _) => bail!(tr!("MPG にはビットパーフェクトの音声 (PCM / FLAC / WavPack) を入れられません。MOV か MKV にしてください")),
         ("webm", _) => bail!(tr!("WebM にはビットパーフェクトの音声 (PCM / FLAC / WavPack) を入れられません。MOV か MKV にしてください")),
         ("mp4" | "m4v", c) if c != "flac" => bail!(tr!("MP4 には PCM の音声を入れられません。MOV か MKV にするか、音声を FLAC にしてください")),
         _ => {}
@@ -659,6 +660,7 @@ pub(crate) mod tests {
             chapters: false,
             gpu: None,
             frame_rate: None,
+            sdr: false,
         };
         crate::export(project, &spec, |_| {}).map(|_| ())
     }
@@ -735,7 +737,7 @@ pub(crate) mod tests {
         add_clip(&mut tl, &ma, Rational::ZERO, Rational::integer(1), Rational::integer(1));
         let r = R as usize;
         let want = wav_slice(&wa, 24, 2, r, r);
-        let src = sites::Source::of(&tl.ed.project, &tl.seq).unwrap();
+        let src = sites::source(&tl.ed.project, &tl.seq).unwrap();
         assert_eq!(src.bit_perfect, Some(Ok(PcmSample::S24)));
         let yt = sites::Options { site: sites::Site::YouTube, ..Default::default() };
         let pl = sites::plan(yt.profile(), &yt, &src).unwrap();
@@ -761,6 +763,7 @@ pub(crate) mod tests {
                 chapters: false,
                 gpu: None,
                 frame_rate: None,
+                sdr: false,
             };
             let rep = sites::export(&tl.ed.project, &spec, &o, |_| {}).unwrap_or_else(|e| panic!("{:?}: {e:#}", o.site));
             assert_eq!(rep.plan.audio, sites::Audio::Pcm("pcm_s24le"));
@@ -794,6 +797,7 @@ pub(crate) mod tests {
             chapters: false,
             gpu: None,
             frame_rate: None,
+            sdr: false,
         };
         let rep = sites::export(&t16.ed.project, &spec, &x, |_| {}).unwrap_or_else(|e| panic!("X: {e:#}"));
         assert_eq!(rep.plan.audio, sites::Audio::Pcm("pcm_s16le"));
@@ -1205,6 +1209,7 @@ pub(crate) mod tests {
                 chapters: true,
                 gpu: None,
                 frame_rate: None,
+                sdr: false,
             };
             crate::export(project, &spec, |_| {}).unwrap()
         };
@@ -1244,6 +1249,7 @@ pub(crate) mod tests {
             chapters: false,
             gpu: None,
             frame_rate: None,
+            sdr: false,
         };
         assert!(crate::export(&tl.ed.project, &spec, |_| {}).is_err());
         for (codec, bytes) in [("pcm_s16le", 2usize), ("pcm_s24le", 3), ("pcm_f32le", 4), ("pcm_f64le", 8)] {

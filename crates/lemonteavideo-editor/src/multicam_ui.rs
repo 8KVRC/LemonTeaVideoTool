@@ -578,7 +578,7 @@ impl MulticamUi {
                 painter.galley(pos2(x, lr.top() + 2.0), g, proxy_col);
             }
             if let Some(e) = &v.error {
-                painter.text(img.center(), egui::Align2::CENTER_CENTER, e, FontId::proportional(12.0), Color32::RED);
+                lemonteavideo_ui::paint_error(&painter, img, e);
             }
             if v.audio_only {
                 let g = painter.layout_no_wrap(tr!("音声だけのアングル").into(), FontId::proportional(15.0), Color32::from_gray(170));

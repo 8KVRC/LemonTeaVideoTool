@@ -190,6 +190,8 @@ pub struct TimelineUi {
     pub geom: Option<Geom>,
     /// 編集拡張: 展開したトラック・値のグラフ
     pub kf: crate::keyframe_ui::KfState,
+    /// 「長さを指定」の画面
+    pub length: crate::length_ui::LengthUi,
     /// 自己テスト: このクリップを描いた枠を `probe_rect` に残す（前のフレームの描画の位置を確かめる）
     pub probe: Option<String>,
     pub probe_rect: Option<Rect>,
@@ -628,6 +630,7 @@ impl TimelineUi {
         self.open_source = None;
         self.ext_drag = None;
         self.kf.leave_project();
+        self.length.close();
     }
 
     fn check_drag_tracks(&mut self, doc: &Doc) {
@@ -3101,6 +3104,7 @@ impl TimelineUi {
         if let Some(id) = kf_toggle.take() {
             self.kf.toggle(seq, &id);
         }
+        self.length.show(ui.ctx(), doc, msg);
     }
 }
 
@@ -3274,6 +3278,10 @@ fn context_menu(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, msg: &mut Optio
         })
         .response
         .on_disabled_hover_text(tr!("再生位置をこのクリップの中に動かしてください"));
+    }
+    if ui.button(tr!("長さを指定... (Ctrl+R)")).on_hover_text(tr!("選んでいるクリップの長さを、時刻の形 (00:00:05:00) で入れてまとめて決めます")).clicked() {
+        doc.open_length = true;
+        ui.close();
     }
     if ui.button(tr!("削除 (Delete)")).clicked() {
         r = doc.delete_selected().map(|_| ());

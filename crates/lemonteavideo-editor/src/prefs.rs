@@ -75,6 +75,10 @@ pub struct Prefs {
     pub proxy_resolution: String,
     /// プロキシの音声（`ProxyAudio::as_str`: compressed / lossless。"proxy_audio"）
     pub proxy_audio: String,
+    /// 素材の隣の Proxies フォルダに書けないとき、別のフォルダにプロキシを作る（"proxy_spare"。既定はオン）
+    pub proxy_spare: bool,
+    /// そのフォルダ（空なら既定の `lemonteavideo_media::proxy::default_spare_dir`。"proxy_spare_dir"）
+    pub proxy_spare_dir: String,
     /// 「+」・右クリックで足す映像のトランジション（エフェクトの一覧の「既定にする」）
     pub default_video_transition: lemonteavideo_core::TransitionKind,
     /// 同じく音声のトランジション
@@ -116,46 +120,12 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: "360".into(), proxy_audio: "compressed".into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), others: Default::default() }
+        Prefs { proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: "360".into(), proxy_audio: "compressed".into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), others: Default::default() }
     }
 }
 
 /// 初めて起動したときに選ぶ使い方（初心者・一般・ベテラン）。選ぶと環境設定のいくつかを合わせる（`Prefs::apply_experience`）
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Experience {
-    Beginner,
-    Standard,
-    Veteran,
-}
-
-impl Experience {
-    pub const ALL: [Experience; 3] = [Experience::Beginner, Experience::Standard, Experience::Veteran];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Experience::Beginner => "beginner",
-            Experience::Standard => "standard",
-            Experience::Veteran => "veteran",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Experience::Beginner => tr!("初心者"),
-            Experience::Standard => tr!("一般"),
-            Experience::Veteran => tr!("ベテラン"),
-        }
-    }
-
-    /// 選ぶ画面の説明（変わる設定）
-    pub fn description(self) -> &'static str {
-        match self {
-            Experience::Beginner => tr!("書き出しの画面を「動画サイト向け」で開きます (投稿する動画サイトを選ぶだけで書き出せます)。ほかは一般と同じです"),
-            Experience::Standard => tr!("標準の設定で始めます。書き出しの画面は「通常」で開きます"),
-            Experience::Veteran => tr!("新しいタイムラインの色拡張・編集拡張を ON、インターレース素材は自動で解除せずに確認画面で選ぶ、音声トラックのクリップをサンプル単位で動かす、プロキシの音声をロスレス、レイアウトのロックを OFF、スコープとカラーのパネルを表示"),
-        }
-    }
-}
+pub use lemonteavideo_ui::experience::Experience;
 
 fn path() -> Option<PathBuf> {
     lemonteavideo_media::ffmpeg_exe::settings_file()
@@ -217,6 +187,18 @@ impl Prefs {
             self.audio_sample_edit = true;
             self.proxy_audio = lemonteavideo_media::proxy::ProxyAudio::Lossless.as_str().to_string();
         }
+    }
+
+    /// 変換で先に選んだ使い方 (`lemonteavideo_ui::experience`)。1 度だけ返し、設定ファイルからも消す
+    pub fn take_convert_experience(&mut self) -> Option<Experience> {
+        let v = self.others.remove(lemonteavideo_ui::experience::CONVERT_KEY)?;
+        if let Some(p) = path() {
+            if let Some(mut all) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok()) {
+                all.remove(lemonteavideo_ui::experience::CONVERT_KEY);
+                let _ = lemonteavideo_media::ffmpeg_exe::write_whole(&p, &serde_json::to_string_pretty(&all).unwrap_or_default());
+            }
+        }
+        Experience::parse(v.as_str()?)
     }
 
     /// 環境設定の初期化: 既定の値に戻す（使い方もまだ選んでいないことにする）。最近のプロジェクト (履歴) と、

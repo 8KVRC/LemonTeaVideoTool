@@ -84,6 +84,16 @@ pub enum Icon {
     Unlock,
     /// グラデーション（左から右へ薄くなる四角）
     Gradient,
+    /// 投稿（上向きの矢印と受け皿）
+    Upload,
+    /// 古いコンピューター（どこでも再生）
+    OldComputer,
+    /// 小さくする（内向きの矢印と箱）
+    Shrink,
+    /// 大きさを決める（ものさし）
+    Ruler,
+    /// すぐ終わる（稲妻）
+    Bolt,
 }
 
 fn p(r: Rect, x: f32, y: f32) -> Pos2 {
@@ -333,6 +343,37 @@ pub fn paint(painter: &egui::Painter, r: Rect, icon: Icon, col: Color32) {
             painter.line_segment([p(r, 0.5, 0.1), p(r, 0.5, 0.5)], s);
             painter.add(Shape::convex_polygon(vec![p(r, 0.26, 0.42), p(r, 0.74, 0.42), p(r, 0.5, 0.7)], col, Stroke::NONE));
             painter.add(Shape::line(vec![p(r, 0.12, 0.66), p(r, 0.12, 0.88), p(r, 0.88, 0.88), p(r, 0.88, 0.66)], s));
+        }
+        Icon::Upload => {
+            painter.line_segment([p(r, 0.5, 0.36), p(r, 0.5, 0.7)], s);
+            painter.add(Shape::convex_polygon(vec![p(r, 0.26, 0.4), p(r, 0.74, 0.4), p(r, 0.5, 0.12)], col, Stroke::NONE));
+            painter.add(Shape::line(vec![p(r, 0.12, 0.66), p(r, 0.12, 0.88), p(r, 0.88, 0.88), p(r, 0.88, 0.66)], s));
+        }
+        Icon::OldComputer => {
+            // ブラウン管のモニター (中に再生の三角) と、横置きの本体 (電源のランプとフロッピーの口)
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.14, 0.05), p(r, 0.86, 0.62)), r.width() * 0.09, s, egui::StrokeKind::Middle);
+            tri(painter, Rect::from_center_size(p(r, 0.52, 0.335), r.size() * 0.5), 0.8, 0.28, col);
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.04, 0.72), p(r, 0.96, 0.95)), r.width() * 0.04, s, egui::StrokeKind::Middle);
+            painter.line_segment([p(r, 0.54, 0.835), p(r, 0.82, 0.835)], s);
+            painter.circle_filled(p(r, 0.19, 0.835), s.width * 0.8, col);
+        }
+        Icon::Shrink => {
+            // 上下から中の線へ向かう矢印
+            painter.line_segment([p(r, 0.12, 0.5), p(r, 0.88, 0.5)], s);
+            for (from, neck, tip) in [(0.04, 0.2, 0.4), (0.96, 0.8, 0.6)] {
+                painter.line_segment([p(r, 0.5, from), p(r, 0.5, neck)], s);
+                painter.add(Shape::convex_polygon(vec![p(r, 0.3, neck), p(r, 0.7, neck), p(r, 0.5, tip)], col, Stroke::NONE));
+            }
+        }
+        Icon::Ruler => {
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.04, 0.3), p(r, 0.96, 0.7)), 1.0, s, egui::StrokeKind::Middle);
+            for (x, h) in [(0.22, 0.48), (0.36, 0.42), (0.5, 0.52), (0.64, 0.42), (0.78, 0.48)] {
+                painter.line_segment([p(r, x, 0.3), p(r, x, h)], s);
+            }
+        }
+        Icon::Bolt => {
+            let pts = [(0.6, 0.04), (0.2, 0.56), (0.46, 0.56), (0.38, 0.96), (0.8, 0.42), (0.53, 0.42)].map(|(x, y)| p(r, x, y));
+            fill_star_shaped(painter, p(r, 0.5, 0.49), &pts, col);
         }
         Icon::Close => {
             let w = Stroke::new(s.width * 1.15, col);

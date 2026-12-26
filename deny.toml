@@ -9,6 +9,11 @@ all-features = true
 [advisories]
 # 脆弱性の報告 (RustSec)。取り下げられた版は警告だけ
 yanked = "warn"
+ignore = [
+    # 開発が終わったという知らせで、脆弱性ではない (2026-12)。フォントの名前と字の形を読むのに使う (ab_glyph の中でも)。
+    # 直した版はないので、ab_glyph が別の部品 (skrifa) に移ったら外す
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: unmaintained, no safe upgrade, used through ab_glyph" },
+]
 
 [licenses]
 # 2026-12-22 の依存 (339 個) のライセンス。足すときは配布の licenses (scripts/make_licenses.py) と

@@ -162,7 +162,7 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
                     action = Action::Queue;
                 }
             });
-            if mode_button_sized(ui, vec2(side_w, 150.0), true, Hue::Convert, tr!("変換(ベータ)"), tr!("動画・音声の形式をプリセットから簡単に変換。まとめて変換できます"), None) {
+            if mode_button_sized(ui, vec2(side_w, 150.0), true, Hue::Convert, tr!("変換"), tr!("動画サイトに投稿・小さくして保存・どこでも再生などから、することを選んで変換。まとめて変換できます"), None) {
                 action = Action::Convert;
             }
         });

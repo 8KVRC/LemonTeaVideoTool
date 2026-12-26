@@ -73,7 +73,7 @@ impl<S: Sample> AudioReader<S> {
     /// 型 `S` で読む。`channels` は 1（モノラル）または 2（ステレオ）
     pub fn open_as(path: &Path, stream_index: Option<usize>, rate: u32, channels: usize) -> Result<Self> {
         init();
-        Self::from_input(path, ff::format::input(path)?, stream_index, rate, mono_or_stereo(channels), false)
+        Self::from_input(path, crate::open_input(path)?, stream_index, rate, mono_or_stereo(channels), false)
     }
 
     /// 型 `S` で、チャンネルの並び `layout`（ffmpeg の名前: "stereo"・"5.1" など）にして読む。
@@ -81,7 +81,7 @@ impl<S: Sample> AudioReader<S> {
     pub fn open_layout(path: &Path, stream_index: Option<usize>, rate: u32, layout: &str, direct: bool) -> Result<Self> {
         init();
         let l = crate::layout_from_name(layout).ok_or_else(|| MediaError::Other(tf!("チャンネルの並びが分かりません: {layout}")))?;
-        Self::from_input(path, ff::format::input(path)?, stream_index, rate, l, direct)
+        Self::from_input(path, crate::open_input(path)?, stream_index, rate, l, direct)
     }
 
     /// `open_scan` の、チャンネルの並びを指定する版
@@ -175,7 +175,7 @@ impl<S: Sample> AudioReader<S> {
         }
         // 壊れやすい .ts は、シークのたびにファイルとデコーダーを開き直す（激しいシークで状態が崩れ、爆音になることがある。`fragile`）
         if let Some(path) = self.reopen.clone().filter(|_| self.used) {
-            let mut r = Self::from_input(&path, ff::format::input(&path)?, Some(self.idx), self.rate, self.out_layout, self.direct)?;
+            let mut r = Self::from_input(&path, crate::open_input(&path)?, Some(self.idx), self.rate, self.out_layout, self.direct)?;
             r.reopens = self.reopens + 1;
             *self = r;
         }

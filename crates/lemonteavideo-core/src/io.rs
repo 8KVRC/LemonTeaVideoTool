@@ -462,7 +462,7 @@ fn update_relative_paths(p: &mut Project, project_dir: &Path) {
 /// 1. `home_path`（別の場所で開かれる前のもとの場所。見つかればそこに戻す）
 /// 2. 保存時の絶対パス
 /// 3. プロジェクトファイルからの相対パス
-/// 4. プロキシ: 元素材の隣の `Proxies/<名前>_Proxy.mkv`（なければ以前の `.mov` / `.mp4`）
+/// 4. プロキシ: 元素材の隣の `Proxies/<名前>_Proxy.mkv`（なければ以前の `.mov` / `.mp4`）、素材の隣に書けないときのフォルダ（`spare_proxy_dir`）
 /// 5. プロジェクトのフォルダ・その中の `Proxies` フォルダにある同じ名前のファイル
 ///
 /// 2 以外で見つかった場合は、もとのパスを `home_path` に残す（協力者が保存しても、元の PC で元の場所に戻れる）。
@@ -505,10 +505,13 @@ pub fn resolve_media_paths(p: &mut Project, project_dir: &Path) {
         let media_path = m.path.clone();
         if let Some(px) = &mut m.proxy {
             // 映像の処理を焼き込んだプロキシは、同じ処理のものだけを代わりにする
-            let conv = match &px.source_fx {
+            let mut conv = match &px.source_fx {
                 None => proxy_path_candidates(Path::new(&media_path)),
                 sig => vec![proxy_output_path(Path::new(&media_path), sig.as_deref())],
             };
+            if !Path::new(&px.path).exists() {
+                conv.extend(find_spare_proxy(Path::new(&media_path), px.source_fx.as_deref()));
+            }
             resolve_one(&mut px.path, &mut px.home_path, px.relative_path.as_deref(), project_dir, conv);
         }
     }
@@ -579,13 +582,59 @@ pub fn conventional_proxy_path(media_path: &Path) -> PathBuf {
 pub fn proxy_output_path(media_path: &Path, source_fx: Option<&str>) -> PathBuf {
     let dir = media_path.parent().unwrap_or(Path::new("."));
     let name = if has_twin(media_path) { media_path.file_name() } else { media_path.file_stem() };
-    let name = name.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let fx = source_fx.map(|s| {
-        // FNV-1a（ファイルの名前に使うので、Rust の版で変わらないもの）
-        let h = s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
-        format!("_fx{h:08x}")
-    });
-    dir.join("Proxies").join(format!("{name}{}_Proxy.{}", fx.unwrap_or_default(), PROXY_EXTS[0]))
+    dir.join("Proxies").join(proxy_file_name(&name.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), source_fx))
+}
+
+/// 作るプロキシのファイルの名前（`source_fx` は `proxy_output_path` と同じ）
+fn proxy_file_name(name: &str, source_fx: Option<&str>) -> String {
+    let fx = source_fx.map(|s| format!("_fx{:08x}", fnv32(s))).unwrap_or_default();
+    format!("{name}{fx}_Proxy.{}", PROXY_EXTS[0])
+}
+
+/// FNV-1a（ファイル・フォルダの名前に使うので、Rust の版で変わらないもの）
+fn fnv32(s: &str) -> u32 {
+    s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// 素材の隣に書けないときにプロキシを作るフォルダ（環境設定。None なら作らず、探しもしない）。
+/// アプリの始めと設定を変えたときに決める（`lemonteavideo_media::proxy::use_spare_dir`）
+static SPARE_PROXY_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub fn set_spare_proxy_dir(dir: Option<PathBuf>) {
+    *SPARE_PROXY_DIR.write().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+pub fn spare_proxy_dir() -> Option<PathBuf> {
+    SPARE_PROXY_DIR.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 素材の名前（拡張子なし）と、`spare_proxy_dir` の中の素材ごとのフォルダの名前の頭（長い名前は 40 文字まで。パスが長くなりすぎないように）
+fn spare_names(media_path: &Path) -> (String, String) {
+    let stem = media_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let head = stem.chars().take(40).collect::<String>() + "-";
+    (stem, head)
+}
+
+/// 素材の隣に書けないときに、プロキシを新しく作る場所: `<決めたフォルダ>/<名前>-<中身の印>/<名前>_Proxy.mkv`。
+/// カードを差し替えると同じパスでも別の動画になるので、場所ではなく素材の大きさと中身（`fingerprint`）で分ける。
+/// フォルダが決まっていない・素材を読めないときは None
+pub fn spare_proxy_path(media_path: &Path, source_fx: Option<&str>) -> Option<PathBuf> {
+    let dir = spare_proxy_dir()?;
+    let (stem, head) = spare_names(media_path);
+    let f = fingerprint(media_path).ok()?;
+    Some(dir.join(format!("{head}{:08x}", fnv32(&format!("{}:{}", f.size, f.sample_hash)))).join(proxy_file_name(&stem, source_fx)))
+}
+
+/// `spare_proxy_path` に作ってあるプロキシ（処理のないものは、拡張子が違っても）
+pub fn find_spare_proxy(media_path: &Path, source_fx: Option<&str>) -> Option<PathBuf> {
+    // 同じ名前の素材のものがなければ、素材の中身は読まない
+    let head = spare_names(media_path).1.to_lowercase();
+    std::fs::read_dir(spare_proxy_dir()?).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&head))?;
+    let p = spare_proxy_path(media_path, source_fx)?;
+    match source_fx {
+        Some(_) => p.is_file().then_some(p),
+        None => find_named_video(p.parent()?, &p.file_stem()?.to_string_lossy()),
+    }
 }
 
 /// 同じフォルダに、拡張子だけ違う同じ名前の動画があるか（a.mov と a.mp4）
@@ -609,13 +658,13 @@ pub const PROXY_READ_EXTS: [&str; 17] = ["mkv", "mov", "mp4", "m4v", "webm", "av
 /// 作ってあるプロキシを探す。元素材の隣の `Proxies` フォルダの `<名前>_Proxy.<拡張子>` (.mkv → .mov → .mp4 の順、
 /// なければ `PROXY_READ_EXTS` のほかの動画の拡張子)。`Proxies` フォルダになければ、元素材と同じフォルダの `<名前>_Proxy.<拡張子>`
 /// (同じ順)。名前の大文字小文字は問わない。拡張子だけ違う同じ名前の動画が隣にあるときは、どちらのものか分からない `<名前>_Proxy` は
-/// 使わず、`<名前>.<拡張子>_Proxy` だけを使う
+/// 使わず、`<名前>.<拡張子>_Proxy` だけを使う。どこにもなければ、素材の隣に書けないときに作るフォルダ（`find_spare_proxy`）
 pub fn find_conventional_proxy(media_path: &Path) -> Option<PathBuf> {
     let dir = media_path.parent().unwrap_or(Path::new("."));
     let stem = media_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let full = media_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let find = |name: String| find_named_video(&dir.join("Proxies"), &name).or_else(|| find_named_video(dir, &name));
-    find(format!("{full}_Proxy")).or_else(|| if has_twin(media_path) { None } else { find(format!("{stem}_Proxy")) })
+    find(format!("{full}_Proxy")).or_else(|| if has_twin(media_path) { None } else { find(format!("{stem}_Proxy")) }).or_else(|| find_spare_proxy(media_path, None))
 }
 
 /// フォルダ `dir` の中の、拡張子を除いた名前が `name` の動画 (`PROXY_EXTS` の順、なければ `PROXY_READ_EXTS` のほかの拡張子を名前の順で)

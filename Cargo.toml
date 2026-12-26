@@ -23,7 +23,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "Unlicense"
 authors = ["LemonKaju"]
@@ -44,6 +44,8 @@ lemonteavideo-plugin = { path = "crates/lemonteavideo-plugin" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+# ZIP の検査の値 (CRC-32)。HDD を読む速さの足を引っ張らないように、CPU の命令で計算するもの
+crc32fast = "1.5"
 anyhow = "1"
 
 [profile.dev.package."*"]

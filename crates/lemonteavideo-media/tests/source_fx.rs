@@ -65,6 +65,11 @@ fn detects_interlace_and_field_order() {
     assert!(r.interlaced(), "{r:?}");
     assert_eq!(r.known_order(), None, "{r:?}");
     assert_eq!(r.guessed_order(), Some(FieldOrder::Bff), "{r:?}");
+    // 印のない 60 コマ: 細かい絵で idet が誤っても、インターレースとはみなさない
+    let fast = d.join("fast.avi");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=1", "-c:v", "mpeg4", "-q:v", "3"], &fast);
+    let r = detect(&fast, 60, false).unwrap();
+    assert!(r.tag.is_none() && r.idet_suggests() && !r.interlaced(), "{r:?}");
     // プログレッシブ・画素 8:9
     let prog = d.join("sar.mp4");
     ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x240:r=30000/1001:d=1", "-vf", "setsar=8/9", "-c:v", "mpeg2video", "-b:v", "4M"], &prog);

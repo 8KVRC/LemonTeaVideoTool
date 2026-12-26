@@ -184,7 +184,7 @@ mod tests {
             assert_eq!(ctx.global_style().animation_time, 0.0, "{t:?}");
         }
         // 開閉の進み具合は、切り替えたその時に開ききる・閉じきる
-        let id = egui::Id::new("open");
+        let id = egui::Id::unique("open");
         assert_eq!(ctx.animate_bool(id, false), 0.0);
         assert_eq!(ctx.animate_bool(id, true), 1.0);
     }

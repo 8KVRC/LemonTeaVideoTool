@@ -1,6 +1,7 @@
 //! 開いているプロジェクトの状態: 編集（Undo/Redo）、再生、表示、選択。
 
-use lemonteavideo_core::command::{ClipTrim, Command, Editor, Outcome, TransitionEdge};
+use lemonteavideo_core::command::{Command, Editor, Outcome, TransitionEdge};
+use lemonteavideo_core::lengths::{edge_trim, ends_trim, source_limit};
 use lemonteavideo_core::{Clip, ClipSource, MulticamAudioMode, Project, ProxyOrigin, ProxyRef, Rational, Sequence, SequenceKind, SequenceSettings, TrackKind, Transition, TransitionKind, io};
 use lemonteavideo_playback::timeline::{PreviewRenderer, TimelineAudio};
 use std::path::{Path, PathBuf};
@@ -268,6 +269,10 @@ pub struct Doc {
     /// `roll_edit` のとき、接している境目で縮める向きにドラッグしたら隣を伸ばさずに離す（環境設定。通常のクリップ / マルチカメラのカット）
     pub roll_gap_clip: bool,
     pub roll_gap_multicam: bool,
+    /// 「長さを指定」の画面を開く印（右クリックのメニュー・インスペクター・Ctrl+R から。`length_ui::LengthUi` が読んで消す）
+    pub open_length: bool,
+    /// `open_length` で開くとき、「速度を変えて合わせる」をオンにする印
+    pub open_length_fit: bool,
     /// 新しく作るタイムラインの色拡張・編集拡張（環境設定。ほかの設定は今のタイムラインのもの）
     pub new_color_extended: bool,
     pub new_edit_extended: bool,
@@ -583,6 +588,8 @@ impl Doc {
             roll_edit: false,
             roll_gap_clip: false,
             roll_gap_multicam: false,
+            open_length: false,
+            open_length_fit: false,
             new_color_extended: false,
             new_edit_extended: false,
             layout_adjust: Some(Default::default()),
@@ -1274,6 +1281,7 @@ impl Doc {
             Command::SetClipGain { timeline_id, .. }
             | Command::SetClipTransition { timeline_id, .. }
             | Command::SetClipSpeed { timeline_id, .. }
+            | Command::SetClipDuration { timeline_id, fit_speed: true, .. }
             | Command::SetClipPan { timeline_id, .. }
             | Command::SetClipLoudness { timeline_id, .. }
             | Command::SetClipPlugins { timeline_id, .. }
@@ -1297,6 +1305,12 @@ impl Doc {
             Command::SetTrack { gain_db: Some(g), .. } if *g != 0.0 => Some(tr!("トラックの音量を変えられません (0 dB のまま)")),
             Command::SetClipTransition { audio: true, transition: Some(_), .. } => Some(tr!("音声のフェード・トランジションは付けられません")),
             Command::SetClipSpeed { clip_ids, speed, .. } if *speed != Rational::integer(1) && clip_ids.iter().any(|c| audio_clip(c)) => Some(tr!("音声のクリップの速度は変えられません (100% のまま)")),
+            Command::SetClipDuration { clip_ids, duration, relative, follow, linked, .. } => {
+                use lemonteavideo_core::lengths::{self, LengthBy, LengthFollow};
+                let by = if *relative { LengthBy::Add(*duration) } else { LengthBy::To(*duration) };
+                let plan = lengths::plan(p, &tid, clip_ids, by, follow.unwrap_or(LengthFollow::Ripple), *linked, true);
+                plan.is_some_and(|x| x.speeds.iter().any(|s| audio_clip(&s.clip_id))).then(|| tr!("音声のクリップの速度は変えられません (100% のまま)"))
+            }
             Command::SetClipPan { pan: Some(_), .. } => Some(tr!("パンは使えません (素材のチャンネルのまま)")),
             Command::SetClipLoudness { target: Some(_), .. } => Some(tr!("ラウドネスを揃える設定は使えません (音量が変わります)")),
             Command::SetClipPlugins { audio: true, clip_id, effects, .. } if seq.find_clip(clip_id).is_none_or(|(ti, ci)| more(&seq.tracks[ti].clips[ci].audio_plugins, effects)) => {
@@ -2415,18 +2429,7 @@ impl Doc {
 
     /// 素材の長さ（静止画・文字は None = 長さの制限なし）
     pub fn clip_source_len(&self, c: &Clip) -> Option<Rational> {
-        if c.freeze {
-            return None; // 1 枚のフレームを出し続けるだけなので、いくらでも伸ばせる
-        }
-        let p = &self.editor.project;
-        match &c.source {
-            ClipSource::Media { media_id, .. } => {
-                let info = p.media(media_id)?.info.as_ref()?;
-                if info.video.as_ref().is_some_and(|v| v.still) { None } else { Some(info.duration) }
-            }
-            ClipSource::Sequence { timeline_id, .. } => p.sequence(timeline_id).map(|s| p.sequence_duration(s)),
-            ClipSource::Text { .. } => None,
-        }
+        self.editor.project.clip_source_len(c)
     }
 
     /// 隣のカットを削って伸ばす（境目を動かす）ときの計画。掴んだ端（頭 `head` か末尾）に接している隣のクリップが
@@ -2666,7 +2669,7 @@ impl Doc {
                     // 速度を変えたマルチカメラのクリップの音は、同じ速度で（長さはそのまま）
                     let sp = *speed * ac.speed;
                     if sp != Rational::ONE {
-                        cmds.push(Command::SetClipSpeed { timeline_id: sid.clone(), clip_ids: vec![clip_id], speed: sp, change_pitch: *pitch, ripple: false, keep_duration: true });
+                        cmds.push(Command::SetClipSpeed { timeline_id: sid.clone(), clip_ids: vec![clip_id], speed: sp, change_pitch: *pitch, ripple: false, keep_duration: true, linked: true });
                     }
                     cmds.extend(gain);
                     n += 1;
@@ -3086,42 +3089,6 @@ impl Doc {
         let n = self.seq().markers.len() + 1;
         self.apply(Command::AddMarker { timeline_id: self.seq_id.clone(), time: t, name: tf!("マーカー {n}"), comment: String::new() })?;
         Ok(())
-    }
-}
-
-/// クリップの頭 (`head`) か末尾を `t` へ動かすトリム。残る所の絵はタイムラインの同じ時刻のまま。
-/// 逆再生のクリップは範囲の後ろから映すので、頭では素材の範囲の頭を変えず、末尾で変える
-fn edge_trim(c: &Clip, head: bool, t: Rational) -> ClipTrim {
-    let rev = c.reverse && !c.freeze;
-    let (start, source_in, duration) = match (head, rev) {
-        (true, false) => (Some(t), Some(c.local_time(t).max(Rational::ZERO)), c.end() - t),
-        (true, true) => (Some(t), None, c.end() - t),
-        (false, false) => (None, None, t - c.start),
-        (false, true) => (None, Some((c.source_in + (c.end() - t) * c.speed).max(Rational::ZERO)), t - c.start),
-    };
-    ClipTrim { clip_id: c.id.clone(), start, source_in, duration: Some(duration) }
-}
-
-/// クリップの頭・末尾をそれぞれ `head`・`tail` だけ動かすトリム（None は動かさない）。残る所の絵はタイムラインの同じ時刻のまま
-fn ends_trim(c: &Clip, head: Option<Rational>, tail: Option<Rational>) -> ClipTrim {
-    let mut x = c.clone();
-    for (h, d) in [(true, head), (false, tail)] {
-        let Some(d) = d else { continue };
-        let t = edge_trim(&x, h, if h { x.start } else { x.end() } + d);
-        x.start = t.start.unwrap_or(x.start);
-        x.source_in = t.source_in.unwrap_or(x.source_in);
-        x.duration = t.duration.unwrap_or(x.duration);
-    }
-    ClipTrim { clip_id: x.id, start: Some(x.start), source_in: Some(x.source_in), duration: Some(x.duration) }
-}
-
-/// 長さ `len` の素材で、クリップの頭 (`head`) か末尾を伸ばせる限りの時刻
-fn source_limit(c: &Clip, head: bool, len: Rational) -> Rational {
-    match (head, c.reverse && !c.freeze) {
-        (true, false) => c.timeline_time(Rational::ZERO),
-        (false, false) => c.timeline_time(len),
-        (true, true) => c.end() - (len - c.source_in) / c.speed,
-        (false, true) => c.end() + c.source_in / c.speed,
     }
 }
 
@@ -3657,6 +3624,7 @@ mod import_tests {
 #[cfg(test)]
 pub(crate) mod roll_tests {
     use super::*;
+    use lemonteavideo_core::command::ClipTrim;
     use lemonteavideo_core::{AudioInfo, MediaInfo, VideoInfo};
 
     pub(crate) fn info(secs: i64) -> MediaInfo {

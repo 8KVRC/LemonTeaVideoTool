@@ -70,7 +70,7 @@ fn prepare_media(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
 enum Cmd {
     /// メディア情報を JSON で表示
     Probe { files: Vec<PathBuf> },
-    /// プロキシを作成（<フォルダ>/Proxies/<名前>_Proxy.mkv。以前の .mov・.mp4 があればそのまま使う）。
+    /// プロキシを作成（<フォルダ>/Proxies/<名前>_Proxy.mkv。以前の .mov・.mp4 があればそのまま使う。書けないフォルダなら、環境設定で決めたフォルダに作る）。
     /// 複数のファイルは、GPU に割り振って同時に作る（GPU 1 台につき 1 本、デコーダーを複数持つ GPU だけその数。NVENC・QSV・AMF）
     Proxy {
         files: Vec<PathBuf>,
@@ -135,6 +135,9 @@ enum Cmd {
         /// master / legacy / web / draft / wav（音声のみの WAV。4 GB を超えるときは RF64）
         #[arg(long, default_value = "master")]
         preset: String,
+        /// legacy・web の形式。legacy: mp4（既定。H.264 + AAC、2K まで）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm
+        #[arg(long)]
+        format: Option<String>,
         /// プリセットの代わりに使うエンコーダー引数（例: "-c:v hevc_nvenc -cq 20 -c:a pcm_s24le"）
         #[arg(long, allow_hyphen_values = true)]
         args: Option<String>,
@@ -153,13 +156,13 @@ enum Cmd {
         /// 長さ（秒）
         #[arg(long)]
         duration: Option<f64>,
-        /// 出力解像度: 4k / 8k / 2.5k / fhd / 720 / timeline、または WxH（例 3840x2160）。タイムラインより大きい解像度は断る。省略時はタイムライン設定（draft は 720。タイムラインが小さければタイムライン）
+        /// 出力解像度: 8k / 4k / 2.5k / fhd / 720 / 480 / 360 / 240 / timeline、または WxH（例 3840x2160）。タイムラインより大きい解像度は断る。省略時はタイムライン設定（draft は 720。タイムラインが小さければタイムライン）
         #[arg(long)]
         size: Option<String>,
-        /// 色差の間引き: 420 / 422 / 444。省略時はタイムライン設定
+        /// 色差の間引き: 420 / 422 / 444。省略時はタイムライン設定（legacy は 420）
         #[arg(long)]
         chroma: Option<String>,
-        /// ビット深度: 8 / 10。省略時はタイムライン設定
+        /// ビット深度: 8 / 10。省略時はタイムライン設定（legacy は 8）
         #[arg(long)]
         bit_depth: Option<u32>,
         /// フレームレート: 30 / 30000/1001 / 29.97 など。省略時はタイムライン設定。タイムラインより高い値は指定できない
@@ -343,6 +346,7 @@ fn main() -> Result<()> {
     lemonteavideo_media::dll_search::guard();
     // 落ちたとき・パニックしたときにクラッシュレポートを書く
     lemonteavideo_media::crash::install("コマンドライン版");
+    lemonteavideo_media::proxy::load_spare_dir();
     let cli = Cli::parse();
     for p in &cli.plugins {
         lemonteavideo_plugin::registry::register_file(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
@@ -512,31 +516,44 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             };
-            // 32K の映像は ffmpeg.exe では入れ物に書けないので、このアプリの中で写す
-            let (big, go) = (lemonteavideo_media::big_copy::big_video(&input).is_some(), std::sync::atomic::AtomicBool::new(false));
+            let go = std::sync::atomic::AtomicBool::new(false);
+            // 残すストリーム: 全部 (どの入れ物にも書けないデータは除く)
+            let maps: Vec<usize> = cut::streams(&input)?.iter().filter(|s| s.kind != cut::StreamKind::Data || s.codec != "none").map(|s| s.index).collect();
             let single = segs.len() == 1;
             anyhow::ensure!(!cut::same_file(&input, &output), "出力が元のファイルと同じです: {}", output.display());
+            // 開始は、その前のキーフレームに (キーフレームが分からなければそのまま)
+            let real = |s: &cut::Segment| if kfs.is_empty() { s.start } else { cut::keyframe_at_or_before(&kfs, s.start) };
+            for (i, s) in segs.iter().enumerate() {
+                let real = real(s);
+                if (real - s.start).abs() > 1e-3 {
+                    eprintln!("区間 {}: 開始 {:.3} → キーフレーム {:.3} から ({:.3} 秒早まります)", i + 1, s.start, real, s.start - real);
+                }
+            }
+            let pieces: Vec<Vec<cut::CutInput>> = segs.iter().map(|s| vec![cut::CutInput { path: input.clone(), start: real(s), end: s.end, maps: maps.clone() }]).collect();
+            let list: Vec<&[cut::CutInput]> = pieces.iter().map(Vec::as_slice).collect();
+            let merge = merge && !single;
+            // 元から 1 回で書けない形式なら、区間ごとに切り出す (結合するなら、それをつなぐ)
+            if merge && cut::joins_at_once(&list, &output) {
+                cut::join_at_once(&list, &output, &go, &mut |_| {})?;
+                println!("結合: {}", output.display());
+                return Ok(());
+            }
             // 結合するときの途中のファイルは専用のフォルダに置く (前に作った _part001 などを上書き・削除しない)
-            let work = (merge && !single).then(|| cut::WorkDir::beside(&output)).transpose().context("途中のファイルを置くフォルダを作れません")?;
+            let work = merge.then(|| cut::WorkDir::beside(&output)).transpose().context("途中のファイルを置くフォルダを作れません")?;
             let ext = output.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "mov".into());
             let mut parts = Vec::new();
-            for (i, s) in segs.iter().enumerate() {
-                if !kfs.is_empty() {
-                    let real = cut::keyframe_at_or_before(&kfs, s.start);
-                    if (real - s.start).abs() > 1e-3 {
-                        eprintln!("区間 {}: 開始 {:.3} → キーフレーム {:.3} から ({:.3} 秒早まります)", i + 1, s.start, real, s.start - real);
-                    }
-                }
+            for (i, part) in pieces.iter().enumerate() {
                 let out = match &work {
                     _ if single => output.clone(),
                     Some(w) => w.file(&format!("part{:03}.{ext}", i + 1)),
                     None => cut::part_path(&output, i),
                 };
-                if big {
-                    let part = cut::CutInput { path: input.clone(), start: s.start, end: s.end, maps: lemonteavideo_media::big_copy::all_streams(&input)? };
-                    cut::copy_segment(&[part], &out, &go, &mut |_| {})?;
+                if !merge && cut::joins_at_once(&[part], &out) {
+                    cut::join_at_once(&[part], &out, &go, &mut |_| {})?;
+                } else if cut::in_app(part, &out) {
+                    cut::copy_segment(part, &out, &go, &mut |_| {})?;
                 } else {
-                    run(cut::segment_args(&input, *s, &out))?;
+                    run(cut::multi_segment_args(part, &out))?;
                 }
                 if work.is_none() {
                     println!("作成: {}", out.display());
@@ -544,8 +561,8 @@ fn main() -> Result<()> {
                 parts.push(out);
             }
             if let Some(w) = &work {
-                if big {
-                    lemonteavideo_media::big_copy::concat(&parts, &output, &go, &mut |_| {})?;
+                if cut::join_in_app(&parts, &output) {
+                    cut::join_files(&parts, &output, &go, &mut |_| {})?;
                 } else {
                     let list = w.file("concat.txt");
                     std::fs::write(&list, cut::concat_list(&parts))?;
@@ -557,9 +574,16 @@ fn main() -> Result<()> {
         Cmd::Presets => {
             for p in lemonteavideo_render::presets::PRESETS {
                 println!("{:<8} .{:<5} {}\n         {}", p.id, p.extension, p.description, p.args.join(" "));
+                // 種類を選べるもの (legacy の AVI・MPG)
+                for c in lemonteavideo_render::presets::combos(p) {
+                    let v = lemonteavideo_render::presets::variant(p, *c);
+                    if !std::ptr::eq(v, p) {
+                        println!("  --format {:<4} {}\n         {}", c.id(), c.label(), v.args.join(" "));
+                    }
+                }
             }
         }
-        Cmd::Export { project, output, timeline, preset, args, split, audio_codec, no_audio, from, duration, size, chroma, bit_depth, fps, proxy, decode, no_chapters, cpu_compose, ffmpeg } => {
+        Cmd::Export { project, output, timeline, preset, format, args, split, audio_codec, no_audio, from, duration, size, chroma, bit_depth, fps, proxy, decode, no_chapters, cpu_compose, ffmpeg } => {
             let decode = lemonteavideo_media::vram::DecodeMode::parse(&decode).with_context(|| format!("--decode は auto / cpu / gpu のどれかです: {decode}"))?;
             let bit_depth = match bit_depth {
                 None => None,
@@ -583,44 +607,34 @@ fn main() -> Result<()> {
                     .id
                     .clone(),
             };
-            let encoder_args = match args {
-                Some(a) => a.split_whitespace().map(String::from).collect(),
-                None => {
-                    let pr = lemonteavideo_render::presets::find(&preset).with_context(|| format!("プリセット {preset} がありません (presets で一覧)"))?;
-                    match audio_codec.as_deref() {
-                        Some(ac) => lemonteavideo_render::presets::build(pr, split, Some(ac)),
-                        // 音声の指定がなければ、動画編集の書き出しと同じ既定（legacy は CoreAudio AAC が使えればそちら）
-                        None => {
-                            let opts = lemonteavideo_render::presets::audio_options(pr);
-                            let (_, ac, extra) = opts[0];
-                            lemonteavideo_render::presets::build_with(pr, lemonteavideo_render::presets::Backend::Nvenc, split, Some(ac), extra)
-                        }
-                    }
+            use lemonteavideo_render::{finish, presets};
+            // プリセットと形式 (エンコーダーを自分で指定したとき (--args) は使わない)
+            let pr = match (&args, &format) {
+                (Some(_), Some(_)) => bail!("--format は --args と一緒には使えません"),
+                (Some(_), None) => None,
+                (None, f) => {
+                    let p = presets::find(&preset).with_context(|| format!("プリセット {preset} がありません (presets で一覧)"))?;
+                    Some(f.as_ref().map_or(Ok(p), |f| presets::variant_by_name(p, f)).map_err(|e| anyhow::anyhow!("--format: {e}"))?)
                 }
             };
-            // 呼び名（4k・720 など）とプリセットの既定は、その枠にタイムラインの縦横比で収めた大きさ（GUI の書き出しと同じ。
-            // 縦長のタイムラインなら縦の枠）。WxH で指定した大きさはそのまま（縦横比が違えば帯を付けて収める）
-            let seq_size = p.sequence(&sequence).map(|s| (s.settings.width, s.settings.height)).unwrap_or((1920, 1080));
-            let class = |c: (u32, u32)| Some(lemonteavideo_render::presets::fit_to_timeline(c, seq_size));
-            let size_given = size.is_some();
-            let size = match size {
-                Some(s) => match s.to_ascii_lowercase().as_str() {
-                    "4k" | "uhd" | "2160p" => class((3840, 2160)),
-                    "8k" | "4320p" => class((7680, 4320)),
-                    "fhd" | "1080p" | "2k" => class((1920, 1080)),
-                    "2.5k" | "qhd" | "1440p" => class((2560, 1440)),
-                    "720" | "720p" | "hd" => class((1280, 720)),
-                    "timeline" => None,
-                    _ => {
-                        let (w, h) = s.split_once('x').context("--size は 4k / 8k / 2.5k / fhd / 720 / timeline または 3840x2160 の形式で指定してください")?;
-                        Some((w.parse()?, h.parse()?))
+            let encoder_args = match (&args, pr) {
+                (Some(a), _) => a.split_whitespace().map(String::from).collect(),
+                (None, None) => unreachable!("上で決めた"),
+                (None, Some(pr)) => match audio_codec.as_deref() {
+                    Some(ac) => presets::build(pr, split, Some(ac)),
+                    // 音声の指定がなければ、動画編集の書き出しと同じ既定（legacy は CoreAudio AAC が使えればそちら）
+                    None => {
+                        let opts = presets::audio_options(pr);
+                        let (_, ac, extra) = opts[0];
+                        presets::build_with(pr, presets::Backend::Nvenc, split, Some(ac), extra)
                     }
                 },
-                // プリセットの既定 (draft は 720)
-                None => lemonteavideo_render::presets::find(&preset).and_then(|p| p.default_size).and_then(class),
             };
-            // タイムラインより大きい解像度は断る (プリセットの既定ならタイムラインの大きさにする)
-            let size = lemonteavideo_render::presets::limit_to_timeline(size, seq_size, size_given).map_err(anyhow::Error::msg)?;
+            // 大きさ: 呼び名（4k・720 など）とプリセットの既定は、その枠にタイムラインの縦横比で収めた大きさ（GUI の書き出しと同じ）。
+            // プリセットの既定 (draft は 720、legacy は 2K) は、エンコーダーを自分で指定したとき (--args) は、上限のないものだけ
+            let seq_size = p.sequence(&sequence).map(|s| (s.settings.width, s.settings.height)).unwrap_or((1920, 1080));
+            let of = pr.or_else(|| presets::find(&preset).filter(|p| p.max_size.is_none()));
+            let size = presets::parse_size(of, size.as_deref(), seq_size).map_err(|e| anyhow::anyhow!("--size: {e}"))?;
             let range = match (from, duration) {
                 (None, None) => None,
                 (f, d) => {
@@ -628,21 +642,18 @@ fn main() -> Result<()> {
                     Some((f, d.map(|d| f + d).unwrap_or(f64::MAX)))
                 }
             };
-            // H.264 の NVENC は幅 4096 までしか扱えない（8K は HEVC / AV1 で）
             {
                 let (w, h) = size.unwrap_or(seq_size);
+                // エンコーダーを自分で指定したとき (--args): H.264 の NVENC は幅 4096 までしか扱えない
                 if (w > 4096 || h > 4096) && encoder_args.iter().any(|a| a.contains("h264_nvenc")) {
-                    bail!("H.264 (legacy プリセット) は 4096 px を超える解像度に対応していません。8K は master (HEVC) か web (AV1) で書き出してください");
+                    bail!("H.264 (NVENC) は 4096 px を超える解像度に対応していません。8K は master (HEVC) か web (AV1) で書き出してください");
                 }
             }
             // フレームレート (タイムラインより高い値は断る)
-            let frame_rate = match fps.as_deref() {
-                None => None,
-                Some(f) => {
-                    let seq_fps = p.sequence(&sequence).map(|s| s.settings.frame_rate).context("タイムラインがありません")?;
-                    lemonteavideo_render::parse_out_frame_rate(f, seq_fps).map_err(|e| anyhow::anyhow!("--fps: {e}"))?
-                }
-            };
+            let seq_fps = p.sequence(&sequence).map(|s| s.settings.frame_rate).context("タイムラインがありません")?;
+            let frame_rate = fps.as_deref().map_or(Ok(None), |f| lemonteavideo_render::parse_out_frame_rate(f, seq_fps));
+            let frame_rate = frame_rate.and_then(|r| finish::limit_rate(pr, r, seq_fps)).map_err(|e| anyhow::anyhow!("--fps: {e}"))?;
+            let (chroma, bit_depth) = finish::default_color(pr, chroma, bit_depth);
             // 音声だけの書き出し（wav）は合成しないので、GPU の装置を作らない
             let audio_only = lemonteavideo_render::presets::args_audio_only(&encoder_args);
             let mut encoder_args = encoder_args;
@@ -663,7 +674,7 @@ fn main() -> Result<()> {
                     }
                 }
             };
-            let spec = lemonteavideo_render::ExportSpec { timeline_id: sequence, output: output.clone(), ffmpeg: find_ffmpeg(ffmpeg)?, encoder_args, range, size, use_proxy: proxy, decode, cancel: None, chroma, bit_depth, chapters: !no_chapters, gpu, frame_rate };
+            let spec = lemonteavideo_render::ExportSpec { timeline_id: sequence, output: output.clone(), ffmpeg: find_ffmpeg(ffmpeg)?, encoder_args, range, size, use_proxy: proxy, decode, cancel: None, chroma, bit_depth, chapters: !no_chapters, gpu, frame_rate, sdr: pr.is_some_and(|p| p.id == "legacy") };
             let t0 = std::time::Instant::now();
             let report = lemonteavideo_render::export(&p, &spec, |pr| {
                 let fps = if pr.elapsed > 0.0 { pr.frame as f64 / pr.elapsed } else { 0.0 };

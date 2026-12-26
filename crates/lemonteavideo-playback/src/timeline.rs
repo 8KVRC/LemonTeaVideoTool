@@ -1190,6 +1190,25 @@ impl Drop for PreviewRenderer {
     }
 }
 
+/// 素材の ID ごとに最後に見たファイルの場所 `seen` を `p` に合わせる。場所の変わった素材があれば true
+/// （つなぎ直し `Command::RelinkMedia` と、その取り消し）
+fn note_paths(seen: &mut std::collections::HashMap<String, String>, p: &Project) -> bool {
+    let mut moved = false;
+    for m in &p.media {
+        match seen.get_mut(&m.id) {
+            Some(x) if *x == m.path => {}
+            Some(x) => {
+                x.clone_from(&m.path);
+                moved = true;
+            }
+            None => {
+                seen.insert(m.id.clone(), m.path.clone());
+            }
+        }
+    }
+    moved
+}
+
 fn preview_worker(s: Arc<PreviewShared>) {
     // プレビューの合成は前面の計算（ここで開くデコーダーのスレッドも前面の候補に載る。載せ分けをするときだけ）
     lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Foreground);
@@ -1208,6 +1227,8 @@ fn preview_worker(s: Arc<PreviewShared>) {
     let mut buf = Vec::new();
     // 素材ごとにプロキシで読むか (プロジェクトの版と use_proxy ごとに作り直す。ファイルの有無の確認をフレームごとに繰り返さない)
     let mut uses_proxy: (u64, bool, std::collections::HashMap<String, bool>) = (u64::MAX, true, Default::default());
+    // 素材の ID ごとに、最後に見たファイルの場所（`note_paths`）
+    let mut paths = std::collections::HashMap::new();
     loop {
         let req = {
             let mut g = s.req.lock().unwrap();
@@ -1221,6 +1242,15 @@ fn preview_worker(s: Arc<PreviewShared>) {
                 g = s.cv.wait(g).unwrap();
             }
         };
+        // 合成は素材の ID ごとに開いたファイルを持つので、場所が変わったら開き直す（前のファイルの絵を出さない）
+        if note_paths(&mut paths, &req.project) {
+            if let Some(c) = &mut gcomp {
+                c.0.reopen_media();
+            }
+            if let Some(c) = &mut comp {
+                c.0.reopen_media();
+            }
+        }
         *current.lock().unwrap() = req.project.clone();
         // 素材の映像の処理（インターレース解除など）をデコーダーに登録する（変わったら合成のデコーダーが開き直す）
         lemonteavideo_media::source_fx::sync_project(&req.project);

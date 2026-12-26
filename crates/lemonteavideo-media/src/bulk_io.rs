@@ -161,7 +161,7 @@ const SPARSE: f64 = 0.05;
 /// `keep_waiting` は順番を待っている間ときどき呼ぶ。false を返すとやめて Err（中止）
 pub fn open_scan(path: &Path, stream_index: Option<usize>, keep_waiting: &mut dyn FnMut() -> bool) -> crate::Result<(ff::format::context::Input, Turn)> {
     crate::init();
-    let ictx = ff::format::input(path)?;
+    let ictx = crate::open_input(path)?;
     if crate::drive_queue::lane(path) == crate::drive_queue::Lane::Parallel {
         return Ok((ictx, Turn::none()));
     }

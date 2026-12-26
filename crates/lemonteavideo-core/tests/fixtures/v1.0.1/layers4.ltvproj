@@ -1,0 +1,260 @@
+{
+  "format": "lemonteavideo.project",
+  "schema_version": 1,
+  "written_by": "LemonTea Video Tool 1.0.1",
+  "app_version": "1.0.1",
+  "min_app_version": "1.0.1",
+  "name": "layers4",
+  "next_id": 40,
+  "settings": {
+    "width": 3840,
+    "height": 2160,
+    "frame_rate": "60",
+    "sample_rate": 48000
+  },
+  "media": [
+    {
+      "id": "m1",
+      "path": "D:\\rec\\cam1.mov",
+      "relative_path": "cam1.mov",
+      "fingerprint": {
+        "size": 244084095,
+        "sample_hash": "559721c513dcf5d5"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam1_Proxy.mov",
+        "relative_path": "Proxies/cam1_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m2",
+      "path": "D:\\rec\\cam2.mov",
+      "relative_path": "cam2.mov",
+      "fingerprint": {
+        "size": 243968892,
+        "sample_hash": "612f5b922e94625b"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam2_Proxy.mov",
+        "relative_path": "Proxies/cam2_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m3",
+      "path": "D:\\rec\\cam3.mov",
+      "relative_path": "cam3.mov",
+      "fingerprint": {
+        "size": 244005249,
+        "sample_hash": "de12e56e5963b3f9"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam3_Proxy.mov",
+        "relative_path": "Proxies/cam3_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m4",
+      "path": "D:\\rec\\cam4.mov",
+      "relative_path": "cam4.mov",
+      "fingerprint": {
+        "size": 244323925,
+        "sample_hash": "c158b40da6111a41"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam4_Proxy.mov",
+        "relative_path": "Proxies/cam4_Proxy.mov",
+        "origin": "auto"
+      }
+    }
+  ],
+  "timelines": [
+    {
+      "id": "ls1",
+      "name": "4 層",
+      "kind": "timeline",
+      "settings": {
+        "width": 3840,
+        "height": 2160,
+        "frame_rate": "60",
+        "sample_rate": 48000
+      },
+      "tracks": [
+        {
+          "id": "lt0",
+          "kind": "video",
+          "name": "V1",
+          "clips": [
+            {
+              "id": "lc0",
+              "source": {
+                "type": "media",
+                "media_id": "m1"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "10",
+              "transform": {
+                "x": -960.0,
+                "y": -540.0,
+                "scale": 0.25,
+                "rotation_deg": 0.0,
+                "opacity": 1.0
+              }
+            }
+          ]
+        },
+        {
+          "id": "lt1",
+          "kind": "video",
+          "name": "V2",
+          "clips": [
+            {
+              "id": "lc1",
+              "source": {
+                "type": "media",
+                "media_id": "m2"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "10",
+              "transform": {
+                "x": 960.0,
+                "y": -540.0,
+                "scale": 0.25,
+                "rotation_deg": 0.0,
+                "opacity": 1.0
+              }
+            }
+          ]
+        },
+        {
+          "id": "lt2",
+          "kind": "video",
+          "name": "V3",
+          "clips": [
+            {
+              "id": "lc2",
+              "source": {
+                "type": "media",
+                "media_id": "m3"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "10",
+              "transform": {
+                "x": -960.0,
+                "y": 540.0,
+                "scale": 0.25,
+                "rotation_deg": 0.0,
+                "opacity": 1.0
+              }
+            }
+          ]
+        },
+        {
+          "id": "lt3",
+          "kind": "video",
+          "name": "V4",
+          "clips": [
+            {
+              "id": "lc3",
+              "source": {
+                "type": "media",
+                "media_id": "m4"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "10",
+              "transform": {
+                "x": 960.0,
+                "y": 540.0,
+                "scale": 0.25,
+                "rotation_deg": 0.0,
+                "opacity": 1.0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

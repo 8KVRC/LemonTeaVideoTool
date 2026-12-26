@@ -53,19 +53,22 @@ pub(crate) fn to_limited(f: &mut ff::frame::Video, bytes: usize, threads: usize)
     let run = if bytes == 1 { rows8 } else { rows10 };
     for p in 0..3 {
         let size = f.stride(p) * f.plane_height(p) as usize;
-        let d = &mut f.data_mut(p)[..size];
-        // 1 本に 1 MB より少ないと、分ける手間の方が大きい
-        let n = threads.clamp(1, (size >> 20).max(1));
-        if n == 1 {
-            run(d, p > 0);
-        } else {
-            // 2 バイトの値の途中で切らない
-            let part = size.div_ceil(n).next_multiple_of(64);
-            std::thread::scope(|s| d.chunks_mut(part).for_each(|c| drop(s.spawn(move || run(c, p > 0)))));
-        }
+        in_parts(&mut f.data_mut(p)[..size], threads, |d| run(d, p > 0));
     }
     f.set_color_range(ff::color::Range::MPEG);
     Ok(())
+}
+
+/// 画素ごとの同じ計算 `run` を、`threads` 本までに分けて掛ける（1 本に 1 MB より少ないと、分ける手間の方が大きい）
+pub(crate) fn in_parts(d: &mut [u8], threads: usize, run: impl Fn(&mut [u8]) + Sync) {
+    let n = threads.clamp(1, (d.len() >> 20).max(1));
+    if n == 1 {
+        return run(d);
+    }
+    // 1 画素の途中で切らない
+    let part = d.len().div_ceil(n).next_multiple_of(64);
+    let run = &run;
+    std::thread::scope(|s| d.chunks_mut(part).for_each(|c| drop(s.spawn(move || run(c)))));
 }
 
 #[cfg(test)]

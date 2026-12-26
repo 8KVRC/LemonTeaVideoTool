@@ -9,15 +9,18 @@ pub mod chapters;
 pub mod collab;
 pub mod color;
 pub mod command;
+pub mod copy;
 pub mod effects;
 pub mod grade;
 mod history;
 mod nested;
 pub mod io;
 pub mod keyframe;
+pub mod lengths;
 pub mod lyrics;
 pub mod plugin;
 pub mod project;
+pub mod relink;
 pub mod source;
 #[doc(hidden)]
 pub mod testsupport;

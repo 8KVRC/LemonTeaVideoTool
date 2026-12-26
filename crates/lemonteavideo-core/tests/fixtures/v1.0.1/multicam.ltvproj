@@ -1,0 +1,459 @@
+{
+  "format": "lemonteavideo.project",
+  "schema_version": 1,
+  "written_by": "LemonTea Video Tool 1.0.1",
+  "app_version": "1.0.1",
+  "min_app_version": "1.0.1",
+  "name": "Multicam",
+  "next_id": 34,
+  "settings": {
+    "width": 7680,
+    "height": 4320,
+    "frame_rate": "60",
+    "sample_rate": 48000
+  },
+  "media": [
+    {
+      "id": "m1",
+      "path": "D:\\rec\\cam1.mov",
+      "relative_path": "cam1.mov",
+      "fingerprint": {
+        "size": 244084095,
+        "sample_hash": "559721c513dcf5d5"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam1_Proxy.mov",
+        "relative_path": "Proxies/cam1_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m2",
+      "path": "D:\\rec\\cam2.mov",
+      "relative_path": "cam2.mov",
+      "fingerprint": {
+        "size": 243968892,
+        "sample_hash": "612f5b922e94625b"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam2_Proxy.mov",
+        "relative_path": "Proxies/cam2_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m3",
+      "path": "D:\\rec\\cam3.mov",
+      "relative_path": "cam3.mov",
+      "fingerprint": {
+        "size": 244005249,
+        "sample_hash": "de12e56e5963b3f9"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam3_Proxy.mov",
+        "relative_path": "Proxies/cam3_Proxy.mov",
+        "origin": "auto"
+      }
+    },
+    {
+      "id": "m4",
+      "path": "D:\\rec\\cam4.mov",
+      "relative_path": "cam4.mov",
+      "fingerprint": {
+        "size": 244323925,
+        "sample_hash": "c158b40da6111a41"
+      },
+      "info": {
+        "duration": "20",
+        "video": {
+          "stream_index": 0,
+          "codec": "hevc",
+          "width": 7680,
+          "height": 4320,
+          "frame_rate": "60",
+          "pix_fmt": "yuv420p"
+        },
+        "audio": [
+          {
+            "stream_index": 1,
+            "codec": "pcm_s16le",
+            "channels": 1,
+            "sample_rate": 48000
+          }
+        ]
+      },
+      "proxy": {
+        "path": "D:\\rec\\Proxies\\cam4_Proxy.mov",
+        "relative_path": "Proxies/cam4_Proxy.mov",
+        "origin": "auto"
+      }
+    }
+  ],
+  "timelines": [
+    {
+      "id": "s5",
+      "name": "Multicam",
+      "kind": "multicam",
+      "settings": {
+        "width": 7680,
+        "height": 4320,
+        "frame_rate": "60",
+        "sample_rate": 48000
+      },
+      "tracks": [
+        {
+          "id": "a6",
+          "kind": "video",
+          "name": "cam1",
+          "clips": [
+            {
+              "id": "c7",
+              "source": {
+                "type": "media",
+                "media_id": "m1"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-6"
+            }
+          ]
+        },
+        {
+          "id": "a10",
+          "kind": "video",
+          "name": "cam2",
+          "clips": [
+            {
+              "id": "c11",
+              "source": {
+                "type": "media",
+                "media_id": "m2"
+              },
+              "start": "3949/3200",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-10"
+            }
+          ]
+        },
+        {
+          "id": "a14",
+          "kind": "video",
+          "name": "cam3",
+          "clips": [
+            {
+              "id": "c15",
+              "source": {
+                "type": "media",
+                "media_id": "m3"
+              },
+              "start": "7/2",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-14"
+            }
+          ]
+        },
+        {
+          "id": "a18",
+          "kind": "video",
+          "name": "cam4",
+          "clips": [
+            {
+              "id": "c19",
+              "source": {
+                "type": "media",
+                "media_id": "m4"
+              },
+              "start": "517/1000",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-18"
+            }
+          ]
+        },
+        {
+          "id": "a8",
+          "kind": "audio",
+          "name": "cam1",
+          "angle": "a6",
+          "clips": [
+            {
+              "id": "c9",
+              "source": {
+                "type": "media",
+                "media_id": "m1"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-6"
+            }
+          ]
+        },
+        {
+          "id": "a12",
+          "kind": "audio",
+          "name": "cam2",
+          "muted": true,
+          "angle": "a10",
+          "clips": [
+            {
+              "id": "c13",
+              "source": {
+                "type": "media",
+                "media_id": "m2"
+              },
+              "start": "3949/3200",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-10"
+            }
+          ]
+        },
+        {
+          "id": "a16",
+          "kind": "audio",
+          "name": "cam3",
+          "muted": true,
+          "angle": "a14",
+          "clips": [
+            {
+              "id": "c17",
+              "source": {
+                "type": "media",
+                "media_id": "m3"
+              },
+              "start": "7/2",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-14"
+            }
+          ]
+        },
+        {
+          "id": "a20",
+          "kind": "audio",
+          "name": "cam4",
+          "muted": true,
+          "angle": "a18",
+          "clips": [
+            {
+              "id": "c21",
+              "source": {
+                "type": "media",
+                "media_id": "m4"
+              },
+              "start": "517/1000",
+              "source_in": "0",
+              "duration": "20",
+              "link": "gs5-18"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "s22",
+      "name": "Multicam 編集",
+      "kind": "timeline",
+      "settings": {
+        "width": 7680,
+        "height": 4320,
+        "frame_rate": "60",
+        "sample_rate": 48000
+      },
+      "tracks": [
+        {
+          "id": "t23",
+          "kind": "video",
+          "name": "V1",
+          "clips": [
+            {
+              "id": "c24",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a6",
+                "audio_mode": "mixed"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "3",
+              "link": "gc26"
+            },
+            {
+              "id": "c27",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a10",
+                "audio_mode": "mixed"
+              },
+              "start": "3",
+              "source_in": "3",
+              "duration": "3",
+              "link": "gc26@3"
+            },
+            {
+              "id": "c28",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a14",
+                "audio_mode": "mixed"
+              },
+              "start": "6",
+              "source_in": "6",
+              "duration": "3",
+              "link": "gc26@3@6"
+            },
+            {
+              "id": "c29",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a18",
+                "audio_mode": "mixed"
+              },
+              "start": "9",
+              "source_in": "9",
+              "duration": "3",
+              "link": "gc26@3@6@9"
+            },
+            {
+              "id": "c30",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a6",
+                "audio_mode": "mixed"
+              },
+              "start": "12",
+              "source_in": "12",
+              "duration": "3",
+              "link": "gc26@3@6@9@12"
+            },
+            {
+              "id": "c31",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a10",
+                "audio_mode": "mixed"
+              },
+              "start": "15",
+              "source_in": "15",
+              "duration": "3",
+              "link": "gc26@3@6@9@12@15"
+            },
+            {
+              "id": "c32",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a14",
+                "audio_mode": "mixed"
+              },
+              "start": "18",
+              "source_in": "18",
+              "duration": "3",
+              "link": "gc26@3@6@9@12@15@18"
+            },
+            {
+              "id": "c33",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a18",
+                "audio_mode": "mixed"
+              },
+              "start": "21",
+              "source_in": "21",
+              "duration": "5/2",
+              "link": "gc26@3@6@9@12@15@18@21"
+            }
+          ]
+        },
+        {
+          "id": "t25",
+          "kind": "audio",
+          "name": "A1",
+          "clips": [
+            {
+              "id": "c26",
+              "source": {
+                "type": "timeline",
+                "timeline_id": "s5",
+                "angle_id": "a6",
+                "audio_mode": "mixed"
+              },
+              "start": "0",
+              "source_in": "0",
+              "duration": "47/2",
+              "link": "gc26"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

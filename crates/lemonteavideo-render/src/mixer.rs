@@ -1284,7 +1284,7 @@ mod channel_tests {
             let (p, seq, c) = project(AudioLayout::Stereo, &w, ChannelMap::Auto);
             let speed = if sp > 0 { Rational::integer(sp) } else { Rational::new(1, -sp) };
             let mut ed = Editor::new(p);
-            ed.apply(Command::SetClipSpeed { timeline_id: seq.clone(), clip_ids: vec![c.clone()], speed, change_pitch: pitch, ripple: false, keep_duration: false }).unwrap();
+            ed.apply(Command::SetClipSpeed { timeline_id: seq.clone(), clip_ids: vec![c.clone()], speed, change_pitch: pitch, ripple: false, keep_duration: false, linked: true }).unwrap();
             let cl = ed.project.sequence(&seq).unwrap().tracks[0].clips[0].clone();
             assert!((cl.duration.as_f64() - dur).abs() < 1e-9);
             let n = (R as f64 * (dur + 0.2)) as usize;
@@ -1423,6 +1423,7 @@ mod channel_tests {
                     chapters: false,
                     gpu: None,
                     frame_rate: None,
+                    sdr: false,
                 };
                 if codec == "flac" || codec.starts_with("pcm") {
                     let mut a = spec.encoder_args.clone();

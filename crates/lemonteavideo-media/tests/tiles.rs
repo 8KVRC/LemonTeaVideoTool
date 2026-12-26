@@ -67,8 +67,8 @@ fn manual_grid_reads_untitled_tracks() {
     let info = lemonteavideo_media::probe::probe_fx(&plain, Some(&fx)).unwrap();
     assert_eq!(info.video.as_ref().map(|v| (v.stream_index, v.width, v.height)), Some((0, 320, 240)));
     assert!(info.video_tracks.is_empty());
-    let mut a = VideoDecoder::open_with(&whole, 320, 240, OutFormat::Rgba, false).unwrap();
-    let mut b = VideoDecoder::open_fx(&plain, 320, 240, OutFormat::Rgba, false, Some(&fx)).unwrap();
+    let mut a = VideoDecoder::open_with(&whole, 320, 240, OutFormat::Yuv420p, false).unwrap();
+    let mut b = VideoDecoder::open_fx(&plain, 320, 240, OutFormat::Yuv420p, false, Some(&fx)).unwrap();
     assert!(b.tile_layout().is_some());
     for t in [0.0, 1.7] {
         a.seek(t).unwrap();
@@ -78,6 +78,12 @@ fn manual_grid_reads_untitled_tracks() {
     // 本数の合わない並びは、つながずに 1 本として読む
     let bad = lemonteavideo_core::SourceFx { tiles: Some(TileGrid { cols: 3, rows: 1, down: false }), ..Default::default() };
     assert!(VideoDecoder::open_fx(&plain, 160, 120, OutFormat::Rgba, false, Some(&bad)).unwrap().tile_layout().is_none());
+}
+
+/// 同じ絵か。RGBA は、タイルごとに色差をなめらかに広げてからつなぐので、つなぎ目（x = 160、y = 120）の 3 画素だけは、わずかに違ってよい
+fn same(a: &[u8], b: &[u8], fmt: OutFormat) -> bool {
+    let seam = |i: usize| fmt == OutFormat::Rgba && ((i / 4 % 320).abs_diff(160) <= 3 || (i / 4 / 320).abs_diff(120) <= 3);
+    a.len() == b.len() && a.iter().zip(b).enumerate().all(|(i, (a, b))| a == b || seam(i))
 }
 
 /// 元の 1 枚と、タイルをつないだものが同じ（無劣化なので画素まで同じ）。シークしても
@@ -94,7 +100,7 @@ fn joined_frames_match_whole() {
             let fb = b.next_frame().unwrap().unwrap();
             assert!((fa.pts_secs - fb.pts_secs).abs() < 1e-6);
             assert_eq!((fb.width, fb.height, fb.format), (320, 240, fmt));
-            assert!(fa.data == fb.data, "{fmt:?} {} 秒の絵が違う", fa.pts_secs);
+            assert!(same(&fa.data, &fb.data, fmt), "{fmt:?} {} 秒の絵が違う", fa.pts_secs);
         }
         for t in [2.0, 0.5, 1.7] {
             a.seek(t).unwrap();
@@ -102,7 +108,7 @@ fn joined_frames_match_whole() {
             let fa = a.next_frame().unwrap().unwrap();
             let fb = b.next_frame().unwrap().unwrap();
             assert!((fa.pts_secs - fb.pts_secs).abs() < 1e-6, "{} と {}", fa.pts_secs, fb.pts_secs);
-            assert!(fa.data == fb.data, "シークした {t} 秒の絵が違う");
+            assert!(same(&fa.data, &fb.data, fmt), "シークした {t} 秒の絵が違う");
         }
     }
 }

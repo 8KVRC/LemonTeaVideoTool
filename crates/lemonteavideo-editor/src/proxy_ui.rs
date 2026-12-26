@@ -2,7 +2,7 @@
 //!
 //! 作成は `lemonteavideo_media::proxy::create_many`（H.265 の .mkv。解像度・音声は環境設定）を別スレッドで実行する。
 //! GPU に割り振って同時に作り（GPU 1 台につき 1 本、デコーダーを複数持つ GPU だけその数。`proxy::decoder_count`）、できたものから素材にプロキシとして登録する
-//! （規約の場所 `Proxies/<名前>_Proxy.mkv`）。
+//! （規約の場所 `Proxies/<名前>_Proxy.mkv`。素材の隣に書けなければ、環境設定で決めたフォルダ）。
 
 use crate::state::{Doc, media_name};
 use eframe::egui::{self, RichText};
@@ -50,6 +50,8 @@ struct Job {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Event>,
     made: usize,
+    /// `made` のうち、素材の隣に書けないので環境設定のフォルダに作ったもの
+    spare: usize,
     errors: Vec<String>,
 }
 
@@ -82,7 +84,7 @@ impl ProxyUi {
     pub fn test_job(&mut self, doc: &Doc, id: &str, made: PathBuf) -> (impl FnOnce() + use<>, Arc<AtomicBool>) {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { doc_id: doc.id, items: vec![(id.into(), "a".into())], shared: Default::default(), cancel: cancel.clone(), rx, made: 0, errors: Vec::new() });
+        self.job = Some(Job { doc_id: doc.id, items: vec![(id.into(), "a".into())], shared: Default::default(), cancel: cancel.clone(), rx, made: 0, spare: 0, errors: Vec::new() });
         let id = id.to_string();
         let done = move || {
             tx.send(Event::Done(id, Ok((made, None, None)))).unwrap();
@@ -161,7 +163,7 @@ impl ProxyUi {
             });
             let _ = tx.lock().unwrap().send(Event::Finished);
         });
-        let n = self.job.insert(Job { doc_id: doc.id, items, shared, cancel, rx, made: 0, errors: Vec::new() }).items.len();
+        let n = self.job.insert(Job { doc_id: doc.id, items, shared, cancel, rx, made: 0, spare: 0, errors: Vec::new() }).items.len();
         tf!("{n} 個の素材のプロキシを作成します")
     }
 
@@ -199,12 +201,14 @@ impl ProxyUi {
         while let Ok(ev) = job.rx.try_recv() {
             match ev {
                 Event::Done(id, Ok((p, source_fx, alpha))) => {
+                    let spare = lemonteavideo_core::io::spare_proxy_dir().is_some_and(|d| p.starts_with(d));
                     let alpha = alpha.filter(|_| doc.editor.project.media(&id).is_some_and(|m| m.has_alpha()));
                     let proxy = Some(ProxyRef { path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx, alpha });
                     if let Err(e) = doc.apply(Command::SetProxy { media_id: id, proxy }) {
                         job.errors.push(e);
                     } else {
                         job.made += 1;
+                        job.spare += spare as usize;
                     }
                 }
                 Event::Done(id, Err(e)) => {
@@ -222,6 +226,9 @@ impl ProxyUi {
                 // 一覧は別の窓に（素材の数だけの行を状態の行に出さない）
                 tf!("プロキシを {} 個作成しました。作れなかったもの: {} 個", job.made, job.errors.len())
             };
+            if let Some(d) = lemonteavideo_core::io::spare_proxy_dir().filter(|_| job.spare > 0) {
+                *msg += &tf!(" (うち {n} 個は、素材の隣に書けないので次のフォルダに作りました: {dir})", n = job.spare, dir = d.display());
+            }
             self.failed = std::mem::take(&mut job.errors);
             if job.cancel.load(Ordering::Relaxed) {
                 *msg = tf!("プロキシの作成を中止しました ({} 個作成済み)", job.made);

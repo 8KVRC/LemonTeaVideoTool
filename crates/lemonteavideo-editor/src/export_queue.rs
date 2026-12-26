@@ -91,6 +91,9 @@ pub enum JobKind {
         /// フレームレート（None ならタイムラインの設定。タイムラインより低い値だけ）
         #[serde(default)]
         frame_rate: Option<lemonteavideo_core::Rational>,
+        /// HDR・広い色域のタイムラインを SDR にする（legacy）
+        #[serde(default)]
+        sdr: bool,
     },
     /// 動画サイト向け（`sites::Options::parse` の形: 「サイト,premium,short,hq,noaudio」）
     Site { options: String },
@@ -255,6 +258,7 @@ fn run_inner(
         chapters: false,
         gpu: None,
         frame_rate: None,
+        sdr: false,
     };
     let mut post_info = lemonteavideo_plugin::ltv::ExportInfo {
         output: s.output.clone(),
@@ -281,8 +285,9 @@ fn run_inner(
         pause.wait(cancel);
     };
     let r = match &s.kind {
-        JobKind::Normal { encoder_args, range, size, use_proxy, chroma, bit_depth, chapters, frame_rate, .. } => {
+        JobKind::Normal { encoder_args, range, size, use_proxy, chroma, bit_depth, chapters, frame_rate, sdr, .. } => {
             spec.frame_rate = *frame_rate;
+            spec.sdr = *sdr;
             spec.encoder_args = encoder_args.clone();
             spec.range = *range;
             spec.size = *size;
@@ -514,6 +519,9 @@ mod tests {
         }
         let old: QueueJob = serde_json::from_value(v).unwrap();
         assert!(old.in_queue() && !old.direct && old.finished.is_empty());
+        // 1.0.0 で入れたもの (HDR を SDR にする項目がない) は、今までどおりに書き出す
+        let kind: JobKind = serde_json::from_str(r#"{"kind":"normal","encoder_args":["-c:v","h264_nvenc"],"range":null,"size":[1920,1080],"use_proxy":false,"chroma":null,"bit_depth":null,"chapters":true,"audio_only":false,"frame_rate":null}"#).unwrap();
+        assert!(matches!(kind, JobKind::Normal { sdr: false, chapters: true, size: Some((1920, 1080)), .. }));
         let h = QueueJob { history: true, ..j };
         assert!(!h.waiting() && !h.in_queue());
         assert_eq!(now_label().len(), "2026-12-22 15:30".len());

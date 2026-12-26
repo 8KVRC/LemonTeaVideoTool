@@ -444,6 +444,10 @@ pub enum MediaAction {
     MakeProxies(Option<Vec<String>>),
     /// プロキシのファイルを選ぶ
     PickProxy(String),
+    /// 素材に使うファイルを選び直す
+    PickFile(String),
+    /// 見つからない素材を、フォルダの中からまとめて探す
+    FindInFolder(Vec<String>),
     /// 選んだ素材でマルチカメラのグループを作る（音声で同期）
     MakeMulticam(Vec<String>),
     /// 選んだ素材でグループを作る（前から並べる）
@@ -891,6 +895,7 @@ impl MediaUi {
                         row(ui, self.selected.contains(&m.id), thumb.as_ref(), icon, col, &media_name(&p, &m.id), &detail.join(tr!(" ・ ")), &badges).0
                     })
                     .inner;
+                let lost = if exists { String::new() } else { format!("\n{}", tr!("元のファイルが見つかりません。移したとき・名前を変えたときは、右クリックから直せます")) };
                 // 16K・32K の素材は、タイルに分かれているかも出す (乗せたときだけ調べる。ファイルごとに覚えている)
                 let tiles = match r.hovered().then(|| tile_label(&ctx, m)).flatten() {
                     Some(l) => format!("\n{l}"),
@@ -899,7 +904,7 @@ impl MediaUi {
                 let r = r.on_hover_text(tf!(
                     "{}{}\
 ダブルクリックで再生位置に置く。Ctrl で追加、Shift で範囲、左端の余白か空いた所からドラッグで枠の中を選べる (1 つ以上でグループ、2 つ以上でマルチカメラにできる)",
-                    m.path,
+                    format!("{}{lost}", m.path),
                     video.map(|v| format!("\
 {}x{} {} {}{}", v.width, v.height, crate::labels::fps_label(v.frame_rate), v.pix_fmt, tiles)).unwrap_or_default()
                 ));
@@ -916,6 +921,21 @@ impl MediaUi {
                 let is_video = video.is_some() && !still;
                 let multi = self.selected.len() >= 2 && self.selected.contains(&m.id);
                 r.context_menu(|ui| {
+                    // 見つからない素材があれば、場所を直すものを一番上に
+                    let lost: Vec<String> = context_targets(&self.selected, &m.id, &order).into_iter().filter(|id| p.media(id).is_some_and(|x| !crate::file_check::exists(&x.path))).collect();
+                    let pick_file = |ui: &mut egui::Ui| ui.button(tr!("ファイルを指定し直す...")).on_hover_text(tr!("この素材に使うファイルを選び直す (移した先のファイルなど)。タイムラインのクリップ・同期・文字起こしはそのまま")).clicked();
+                    if !lost.is_empty() {
+                        if !multi && pick_file(ui) {
+                            action = MediaAction::PickFile(m.id.clone());
+                            ui.close();
+                        }
+                        let label = if multi { tf!("見つからない {} 個をフォルダから探す...", lost.len()) } else { tr!("フォルダから探す...").to_string() };
+                        if ui.button(label).on_hover_text(tr!("選んだフォルダの中 (下のフォルダも) を名前と中身で探して、見つかったものの場所をまとめて直す。名前が変わっていても、中身が同じなら見つかります")).clicked() {
+                            action = MediaAction::FindInFolder(lost.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
                     if multi {
                         let ids: Vec<String> = order.iter().filter(|x| self.selected.contains(x)).cloned().collect();
                         if ui.button(tf!("選んだ {} 個でマルチカメラを作る (音声で同期)", ids.len())).clicked() {
@@ -972,6 +992,14 @@ impl MediaUi {
                             *msg = Some(e);
                         }
                         ui.close();
+                    }
+                    // 見つかっている素材でも、別のファイルに変えられる (前に選び間違えたときなど)
+                    if lost.is_empty() && !multi {
+                        ui.separator();
+                        if pick_file(ui) {
+                            action = MediaAction::PickFile(m.id.clone());
+                            ui.close();
+                        }
                     }
                     // フォルダへ移す（選んでいる素材すべて。この素材を選んでいなければこれだけ）
                     ui.separator();
@@ -1637,20 +1665,42 @@ mod tests {
         assert_eq!(press(&ids[..2], "マルチカメラ作成"), ("マルチカメラ", ids[..2].to_vec()));
         // 右クリックのメニュー: 1 つなら「この素材で」、選んでいる複数の 1 つなら「選んだ n 個で」
         for (sel, label, want) in [(&ids[..0], "この素材でグループを作る", &ids[1..2]), (&ids[..2], "選んだ 2 個でグループを作る", &ids[..2])] {
-            let mut p = Panel::new(3);
-            p.ui.select_many(sel.to_vec());
-            p.frames(2);
-            let at = p.row(&ids[1]).center();
-            let right = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
-            p.frame(vec![egui::Event::PointerMoved(at)]);
-            p.frame(vec![right(true)]);
-            p.frame(vec![right(false)]);
-            p.frames(20);
-            let at = p.text(label) + egui::vec2(4.0, 4.0);
-            p.frame(vec![egui::Event::PointerMoved(at)]);
-            p.frame(vec![button(at, true)]);
-            p.frame(vec![button(at, false)]);
+            let p = menu(sel, &ids[1], label);
             assert!(matches!(&p.action, MediaAction::MakeGroup(v) if v == want), "{label}");
+        }
+    }
+
+    /// 素材 3 つの一覧で `sel` を選び、`row` を右クリックしてメニューの `label` を押したところ
+    fn menu(sel: &[String], row: &str, label: &str) -> Panel {
+        let mut p = Panel::new(3);
+        p.ui.select_many(sel.to_vec());
+        p.frames(2);
+        let at = p.row(row).center();
+        let right = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        p.frame(vec![egui::Event::PointerMoved(at)]);
+        p.frame(vec![right(true)]);
+        p.frame(vec![right(false)]);
+        p.frames(20);
+        let at = p.text(label) + egui::vec2(4.0, 4.0);
+        p.frame(vec![egui::Event::PointerMoved(at)]);
+        p.frame(vec![button(at, true)]);
+        p.frame(vec![button(at, false)]);
+        p
+    }
+
+    /// 見つからない素材の右クリック: 1 つならファイルを指定するかフォルダから探す、選んでいる複数の 1 つならまとめて探す
+    /// (選んでいない素材を右クリックしたら、それだけ)
+    #[test]
+    fn missing_items_can_be_looked_for() {
+        let ids = Panel::new(3).ids;
+        assert!(matches!(&menu(&[], &ids[1], "ファイルを指定し直す...").action, MediaAction::PickFile(id) if *id == ids[1]));
+        for (sel, row, label, want) in [
+            (&ids[..0], &ids[1], "フォルダから探す...", &ids[1..2]),
+            (&ids[..2], &ids[1], "見つからない 2 個をフォルダから探す...", &ids[..2]),
+            (&ids[..2], &ids[2], "フォルダから探す...", &ids[2..]),
+        ] {
+            let p = menu(sel, row, label);
+            assert!(matches!(&p.action, MediaAction::FindInFolder(v) if v == want), "{label}");
         }
     }
 

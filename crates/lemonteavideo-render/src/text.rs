@@ -104,11 +104,27 @@ struct Fill {
 struct Grad {
     end: [u8; 4],
     angle: f64,
+    /// くり返しの回数（0 = くり返さない）と、流れた量（何回分か）
+    repeat: f64,
+    shift: f64,
     /// 何番目の要素の、何行目か
     part: usize,
     line: usize,
     /// 文字ブロックの中心から (x, y) の所の割合 = `at[0] * x + at[1] * y + at[2]`（`Inks::place` で決める）
     at: [f64; 3],
+}
+
+impl Grad {
+    /// 文字ブロックの中心から (x, y) の所の、終わりの色の割合。くり返しは、始まりの色から終わりの色へ行って戻るなめらかな波
+    fn share(&self, x: f64, y: f64) -> f32 {
+        let s = self.at[0] * x + self.at[1] * y + self.at[2];
+        (if self.repeat > 0.0 { 0.5 - 0.5 * (std::f64::consts::TAU * (self.repeat * s - self.shift)).cos() } else { s }) as f32
+    }
+}
+
+/// 要素のグラデーションが流れる文字か（毎フレーム色が変わるので、描いた画像を使い回さない）
+pub(crate) fn flows(style: &TextStyle) -> bool {
+    style.parts.iter().any(|p| (!p.ranges.is_empty() || p.underline) && p.gradient.as_ref().is_some_and(|g| g.flows()))
 }
 
 impl Inks {
@@ -119,8 +135,8 @@ impl Inks {
         let mut id = |i: usize, line: usize| {
             let p = &style.parts[i];
             let Some(color) = parse_color(&p.color) else { return 0 };
-            let end = p.gradient.as_ref().and_then(|g| Some((parse_color(&g.color)?, g.angle)));
-            let f = Fill { color, grad: end.map(|(end, angle)| Grad { end, angle, part: i, line, at: [0.0; 3] }) };
+            let grad = p.gradient.as_ref().and_then(|g| Some(Grad { end: parse_color(&g.color)?, angle: g.angle, repeat: g.repeat, shift: g.shift, part: i, line, at: [0.0; 3] }));
+            let f = Fill { color, grad };
             let k = fills.iter().position(|x| *x == f).unwrap_or_else(|| {
                 fills.push(f);
                 fills.len() - 1
@@ -171,7 +187,7 @@ impl Inks {
         let of = |k: u16| match self.fills.get((k as usize).wrapping_sub(1)) {
             None => base,
             Some(Fill { color, grad: None }) => color.map(|v| v as f32),
-            Some(Fill { color, grad: Some(g) }) => mix(*color, g.end, (g.at[0] * x + g.at[1] * y + g.at[2]) as f32),
+            Some(Fill { color, grad: Some(g) }) => mix(*color, g.end, g.share(x, y)),
         };
         match ink {
             [a, b, _] if a == b => of(a),
@@ -518,7 +534,7 @@ impl TextRenderer {
     }
 
     /// グラデーションの付いた要素（`TextPart::gradient`）の範囲。行ごとに、行の向きはその行にある要素の字（空白を除く。下線も要素の色なら下線も）の
-    /// 端から端まで、もう一方は行の箱（縦書きは列の太さ）
+    /// 端から端まで、もう一方は行の箱（縦書きは列の太さ）。くり返すグラデーションは、どの要素・どの行でも文字全体（要素どうし・行どうしで模様がつながる）
     pub fn part_boxes_xy(&mut self, text: &str, style: &TextStyle, xy: [f64; 2]) -> Result<Vec<PartBox>> {
         if style.parts.iter().all(|p| p.gradient.is_none()) {
             return Ok(Vec::new());
@@ -526,7 +542,18 @@ impl TextRenderer {
         let LineBoxes { lines, box_h, .. } = self.line_boxes_xy(text, style, xy)?;
         let chars = self.units_xy(text, style, 0, xy)?;
         let mut out = Vec::new();
+        // 文字全体の、行の向き・もう一方の (端, 端)
+        let filled = || lines.iter().filter(|l| l.1 > l.0);
+        let (a, b) = filled().fold((f64::MAX, f64::MIN), |m, l| (m.0.min(l.0), m.1.max(l.1)));
+        let (c, d) = filled().fold((f64::MAX, f64::MIN), |m, l| (m.0.min(l.2 - box_h / 2.0), m.1.max(l.2 + box_h / 2.0)));
         for (part, p) in style.parts.iter().enumerate().filter(|(_, p)| p.gradient.is_some()) {
+            if p.gradient.as_ref().is_some_and(|g| g.repeat > 0.0) {
+                let (cx, cy, w, h) = ((a + b) / 2.0, (c + d) / 2.0, b - a, d - c);
+                if b > a {
+                    out.extend((0..lines.len()).map(|line| if style.vertical { PartBox { part, line, cx: cy, cy: cx, w: h, h: w } } else { PartBox { part, line, cx, cy, w, h } }));
+                }
+                continue;
+            }
             let lined = p.underline && style.underline.is_some_and(|u| u.width > 0.0);
             let mut spans: Vec<Option<(f64, f64)>> = lines.iter().map(|l| (lined && l.1 > l.0).then_some((l.0, l.1))).collect();
             for u in chars.iter().filter(|u| p.ranges.iter().any(|[a, b]| (*a..*b).contains(&u.start))) {
@@ -887,8 +914,9 @@ impl TextRenderer {
     pub fn render_painted(&mut self, text: &str, style: &TextStyle, xy: [f64; 2], paint: Option<&TextPaint>) -> Result<RgbaImage> {
         let border = paint.map_or(0.0, |p| p.border.max(0.0));
         let (key, sh) = self.shape(text, style, xy, border, paint.is_some_and(|p| p.needs_lines()), paint.and_then(|p| p.join))?;
-        // 色送りの途中の画像だけ形を覚えておく（ほかは描いた画像を `Sources` が使い回す）
-        if !paint.is_some_and(|p| p.is_live()) {
+        // 毎フレーム色が変わる文字（色送りの途中・流れるグラデーション）だけ形を覚えておく（ほかは描いた画像を `Sources` が使い回す）
+        let live = paint.is_some_and(|p| p.is_live()) || flows(style);
+        if !live {
             self.shapes.retain(|(k, _)| *k != key);
         }
         let (w, h) = (sh.w, sh.h);
@@ -962,8 +990,8 @@ impl TextRenderer {
             }
         });
         if let Some(shd) = style.shadow.as_ref().filter(|s| s.opacity > 0.0) {
-            // 色がすべて不透明なら、シャドウの形は文字の形だけで決まる: 色送りの毎フレームで使い回す
-            let cache = paint.is_some_and(|p| p.is_live() && p.opaque()) && fill[3] == 255 && (!has_edge || outline[3] == 255) && inks.as_ref().is_none_or(|k| k.fills.iter().all(|f| f.color[3] == 255 && f.grad.as_ref().is_none_or(|g| g.end[3] == 255)));
+            // 色がすべて不透明なら、シャドウの形は文字の形だけで決まる: 色だけが変わる毎フレームで使い回す
+            let cache = live && paint.is_none_or(|p| p.opaque()) && fill[3] == 255 && (!has_edge || outline[3] == 255) && inks.as_ref().is_none_or(|k| k.fills.iter().all(|f| f.color[3] == 255 && f.grad.as_ref().is_none_or(|g| g.end[3] == 255)));
             let skey = format!("{key}\u{0}{ring}\u{0}{}\u{0}{}\u{0}{}", shd.blur, shd.distance, shd.angle);
             let m = match self.shadows.iter().find(|(k, _)| cache && *k == skey) {
                 Some((_, m)) => m.clone(),
@@ -2146,7 +2174,7 @@ mod tests {
     #[test]
     fn part_gradient_spans_the_part() {
         let mut r = TextRenderer::default();
-        let grad = |ranges: &[[usize; 2]], angle: f64, underline: bool| lemonteavideo_core::TextPart { gradient: Some(lemonteavideo_core::TextPartGradient { color: "#0000FF".into(), angle }), underline, ..part(ranges, "#FF0000") };
+        let grad = |ranges: &[[usize; 2]], angle: f64, underline: bool| lemonteavideo_core::TextPart { gradient: Some(lemonteavideo_core::TextPartGradient { color: "#0000FF".into(), angle, ..Default::default() }), underline, ..part(ranges, "#FF0000") };
         for vertical in [false, true] {
             let st = TextStyle { size: 80.0, outline_width: 0.0, vertical, ..Default::default() };
             let text = "■■■■■\n■■";
@@ -2189,6 +2217,74 @@ mod tests {
         bad.gradient.as_mut().unwrap().color = "nope".into();
         let img = r.render("■■■■", &TextStyle { parts: vec![bad], size: 80.0, ..Default::default() }).unwrap();
         assert_eq!(at(&img, 100.0, 0.0), [255, 0, 0, 255]);
+    }
+
+    /// くり返すグラデーション: 要素・行によらず、文字全体の端から端までに決めた回数の 1 つの波になる（要素どうしでつながる）。
+    /// 進めると、向きの方へ動く。下線だけの要素も同じ波
+    #[test]
+    fn repeating_gradient_is_one_wave() {
+        let mut r = TextRenderer::default();
+        for vertical in [false, true] {
+            let along = if vertical { 90.0 } else { 0.0 };
+            let wave = |ranges: &[[usize; 2]], angle: f64, repeat: f64, shift: f64, underline: bool| {
+                let gradient = Some(lemonteavideo_core::TextPartGradient { color: "#0000FF".into(), angle, repeat, speed: 1.0, shift });
+                lemonteavideo_core::TextPart { gradient, underline, ..part(ranges, "#FF0000") }
+            };
+            let st = TextStyle { size: 80.0, outline_width: 0.0, vertical, ..Default::default() };
+            let text = "■■■■■■■\n■■■";
+            let Ok(units) = r.units(text, &st, 0) else { return };
+            let line = r.line_boxes_xy(text, &st, [1.0, 1.0]).unwrap().lines[0];
+            // 文字の真ん中の、文字全体（1 行目の端から端）の中の位置
+            let place = |u: &TextUnit| ((if vertical { u.cy } else { u.cx }) - line.0) / (line.1 - line.0);
+            for (angle, repeat, shift) in [(along, 1.0, 0.0), (along, 2.0, 0.25), (along, 0.5, 0.0), (along + 180.0, 1.5, 0.6)] {
+                let parts = vec![wave(&[[0, 2], [9, 10]], angle, repeat, shift, false), wave(&[[2, 7], [8, 9], [10, 11]], angle, repeat, shift, false)];
+                let img = r.render(text, &TextStyle { parts, ..st.clone() }).unwrap();
+                for u in &units {
+                    let c = at(&img, u.cx, u.cy);
+                    let s = if angle == along { place(u) } else { 1.0 - place(u) };
+                    let want = 0.5 - 0.5 * (std::f64::consts::TAU * (repeat * s - shift)).cos();
+                    assert!(c[1] == 0 && c[3] == 255 && (c[2] as f64 / 255.0 - want).abs() < 0.03, "縦書き {vertical} {angle}/{repeat}/{shift} {} 番目: {c:?} / {want:.3}", u.start);
+                }
+            }
+            // 進めると向きの方へ: 終わりの色の山が、真ん中 (4 番目の字) から後ろ (6 番目) へ
+            let peak = |r: &mut TextRenderer, shift: f64| {
+                let img = r.render(text, &TextStyle { parts: vec![wave(&[[0, 11]], along, 1.0, shift, false)], ..st.clone() }).unwrap();
+                (0..7).max_by_key(|&i| at(&img, units[i].cx, units[i].cy)[2]).unwrap()
+            };
+            assert_eq!((peak(&mut r, 0.0), peak(&mut r, 2.0 / 7.0)), (3, 5));
+        }
+        // 下線だけの要素も、上の字と同じ波
+        let part2 = |ranges: &[[usize; 2]], underline: bool| {
+            let gradient = Some(lemonteavideo_core::TextPartGradient { color: "#0000FF".into(), repeat: 2.0, shift: 0.1, ..Default::default() });
+            lemonteavideo_core::TextPart { gradient, underline, ..part(ranges, "#FF0000") }
+        };
+        let st = TextStyle { size: 80.0, outline_width: 0.0, parts: vec![part2(&[[0, 5]], false), part2(&[], true)], underline: Some(lemonteavideo_core::TextUnderline { width: 12.0, gap: 14.0 }), ..Default::default() };
+        let img = r.render("■■■■■", &st).unwrap();
+        for u in r.units("■■■■■", &st, 0).unwrap() {
+            let column: Vec<[u8; 4]> = (0..img.h).map(|y| at(&img, u.cx, y as f64 + 0.5 - img.h as f64 / 2.0)).collect();
+            // 字と下線の 2 つに分かれている
+            let bars = column.windows(2).filter(|w| w[0][3] < 255 && w[1][3] == 255).count();
+            let ink: Vec<u8> = column.iter().filter(|c| c[3] == 255).map(|c| c[2]).collect();
+            assert!(bars == 2 && ink.iter().all(|c| c.abs_diff(ink[0]) <= 1), "字と下線が同じ色: {bars} 本 {ink:?}");
+        }
+    }
+
+    /// 流れるグラデーションでは、字の形とシャドウの形を 1 つ覚えて使い回す（毎フレーム変わるのは色だけ）。絵は、覚えずに描いたものと同じ
+    #[test]
+    fn flowing_text_reuses_the_shape() {
+        let mut r = TextRenderer::default();
+        let st = |shift: f64| {
+            let gradient = Some(lemonteavideo_core::TextPartGradient { color: "#00FFFF".into(), repeat: 1.0, speed: 0.5, shift, ..Default::default() });
+            TextStyle { shadow: Some(Default::default()), parts: vec![lemonteavideo_core::TextPart { gradient, ..part(&[[0, 1]], "#FF0000") }], ..Default::default() }
+        };
+        let Ok(a) = r.render("歌詞", &st(0.0)) else { return };
+        let b = r.render("歌詞", &st(0.3)).unwrap();
+        assert_eq!((r.shapes.len(), r.shadows.len()), (1, 1));
+        assert_eq!(TextRenderer::default().render("歌詞", &st(0.3)).unwrap(), b);
+        assert_ne!(a, b);
+        // 流れない文字の形は覚えない
+        r.render("歌詞", &TextStyle { parts: Vec::new(), ..st(0.0) }).unwrap();
+        assert_eq!(r.shapes.len(), 1);
     }
 
     /// 縦書きの下線は列の右側

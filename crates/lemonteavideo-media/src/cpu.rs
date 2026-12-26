@@ -267,6 +267,12 @@ pub fn filter_threads() -> usize {
 
 const FILTER_THREADS_DEFAULT: usize = 4;
 
+/// 大きな絵 1 枚の色の変換（`exact_rgb`）を分けるスレッドの数: 論理数の半分（4〜12）。CPU での合成の途中で待つ所なので、
+/// 層の数だけグラフのある `filter_threads` より多くする。`LEMONTEAVIDEO_FILTER_THREADS` で上書き
+pub fn convert_threads() -> usize {
+    env_count("LEMONTEAVIDEO_FILTER_THREADS").unwrap_or_else(|| (Topology::get().logical_count() / 2).clamp(FILTER_THREADS_DEFAULT, 12))
+}
+
 /// グラフのスレッドの数を決める（フィルタを足す前に呼ぶ。スレッドは最初のフィルタを足したときに作られる）
 pub fn set_graph_threads(g: &mut ffmpeg_next::filter::Graph, n: usize) {
     unsafe { (*g.as_mut_ptr()).nb_threads = n.min(i32::MAX as usize) as i32 };

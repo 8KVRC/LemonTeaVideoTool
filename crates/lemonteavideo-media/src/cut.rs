@@ -79,6 +79,8 @@ pub struct Segment {
 /// ffmpeg の `-ss` に足す秒数。B フレームのある動画では、ffmpeg は表示時刻で探せない形式のときに 3/23 秒手前を探す。
 /// MKV・WebM の索引は表示時刻なので、キーフレームちょうどを指定しても 1 つ前のキーフレームから切り出される。その分を先に足しておく
 /// （MOV・MP4 は手前を探さない。TS は手前を探すことで正しいキーフレームに着く）
+pub(crate) const MKV_SEEK_LEAD: f64 = 0.130435;
+
 fn seek_lead(path: &Path) -> f64 {
     init();
     let Ok(ictx) = ff::format::input(path) else { return 0.0 };
@@ -86,7 +88,7 @@ fn seek_lead(path: &Path) -> f64 {
         return 0.0;
     }
     let delayed = ictx.streams().any(|s| unsafe { (*s.parameters().as_ptr()).video_delay } > 0);
-    if delayed { 0.130435 } else { 0.0 }
+    if delayed { MKV_SEEK_LEAD } else { 0.0 }
 }
 
 /// 入力の範囲と場所の引数（`start` はキーフレームの時刻）。`-ss` をずらした分は `-itsoffset` で戻し、ほかの入力との時刻の関係を保つ
@@ -98,24 +100,6 @@ fn input_args(path: &Path, start: f64, end: f64) -> Vec<String> {
         a.extend(["-itsoffset".into(), format!("{lead:.6}")]);
     }
     a.extend(["-ss".into(), format!("{:.6}", start + lead), "-to".into(), format!("{:.6}", end + lead), "-i".into(), path.to_string_lossy().into_owned()]);
-    a
-}
-
-/// 1 区間を無劣化で切り出す ffmpeg 引数
-pub fn segment_args(input: &Path, seg: Segment, output: &Path) -> Vec<String> {
-    let mut a: Vec<String> = ["-hide_banner", "-y", "-loglevel", "error"].iter().map(|s| s.to_string()).collect();
-    a.extend(input_args(input, seg.start, seg.end));
-    a.extend([
-        "-map".into(),
-        "0".into(),
-        "-c".into(),
-        "copy".into(),
-        "-avoid_negative_ts".into(),
-        "make_zero".into(),
-        "-map_metadata".into(),
-        "0".into(),
-        output.to_string_lossy().into_owned(),
-    ]);
     a
 }
 
@@ -168,13 +152,13 @@ pub struct StreamInfo {
     pub profile: String,
 }
 
-/// ファイルの中のストリームの一覧
+/// ファイルの中のストリームの一覧。タイムコードと章のトラックは除く (切り出し・変換では写さずに、入れ物の書き手が作り直す。`remux::remade`)
 pub fn streams(path: &Path) -> Result<Vec<StreamInfo>> {
     init();
     let ictx = ff::format::input(path)?;
-    let big = crate::big_copy::big_of(&ictx);
+    let big = crate::remux::big_of(&ictx);
     let mut out = Vec::new();
-    for st in ictx.streams() {
+    for st in ictx.streams().filter(|s| !crate::remux::remade(s)) {
         let par = st.parameters();
         let attached = st.disposition().contains(ff::format::stream::Disposition::ATTACHED_PIC);
         let kind = match par.medium() {
@@ -353,16 +337,59 @@ pub fn multi_segment_args(inputs: &[CutInput], output: &Path) -> Vec<String> {
 }
 
 /// `multi_segment_args` を ffmpeg.exe に渡せない入力か (残すストリームに、大きすぎて FFmpeg が読めない映像がある)。
-/// そのときは `copy_segment`・`big_copy::concat` を使う
+/// そのときは `copy_segment`・`join_files` を使う
 pub fn needs_in_app(inputs: &[CutInput]) -> bool {
-    inputs.iter().any(|i| crate::big_copy::big_video(&i.path).is_some_and(|b| i.maps.contains(&b.stream)))
+    inputs.iter().any(|i| crate::remux::big_video(&i.path).is_some_and(|b| i.maps.contains(&b.stream)))
 }
 
-/// `multi_segment_args` と同じ切り出しを、このアプリの中で行う (32K の映像があるとき)
+/// 元から 1 回で書けないとき (`joins_at_once`)、`multi_segment_args` の代わりに、このアプリの中で切り出すか: ffmpeg.exe には渡せないときと、HDD にあるファイルのとき (大きく読み、同じ HDD なら
+/// 読むのと書くのを交互にするので速い。できるファイルは同じ)
+pub fn in_app(inputs: &[CutInput], output: &Path) -> bool {
+    use crate::remux::{proven_input, proven_output};
+    needs_in_app(inputs) || (proven_output(output) && inputs.iter().any(|i| crate::drive_queue::on_hdd(&i.path)) && inputs.iter().all(|i| proven_input(&i.path)))
+}
+
+/// `concat_args` の代わりに、このアプリの中でつなぐか (`join_files`)。MOV・MP4 の PCM は、ffmpeg.exe ではつなぎ目のたびに音声が前へずれていくので、
+/// できる形式ならいつも
+pub fn join_in_app(parts: &[PathBuf], output: &Path) -> bool {
+    use crate::remux::{proven_input, proven_output};
+    needs_join_in_app(parts) || proven_output(output) && parts.first().is_some_and(|p| proven_input(p))
+}
+
+/// `concat_args` と同じ結合を、このアプリの中で行う (MOV・MP4 の PCM の隙間は、無音で埋める)
+pub fn join_files(parts: &[PathBuf], output: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
+    crate::remux::concat(parts, output, crate::remux::Options { fill: true, ..Default::default() }, cancel, progress)
+}
+
+/// ffmpeg.exe ではつなげないか (`needs_in_app` と同じ理由)
+pub fn needs_join_in_app(parts: &[PathBuf]) -> bool {
+    parts.first().is_some_and(|p| crate::remux::big_video(p).is_some())
+}
+
+/// `multi_segment_args` と同じ切り出しを、このアプリの中で行う
 pub fn copy_segment(inputs: &[CutInput], output: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
-    let list: Vec<crate::big_copy::Input> = inputs.iter().map(|i| crate::big_copy::Input { path: i.path.clone(), start: i.start, end: Some(i.end) }).collect();
+    let list: Vec<crate::remux::Input> = inputs.iter().map(|i| crate::remux::Input { path: i.path.clone(), start: i.start, end: Some(i.end), zero: None }).collect();
     let order: Vec<(usize, usize)> = inputs.iter().enumerate().flat_map(|(n, i)| i.maps.iter().map(move |m| (n, *m))).collect();
-    crate::big_copy::copy(&list, &order, output, crate::big_copy::Options { make_zero: true, faststart: false }, cancel, progress)
+    crate::remux::copy(&list, &order, output, crate::remux::Options { make_zero: true, ..Default::default() }, cancel, progress)
+}
+
+/// 区間ごとの入力 `pieces` (1 つだけでもよい) を、元から 1 回で `output` に書けるか (`remux::joinable`)
+pub fn joins_at_once(pieces: &[&[CutInput]], output: &Path) -> bool {
+    crate::remux::proven_output(output) && crate::remux::joinable(&parts_of(pieces))
+}
+
+/// 区間ごとの入力 `pieces` を、順につないで `output` に書く (`remux::join`)。範囲の端のコマが抜けず、つなぐときも、区間ごとのファイルを作ってから
+/// つなぐ (`join_files`) より読み書きが半分で済む。できない形式だけ、`copy_segment`・ffmpeg.exe で切り出す
+pub fn join_at_once(pieces: &[&[CutInput]], output: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
+    crate::remux::join(&parts_of(pieces), output, Default::default(), cancel, progress)
+}
+
+fn parts_of(pieces: &[&[CutInput]]) -> Vec<crate::remux::Part> {
+    let part = |inputs: &&[CutInput]| crate::remux::Part {
+        inputs: inputs.iter().map(|i| crate::remux::Input { path: i.path.clone(), start: i.start, end: Some(i.end), zero: None }).collect(),
+        order: inputs.iter().enumerate().flat_map(|(n, i)| i.maps.iter().map(move |m| (n, *m))).collect(),
+    };
+    pieces.iter().map(part).collect()
 }
 
 /// 区間ファイルを結合する concat リスト（ffconcat 形式）の内容
@@ -385,7 +412,8 @@ pub fn concat_args(list_file: &Path, output: &Path) -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .chain([list_file.to_string_lossy().into_owned()])
-    .chain(["-map", "0", "-c", "copy"].iter().map(|s| s.to_string()))
+    // タイムコードのトラック (切り出したファイルに自動で付くことがある) は、つなげないので除く
+    .chain(["-map", "0", "-map", "-0:d", "-ignore_unknown", "-c", "copy"].iter().map(|s| s.to_string()))
     .chain([output.to_string_lossy().into_owned()])
     .collect()
 }
@@ -560,7 +588,7 @@ mod tests {
                 let k = keyframe_at_or_before(&keyframes(src).unwrap(), 30.5);
                 assert!((k - 30.0).abs() < 0.05, "{k}");
                 let out = dir.join("cut.mp4");
-                assert!(std::process::Command::new(&ff).args(segment_args(src, Segment { start: k, end: k + 1.9 }, &out)).status().unwrap().success());
+                assert!(std::process::Command::new(&ff).args(multi_segment_args(&[CutInput { path: src.clone(), start: k, end: k + 1.9, maps: vec![0] }], &out)).status().unwrap().success());
                 assert_eq!(keyframes(&out).unwrap().len(), 1, "{src:?}");
             }
         } else {

@@ -18,5 +18,6 @@ lemonteavideo-core.workspace = true
 lemonteavideo-media.workspace = true
 whisper-rs = "0.16"
 thiserror.workspace = true
-ureq = "3"
-sha2 = "0.10"
+# 3.6 から暗号の部品が ring から aws-lc (C とアセンブリ。ビルドに CMake が要る) に変わる。モデルのダウンロードと新しい版の確認には 3.5 で足りる
+ureq = "~3.5"
+sha2 = "0.11"

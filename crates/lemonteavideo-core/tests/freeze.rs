@@ -72,7 +72,7 @@ fn insert_shifts_everything() {
     }
     assert_eq!(fc.source_duration(), Rational::ZERO);
     // 静止画の速度は変えられない。保存して読み直しても同じ
-    assert!(t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![f.clone()], speed: r(2), change_pitch: false, ripple: false, keep_duration: false }).is_err());
+    assert!(t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![f.clone()], speed: r(2), change_pitch: false, ripple: false, keep_duration: false, linked: true }).is_err());
     let (p2, _) = io::load_from_str(&io::to_string(&t.ed.project)).unwrap();
     assert_eq!(p2.sequences, t.ed.project.sequences);
     assert!(t.ed.undo());
@@ -96,7 +96,7 @@ fn above_places_on_upper_track() {
     assert_eq!(spans(&t, &nt), vec![(r(4), r(6), r(4), true)]);
     // 速度を変えたクリップは、その時刻の素材のフレーム（すぐ上は今足したトラック）
     let b = add(&mut t, &v1, 20, 0, 10);
-    t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![b.clone()], speed: r(2), change_pitch: false, ripple: false, keep_duration: false }).unwrap();
+    t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![b.clone()], speed: r(2), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap();
     freeze(&mut t, &b, 22, FreezePlacement::Above).unwrap();
     assert_eq!(spans(&t, &nt).last().unwrap(), &(r(22), r(24), r(4), true));
     // 範囲の外は断る

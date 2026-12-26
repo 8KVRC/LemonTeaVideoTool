@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
 lemonteavideo-media.workspace = true
 lemonteavideo-ui.workspace = true
 eframe = "0.38"

@@ -136,7 +136,7 @@ impl PackageUi {
         r
     }
 
-    fn start(&mut self, d: Dialog, dest: PathBuf) {
+    fn start(&mut self, mut d: Dialog, dest: PathBuf) {
         let total = d.bundle.total_size();
         let job = Job { which: d.which, dest: dest.clone(), to_folder: d.to_folder, total, done: Arc::default(), cancel: Arc::default(), result: Arc::default() };
         let (done, cancel, result) = (job.done.clone(), job.cancel.clone(), job.result.clone());
@@ -145,6 +145,9 @@ impl PackageUi {
                 done.fetch_add(n, Ordering::Relaxed);
                 !cancel.load(Ordering::Relaxed)
             };
+            // 同じ HDD の中で写すものは、読むのと書くのを交互に (同時だと、ヘッドが行き来して半分の速さも出ない)
+            let to = if d.to_folder { &dest } else { dest.parent().unwrap_or(&dest) };
+            d.bundle.mark_same_hdd(&|f| lemonteavideo_media::drive_queue::same_hdd(f, to));
             let r = if d.to_folder { collab::write_folder(&d.bundle, &d.project_name, &dest, &mut progress) } else { collab::write_zip(&d.bundle, &d.project_name, &dest, dos_now(), &mut progress) };
             let r = r.map(|()| {
                 let b = &d.bundle;
@@ -178,7 +181,9 @@ impl PackageUi {
         let done = job.done.load(Ordering::Relaxed);
         egui::Window::new(job.which.title()).id(egui::Id::unique("package_progress")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(tf!("{} に{}...", job.dest.display(), if job.to_folder { tr!("コピー中") } else { tr!("書き込み中") }));
-            ui.add(egui::ProgressBar::new(if job.total > 0 { done as f32 / job.total as f32 } else { 0.0 }).text(format!("{} / {}", fmt_size(done), fmt_size(job.total))));
+            // 写し終えて、ディスクまで書き終えるのを待っているとき
+            let text = if job.total > 0 && done >= job.total { tr!("仕上げ中...").to_string() } else { format!("{} / {}", fmt_size(done), fmt_size(job.total)) };
+            ui.add(egui::ProgressBar::new(if job.total > 0 { done as f32 / job.total as f32 } else { 0.0 }).text(text));
             if ui.button(tr!("キャンセル")).clicked() {
                 job.cancel.store(true, Ordering::Relaxed);
             }

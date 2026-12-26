@@ -162,6 +162,12 @@ pub fn exists(p: impl AsRef<Path>) -> bool {
     lookup(p.as_ref()).exists
 }
 
+/// ファイルがあると分かっているか。まだ分からなければ false（`exists` は true）
+pub fn found(p: impl AsRef<Path>) -> bool {
+    let p = p.as_ref();
+    lookup(p).exists && lock().map.get(p).is_some_and(|e| e.known)
+}
+
 /// 更新日時（ファイルがなければ・まだ分からなければ None）
 pub fn modified(p: impl AsRef<Path>) -> Option<SystemTime> {
     lookup(p.as_ref()).modified

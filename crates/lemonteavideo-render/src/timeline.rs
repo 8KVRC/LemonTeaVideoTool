@@ -1273,7 +1273,7 @@ mod tests {
         let r = Rational::integer;
         let v = ed.apply(Command::AddClip { timeline_id: seq.clone(), track_id: vt, source: src.clone(), start: r(0), source_in: r(10), duration: r(10), link: Some("L".into()) }).unwrap().created[0].clone();
         let a = ed.apply(Command::AddClip { timeline_id: seq.clone(), track_id: at, source: src, start: r(0), source_in: r(10), duration: r(10), link: Some("L".into()) }).unwrap().created[0].clone();
-        ed.apply(Command::SetClipSpeed { timeline_id: seq.clone(), clip_ids: vec![v.clone(), a], speed: r(2), change_pitch: true, ripple: false, keep_duration: false }).unwrap();
+        ed.apply(Command::SetClipSpeed { timeline_id: seq.clone(), clip_ids: vec![v.clone(), a], speed: r(2), change_pitch: true, ripple: false, keep_duration: false, linked: true }).unwrap();
         let time = |ed: &Editor, t: f64| TimelineView::new(&ed.project, &seq).unwrap().video_at(t).map(|x| x.1);
         assert_eq!(time(&ed, 1.5), Some(13.0));
         let au = TimelineView::new(&ed.project, &seq).unwrap().audio_at(1.5);
@@ -1936,7 +1936,7 @@ mod tests {
         let gt = ed.apply(Command::AddTrack { timeline_id: g.clone(), kind: TrackKind::Video, name: "V1".into() }).unwrap().created[0].clone();
         let dur = Rational::from_frames(n / 2, fps);
         let c = ed.apply(Command::AddClip { timeline_id: g.clone(), track_id: gt, source: ClipSource::Sequence { timeline_id: seq.clone(), angle_id: None, audio_mode: Default::default() }, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::from_frames(n, fps), link: None }).unwrap().created[0].clone();
-        ed.apply(Command::SetClipSpeed { timeline_id: g.clone(), clip_ids: vec![c], speed: Rational::integer(2), change_pitch: false, ripple: false, keep_duration: false }).unwrap();
+        ed.apply(Command::SetClipSpeed { timeline_id: g.clone(), clip_ids: vec![c], speed: Rational::integer(2), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap();
         let v = TimelineView::new(&ed.project, &g).unwrap();
         assert!(v.frame_at_r(dur - Rational::from_frames(1, fps)).is_empty());
         assert!(!v.frame_at_r(dur - Rational::from_frames(2, fps)).is_empty());

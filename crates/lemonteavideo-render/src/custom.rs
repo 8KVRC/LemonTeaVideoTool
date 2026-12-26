@@ -8,9 +8,12 @@
 //! - 引数は `-c:v 映像 [映像の引数] (-c:a 音声 [音声の引数] | -an) [-strict experimental] -f コンテナ`。
 //!   解像度・色差・ビット深度・色情報・チャプターは、ほかの形式と同じくアプリが付ける
 
-use crate::presets::{self, Backend};
+use lemonteavideo_media::codecs::Codec;
+pub use lemonteavideo_media::encoders::{COREAUDIO_AAC, Encoder, default_video, encoder_for, preset_of, recommended_audio_args, recommended_video_args, sound_encoder, video_args_for};
+use lemonteavideo_media::encoders::{ffmpeg_cmd, parse_encoders, stdout_of};
+use lemonteavideo_media::formats::VideoFormat;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// 書き出せるコンテナ（ffmpeg の muxer）
 #[derive(Clone, Debug, PartialEq)]
@@ -28,14 +31,6 @@ impl Muxer {
     }
 }
 
-/// エンコーダー（ffmpeg の encoder）
-#[derive(Clone, Debug, PartialEq)]
-pub struct Encoder {
-    pub name: String,
-    pub long_name: String,
-    /// 試験的なエンコーダー（`-strict experimental` が要る）
-    pub experimental: bool,
-}
 
 /// この ffmpeg で選べるもの
 #[derive(Clone, Debug, Default)]
@@ -58,24 +53,8 @@ impl Caps {
 /// 初期のコンテナ
 pub const DEFAULT_MUXER: &str = "matroska";
 pub const DEFAULT_EXT: &str = "mkv";
-/// CoreAudio AAC（ffmpeg の一覧にはない。書き出しの側で CoreAudio の DLL で符号化する）
-pub const COREAUDIO_AAC: &str = "aac_at";
 
-fn ffmpeg_cmd(ffmpeg: &Path) -> Command {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.stdin(Stdio::null());
-    lemonteavideo_media::ffmpeg_exe::avoid_kvazaar_crash(&mut cmd);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd
-}
 
-fn stdout_of(ffmpeg: &Path, args: &[&str]) -> String {
-    ffmpeg_cmd(ffmpeg).args(args).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-}
 
 /// この ffmpeg で選べるコンテナとエンコーダーを調べる（muxer ごとに `-h muxer=` を並行して呼ぶ。数秒かかる）
 pub fn list(ffmpeg: &Path) -> Caps {
@@ -142,81 +121,26 @@ fn parse_muxer_help(text: &str) -> Option<Vec<String>> {
     (!ext.is_empty()).then_some(ext)
 }
 
-/// `-encoders` の出力から (映像, 音声) のエンコーダー
-fn parse_encoders(text: &str) -> (Vec<Encoder>, Vec<Encoder>) {
-    let (mut v, mut a) = (Vec::new(), Vec::new());
-    let mut body = false;
-    for l in text.lines() {
-        if l.trim_start().starts_with("------") {
-            body = true;
-            continue;
-        }
-        if !body {
-            continue;
-        }
-        let t = l.trim_start();
-        let Some((flags, rest)) = t.split_once(char::is_whitespace) else { continue };
-        if flags.len() != 6 {
-            continue;
-        }
-        let rest = rest.trim_start();
-        let (name, long) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let e = Encoder { name: name.to_string(), long_name: long.trim().to_string(), experimental: flags.as_bytes()[3] == b'X' };
-        match flags.as_bytes()[0] {
-            b'V' => v.push(e),
-            b'A' => a.push(e),
-            _ => {}
-        }
-    }
-    (v, a)
-}
 
-/// 初期の映像のエンコーダー: AV1 の使えるエンコーダーのうち最初のもの（ハードウェア NVENC → AMF → QSV → CPU (SVT-AV1) の順。
-/// `avail` は AV1 のプリセット (web) で使えると確かめたもの）。どれも使えなければ SVT-AV1
-pub fn default_video(avail_av1: &[Backend]) -> &'static str {
-    let web = presets::find("web").expect("web のプリセット");
-    avail_av1.iter().find(|b| **b != Backend::CpuAom).map(|b| presets::encoder_name(web, *b)).unwrap_or("libsvtav1")
-}
 
-/// エンコーダーの名前から (コーデック, 種類)。プリセットで使うエンコーダー（NVENC・AMF・QSV・x264・x265・SVT-AV1・libaom-av1）だけ
-fn known_video(enc: &str) -> Option<(&'static str, Backend)> {
-    for codec in ["h264", "hevc", "av1"] {
-        for b in Backend::ALL {
-            if b == Backend::CpuAom && codec != "av1" {
-                continue;
-            }
-            if presets::encoder_name_for(codec, b) == enc {
-                return Some((codec, b));
-            }
-        }
-    }
-    None
-}
 
-/// 映像の推奨の引数（`-c:v` の後ろ）。プリセットで使うエンコーダーは画質を決める引数（NVENC の -cq・-qp と同じくらいの画質。
-/// H.264 は legacy と同じ 21、HEVC は master と同じ 14、AV1 は 24）。それ以外は空（エンコーダーの既定）
-pub fn recommended_video_args(enc: &str) -> String {
-    let Some((codec, b)) = known_video(enc) else { return String::new() };
-    let cq = match codec {
-        "h264" => 21,
-        "hevc" => 14,
-        _ => 24,
-    };
-    let a = presets::video_args_for(codec, cq, b);
-    presets::join_args(&a[2.min(a.len())..])
-}
 
-/// 音声の推奨の引数（`-c:a` の後ろ）。非可逆の主な形式だけビットレートを決める。それ以外は空（エンコーダーの既定）
-pub fn recommended_audio_args(enc: &str) -> &'static str {
-    match enc {
-        "aac" => "-b:a 320k -aac_coder twoloop",
-        "aac_mf" | "libmp3lame" => "-b:a 320k",
-        "libopus" | "opus" => "-b:a 192k",
-        "libvorbis" | "vorbis" => "-q:a 8",
-        "ac3" | "eac3" => "-b:a 640k",
-        _ => "",
+
+
+
+
+
+/// よく使うコンテナ `f` の、ffmpeg の muxer の名前。MPG は、映像に合わせて MPEG-1 か MPEG-2 の形
+pub fn muxer_of(f: &VideoFormat, video: Option<Codec>) -> &'static str {
+    match f.ext {
+        "mkv" => "matroska",
+        "wmv" => "asf",
+        "mpg" if video == Some(Codec::Mpeg1) => "mpeg",
+        "mpg" => "vob",
+        ext => ext,
     }
 }
+
 
 /// 「PCM (タイムラインに合わせる)」のコーデック: 音声の内部処理の型のまま（32-bit float → pcm_f32le、64-bit float → pcm_f64le）。
 /// ビットパーフェクトは書き出しの側で素材と同じ深度の PCM にする（ここでは 24 ビット）
@@ -260,6 +184,8 @@ pub fn build(muxer: &str, video: &str, video_args: &[String], audio: Option<(&st
 /// CoreAudio AAC は ffmpeg が知らないので、コンテナに入るかだけ FFmpeg の AAC で確かめる（同じ AAC のビットストリーム）
 pub fn check(ffmpeg: &Path, args: &[String], ext: &str, w: u32, h: u32, pix_fmt: &str, rate: u32, channels: u32) -> Result<(), String> {
     let mut args = args.to_vec();
+    // 書き出しと同じように、音声のチャンネルの数・サンプリング周波数を合わせる
+    crate::finish::fit_audio(&mut args, Path::new(&format!("x.{ext}")), channels, rate);
     if let Some(i) = args.windows(2).position(|x| x[0] == "-c:a" && x[1] == COREAUDIO_AAC) {
         args[i + 1] = "aac".into();
         let mut j = 0;
@@ -283,6 +209,22 @@ pub fn check(ffmpeg: &Path, args: &[String], ext: &str, w: u32, h: u32, pix_fmt:
     };
     // GPU のエンコーダーの上限を超える大きさはタイルに分けて書く（`export_tile_grid`）ので、タイルの大きさで確かめる
     let (w, h) = crate::export_tile_grid(&args, w, h).map_or((w, h), |(c, r)| (w / c, h / r));
+    // OS に入っているエンコーダー (WMV・VC-1。使えなければ代わりのもの) は、このアプリの中で作ってみる
+    if let Some(r) = crate::finish::os_encoder(&args, (w, h), lemonteavideo_core::Rational::integer(30)) {
+        let r = r.and_then(|(args, _)| {
+            let input = |f: String| ["-f".to_string(), "lavfi".to_string(), "-t".to_string(), "0.1".to_string(), "-i".to_string(), f];
+            let mut a: Vec<String> = ["-hide_banner", "-y", "-loglevel", "error"].map(String::from).to_vec();
+            a.extend(input(format!("color=c=gray:s={w}x{h}:r=30")));
+            a.extend(input(format!("anullsrc=r={rate}:cl={layout}")));
+            a.extend(["-map", "0:v", "-map", "1:a", "-pix_fmt", "yuv420p"].map(String::from));
+            a.extend(args);
+            a.push(out.to_string_lossy().into_owned());
+            let never = std::sync::atomic::AtomicBool::new(false);
+            lemonteavideo_media::own_video::run(ffmpeg, &a, 0.1, &never, &mut |_| {}).unwrap_or_else(|| lemonteavideo_media::proxy::run(ffmpeg, &a, 0.1, &never, &mut |_| {}))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        return r.map_err(|e| strip_context(e.lines().last().unwrap_or("").trim()).to_string());
+    }
     let mut dev = args.clone();
     crate::presets::add_device_args(ffmpeg, &mut dev);
     dev.truncate(dev.len() - args.len());
@@ -321,6 +263,7 @@ fn strip_context(l: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presets::{self, Backend};
 
     #[test]
     fn parse_lists() {
@@ -452,6 +395,7 @@ mod tests {
                 chapters: true,
                 gpu: None,
                 frame_rate: None,
+                sdr: false,
             };
             let r = crate::export(&ed.project, &spec, |_| {}).unwrap();
             let info = lemonteavideo_media::probe::probe(&out).unwrap();

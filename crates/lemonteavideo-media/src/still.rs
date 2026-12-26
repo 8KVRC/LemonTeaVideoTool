@@ -96,7 +96,7 @@ pub fn may_be_hdr(path: &Path) -> bool {
 /// 静止画を読む（`max_w` x `max_h` に収まる大きさに縮める。0 なら元の大きさ）
 pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
     init();
-    let mut ictx = ff::format::input(path)?;
+    let mut ictx = crate::open_input(path)?;
     let st = ictx.streams().best(ff::media::Type::Video).ok_or_else(|| MediaError::Other(tf!("映像がありません: {}", path.display())))?;
     let idx = st.index();
     let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
@@ -172,28 +172,17 @@ pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
         return Ok(Still { width: ow, height: oh, src_size: (w, h), data, trc, primaries });
     }
     // 32-bit float の GBRA に
-    let mut sws = ff::software::scaling::Context::get(frame.format(), fw, fh, ff::format::Pixel::GBRAPF32LE, ow, oh, ff::software::scaling::Flags::LANCZOS)?;
     let yuv = unsafe {
         // Pixel は並び順の番号の enum なので、FFmpeg の値に直してから引く
         let d = ff::ffi::av_pix_fmt_desc_get(frame.format().into());
         !d.is_null() && ((*d).flags & ff::ffi::AV_PIX_FMT_FLAG_RGB as u64) == 0 && (*d).nb_components >= 3
     };
-    if yuv {
-        // YUV → RGB の行列と範囲はフレームのもの（AVCOL_SPC: 1 = bt709、9 / 10 = bt2020、そのほか 601）
-        let cs = match f_space {
-            1 => ff::ffi::SWS_CS_ITU709,
-            9 | 10 => ff::ffi::SWS_CS_BT2020,
-            _ => ff::ffi::SWS_CS_ITU601,
-        } as i32;
-        let full = if f_range == 2 { 1 } else { 0 };
-        unsafe {
-            let src = ff::ffi::sws_getCoefficients(cs);
-            let dst = ff::ffi::sws_getCoefficients(ff::ffi::SWS_CS_ITU709 as i32);
-            ff::ffi::sws_setColorspaceDetails(sws.as_mut_ptr(), src, full, dst, 1, 0, 1 << 16, 1 << 16);
-        }
-    }
+    // YUV → RGB の行列と範囲はフレームのもの（AVCOL_SPC: 1 = bt709、9 / 10 = bt2020、そのほか 601）
+    let matrix = yuv.then(|| crate::video::Matrix::of_photo(f_space));
+    let mut sws = crate::video::Sws::new((frame.format(), fw, fh), (ff::format::Pixel::GBRAPF32LE, ow, oh), ff::software::scaling::Flags::LANCZOS, yuv && f_range == 2, matrix)?;
     let mut out = ff::frame::Video::empty();
     sws.run(&frame, &mut out)?;
+    let gain = [sws.gains.rgb, sws.gains.rgb, sws.gains.rgb, sws.gains.alpha];
     let (ow, oh) = (out.width(), out.height());
     let mut data = vec![0f32; (ow * oh * 4) as usize];
     // GBRAP の面の順: 0 = G、1 = B、2 = R、3 = A
@@ -204,7 +193,7 @@ pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
             let row = &src[y * stride..y * stride + ow as usize * 4];
             for x in 0..ow as usize {
                 let v = f32::from_le_bytes([row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]]);
-                data[(y * ow as usize + x) * 4 + ch] = if v.is_finite() { v } else { 0.0 };
+                data[(y * ow as usize + x) * 4 + ch] = if v.is_finite() { v * gain[ch] } else { 0.0 };
             }
         }
     }

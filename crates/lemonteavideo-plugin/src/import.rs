@@ -290,6 +290,15 @@ pub fn prepare_with(file: &Path, ffmpeg: &Path, ffmpeg_reads: &dyn Fn(&Path) -> 
     run_request(&r, ffmpeg, progress)
 }
 
+/// 素材 `m` の代わりに使うと決めたファイル `file` を、素材として使うファイルにする（`prepare`。プラグインで読む形式は中間ファイル）。
+/// 曲が何本もあるものは、前の中間ファイルと同じ名前の曲
+pub fn prepare_for(m: &lemonteavideo_core::Media, file: &Path, ffmpeg: &Path, ffmpeg_reads: &dyn Fn(&Path) -> bool) -> Result<PathBuf> {
+    let files = prepare(file, ffmpeg, ffmpeg_reads)?.files;
+    let name = Path::new(&m.path).file_name();
+    let at = files.iter().position(|f| f.file_name() == name).unwrap_or(0);
+    files.into_iter().nth(at).ok_or_else(|| tf!("{} を読めません: {e}", file.display(), e = tr!("見つかりません")))
+}
+
 /// 中間ファイルの鍵（元のファイルの中身・プラグインの ID と版・設定の値・ファイルごとの値・曲）
 fn cache_key(file: &Path, p: &PluginInfo, setting: &lemonteavideo_core::PluginEffect, values: &FileValues, item: Option<&ImportItem>) -> Result<String> {
     let fp = lemonteavideo_core::io::fingerprint(file).map_err(|e| tf!("{} を読めません: {e}", file.display()))?;

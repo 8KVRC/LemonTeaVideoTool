@@ -7,8 +7,9 @@ pub mod audio;
 pub mod audio_reader;
 pub mod audio_speed;
 pub mod autosync;
-pub mod big_copy;
+pub mod remux;
 pub mod builder;
+pub mod codecs;
 pub mod container;
 pub mod bulk_io;
 pub mod child;
@@ -17,34 +18,48 @@ pub mod crash;
 pub mod cursor;
 pub mod cpu;
 pub mod cut;
+#[cfg(windows)]
+pub mod d3d12_read;
 pub mod dll_search;
 pub mod drive_queue;
 pub mod ffmpeg_exe;
+pub mod formats;
+pub mod fast_io;
 pub mod fragile;
+mod exact_rgb;
 mod full_range;
 pub mod gpu_share;
 pub mod hevc_tiles;
 pub mod hw;
 pub mod large;
+pub mod encoders;
+pub mod letterbox;
 pub mod matte;
 pub mod motion;
+pub mod own_video;
+pub mod parts;
 pub mod peaks;
 pub mod pcm_reader;
+pub mod presets;
 pub mod probe;
 pub mod proxy;
 pub mod proxy_check;
+pub mod relink;
 pub mod sample;
+pub mod sites;
 pub mod source_fx;
 pub mod submit_gate;
 pub mod stabilize;
 pub mod tile_encode;
 pub mod tiles;
 pub mod timemap;
+pub mod tone;
 pub mod vapoursynth;
 pub mod still;
 pub mod svg;
 pub mod video;
 pub mod vram;
+pub mod wmv_encoder;
 
 pub use ffmpeg_next as ffmpeg;
 
@@ -56,6 +71,9 @@ pub enum MediaError {
     Other(String),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// 開こうとした素材のファイルがない（移した・名前を変えた・ドライブが外れている）
+    #[error("{}", tr!("ファイルが見つかりません"))]
+    Missing,
 }
 
 pub type Result<T> = std::result::Result<T, MediaError>;
@@ -68,6 +86,12 @@ pub fn init() {
         ffmpeg_next::init().expect("FFmpeg の初期化に失敗");
         ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
     });
+}
+
+/// 素材のファイルを開く。ファイルがないときは `Missing` にする（FFmpeg の文は英語で、日本語の名前だと「Illegal byte sequence」になり、
+/// ファイルがないことが分からない）
+pub(crate) fn open_input(path: &std::path::Path) -> Result<ffmpeg_next::format::context::Input> {
+    ffmpeg_next::format::input(path).map_err(|e| if path.exists() { e.into() } else { MediaError::Missing })
 }
 
 /// パケットの読み込みが終わったのが、ファイルの終わりでなく読み取りの失敗（ドライブが外れた・ネットワークが切れた・不良セクターなど）なら、

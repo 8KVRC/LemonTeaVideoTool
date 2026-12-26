@@ -322,7 +322,8 @@ pub struct Detection {
 
 impl Detection {
     /// インターレースか: ファイルの情報 → フレームの印 → （ファイルに走査の情報がないときだけ）idet。
-    /// 「プログレッシブ」と書かれた素材は idet で覆さない（細かい絵・速い動きで誤ることがある）
+    /// 「プログレッシブ」と書かれた素材は idet で覆さない（細かい絵・速い動きで誤ることがある）。1 秒に 30 コマを超える素材も同じ
+    /// （インターレースの形式は 25・29.97・30 コマだけ。誤って解除すると、60 コマの映像が 120 コマになる）
     pub fn interlaced(&self) -> bool {
         match self.tag {
             Some(Scan::Interlaced(_)) => return true,
@@ -330,7 +331,7 @@ impl Detection {
             Some(Scan::Progressive) => return false,
             None => {}
         }
-        self.idet_suggests()
+        self.frame_rate.as_f64() < 31.0 && self.idet_suggests()
     }
 
     /// idet がインターレースらしいと言っているか（目安。調べたフレームの 6 割以上がインターレースで、プログレッシブの 3 倍以上）

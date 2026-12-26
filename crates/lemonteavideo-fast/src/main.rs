@@ -40,6 +40,7 @@ fn main() -> eframe::Result<()> {
     START.get_or_init(Instant::now);
     // 落ちたとき・パニックしたときにクラッシュレポートを書く (動画編集の次の起動で知らせる)
     lemonteavideo_media::crash::install(tr!("高速編集"));
+    lemonteavideo_media::proxy::load_spare_dir();
     let args: Vec<String> = std::env::args().collect();
     let mut files = Vec::new();
     let mut autotest = None;
@@ -81,7 +82,7 @@ fn main() -> eframe::Result<()> {
                 lemonteavideo_media::crash::set_context(tr!("画面の描画"), tf!("{} ({:?}、ドライバー {})", info.name, info.backend, info.driver_info));
             }
             lemonteavideo_media::hw::warm_up_cuda();
-            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), frames: 0, rev_from: 0.0 }), ..Default::default() };
+            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), frames: 0, rev_from: 0.0 }), ..Default::default() };
             match (autotest_mode.as_deref(), files.len()) {
                 (Some("concat"), _) => app.apply_open(files, OpenMode::Concat),
                 (Some("track"), _) | (Some("audio"), 2..) => app.apply_open(files, OpenMode::Tracks),
@@ -107,6 +108,8 @@ struct AutoTest {
     early_shot: bool,
     /// 最初の音声だけを残して .wav で書き出す（`--autotest-mode wav`）
     wav: bool,
+    /// 結合せずに、区間ごとに書き出す（`--autotest-mode each`）
+    each: bool,
     /// 巻き戻し再生 (J) を確かめる（`--autotest-mode reverse`）
     reverse: bool,
     /// 音声が複数あるファイルで、音声ごとに鳴っているかを確かめる（`--autotest-mode audio`）
@@ -159,7 +162,8 @@ impl Source {
             missing,
             src_size: info.video.as_ref().map(|v| (v.width, v.height)),
             proxy_audio,
-            keep: streams.iter().map(|s| s.kind != StreamKind::Other).collect(),
+            // カバー画像などと、どの入れ物にも書けないデータ (カメラの記録など。書き手が印を知らない) は、選ばれたときだけ
+            keep: streams.iter().map(|s| s.kind != StreamKind::Other && (s.kind != StreamKind::Data || s.codec != "none")).collect(),
             streams,
         })
     }
@@ -725,12 +729,11 @@ fn export_plan(main: &[Source], offsets: &[f64], extras: &[Source], segments: &[
 struct ExportProgress {
     /// 書き終えた秒数（全区間の合計に対して）
     done: f64,
-    total: f64,
-    /// 今の区間（1 から）と区間の数
-    part: usize,
-    parts: usize,
-    /// 結合中
+    /// 区間ごとの、書き終えたときの秒数
+    ends: Vec<f64>,
+    /// 区間ごとのファイルを作ってからつなぐときの、結合中と、その進み具合 (0〜1)
     joining: bool,
+    joined: f64,
     /// 終わったら結果
     result: Option<Result<String, String>>,
 }
@@ -1032,8 +1035,15 @@ impl App {
             }
         }
         let len_of = |inputs: &Vec<cut::CutInput>| inputs.first().map(|i| i.end - i.start).unwrap_or(0.0);
-        let total: f64 = plan.iter().flatten().map(len_of).sum();
-        let progress = Arc::new(Mutex::new(ExportProgress { total, parts: plan.len(), ..Default::default() }));
+        let mut total = 0.0;
+        let ends: Vec<f64> = plan.iter().map(|p| {
+            total += p.iter().map(len_of).sum::<f64>();
+            total
+        }).collect();
+        let joined = merge && plan.len() > 1;
+        // 書き出すファイルごとの、つなぐ切り出し（ファイルの境目をまたぐ区間は、ファイルごとに分かれている）
+        let jobs: Vec<(PathBuf, Vec<Vec<cut::CutInput>>)> = outputs.into_iter().zip(if joined { vec![plan.into_iter().flatten().collect()] } else { plan }).collect();
+        let progress = Arc::new(Mutex::new(ExportProgress { ends, ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (pr, can) = (progress.clone(), cancel.clone());
         std::thread::spawn(move || {
@@ -1051,6 +1061,21 @@ impl App {
                 }
                 r
             };
+            // このアプリの中で写した結果。`only`: ffmpeg.exe でやり直しても同じ (ffmpeg.exe では扱えない・ディスクに書けない)
+            let why = |e: lemonteavideo_media::MediaError, only: &mut bool| {
+                *only |= matches!(e, lemonteavideo_media::MediaError::Io(_));
+                e.to_string()
+            };
+            // できたか。思わぬ形式でつまずいたら false (ffmpeg.exe でやり直す)
+            let app_done = |r: Option<Result<(), String>>, only: bool| match r {
+                Some(Err(e)) if only || can.load(Ordering::Relaxed) => Err(e),
+                Some(Err(e)) => {
+                    eprintln!("アプリの中で写せないので、ffmpeg.exe で写します: {e}");
+                    Ok(false)
+                }
+                Some(Ok(())) => Ok(true),
+                None => Ok(false),
+            };
             let run = |mut a: Vec<String>, out: &Path, len: f64, on: &mut dyn FnMut(f64)| -> Result<(), String> {
                 a.splice(0..0, ["-nostats".to_string(), "-progress".to_string(), "pipe:1".to_string()]);
                 replace(out, &mut |tmp| {
@@ -1062,64 +1087,55 @@ impl App {
                 })
             };
             let result = (|| -> Result<String, String> {
-                // 途中のファイルは専用のフォルダに置く (前に書き出した _part001 などと同じ名前にしない。終わったら・失敗したら消す)
-                let joins = (merge && plan.len() > 1) || plan.iter().any(|p| p.len() > 1);
-                let work = joins.then(|| cut::WorkDir::beside(&output)).transpose().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
                 let ext = output.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "mov".into());
-                let concat = |parts: &[PathBuf], out: &Path, len: f64| -> Result<(), String> {
-                    // 32K の映像は ffmpeg.exe では入れ物に書けないので、このアプリの中でつなぐ
-                    if lemonteavideo_media::big_copy::big_video(&parts[0]).is_some() {
-                        replace(out, &mut |tmp| lemonteavideo_media::big_copy::concat(parts, tmp, &can, &mut |_| {}).map_err(|e| e.to_string()))?;
-                    } else {
-                        let list = work.as_ref().ok_or(tr!("途中のファイルを置くフォルダがありません"))?.file("concat.txt");
-                        std::fs::write(&list, cut::concat_list(parts)).map_err(|e| e.to_string())?;
-                        run(cut::concat_args(&list, out), out, len, &mut |_| {})?;
-                    }
-                    // つなぎ終えた分は、大きいので先に消す (専用のフォルダの中のものだけ)
-                    for p in parts {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    Ok(())
-                };
-                let mut parts = Vec::new();
                 let mut done = 0.0;
-                for (i, pieces) in plan.iter().enumerate() {
-                    let out = match &work {
-                        _ if plan.len() == 1 => output.clone(),
-                        Some(w) if merge => w.file(&format!("part{:03}.{ext}", i + 1)),
-                        _ => cut::part_path(&output, i),
-                    };
-                    pr.lock().unwrap().part = i + 1;
-                    // ファイルの境目をまたぐ区間は、ファイルごとに切り出してからつなぐ
-                    let mut pieces_out = Vec::new();
+                for (out, pieces) in &jobs {
+                    let whole: f64 = pieces.iter().map(len_of).sum();
+                    // 元から 1 回で書く。できない形式なら、下で、区間ごとに切り出す (いくつかあれば、それをつなぐ)
+                    let list: Vec<&[cut::CutInput]> = pieces.iter().map(Vec::as_slice).collect();
+                    let mut only = false;
+                    let on = &mut |f: f64| pr.lock().unwrap().done = done + f * whole;
+                    let app = cut::joins_at_once(&list, out).then(|| replace(out, &mut |tmp| cut::join_at_once(&list, tmp, &can, on).map_err(|e| why(e, &mut only))));
+                    if app_done(app, only)? {
+                        done += whole;
+                        continue;
+                    }
+                    // 途中のファイルは専用のフォルダに置く (前に書き出した _part001 などと同じ名前にしない。終わったら・失敗したら消す)
+                    let work = (pieces.len() > 1).then(|| cut::WorkDir::beside(out)).transpose().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
+                    let mut files = Vec::new();
                     for (j, inputs) in pieces.iter().enumerate() {
-                        let o = match &work {
-                            Some(w) if pieces.len() > 1 => w.file(&format!("part{:03}_piece{:03}.{ext}", i + 1, j + 1)),
-                            _ => out.clone(),
-                        };
+                        let o = work.as_ref().map_or(out.clone(), |w| w.file(&format!("piece{:03}.{ext}", j + 1)));
                         let len = len_of(inputs);
-                        let p2 = pr.clone();
-                        let on = &mut |f: f64| p2.lock().unwrap().done = done + f * len;
-                        if cut::needs_in_app(inputs) {
-                            replace(&o, &mut |tmp| cut::copy_segment(inputs, tmp, &can, on).map_err(|e| e.to_string()))?;
-                        } else {
+                        let on = &mut |f: f64| pr.lock().unwrap().done = done + f * len;
+                        let mut only = cut::needs_in_app(inputs);
+                        let app = cut::in_app(inputs, &o).then(|| replace(&o, &mut |tmp| cut::copy_segment(inputs, tmp, &can, on).map_err(|e| why(e, &mut only))));
+                        if !app_done(app, only)? {
                             run(cut::multi_segment_args(inputs, &o), &o, len, on)?;
                         }
                         done += len;
                         pr.lock().unwrap().done = done;
-                        pieces_out.push(o);
+                        files.push(o);
                     }
-                    if pieces_out.len() > 1 {
-                        concat(&pieces_out, &out, pieces.iter().map(len_of).sum())?;
+                    if let Some(work) = &work {
+                        let on = &mut |f: f64| {
+                            let mut p = pr.lock().unwrap();
+                            (p.joining, p.joined) = (f < 1.0 || joined, f);
+                        };
+                        on(0.0);
+                        let mut only = cut::needs_join_in_app(&files);
+                        let app = cut::join_in_app(&files, out).then(|| replace(out, &mut |tmp| cut::join_files(&files, tmp, &can, on).map_err(|e| why(e, &mut only))));
+                        if !app_done(app, only)? {
+                            let list = work.file("concat.txt");
+                            std::fs::write(&list, cut::concat_list(&files)).map_err(|e| e.to_string())?;
+                            run(cut::concat_args(&list, out), out, whole, on)?;
+                        }
+                        on(1.0);
                     }
-                    parts.push(out);
                 }
-                if merge && parts.len() > 1 {
-                    pr.lock().unwrap().joining = true;
-                    concat(&parts, &output, total)?;
+                if joined {
                     return Ok(tf!("結合して書き出しました: {}", output.display()));
                 }
-                Ok(tf!("{} ファイルを書き出しました: {}", parts.len(), parts.first().map(|p| p.display().to_string()).unwrap_or_default()))
+                Ok(tf!("{} ファイルを書き出しました: {}", jobs.len(), jobs[0].0.display()))
             })();
             pr.lock().unwrap().result = Some(result);
         });
@@ -1298,9 +1314,13 @@ impl App {
                 self.container = Some("wav".into());
                 ext = d.export_ext(self.container.as_deref());
             }
-            let out = at.out.with_extension(format!("cut.{ext}"));
+            let (out, merge) = (at.out.with_extension(format!("cut.{ext}")), !at.each);
+            if at.each {
+                ext = d.export_ext(None);
+                println!("autotest: [トラック] {:?}", d.kept());
+            }
             let _ = std::fs::remove_file(&out);
-            self.start_export(true, Some(out));
+            self.start_export(merge, Some(out.with_extension(ext)));
             return;
         }
         // 書き出しの途中（ゲージが出ている状態）を撮る
@@ -2072,14 +2092,19 @@ impl eframe::App for App {
             // 書き出しの進み具合
             if let Some(job) = &self.export {
                 let pr = job.progress.lock().unwrap().clone();
-                let frac = if pr.total > 0.0 { (pr.done / pr.total).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                let total = pr.ends.last().copied().unwrap_or(0.0);
+                let frac = if pr.joining { pr.joined as f32 } else if total > 0.0 { (pr.done / total).clamp(0.0, 1.0) as f32 } else { 0.0 };
                 ui.horizontal(|ui| {
-                    let text = if pr.joining {
-                        tr!("結合中...").to_string()
+                    let text = if frac > 0.9999 {
+                        // 写し終えて、ディスクまで書き終えるのを待っている
+                        tr!("仕上げ中...").to_string()
+                    } else if pr.joining {
+                        format!("{}  {:.0}%", tr!("結合中..."), frac * 100.0)
                     } else {
                         let el = job.started.elapsed().as_secs_f64();
                         let rest = if frac > 0.02 { tf!("、残り約 {:.0} 秒", el / frac as f64 - el) } else { String::new() };
-                        tf!("書き出し中 {}/{}  {:.0}%{rest}", pr.part.max(1), pr.parts, frac * 100.0)
+                        let part = pr.ends.iter().filter(|e| pr.done >= **e - 1e-6).count() + 1;
+                        tf!("書き出し中 {}/{}  {:.0}%{rest}", part.min(pr.ends.len()), pr.ends.len(), frac * 100.0)
                     };
                     ui.add(egui::ProgressBar::new(frac).text(text).desired_width(ui.available_width() - 80.0).animate(true));
                     if ui.button(tr!("中止")).clicked() {

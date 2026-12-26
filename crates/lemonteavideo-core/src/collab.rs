@@ -14,6 +14,7 @@
 //! 展開したフォルダ (またはコピーしたフォルダ) でそのまま開ける。絶対パスは元の PC のまま残すので、
 //! 協力者が保存したプロジェクトを元の PC で開くと、渡した素材は元の場所 (`home_path`) に戻る (`io::resolve_media_paths`)。
 
+use crate::copy::{Source, Writer};
 use crate::project::{Collaboration, Project};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -47,6 +48,8 @@ pub struct BundleFile {
     pub rel: String,
     pub size: u64,
     pub kind: FileKind,
+    /// 書き込み先と同じ HDD にある（`Bundle::mark_same_hdd`）。読むのと書くのを同時にせず、交互にする（`crate::copy`）
+    pub same_hdd: bool,
 }
 
 /// ZIP・フォルダに入れるもの
@@ -75,6 +78,13 @@ impl Bundle {
         self.files.iter().map(|f| f.size).sum()
     }
 
+    /// 書き込み先と同じ HDD にある元のファイルに印を付ける（`same` で調べる。作り始める前に呼ぶ）
+    pub fn mark_same_hdd(&mut self, same: &dyn Fn(&Path) -> bool) {
+        for f in &mut self.files {
+            f.same_hdd = same(&f.src);
+        }
+    }
+
     /// 種類ごとの (数, 大きさ)
     pub fn count(&self, kind: FileKind) -> (usize, u64) {
         self.files.iter().filter(|f| f.kind == kind).fold((0, 0), |(n, s), f| (n + 1, s + f.size))
@@ -85,7 +95,7 @@ impl Bundle {
         let mut add = Vec::new();
         for (src, rel) in files {
             let size = std::fs::metadata(&src).ok().filter(|m| m.is_file()).map(|m| m.len()).ok_or_else(|| tf!("{name}: {} を読めません", src.display()))?;
-            add.push(BundleFile { src, rel: format!("{PLUGIN_DIR}/{rel}"), size, kind: FileKind::Plugin });
+            add.push(BundleFile { src, rel: format!("{PLUGIN_DIR}/{rel}"), size, kind: FileKind::Plugin, same_hdd: false });
         }
         self.files.extend(add);
         self.ai_plugins.push(name.to_string());
@@ -113,7 +123,7 @@ impl Placer {
             }
             k += 1;
         };
-        self.files.push(BundleFile { src: src.to_path_buf(), rel: rel.clone(), size, kind });
+        self.files.push(BundleFile { src: src.to_path_buf(), rel: rel.clone(), size, kind, same_hdd: false });
         Some(rel)
     }
 }
@@ -127,7 +137,7 @@ impl Placer {
             if let Some(size) = std::fs::metadata(&src).ok().filter(|m| m.is_file()).map(|m| m.len()) {
                 let rel = crate::io::alpha_matte_path(Path::new(&rel)).to_string_lossy().replace('\\', "/");
                 self.used.insert(rel.to_lowercase());
-                self.files.push(BundleFile { src, rel, size, kind });
+                self.files.push(BundleFile { src, rel, size, kind, same_hdd: false });
             }
         }
         Some(rel)
@@ -329,21 +339,6 @@ pub fn used_fonts(p: &Project) -> BTreeSet<String> {
     out
 }
 
-/// 進み具合を数えながら書く。`progress` に書いたバイト数を渡し、false が返ったらやめる（キャンセル）
-pub fn copy_stream(r: &mut impl std::io::Read, w: &mut impl std::io::Write, progress: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
-    let mut buf = vec![0u8; 8 << 20];
-    loop {
-        let n = r.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
-        w.write_all(&buf[..n])?;
-        if !progress(n as u64) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, tr!("キャンセルしました")));
-        }
-    }
-}
-
 /// 作りかけの印（`write_folder` が作っている間だけ置く）。中身はコピーし終えたファイルの一覧
 const COPYING_NAME: &str = ".ltv_copying";
 
@@ -368,6 +363,7 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
         }
     };
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&mark).map_err(|e| io_err(&mark, e))?;
+    let mut w = Writer::new(b.files.iter().filter(|f| f.same_hdd).map(|f| f.size).max()).map_err(|e| io_err(dir, e))?;
     for f in &b.files {
         // コピーし終えた印: 置き場所・元のファイル・大きさ・更新日時
         let stamp = std::fs::metadata(&f.src).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
@@ -385,14 +381,14 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
         }
         let tmp = dst.with_extension("copying");
         let r = (|| {
-            let mut r = std::fs::File::open(&f.src)?;
-            let mut w = std::fs::File::create(&tmp)?;
-            copy_stream(&mut r, &mut w, progress)?;
-            w.sync_all()?;
-            drop(w);
+            let mut src = Source::open(&f.src)?;
+            w.open(&tmp, f.same_hdd)?;
+            w.copy(&mut src, &mut |_| {}, progress)?;
+            w.finish(progress)?;
             std::fs::rename(&tmp, &dst)
         })();
         if let Err(e) = r {
+            w.close();
             let _ = std::fs::remove_file(&tmp);
             return Err(if e.kind() == std::io::ErrorKind::Interrupted { tr!("キャンセルしました").into() } else { err(e) });
         }
@@ -413,60 +409,11 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
 // 無圧縮 (stored) の ZIP
 // ---------------------------------------------------------------------------
 
-/// CRC-32 (ZIP と同じ多項式)。8 バイトずつまとめて計算する表
-static CRC_TABLES: [[u32; 256]; 8] = {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut i = 0;
-    while i < 256 {
-        let mut k = 1;
-        while k < 8 {
-            let prev = t[k - 1][i];
-            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
-            k += 1;
-        }
-        i += 1;
-    }
-    t
-};
-
-/// CRC-32 を続きから計算する（最初は 0）
-pub fn crc32(crc: u32, data: &[u8]) -> u32 {
-    let t = &CRC_TABLES;
-    let mut c = !crc;
-    let mut chunks = data.chunks_exact(8);
-    for b in &mut chunks {
-        let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        c = t[7][(lo & 0xff) as usize]
-            ^ t[6][((lo >> 8) & 0xff) as usize]
-            ^ t[5][((lo >> 16) & 0xff) as usize]
-            ^ t[4][(lo >> 24) as usize]
-            ^ t[3][(hi & 0xff) as usize]
-            ^ t[2][((hi >> 8) & 0xff) as usize]
-            ^ t[1][((hi >> 16) & 0xff) as usize]
-            ^ t[0][(hi >> 24) as usize];
-    }
-    for &b in chunks.remainder() {
-        c = t[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-    }
-    !c
-}
-
 /// ZIP の書き手。圧縮はしない (stored)。4 GB 以上のファイル・場所は ZIP64 にする。名前は UTF-8 (フラグ 11)
-struct ZipOut<W: std::io::Write + std::io::Seek> {
-    w: W,
+struct ZipOut<'a> {
+    out: Writer,
     pos: u64,
+    progress: &'a mut dyn FnMut(u64) -> bool,
     /// (名前, CRC, 大きさ, ローカルヘッダーの場所)
     entries: Vec<(Vec<u8>, u32, u64, u64)>,
     /// MS-DOS の形式の (日付, 時刻)
@@ -475,20 +422,38 @@ struct ZipOut<W: std::io::Write + std::io::Seek> {
 
 const U32_MAX: u64 = 0xFFFF_FFFF;
 
-impl<W: std::io::Write + std::io::Seek> ZipOut<W> {
+impl ZipOut<'_> {
     fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
-        self.w.write_all(b)?;
+        self.out.put(b, 0, self.progress)?;
         self.pos += b.len() as u64;
         Ok(())
     }
 
-    /// 1 つ入れる。`size` は前もって分かっている大きさ（読んだ量が違えばエラー）
-    fn add(&mut self, name: &str, size: u64, src: &mut impl std::io::Read, progress: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
-        use std::io::SeekFrom;
+    /// 文字のファイルを 1 つ入れる
+    fn add_text(&mut self, name: &str, text: &str) -> std::io::Result<()> {
+        let at = self.header(name, text.len() as u64)?;
+        self.put(text.as_bytes())?;
+        self.end(name, crc32fast::hash(text.as_bytes()), text.len() as u64, at)
+    }
+
+    /// ファイルを 1 つ入れる
+    fn add_file(&mut self, name: &str, src: &mut Source) -> std::io::Result<()> {
+        let size = src.size()?;
+        let at = self.header(name, size)?;
+        let mut crc = crc32fast::Hasher::new();
+        let n = self.out.copy(src, &mut |b| crc.update(b), self.progress)?;
+        self.pos += n;
+        if n != size {
+            return Err(std::io::Error::other(tf!("{name}: 読んでいる間にファイルの大きさが変わりました")));
+        }
+        self.end(name, crc.finalize(), size, at)
+    }
+
+    /// ローカルヘッダーを書く（CRC は `end` で）。書いた場所を返す
+    fn header(&mut self, name: &str, size: u64) -> std::io::Result<u64> {
         let offset = self.pos;
         let zip64 = size >= U32_MAX;
-        let name_b = name.as_bytes().to_vec();
-        let mut h = Vec::with_capacity(30 + name_b.len() + 20);
+        let mut h = Vec::with_capacity(30 + name.len() + 20);
         h.extend(0x0403_4b50u32.to_le_bytes());
         h.extend((if zip64 { 45u16 } else { 20 }).to_le_bytes());
         h.extend(0x0800u16.to_le_bytes());
@@ -499,9 +464,9 @@ impl<W: std::io::Write + std::io::Seek> ZipOut<W> {
         let small = if zip64 { U32_MAX as u32 } else { size as u32 };
         h.extend(small.to_le_bytes());
         h.extend(small.to_le_bytes());
-        h.extend((name_b.len() as u16).to_le_bytes());
+        h.extend((name.len() as u16).to_le_bytes());
         h.extend((if zip64 { 20u16 } else { 0 }).to_le_bytes());
-        h.extend(&name_b);
+        h.extend(name.as_bytes());
         if zip64 {
             h.extend(1u16.to_le_bytes());
             h.extend(16u16.to_le_bytes());
@@ -509,33 +474,18 @@ impl<W: std::io::Write + std::io::Seek> ZipOut<W> {
             h.extend(size.to_le_bytes());
         }
         self.put(&h)?;
-        let mut crc = 0u32;
-        let mut n = 0u64;
-        let mut buf = vec![0u8; 8 << 20];
-        loop {
-            let k = src.read(&mut buf)?;
-            if k == 0 {
-                break;
-            }
-            crc = crc32(crc, &buf[..k]);
-            self.put(&buf[..k])?;
-            n += k as u64;
-            if !progress(k as u64) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, tr!("キャンセルしました")));
-            }
-        }
-        if n != size {
-            return Err(std::io::Error::other(tf!("{name}: 読んでいる間にファイルの大きさが変わりました")));
-        }
-        self.w.seek(SeekFrom::Start(offset + 14))?;
-        self.w.write_all(&crc.to_le_bytes())?;
-        self.w.seek(SeekFrom::Start(self.pos))?;
-        self.entries.push((name_b, crc, size, offset));
+        Ok(offset)
+    }
+
+    /// 中身を書き終えたファイルの CRC をヘッダー（`offset` にある）に入れる
+    fn end(&mut self, name: &str, crc: u32, size: u64, offset: u64) -> std::io::Result<()> {
+        self.out.patch(offset + 14, &crc.to_le_bytes())?;
+        self.entries.push((name.as_bytes().to_vec(), crc, size, offset));
         Ok(())
     }
 
-    /// 中央ディレクトリと終わりの記録を書く
-    fn finish(mut self) -> std::io::Result<W> {
+    /// 中央ディレクトリと終わりの記録を書いて、ディスクまで書き終える
+    fn finish(mut self) -> std::io::Result<()> {
         let cd_off = self.pos;
         let entries = std::mem::take(&mut self.entries);
         for (name, crc, size, offset) in &entries {
@@ -606,7 +556,7 @@ impl<W: std::io::Write + std::io::Seek> ZipOut<W> {
         h.extend((cd_off.min(U32_MAX) as u32).to_le_bytes());
         h.extend(0u16.to_le_bytes());
         self.put(&h)?;
-        Ok(self.w)
+        self.out.finish(self.progress)
     }
 }
 
@@ -622,27 +572,25 @@ pub fn dos_time(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8)
 pub fn write_zip(b: &Bundle, project_name: &str, path: &Path, dos: (u16, u16), progress: &mut dyn FnMut(u64) -> bool) -> Result<(), String> {
     let part = path.with_extension("zip.part");
     let mut cancelled = false;
+    // 元の多くが同じ HDD にあれば、読むのと書くのを交互にする
+    let near: u64 = b.files.iter().filter(|f| f.same_hdd).map(|f| f.size).sum();
+    let turns = near * 2 > b.total_size();
     let r = (|| -> Result<(), String> {
-        let f = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        let mut z = ZipOut { w: std::io::BufWriter::with_capacity(4 << 20, f), pos: 0, entries: Vec::new(), dos };
-        let text = crate::io::to_string(&b.project);
-        z.add(project_name, text.len() as u64, &mut text.as_bytes(), &mut |_| true).map_err(|e| e.to_string())?;
+        let mut fail = |at: &Path, e: std::io::Error| {
+            cancelled = e.kind() == std::io::ErrorKind::Interrupted;
+            format!("{}: {e}", at.display())
+        };
+        let mut out = Writer::new(turns.then_some(b.total_size() + (1 << 20))).map_err(|e| fail(&part, e))?;
+        out.open(&part, turns).map_err(|e| fail(&part, e))?;
+        let mut z = ZipOut { out, pos: 0, progress, entries: Vec::new(), dos };
+        z.add_text(project_name, &crate::io::to_string(&b.project)).map_err(|e| fail(&part, e))?;
         for (rel, t) in &b.notes {
-            z.add(rel, t.len() as u64, &mut t.as_bytes(), &mut |_| true).map_err(|e| e.to_string())?;
+            z.add_text(rel, t).map_err(|e| fail(&part, e))?;
         }
         for f in &b.files {
-            let r = std::fs::File::open(&f.src).and_then(|mut r| {
-                let size = r.metadata()?.len();
-                z.add(&f.rel, size, &mut r, progress)
-            });
-            if let Err(e) = r {
-                cancelled = e.kind() == std::io::ErrorKind::Interrupted;
-                return Err(format!("{}: {e}", f.src.display()));
-            }
+            Source::open(&f.src).and_then(|mut r| z.add_file(&f.rel, &mut r)).map_err(|e| fail(&f.src, e))?;
         }
-        let w = z.finish().map_err(|e| e.to_string())?;
-        let f = w.into_inner().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())
+        z.finish().map_err(|e| fail(&part, e))
     })();
     match r {
         Ok(()) => std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display())),
@@ -890,17 +838,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn crc32_matches_known_values() {
-        assert_eq!(crc32(0, b""), 0);
-        assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);
-        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
-        let whole = crc32(0, &data);
-        assert_eq!(crc32(crc32(0, &data[..1234]), &data[1234..]), whole, "続きから計算しても同じ");
-        let slow = data.iter().fold(!0u32, |c, &b| CRC_TABLES[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8));
-        assert_eq!(!slow, whole);
-    }
-
     /// 作った ZIP をほかの展開のしかた (.NET) でも開け、無圧縮で、展開したフォルダでそのまま開ける
     #[cfg(windows)]
     #[test]
@@ -952,6 +889,57 @@ mod tests {
         assert!(Path::new(&q.media[0].proxy.as_ref().unwrap().path).starts_with(&ex));
         assert!(Path::new(&q.media[1].path).starts_with(&ex));
         assert!(q.collaboration.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 同じ HDD の中で写すとき（読むのと書くのを交互にする）も、できるものは 1 バイトも違わない。途中でやめると作りかけを残さない
+    #[test]
+    fn taking_turns_makes_the_same_files() {
+        let root = root("turns");
+        std::fs::create_dir_all(root.join("rec")).unwrap();
+        let mut p = Project::new("t", SequenceSettings::default());
+        for (k, n) in [10usize, 70_000, 0, 65_536, 300_001, 5].into_iter().enumerate() {
+            let f = root.join("rec").join(format!("素材{k}.wav"));
+            std::fs::write(&f, (0..n).map(|i| (i * (k + 7) % 251) as u8).collect::<Vec<u8>>()).unwrap();
+            p.media.push(media(&format!("m{k}"), f, None));
+        }
+        let mut near = handover(&p, false);
+        near.notes.push(("メモ.txt".into(), "メモ".into()));
+        let far = near.clone();
+        near.mark_same_hdd(&|_| true);
+        assert!(near.files.iter().all(|f| f.same_hdd) && far.files.iter().all(|f| !f.same_hdd));
+        let dos = dos_time(2026, 12, 25, 1, 2, 3);
+        let make = |b: &Bundle, name: &str| {
+            let (zip, dir) = (root.join(format!("{name}.zip")), root.join(name));
+            for zipped in [true, false] {
+                let mut n = 0;
+                let mut count = |k| {
+                    n += k;
+                    true
+                };
+                if zipped { write_zip(b, "a.ltvproj", &zip, dos, &mut count) } else { write_folder(b, "a.ltvproj", &dir, &mut count) }.unwrap();
+                assert_eq!(n, b.total_size(), "{name} {zipped}");
+            }
+            let files: Vec<Vec<u8>> = b.files.iter().map(|f| std::fs::read(dir.join(&f.rel)).unwrap()).collect();
+            (std::fs::read(&zip).unwrap(), files)
+        };
+        let (a, b) = (make(&near, "near"), make(&far, "far"));
+        assert!(a.0 == b.0, "ZIP が違う");
+        assert!(a.1 == b.1 && a.1.iter().zip(&near.files).all(|(x, f)| *x == std::fs::read(&f.src).unwrap()));
+        // 一部だけが同じ HDD でも同じものができる
+        let mut some = far.clone();
+        some.mark_same_hdd(&|f| f.ends_with("素材4.wav"));
+        assert!(some.files.iter().filter(|f| f.same_hdd).count() == 1);
+        assert!(make(&some, "some") == b);
+        for k in [1, 4, 9] {
+            let mut n = 0;
+            let mut stop = |_| {
+                n += 1;
+                n < k
+            };
+            assert_eq!(write_zip(&near, "a.ltvproj", &root.join("stop.zip"), dos, &mut stop).unwrap_err(), tr!("キャンセルしました"));
+            assert!(!root.join("stop.zip").exists() && !root.join("stop.zip.part").exists());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

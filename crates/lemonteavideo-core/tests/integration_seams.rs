@@ -563,7 +563,7 @@ fn a62_transitions_fit_after_split_trim_speed() {
     t.ed.apply(Command::TrimClip { timeline_id: t.s.clone(), clip_id: right.clone(), start: None, source_in: None, duration: Some(r(1)) }).unwrap();
     assert_eq!(t.get(&right).transition_out.unwrap().duration, r(1));
     // 速度を 4 倍にして長さが 1/4 になったら、それに合わせる
-    t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![right.clone()], speed: r(4), change_pitch: false, ripple: false, keep_duration: false }).unwrap();
+    t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![right.clone()], speed: r(4), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap();
     let k = t.get(&right);
     assert!(k.transition_out.unwrap().duration <= k.duration, "{:?} {:?}", k.transition_out, k.duration);
     // 前のクリップより長い切れ目のトランジションは付けられない
