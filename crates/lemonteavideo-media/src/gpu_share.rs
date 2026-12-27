@@ -419,6 +419,21 @@ pub fn cuda_device_count() -> usize {
     n.max(0) as usize
 }
 
+/// FFmpeg の CUDA の装置 `dev` の context（CUDA でなければ null）
+///
+/// # Safety
+/// `dev` は、生きている `AVHWDeviceContext` の参照
+pub(crate) unsafe fn device_context(dev: *const ffi::AVBufferRef) -> Ptr {
+    // SAFETY: 呼ぶ側の約束どおり
+    unsafe {
+        let d = &*((*dev).data as *const ffi::AVHWDeviceContext);
+        if d.type_ != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA || d.hwctx.is_null() {
+            return std::ptr::null_mut();
+        }
+        (*(d.hwctx as *const ffi::AVCUDADeviceContext)).cuda_ctx as Ptr
+    }
+}
+
 /// CUDA の装置 `index` の primary context
 pub(crate) fn primary_context(c: &Cuda, index: i32) -> Result<Ptr> {
     static CTX: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
@@ -597,7 +612,7 @@ pub(crate) struct Staging {
 
 impl Staging {
     /// `len` バイト以上のメモリ（今の context は `ctx`）。取れなければエラー
-    fn get(&mut self, c: &Cuda, ctx: Ptr, len: usize) -> Result<&mut [u8]> {
+    pub(crate) fn get(&mut self, c: &Cuda, ctx: Ptr, len: usize) -> Result<&mut [u8]> {
         if self.len < len || self.ctx != ctx as usize {
             self.free();
             let mut p: Ptr = std::ptr::null_mut();

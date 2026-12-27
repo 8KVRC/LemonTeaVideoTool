@@ -1004,6 +1004,8 @@ pub struct PreviewFrame {
     pub h: u32,
     /// CPU で合成したとき: RGBA8（プリマルチプライド）。GPU で合成したときは、読み戻しを頼んだとき（スコープ。`set_readback`）だけ入る（ほかは空）
     pub rgba: Arc<Vec<u8>>,
+    /// GPU で合成したときの、スコープ用に間引いて読み戻した絵: (幅, 高さ, RGBA8)。頼んでいなければ None
+    pub scope: Option<Arc<(u32, u32, Vec<u8>)>>,
     /// GPU で合成したとき: GPU の上の画像（RGBA8、プリマルチプライド。画面にそのまま貼る）。
     /// 持っている間は次の合成に使われない
     pub gpu: Option<Arc<OutImage>>,
@@ -1114,7 +1116,17 @@ impl PreviewRenderer {
         self.last_req = None;
     }
 
-    /// GPU で合成したフレームも本体のメモリへ読み戻すか（スコープ用）。オンにしたときは今の位置のフレームを作り直す
+    /// フレーム `f` の全部の画素（RGBA8、プリマルチプライド）。GPU で合成したものは、ここで読み戻す（ボタンを押したときなど、
+    /// 1 コマだけ要るとき）
+    pub fn pixels(&self, f: &PreviewFrame) -> Option<Arc<Vec<u8>>> {
+        if !f.rgba.is_empty() {
+            return Some(f.rgba.clone());
+        }
+        let gpu = self.shared.gpu.lock().unwrap().0.clone()?;
+        f.gpu.as_ref()?.read(&gpu).ok().map(Arc::new)
+    }
+
+    /// GPU で合成したフレームも、間引いて本体のメモリへ読み戻すか（スコープ用）。オンにしたときは今の位置のフレームを作り直す
     pub fn set_readback(&mut self, on: bool) {
         if self.shared.readback.swap(on, Ordering::AcqRel) != on && on {
             self.last_req = None;
@@ -1301,9 +1313,10 @@ fn preview_worker(s: Arc<PreviewShared>) {
                 Ok(Ok(out)) => {
                     *s.error.lock().unwrap() = None;
                     s.used_gpu.store(true, Ordering::Release);
-                    // スコープ用に読み戻す（頼まれたときだけ）
-                    let rgba = if s.readback.load(Ordering::Acquire) { out.read(&g).unwrap_or_default() } else { Vec::new() };
-                    *s.out.lock().unwrap() = Some(PreviewFrame { t: req.t, revision: req.revision, w: req.w, h: req.h, rgba: Arc::new(rgba), gpu: Some(out), proxy, serial: s.serial.fetch_add(1, Ordering::AcqRel) });
+                    // スコープ用に、間引いて読み戻す（頼まれたときだけ）
+                    let step = (req.w as usize).div_ceil(lemonteavideo_render::scopes::MAX_SRC_W) as u32;
+                    let scope = if s.readback.load(Ordering::Acquire) { out.read_sparse(&g, step).ok().map(Arc::new) } else { None };
+                    *s.out.lock().unwrap() = Some(PreviewFrame { t: req.t, revision: req.revision, w: req.w, h: req.h, rgba: Arc::default(), scope, gpu: Some(out), proxy, serial: s.serial.fetch_add(1, Ordering::AcqRel) });
                     done = true;
                 }
                 Ok(Err(e)) if !lemonteavideo_render::gpu::is_gpu_failure(&e) => {
@@ -1336,7 +1349,7 @@ fn preview_worker(s: Arc<PreviewShared>) {
                 Ok(()) => {
                     *s.error.lock().unwrap() = None;
                     s.used_gpu.store(false, Ordering::Release);
-                    *s.out.lock().unwrap() = Some(PreviewFrame { t: req.t, revision: req.revision, w: req.w, h: req.h, rgba: Arc::new(buf.clone()), gpu: None, proxy, serial: s.serial.fetch_add(1, Ordering::AcqRel) });
+                    *s.out.lock().unwrap() = Some(PreviewFrame { t: req.t, revision: req.revision, w: req.w, h: req.h, rgba: Arc::new(buf.clone()), scope: None, gpu: None, proxy, serial: s.serial.fetch_add(1, Ordering::AcqRel) });
                 }
                 Err(e) => *s.error.lock().unwrap() = Some(format!("{e:#}")),
             }
@@ -1613,6 +1626,7 @@ mod edit_tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             audio: vec![AudioInfo { stream_index: 0, codec: "pcm_s16le".into(), channels: 2, sample_rate: SR, title: None }],
         }
@@ -1630,7 +1644,7 @@ mod edit_tests {
         let mut ed = Editor::new(Project::new("t", st));
         let add = |ed: &mut Editor, p: &std::path::Path| ed.apply(Command::AddMedia { path: p.to_string_lossy().into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let (m1, m2) = (add(&mut ed, &pa), add(&mut ed, &pb));
-        let na = |m: String| NewAngle { media_id: m, name: None, offset: Rational::ZERO };
+        let na = |m: String| NewAngle { media_id: m, name: None, offset: Rational::ZERO, vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(m1), na(m2)], settings: None }).unwrap().created[0].clone();
         let o = ed.apply(Command::CreateMulticamTimeline { name: "tl".into(), multicam_id: mc.clone(), audio_mode }).unwrap();
         let (seq, vt) = (o.created[0].clone(), o.created[1].clone());

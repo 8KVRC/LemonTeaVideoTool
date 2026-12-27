@@ -176,7 +176,7 @@ const LANG_EN: u16 = 0x0409;
 fn name_lang() -> u16 {
     use lemonteavideo_i18n::Lang;
     match lemonteavideo_i18n::lang() {
-        Lang::Ja => 0x0411,
+        Lang::Ja | Lang::JaEasy => 0x0411,
         Lang::En => LANG_EN,
         Lang::ZhHans => 0x0804,
         Lang::ZhHant => 0x0404,
@@ -190,7 +190,7 @@ fn name_lang() -> u16 {
 pub fn new_text_spec() -> String {
     use lemonteavideo_i18n::Lang;
     let name = match lemonteavideo_i18n::lang() {
-        Lang::Ja | Lang::En => return String::new(),
+        Lang::Ja | Lang::JaEasy | Lang::En => return String::new(),
         Lang::ZhHans => "msyhbd.ttc",
         Lang::ZhHant => "msjhbd.ttc",
         Lang::Ko => "malgunbd.ttf",

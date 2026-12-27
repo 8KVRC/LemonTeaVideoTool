@@ -121,6 +121,7 @@ fn work(root: String, jobs: Receiver<PathBuf>) {
         }
         cache().1.notify_all();
         if changed {
+            CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(w) = &c.waker {
                 w();
             }
@@ -171,6 +172,13 @@ pub fn found(p: impl AsRef<Path>) -> bool {
 /// 更新日時（ファイルがなければ・まだ分からなければ None）
 pub fn modified(p: impl AsRef<Path>) -> Option<SystemTime> {
     lookup(p.as_ref()).modified
+}
+
+/// 確かめ直して変わったものがあった回数（増えたら、ファイルの有無から決めて覚えたものを決め直す）
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 覚えたものを古いことにする（次に聞かれたときに裏で確かめ直す。それまでは前の答えを返す）。

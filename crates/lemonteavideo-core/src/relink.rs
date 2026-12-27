@@ -104,15 +104,25 @@ pub fn search(wanted: &[Wanted], dir: &Path, progress: &Progress) -> Vec<Found> 
     let mut taken: HashSet<PathBuf> = HashSet::new();
     for (i, w) in wanted.iter().enumerate() {
         let Some(want) = &w.fingerprint else { continue };
+        let mut hits: Vec<&Candidate> = Vec::new();
         for c in found[i].iter().filter(|c| c.size == want.size) {
             if progress.cancelled() {
                 return Vec::new();
             }
             if prints.entry(c.path.clone()).or_insert_with(|| crate::io::fingerprint(&c.path).ok()).as_ref() == Some(want) {
-                taken.insert(c.path.clone());
-                out[i] = Some(Found { media_id: w.media_id.clone(), path: c.path.clone(), same: true });
-                break;
+                hits.push(c);
+                // 名前も同じなら、これに決まり（同じ名前のものが先に並んでいる）
+                if c.named {
+                    break;
+                }
             }
+        }
+        // 中身の印は、大きさと頭・終わりだけで作る。長さが同じで頭と終わりが無音の音声（同じ曲のステムなど）は、中身が違っても同じ印になるので、
+        // 名前が違い、同じ印のものがほかにもあるときは「中身も同じ」と言わない
+        let twins = hits.len() > 1 || wanted.iter().enumerate().any(|(k, o)| k != i && o.fingerprint.as_ref() == Some(want));
+        if let Some(c) = hits.iter().find(|c| c.named).or_else(|| hits.iter().find(|c| !twins || !taken.contains(&c.path))) {
+            taken.insert(c.path.clone());
+            out[i] = Some(Found { media_id: w.media_id.clone(), path: c.path.clone(), same: c.named || !twins });
         }
     }
     // 残りは名前だけ（ほかの素材に当てたファイルは使わない）
@@ -234,16 +244,33 @@ pub(crate) fn apply(p: &mut Project, at: usize, path: &str, info: Option<&MediaI
                 return Err(tr!("クロップが映像からはみ出しています").into());
             }
         }
+        // 絵の向き: 手で変えていなければ、新しいファイルに書かれたとおりに。前の版で読み込んだ素材（向きを調べていない）を
+        // 同じ動画の別のファイルに替えたときは、見え方を変えない
+        if let (Some(v), Some(o)) = (&info.video, was.info.as_ref().and_then(|i| i.video.as_ref())) {
+            let now = was.fx.as_ref().map(|f| f.turn).unwrap_or_default();
+            let alike = (o.width, o.height) == (v.width, v.height) && was.info.as_ref().is_some_and(|i| (i.duration.as_f64() - info.duration.as_f64()).abs() < 0.1);
+            if now == o.turn && !(o.turn.is_none() && alike) && v.turn.is_valid() {
+                let fx = crate::source::SourceFx { turn: v.turn, ..m.fx.take().unwrap_or_default() };
+                m.fx = (!fx.is_identity()).then_some(fx);
+            }
+        }
         m.info = Some(info);
     }
     if m.path != path {
         // 協力者とやり取りしているプロジェクトでは、もとの PC で開いたときに元の場所へ戻れるように残す（`io::resolve_media_paths`）。
-        // それ以外では残さない（前の場所に同じ名前の別のファイルができても、そちらへ戻らないように）
-        m.home_path = p.collaboration.is_some().then(|| was.home_path.clone().unwrap_or_else(|| was.path.clone())).filter(|h| h != path);
+        // それ以外では残さない（前の場所に同じ名前の別のファイルができても、そちらへ戻らないように）。
+        // 前のファイルがまだここにあるのに変えたとき・中身の違うファイルに変えたときも残さない（開き直したときに、前のファイルへ戻ってしまう）
+        let same = info.is_none() && fingerprint.is_none_or(|f| was.fingerprint.as_ref().is_none_or(|w| w == f));
+        let home = was.home_path.clone().or_else(|| (!Path::new(&was.path).exists()).then(|| was.path.clone()));
+        m.home_path = home.filter(|h| p.collaboration.is_some() && same && h != path);
         m.path = path.to_string();
         m.relative_path = None;
         m.extra.shift_remove(crate::io::IMPORTED_FROM);
         m.extra.extend(crate::io::imported_extra(path));
+        // 渡された素材を別のファイルに差し替えた: 返すときに入れる（`collab::give_back`）
+        if p.collaboration.is_some() && !same {
+            m.extra.insert(crate::collab::REPLACED.into(), true.into());
+        }
     }
     if let Some(f) = fingerprint {
         m.fingerprint = Some(f.clone());

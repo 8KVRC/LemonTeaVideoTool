@@ -122,8 +122,8 @@ fn look(id: &str) -> Option<Look> {
     })
 }
 
-/// 歌詞のスタイルで変わる文字のエフェクト（入れ替える種類。文字のパスは残す）
-const REPLACED: &[EffectKind] = &[EffectKind::TextAnimate, EffectKind::TextKaraoke, EffectKind::TextGradient, EffectKind::TextBorder];
+/// 歌詞のスタイルで変わる文字のエフェクト（入れ替える種類。文字のパスは残す）。文字の出し方・消し方も、登場と退場の動きが重ならないように外す
+const REPLACED: &[EffectKind] = &[EffectKind::TextAnimate, EffectKind::TextShow, EffectKind::TextKaraoke, EffectKind::TextGradient, EffectKind::TextBorder];
 
 /// 文字のクリップに歌詞のスタイル `id` を当てるコマンド（`apply_batch` で 1 回の取り消しにする）。
 /// 書式の色・縁取り・影のキーフレームは外す（残すとスタイルの色を上書きする）
@@ -141,31 +141,58 @@ pub fn commands(project: &Project, timeline_id: &str, clip_id: &str, id: &str) -
         shadow: lk.shadow.map(|(color, blur, opacity, distance, angle)| TextShadow { color: color.into(), blur: (blur * s * 10.0).round() / 10.0, opacity, distance: (distance * s * 10.0).round() / 10.0, angle }),
         ..style.clone()
     };
-    // エフェクト: 文字のアニメーション・色送り・グラデーション・2 重の縁取りを入れ替える（同じ種類があれば番号を引き継ぐ）
+    // エフェクト: `REPLACED` の種類を入れ替える（同じ種類があれば番号を引き継ぐ）
     let mut list: Vec<VideoEffect> = c.effects.iter().filter(|e| !REPLACED.contains(&e.kind)).cloned().collect();
     for (kind, vals) in &lk.fx {
-        let id = c.effects.iter().find(|e| e.kind == *kind).map(|e| e.id).unwrap_or_else(|| next_id(&list).max(next_id(&c.effects)));
+        // (値にキーフレームのあるものの番号は使わない。同じ番号だとキーフレームが残り、スタイルの値より優先される)
+        let id = c.effects.iter().find(|e| e.kind == *kind && !c.keyframes.keys().any(|k| k.fx().is_some_and(|(id, _)| id as u32 == e.id))).map(|e| e.id).unwrap_or_else(|| next_id(&list).max(next_id(&c.effects)));
         let mut e = VideoEffect::new(*kind, id);
         for (n, v) in vals {
             e.set(n, if PX.contains(n) { v * s } else { *v });
         }
         list.push(e);
     }
-    let mut out = vec![
+    let looks = [
         Command::SetClipText { timeline_id: timeline_id.into(), clip_id: clip_id.into(), text: None, style: Some(style) },
         Command::SetClipEffects { timeline_id: timeline_id.into(), clip_id: clip_id.into(), effects: list },
     ];
+    // キーフレームを先に外す（外すと頭のキーフレームの値が固定の値に残るので、あとに外すと、スタイルの色が前の色に戻る）
+    let mut out = Vec::new();
     for p in [Param::TextColor, Param::OutlineColor, Param::OutlineWidth, Param::ShadowColor, Param::ShadowOpacity, Param::ShadowBlur, Param::ShadowDistance, Param::ShadowAngle] {
         if c.keyframes.contains_key(&p) {
             out.push(Command::SetClipKeyframes { timeline_id: timeline_id.into(), clip_id: clip_id.into(), param: p, keyframes: Vec::new() });
         }
     }
+    out.extend(looks);
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::Editor;
+    use crate::{Rational, SequenceSettings, TrackKind};
+
+    /// 色や文字のエフェクトの値にキーフレームがある文字に当てても、スタイルの色になる（前の色に戻らない・前のキーフレームが残らない）
+    #[test]
+    fn looks_replace_keyframed_values() {
+        use crate::keyframe::Keyframe;
+        let mut e = Editor::new(Project::new("p", SequenceSettings { edit_extended: true, ..Default::default() }));
+        let s = e.apply(Command::CreateTimeline { name: "t".into(), settings: Some(SequenceSettings { edit_extended: true, ..Default::default() }) }).unwrap().created[0].clone();
+        let t = e.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V".into() }).unwrap().created[0].clone();
+        let source = ClipSource::Text { text: "歌詞".into(), style: TextStyle::default() };
+        let c = e.apply(Command::AddClip { timeline_id: s.clone(), track_id: t, source, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::integer(4), link: None }).unwrap().created[0].clone();
+        for look in LOOKS {
+            let mut ed = Editor::new(e.project.clone());
+            let keys = |v: f64| vec![Keyframe::new(Rational::ZERO, v), Keyframe::new(Rational::integer(2), v)];
+            let green = crate::keyframe::pack_rgba([0, 255, 0, 255]);
+            ed.apply(Command::SetClipKeyframes { timeline_id: s.clone(), clip_id: c.clone(), param: Param::TextColor, keyframes: keys(green) }).unwrap();
+            ed.apply_batch(commands(&ed.project, &s, &c, look.id).unwrap()).unwrap();
+            let clip = &ed.project.sequence(&s).unwrap().tracks[0].clips[0];
+            let ClipSource::Text { style, .. } = &clip.source else { panic!() };
+            assert!(!clip.keyframes.contains_key(&Param::TextColor) && !style.color.eq_ignore_ascii_case("#00FF00"), "{}: {}", look.id, style.color);
+        }
+    }
 
     /// どのスタイルにも中身があり、値の名前はすべて種類の値（打ち間違いがない）
     #[test]

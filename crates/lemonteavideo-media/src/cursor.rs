@@ -25,6 +25,24 @@ use std::time::{Duration, Instant};
 /// 手ブレ補正のフレームの番号（`render::stabilize`）・タイルの再生（`playback::video`）も同じ選び方にする
 pub const FRAME_EPS: f64 = 0.31;
 
+/// `FRAME_EPS` を秒にしたもの（`frame_dur` は 1 コマの長さ）。1 枚が長い動画（スライド・コマの少ない録画）で、次の絵が何コマも早く
+/// 出ないように、15 fps の分までにする
+pub fn eps(frame_dur: f64) -> f64 {
+    frame_dur.min(1.0 / 15.0) * FRAME_EPS
+}
+
+/// 時刻 `prev` のフレームの次の、時刻 `n` のフレームに進んでよい余裕（秒）。コマの間隔が不ぞろいな動画では、平均の長さ `frame_dur` ではなく
+/// 前のフレームとの間隔から（平均で決めると、コマの詰まった所で次の絵が早く出る）
+fn slack(frame_dur: f64, prev: Option<f64>, n: f64) -> f64 {
+    let gap = prev.map_or(f64::INFINITY, |p| n - p);
+    eps(if gap > 0.0 && gap < frame_dur * 0.75 { gap } else { frame_dur })
+}
+
+/// 時刻の順のフレームの中で、時刻 `t` に見えているもの
+fn seen_at(list: &[Frame], t: f64, frame_dur: f64) -> usize {
+    (0..list.len()).rev().find(|&i| list[i].pts_secs <= t + slack(frame_dur, i.checked_sub(1).map(|k| list[k].pts_secs), list[i].pts_secs)).unwrap_or(0)
+}
+
 /// これより遅れたら、先のキーフレームへ飛ぶかを考える（秒）
 const LATE: f64 = 0.15;
 /// 遅れの縮み方を見る長さ（この 2 倍まで見たら、見始めを今に移す）
@@ -87,6 +105,13 @@ pub struct FrameCursor {
     /// 飛ぶ先を調べるファイルと、その結果（初めて遅れたときに裏で調べる）
     key_file: Option<PathBuf>,
     keys: Option<Arc<OnceLock<Vec<f64>>>>,
+    /// 映像の終わりの時刻（`VideoDecoder::picture_end`。分からなければ 0）
+    end: f64,
+    /// 最後に頼まれた時刻と、再生の速さ（実時間 1 秒あたりに進む素材の秒。`jumped`）
+    asked: f64,
+    /// 最後に頼まれたとき（`asked` を受け取ったとき。出し終えたときは `used`）
+    asked_at: Option<Instant>,
+    pace: f64,
 }
 
 /// これより先へのジャンプはデコードを進めずにシークする（秒）
@@ -111,8 +136,24 @@ impl FrameCursor {
     pub fn with_read_ahead(dec: VideoDecoder, ahead: bool) -> Self {
         let frame_dur = 1.0 / dec.fps.max(1.0);
         let key_file = dec.key_file().filter(|_| ahead);
+        let end = dec.picture_end().unwrap_or(0.0);
         let reader = if ahead { Reader::Ahead(Ahead::start(dec)) } else { Reader::Inline(Box::new(dec)) };
-        FrameCursor { reader, cur: None, next: None, eof: false, frame_dur, floor: f64::INFINITY, seeks: 0, back: Vec::new(), back_at: 0, used: None, late: None, gap: None, key_file, keys: None }
+        FrameCursor { reader, cur: None, next: None, eof: false, frame_dur, floor: f64::INFINITY, seeks: 0, back: Vec::new(), back_at: 0, used: None, late: None, gap: None, key_file, keys: None, end, asked: 0.0, asked_at: None, pace: 1.0 }
+    }
+
+    /// 再生の進み方より、ずっと先の時刻を頼まれたか（素材を切って詰めた切れ目・再生中のクリック）。頼まれた時刻も覚える。
+    /// 進み方は、頼まれたときどうしで比べる（出し終えたときから数えると、読み取りに時間がかかる PC で、ふつうに進んだだけでも
+    /// 飛んだことになり、毎回追いつくまで待って止まってしまう）
+    fn jumped(&mut self, t: f64) -> bool {
+        let el = self.asked_at.replace(Instant::now()).map_or(f64::INFINITY, |a| a.elapsed().as_secs_f64()).max(1e-3);
+        let step = t - std::mem::replace(&mut self.asked, t);
+        let jumped = step > el * self.pace * 2.0 + 0.1;
+        if step > 0.0 && el.is_finite() {
+            let now = step / el;
+            // 速い再生にはすぐに合わせ、切れ目の 1 回では大きく変えない
+            self.pace = if jumped { now.min(self.pace * 2.0) } else { self.pace * 0.7 + now * 0.3 }.clamp(0.5, 32.0);
+        }
+        jumped
     }
 
     /// デコードしている経路（GPU でなければ None。途中で CPU に開き直したら None になる）
@@ -148,6 +189,23 @@ impl FrameCursor {
         }
     }
 
+    /// `reach` がこれ以上なら、シークが要る
+    pub const SEEK: f64 = 86_400.0;
+
+    /// 時刻 `t` のフレームを出すまでの遠さ（秒）: 手元にあれば 0、先へ読み進めれば着くならその長さ、シークが要るなら `SEEK` を足した大きな値。
+    /// 同じ素材を読むカーソルがいくつかあるときに、いちばん近いものを選ぶため
+    pub fn reach(&self, t: f64) -> f64 {
+        const SEEK: f64 = FrameCursor::SEEK;
+        let eps = eps(self.frame_dur);
+        if let (Some(a), Some(b)) = (self.back.first(), self.back.last()) {
+            let near = t + eps >= a.pts_secs && t <= b.pts_secs + self.frame_dur * 1.5;
+            return if near { 0.0 } else { SEEK + (t - b.pts_secs).abs() };
+        }
+        let Some(c) = &self.cur else { return 2.0 * SEEK };
+        let d = t - self.next.as_ref().unwrap_or(c).pts_secs;
+        if t + eps < c.pts_secs.min(self.floor) || d > SEEK_THRESHOLD { SEEK + d.abs() } else { d.max(0.0) }
+    }
+
     /// 先に作ってあるフレームの大きさの合計（バイト。試験用）
     pub fn ahead_bytes(&self) -> usize {
         match &self.reader {
@@ -159,12 +217,13 @@ impl FrameCursor {
     /// 時刻 `t` に表示すべきフレーム（pts <= t の最新）。範囲外なら None。再生中（`with_live`）は、間に合わなければそれより前のフレーム。
     /// 後ろへの小さな移動（逆再生）は、そのたびにキーフレームからデコードし直さず、少し前からまとめてデコードして覚えておいたフレームから出す
     pub fn frame_at(&mut self, t: f64) -> Result<Option<&Frame>> {
-        let eps = self.frame_dur * FRAME_EPS;
+        let eps = eps(self.frame_dur);
+        let jumped = self.jumped(t);
         if t >= -eps {
             // 覚えておいたフレームの範囲の中
             if let (Some(first), Some(last)) = (self.back.first(), self.back.last()) {
                 if t + eps >= first.pts_secs && t <= last.pts_secs + self.frame_dur * 1.5 {
-                    self.back_at = self.back.iter().rposition(|f| f.pts_secs <= t + eps).unwrap_or(0);
+                    self.back_at = seen_at(&self.back, t, self.frame_dur);
                     return Ok(Some(&self.back[self.back_at]));
                 }
                 let further_back = t + eps < first.pts_secs && t > first.pts_secs - BACK_JUMP;
@@ -181,7 +240,7 @@ impl FrameCursor {
                 _ => None,
             };
             if before.is_some_and(|b| t + eps < b && t > b - BACK_JUMP) && self.fill_back(t)? {
-                self.back_at = self.back.iter().rposition(|f| f.pts_secs <= t + eps).unwrap_or(0);
+                self.back_at = seen_at(&self.back, t, self.frame_dur);
                 return Ok(Some(&self.back[self.back_at]));
             }
         }
@@ -190,7 +249,9 @@ impl FrameCursor {
             None => true,
             // 遅れて飛ばした所を、止めて見る: そのフレームは読んでいないので、シークから
             Some(_) if !live && self.gap.is_some_and(|k| t + eps < k) => true,
-            Some(c) => t + eps < c.pts_secs.min(self.floor) || t > c.pts_secs + SEEK_THRESHOLD,
+            Some(c) if t + eps < c.pts_secs.min(self.floor) => true,
+            // 読んである所（次のフレームも読んであれば、そこ）から、先へ大きく進んだ。もうフレームがなければ、シークしても同じ
+            Some(c) => !self.eof && t > self.next.as_ref().unwrap_or(c).pts_secs + SEEK_THRESHOLD,
         };
         if need_seek {
             self.reader.seek(t.max(0.0))?;
@@ -210,7 +271,8 @@ impl FrameCursor {
         self.gap = None;
         let shown = self.cur.as_ref().map(|c| c.pts_secs);
         let started = Instant::now();
-        let going = live && !need_seek && self.used.is_some_and(|u| u.elapsed() < UNUSED);
+        // 切れ目で先へ飛んだときは、目標のフレームまで待つ（待たないと、間の切り取った所が早送りで見える）
+        let going = live && !need_seek && !jumped && self.used.is_some_and(|u| u.elapsed() < UNUSED);
         loop {
             if self.next.is_none() && !self.eof {
                 // 再生中: 前のフレームから進んでいて、次がまだデコードできていなければ、遅れたまま出す
@@ -223,7 +285,7 @@ impl FrameCursor {
                 }
             }
             match &self.next {
-                Some(n) if n.pts_secs <= t + eps => {
+                Some(n) if n.pts_secs <= t + slack(self.frame_dur, self.cur.as_ref().map(|c| c.pts_secs), n.pts_secs) => {
                     self.cur = self.next.take();
                     // `floor` は、シークした所で出した「目標より後ろのフレーム」だけのもの。次のフレームに進んだら捨てる
                     // （残すと、そのあと `floor` より後ろへ戻ってもシークせず、進んだ先のフレームを出し続けた）
@@ -249,7 +311,7 @@ impl FrameCursor {
         if t < -eps {
             return Ok(None);
         }
-        // 終端を過ぎた（最後のフレームから 1 フレーム以上先。音声が数フレーム長い素材の終わりで黒くならないよう、0.1 秒までは最後のフレーム）
+        // 終端を過ぎた（最後のフレームから 1 フレーム以上先で、入れ物に書かれた映像の終わりも過ぎた。音声が数フレーム長い素材の終わりで黒くならないよう、0.1 秒までは最後のフレーム）
         let hold = (self.frame_dur * 1.5).max(0.1);
         // 終わりのすぐ先へ直接シークした（映像が音声や表示の長さより数フレーム短い素材の、最後のフレームで止めた）: そこから先に
         // フレームがないので、少し前から最後まで読む。続けて再生してきたときと同じ絵になる
@@ -260,7 +322,7 @@ impl FrameCursor {
                 self.cur = Some(f);
             }
         }
-        if self.eof && self.cur.as_ref().is_some_and(|c| t > c.pts_secs + hold) {
+        if self.eof && self.cur.as_ref().is_some_and(|c| t > (c.pts_secs + hold).max(self.end)) {
             return Ok(None);
         }
         Ok(self.cur.as_ref())
@@ -322,7 +384,7 @@ impl FrameCursor {
     /// キーフレームからのデコードはまとめた分につき 1 回なので、逆再生でも 1 コマごとにシークし直さない。
     /// 覚えられたフレームがなければ false（ふつうの読み方にまかせる。`t` より後ろのフレームがあれば `cur` にしてある）
     fn fill_back(&mut self, t: f64) -> Result<bool> {
-        let eps = self.frame_dur * FRAME_EPS;
+        let eps = eps(self.frame_dur);
         // 1 枚の大きさ（覚えているフレームか今のフレームから）で、まとめる長さを決める
         let one = self.back.first().or(self.cur.as_ref()).map(|f| f.bytes().max(1)).unwrap_or(1);
         let frames = (BACK_BYTES / one).clamp(4, 240) as f64;
@@ -348,9 +410,7 @@ impl FrameCursor {
                 }
                 break;
             }
-            if f.pts_secs + eps < start {
-                continue;
-            }
+            // `start` より前に始まるフレームも、`start` の時刻に見えているもの（1 枚が長く続くところ）なので覚える
             bytes += f.bytes();
             self.back.push(f);
             // 大きすぎるときは古い (遠い) フレームから捨てる
@@ -771,6 +831,43 @@ mod tests {
             let got = c.frame_at(t).unwrap().unwrap().pts_secs;
             assert!(exact(t, got), "{t}: {got}");
         }
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 読み取りがとても遅い（1 枚 0.12 秒。性能の低い PC の、プロキシなしの大きな動画）: 追いつくまで待って止まらずに、読めたものから出す
+    #[test]
+    fn very_slow_decoding_is_not_taken_for_a_jump() {
+        crate::init();
+        let dir = std::env::temp_dir().join(format!("ltv_cursor_slow_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.mkv");
+        let ok = std::process::Command::new(crate::builder::find_ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=60:d=6", "-c:v", "mpeg4", "-g", "250", "-bf", "0", "-sc_threshold", "1000000000"])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+        let mut c = FrameCursor::with_read_ahead(VideoDecoder::open(&src, 160, 90).unwrap(), true);
+        c.frame_at(0.0).unwrap();
+        if let Reader::Ahead(a) = &c.reader {
+            a.shared.0.lock().unwrap().delay = Duration::from_millis(120);
+        }
+        let start = Instant::now();
+        let mut shown = Vec::<f64>::new();
+        while start.elapsed().as_secs_f64() < 3.0 {
+            let t = (start.elapsed().as_secs_f64() * 60.0).floor() / 60.0;
+            let pts = with_live(true, || c.frame_at(t)).unwrap().unwrap().pts_secs;
+            if shown.last() != Some(&pts) {
+                shown.push(pts);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = start.elapsed().as_secs_f64();
+        eprintln!("{took:.1} 秒に {} 枚", shown.len());
+        assert!(shown.len() as f64 > took * 3.0, "{took:.1} 秒に {} 枚", shown.len());
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

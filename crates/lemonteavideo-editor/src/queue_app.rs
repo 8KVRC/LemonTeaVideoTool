@@ -29,7 +29,16 @@ struct Running {
     started: Instant,
 }
 
+/// 開いて足すプロジェクトの、素材の中間ファイルを作り直している途中
+struct Restoring {
+    path: PathBuf,
+    state: Arc<Mutex<crate::ConvertState>>,
+    cancel: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<(lemonteavideo_core::Project, Vec<String>)>,
+}
+
 pub struct QueueApp {
+    restoring: Option<Restoring>,
     /// 開いている間持つロック（ほかの「キューに入れる」が、立ち上げ直さないように）
     _lock: Option<std::fs::File>,
     jobs: Vec<(PathBuf, QueueJob)>,
@@ -80,6 +89,7 @@ impl QueueApp {
         let doc = add.and_then(|p| lemonteavideo_core::io::load(&p).ok().filter(|(pr, _)| lemonteavideo_media::large::check_project(pr).is_ok()).map(|(pr, _)| Doc::from_project(pr, Some(p), false)));
         export.open = doc.is_some();
         QueueApp {
+            restoring: None,
             _lock: lock,
             jobs: Vec::new(),
             listing: Default::default(),
@@ -132,7 +142,12 @@ impl QueueApp {
                 let (path, cancelled, el) = (r.path.clone(), r.cancel.load(Ordering::Relaxed), r.started.elapsed().saturating_sub(r.pause.paused_for()).as_secs_f64());
                 self.running = None;
                 match res {
-                    Ok(rep) => self.set_state(&path, JobState::Done, rep.summary(&self.jobs.iter().find(|(p, _)| *p == path).map(|(_, j)| j.settings.output.clone()).unwrap_or_default(), el)),
+                    Ok(rep) => {
+                        if let Some((_, j)) = self.jobs.iter_mut().find(|(p, _)| *p == path) {
+                            j.warned = !rep.warnings.is_empty();
+                        }
+                        self.set_state(&path, JobState::Done, rep.summary(&self.jobs.iter().find(|(p, _)| *p == path).map(|(_, j)| j.settings.output.clone()).unwrap_or_default(), el));
+                    }
                     // 閉じるために止めたものは待ちのまま残す (次にキューを開いたとき、はじめから書き出せる)
                     Err(_) if cancelled && self.close.closing() => self.active = false,
                     Err(_) if cancelled => {
@@ -182,13 +197,57 @@ impl QueueApp {
     /// プロジェクトファイルを開いて、書き出しの画面 (キューに入れるだけ) を出す
     fn open_project(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter(tr!("プロジェクト"), &["ltvproj"]).pick_file() else { return };
+        use lemonteavideo_plugin::import;
         match lemonteavideo_core::io::load(&path).map_err(|e| e.to_string()).and_then(|(p, _)| lemonteavideo_media::large::check_project(&p).map(|_| p)) {
-            Ok(p) => {
-                self.doc = Some(Doc::from_project(p, Some(path), false));
-                self.export.leave_project();
-                self.export.open = true;
+            Ok(mut p) => {
+                lemonteavideo_media::vr::read_marks(&mut p);
+                if import::missing_count(&p) == 0 {
+                    return self.show_opened(p, path, Vec::new());
+                }
+                // プラグインで読み込んだ素材の中間ファイルがない: 動画編集で開いたときと同じく、元のファイルから作り直す
+                let state = Arc::new(Mutex::new(crate::ConvertState { count: import::missing_count(&p), fraction: -1.0, ..Default::default() }));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut progress = crate::ConvertProgress { state: state.clone(), cancel: cancel.clone() };
+                let st = state.clone();
+                std::thread::spawn(move || {
+                    let notes = import::restore_missing_with(&mut p, &lemonteavideo_media::ffmpeg_exe::find(), &mut progress, &mut |i, n, name| {
+                        let mut s = st.lock().unwrap();
+                        (s.index, s.count, s.name, s.fraction) = (i, n, name.to_string(), -1.0);
+                        s.message.clear();
+                    });
+                    let _ = tx.send((p, notes));
+                });
+                self.restoring = Some(Restoring { path, state, cancel, rx });
             }
             Err(e) => self.message = tf!("プロジェクトを開けません: {e}"),
+        }
+    }
+
+    fn show_opened(&mut self, p: lemonteavideo_core::Project, path: PathBuf, notes: Vec<String>) {
+        self.message = notes.join("\n");
+        self.doc = Some(Doc::from_project(p, Some(path), false));
+        self.export.leave_project();
+        self.export.open = true;
+    }
+
+    /// 中間ファイルを作り直している間の画面。終わったら書き出しの画面を出す
+    fn poll_restoring(&mut self, ctx: &egui::Context) {
+        let Some(r) = &self.restoring else { return };
+        match r.rx.try_recv() {
+            Ok((p, notes)) => {
+                if let Some(r) = self.restoring.take() {
+                    self.show_opened(p, r.path, notes);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                crate::convert_modal(ctx, &r.state, &r.cancel, tr!("プロジェクトを開いています"), tr!("変換して読み込んだ素材の中間ファイルがないので、元のファイルから作り直しています"));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.restoring = None;
+                self.message = tr!("開けません: 素材の変換の途中でエラーが起きました").into();
+            }
         }
     }
 
@@ -218,11 +277,12 @@ impl QueueApp {
                         ui.add(egui::ProgressBar::new(frac).desired_width(150.0).text(text));
                     } else {
                         let c = match j.state {
+                            JobState::Done if j.warned => pal.warn(),
                             JobState::Done => pal.text_weak(),
                             JobState::Failed | JobState::Cancelled => pal.warn(),
                             JobState::Waiting | JobState::Removed => ui.visuals().text_color(),
                         };
-                        ui.colored_label(c, j.state.label());
+                        ui.colored_label(c, if j.warned && j.state == JobState::Done { tr!("済み (注意あり)") } else { j.state.label() }).on_hover_text(&j.message);
                     }
                     let name = ui.label(&j.label);
                     if !j.message.is_empty() {
@@ -295,10 +355,11 @@ impl QueueApp {
                 for (path, j) in &items {
                     let c = match j.state {
                         JobState::Failed | JobState::Cancelled => pal.warn(),
+                        JobState::Done if j.warned => pal.warn(),
                         JobState::Done | JobState::Removed => pal.text_weak(),
                         JobState::Waiting => ui.visuals().text_color(),
                     };
-                    ui.colored_label(c, j.state.label());
+                    ui.colored_label(c, if j.warned && j.state == JobState::Done { tr!("済み (注意あり)") } else { j.state.label() }).on_hover_text(&j.message);
                     ui.label(RichText::new(&j.finished).small());
                     ui.label(if j.direct { tr!("書き出しの画面") } else { tr!("キュー") });
                     let name = ui.label(&j.label);
@@ -335,6 +396,11 @@ impl QueueApp {
                     *j = full;
                     j.history = false;
                     j.direct = false;
+                    j.warned = false;
+                    // 前に書き出したあとで、同じ名前に新しいものを作っていることがある
+                    if j.settings.output.exists() {
+                        self.message = format!("{}: {}", j.settings.output.display(), tr!("同じ名前のファイルがあります。書き出すと上書きします"));
+                    }
                     self.set_state(&p, JobState::Waiting, String::new());
                     self.view = View::Queue;
                 }
@@ -380,6 +446,7 @@ impl eframe::App for QueueApp {
         let ctx = &root.ctx().clone();
         self.surface_retry.tick(ctx, frame);
         self.gpu_recover.tick(ctx, frame);
+        self.poll_restoring(ctx);
         if self.close.dialog(ctx, tr!("書き出し中です。終了すると中止します (キューには待ちのまま残り、次に開いたときに、はじめから書き出せます)。")) {
             self.active = false;
             if let Some(r) = &self.running {

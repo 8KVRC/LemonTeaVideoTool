@@ -10,6 +10,7 @@ use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_media::codecs::Codec;
 use lemonteavideo_media::coreaudio_aac as ca;
 use lemonteavideo_media::formats::{AudioFormat, Combo, Group, VIDEO_FORMATS, VideoFormat};
+use lemonteavideo_media::passes;
 use lemonteavideo_render::{custom, finish};
 use lemonteavideo_media::vram::DecodeMode;
 use lemonteavideo_render::presets::{self, Backend, PRESETS};
@@ -259,6 +260,8 @@ pub struct ExportUi {
     aac: ca::Settings,
     /// 音声なし（映像だけを書き出す。通常の画面。動画サイト向けは `site.no_audio`）。音声だけの形式では効かない
     no_audio: bool,
+    /// マルチパス (`passes`。対応するエンコーダーのときだけ効く)
+    pub multipass: bool,
     /// チャプターを埋め込む
     chapters: bool,
     /// ffmpeg の引数を直接指定する（上級者向け）
@@ -363,6 +366,7 @@ impl Default for ExportUi {
             dither: None,
             nvenc: Arc::default(),
             no_audio: false,
+            multipass: false,
             chapters: true,
             custom: false,
             custom_args: String::new(),
@@ -613,6 +617,9 @@ impl ExportUi {
         if !audio {
             presets::drop_audio(&mut a);
         }
+        if self.multipass {
+            passes::add(&mut a);
+        }
         a
     }
 
@@ -721,16 +728,16 @@ impl ExportUi {
 
     /// custom の確認に使う値: (キー, 拡張子, 幅, 高さ, 画素の形式, サンプリングレート, チャンネル数)
     #[allow(clippy::type_complexity)]
-    fn check_params(&self, doc: &Doc, args: &[String]) -> (String, String, u32, u32, &'static str, u32, u32) {
+    fn check_params(&self, doc: &Doc, args: &[String]) -> (String, String, u32, u32, &'static str, u32, lemonteavideo_core::AudioLayout) {
         let s = &doc.seq().settings;
         let ((w, h), _) = self.result(doc, args);
-        let old = finish::old_codec(args).is_some();
-        let pix_fmt = if old { "yuv420p" } else { self.chroma.unwrap_or(s.chroma).pix_fmt_depth(self.bit_depth.unwrap_or(s.bit_depth)) };
+        let (chroma, depth) = finish::colors(args, (self.chroma.unwrap_or(s.chroma), self.bit_depth.unwrap_or(s.bit_depth)));
+        let pix_fmt = chroma.pix_fmt_depth(depth);
         let rate = s.sample_rate.max(1);
-        let channels = lemonteavideo_render::mixer::mix_layout(&doc.editor.project, &doc.seq_id).channels() as u32;
+        let layout = lemonteavideo_render::mixer::mix_layout(&doc.editor.project, &doc.seq_id);
         let ext = std::path::Path::new(self.output.trim()).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| self.cf.ext.clone());
-        let key = format!("{}|{ext}|{w}x{h}|{pix_fmt}|{rate}|{channels}", presets::join_args(args));
-        (key, ext, w, h, pix_fmt, rate, channels)
+        let key = format!("{}|{ext}|{w}x{h}|{pix_fmt}|{rate}|{}", presets::join_args(args), layout.ffmpeg_name());
+        (key, ext, w, h, pix_fmt, rate, layout)
     }
 
     /// 引数 `args` で書き出したときの、できあがりの (大きさ, 1 秒のコマの数)
@@ -937,7 +944,7 @@ impl ExportUi {
                 ui.add(egui::ProgressBar::new(frac).show_percentage().text(format!("{} {}/{}", p.phase, p.frame, p.total_frames)));
                 // 経過・残り・速さは止めていた間を除く
                 let el = (job.started.elapsed().saturating_sub(job.pause.paused_for())).as_secs_f64();
-                if p.phase == tr!("映像") && frac > 0.01 {
+                if p.phase.starts_with(tr!("映像")) && frac > 0.01 {
                     let rest = el / frac as f64 - el;
                     ui.label(RichText::new(tf!("経過 {:.0} 秒、残り約 {:.0} 秒 ({:.1} fps)", el, rest, p.frame as f64 / el.max(0.001))).small());
                 }
@@ -1150,18 +1157,20 @@ impl ExportUi {
                                 }
                             }
                             // 古い形式は 4:2:0 の 8 bpc だけ: 決まった形で押せなくする (選んだ値は残す)
-                            let why = tr!("この形式で書けるのは、4:2:0 の 8 bpc だけです");
+                            // MPEG-2 は 4:2:2 も書ける (放送用の MXF など)
+                            let half = old == Some(Codec::H262);
+                            let why = if half { tr!("この形式で書けるのは、4:2:0 か 4:2:2 の 8 bpc だけです") } else { tr!("この形式で書けるのは、4:2:0 の 8 bpc だけです") };
                             ui.label(tr!("色差"));
                             ui.horizontal(|ui| {
                                 let seq_c = doc.seq().settings.chroma;
-                                let mut now = if old.is_some() { Some(lemonteavideo_core::Chroma::Yuv420) } else { self.chroma };
-                                ui.add_enabled_ui(old.is_none(), |ui| {
-                                    ui.radio_value(&mut now, None, tf!("タイムライン ({})", seq_c.label())).on_disabled_hover_text(why);
-                                    for c in lemonteavideo_core::Chroma::ALL {
-                                        ui.radio_value(&mut now, Some(c), c.short()).on_hover_text(crate::labels::chroma_hint(c)).on_disabled_hover_text(why);
-                                    }
-                                });
-                                if old.is_none() {
+                                let fits = |c: lemonteavideo_core::Chroma| old.is_none() || half && c != lemonteavideo_core::Chroma::Yuv444;
+                                let mut now = if old.is_none() || half && fits(self.chroma.unwrap_or(seq_c)) { self.chroma } else if half { Some(lemonteavideo_core::Chroma::Yuv422) } else { Some(lemonteavideo_core::Chroma::Yuv420) };
+                                let was = now;
+                                ui.add_enabled_ui(fits(seq_c), |ui| ui.radio_value(&mut now, None, tf!("タイムライン ({})", seq_c.label())).on_disabled_hover_text(why));
+                                for c in lemonteavideo_core::Chroma::ALL {
+                                    ui.add_enabled_ui(fits(c), |ui| ui.radio_value(&mut now, Some(c), c.short()).on_hover_text(crate::labels::chroma_hint(c)).on_disabled_hover_text(why));
+                                }
+                                if now != was {
                                     self.chroma = now;
                                 }
                             });
@@ -1178,6 +1187,17 @@ impl ExportUi {
                                 });
                                 if old.is_none() {
                                     self.bit_depth = now;
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(tr!("マルチパス"));
+                            ui.vertical(|ui| match passes::fit(&self.encoder_args()).why_not() {
+                                Some(why) => {
+                                    ui.add_enabled(false, egui::Checkbox::new(&mut false, passes::label())).on_disabled_hover_text(why);
+                                    ui.add(egui::Label::new(RichText::new(why).small().weak()).wrap());
+                                }
+                                None => {
+                                    ui.checkbox(&mut self.multipass, passes::label()).on_hover_text(passes::hint());
                                 }
                             });
                             ui.end_row();
@@ -1578,17 +1598,19 @@ impl ExportUi {
             }
         };
         let args = self.encoder_args();
-        let old = finish::old_codec(&args).is_some();
         rows.push((tr!("形式"), if self.custom { tf!("{fmt} (ffmpeg の引数を直接)") } else { fmt }));
         if !audio_only {
             let ((w, h), fps) = self.result(doc, &args);
-            // 古い形式は 4:2:0 の 8 bpc だけ
-            let chroma = if old { lemonteavideo_core::Chroma::Yuv420 } else { self.chroma.unwrap_or(st.chroma) };
-            let depth = if old { lemonteavideo_core::BitDepth::Eight } else { self.bit_depth.unwrap_or(st.bit_depth) };
+            // 古い形式は、書ける色差・ビット深度が決まっている
+            let (chroma, depth) = finish::colors(&args, (self.chroma.unwrap_or(st.chroma), self.bit_depth.unwrap_or(st.bit_depth)));
             // 呼び名のない大きさ (昔の機器に合わせた 720x400 など) は、縦横の数だけを
             let (name, size) = (crate::labels::resolution_label(w, h), format!("{w}x{h}"));
             let size = if name == size { size } else { format!("{name} ({size})") };
-            rows.push((tr!("映像"), format!("{size}  {}\n{}  {}", crate::labels::fps_label(fps), chroma.short(), depth.label())));
+            rows.push((tr!("映像"), format!("{size}  {}\n{}  {}", crate::labels::fps_label(fps), chroma.short(), depth.label()) + &if passes::wanted(&args) { format!("\n{}", tr!("マルチパス")) } else { String::new() }));
+        }
+        if !audio_only && st.vr.is_vr() {
+            let holds = lemonteavideo_media::vr::can_hold(self.extension());
+            rows.push(("VR", if holds { tf!("{} (メタデータを付ける)", st.vr.label()) } else { tr!("この形式には、VR のメタデータを付けられません").into() }));
         }
         let no_audio = presets::args_no_audio(&args);
         let audio = if no_audio {
@@ -1729,8 +1751,9 @@ impl ExportUi {
         self.limit_size((st.width, st.height));
         let size = self.dims((st.width, st.height));
         let args = self.final_args(doc);
-        // 古い形式は 4:2:0 の 8 bpc だけ (画面にもそう出している)
+        // 古い形式は、書ける色差・ビット深度が決まっている (画面にもそう出している)
         let old = finish::old_codec(&args).is_some();
+        let fixed = finish::colors(&args, (self.chroma.unwrap_or(st.chroma), self.bit_depth.unwrap_or(st.bit_depth)));
         let range = match self.range {
             Range::All => None,
             Range::InOut => Some((doc.in_point.unwrap_or(0.0), doc.out_point.unwrap_or(doc.duration()))),
@@ -1747,8 +1770,8 @@ impl ExportUi {
                 range,
                 size,
                 use_proxy: self.use_proxy,
-                chroma: if old { Some(lemonteavideo_core::Chroma::Yuv420) } else { self.chroma },
-                bit_depth: if old { Some(lemonteavideo_core::BitDepth::Eight) } else { self.bit_depth },
+                chroma: if old { Some(fixed.0) } else { self.chroma },
+                bit_depth: if old { Some(fixed.1) } else { self.bit_depth },
                 chapters: self.chapters,
                 audio_only: self.audio_only(),
                 frame_rate: self.out_fps(doc),
@@ -1766,10 +1789,16 @@ impl ExportUi {
     }
 
     /// 書き出し始める（今のプロジェクトの写しを、別のスレッドで）
-    fn launch(&mut self, doc: &Doc, label: String, s: JobSettings) {
+    fn launch(&mut self, doc: &Doc, label: String, mut s: JobSettings) {
         if let Err(e) = check_output_dir(&s.output) {
             self.last_message = Some(tf!("書き出せません: {e}"));
             return;
+        }
+        // キューで待っているもの・書き出し中のものと同じ保存先なら、番号を付ける（あとでキューが上書きしないように。キューに入れるときと同じ）
+        let output = export_queue::unique_output(&s.output, &export_queue::taken_outputs());
+        if output != s.output {
+            self.output = output.display().to_string();
+            s.output = output;
         }
         let (project, path) = (doc.editor.project.clone(), doc.path.clone());
         let output = s.output.clone();
@@ -1799,6 +1828,7 @@ impl ExportUi {
                     settings: s.clone(),
                     state,
                     message,
+                    warned: false,
                     history: true,
                     direct: true,
                     finished: String::new(),
@@ -1831,6 +1861,7 @@ impl ExportUi {
             settings: s,
             state: JobState::Waiting,
             message: String::new(),
+            warned: false,
             history: false,
             direct: false,
             finished: String::new(),

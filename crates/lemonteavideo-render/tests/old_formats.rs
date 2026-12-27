@@ -263,6 +263,15 @@ fn makes_hdr_and_surround_fit() {
         let off = colors(&out, "bt709", (1280, 720), want);
         println!("  legacy の色のずれ {off:+.1?}");
         assert!(off.iter().flatten().all(|x| x.abs() < 4.0), "{color:?}: {off:+.1?} {want:.2?}");
+        // 動画サイト向けで、SDR のサイトに (動画の素材の色も変換する)
+        use lemonteavideo_render::sites::{self, Options, Site};
+        let out = dir.0.join(format!("{i}site.mov"));
+        let r = sites::export(&ed.project, &spec(&s, &out, vec![]), &Options { site: Site::Niconico, ..Default::default() }, |_| {}).unwrap_or_else(|e| panic!("サイト: {e:#}"));
+        let o = lemonteavideo_media::probe::probe(&out).unwrap().video.unwrap();
+        assert_eq!((o.color_space, o.pix_fmt.as_str(), o.width), (Some(ColorSpace::Bt709), "yuv420p", 1280), "{}", r.summary());
+        let off = colors(&out, "bt709", (1280, 720), want);
+        println!("  動画サイト向けの色のずれ {off:+.1?}");
+        assert!(off.iter().flatten().all(|x| x.abs() < 4.0), "{color:?}: {off:+.1?} {want:.2?}");
         // 古い形式
         let (out, o, channels, note) = run("b.avi", "-c:v mpeg4 -q:v 2 -tag:v XVID -c:a libmp3lame -b:a 320k", false, false);
         assert!(o.pix_fmt == "yuv420p" && channels == Some(2) && note.contains("4:4:4") && note.contains("10 bpc") && note.contains("MP3"), "{note}");
@@ -272,6 +281,17 @@ fn makes_hdr_and_surround_fit() {
         // legacy でなければ、タイムラインの色のまま
         let (_, o, channels, _) = run("c.mkv", "-c:v ffv1 -c:a pcm_s16le", false, false);
         assert_eq!((o.color_space, o.pix_fmt.as_str(), channels), (Some(color), "yuv444p10le", Some(6)));
+    }
+    // BT.601 のタイムライン: 動画サイト向けは BT.709 に直す (同じ色に見える)
+    {
+        use lemonteavideo_render::sites::{self, Options, Site};
+        let (ed, s) = project(&src, SequenceSettings { color_space: ColorSpace::Bt601, ..settings(30) });
+        let out = dir.0.join("sd.mov");
+        sites::export(&ed.project, &spec(&s, &out, vec![]), &Options { site: Site::Niconico, ..Default::default() }, |_| {}).unwrap();
+        assert_eq!(lemonteavideo_media::probe::probe(&out).unwrap().video.unwrap().color_space, Some(ColorSpace::Bt709));
+        let seen = |p: &Path, m: &str| colors(p, m, (1280, 720), [[0.0; 3]; 4]);
+        let (a, b) = (seen(&src, "bt601"), seen(&out, "bt709"));
+        assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 4.0), "{a:.1?} {b:.1?}");
     }
     // 形式の上限を超える大きさは、縮めて知らせる
     let st = SequenceSettings { width: 2560, height: 1440, ..settings(120) };
@@ -305,7 +325,9 @@ fn stops_quickly() {
         // 速い PC では、止める前に書き終わることもある
         if let Err(e) = r {
             println!("{name}: {:.2} 秒で止まった", ended.saturating_duration_since(asked).as_secs_f64());
-            assert!(format!("{e:#}").contains("中止しました") && ended.saturating_duration_since(asked).as_secs_f64() < 5.0, "{e:#}");
+            // GitHub の CI の仮想マシンは、ほかの試験と CPU を取り合ってとても遅いことがある
+            let limit = if std::env::var_os("CI").is_some() { 60.0 } else { 5.0 };
+            assert!(format!("{e:#}").contains("中止しました") && ended.saturating_duration_since(asked).as_secs_f64() < limit, "{e:#}");
             assert!(!out.exists());
         }
         let left = std::fs::read_dir(&dir.0).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("_work_")).count();

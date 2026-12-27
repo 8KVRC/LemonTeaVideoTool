@@ -222,6 +222,54 @@ impl TileGrid {
     }
 }
 
+/// 絵の向き: 時計回りに `degrees` 度（0・90・180・270）回してから、`mirror` なら左右を反転する。
+/// スマートフォンで縦に撮った写真・動画は、横に寝たままの絵に、この印が付いている
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct Turn {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub degrees: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirror: bool,
+}
+
+fn is_zero(v: &u16) -> bool {
+    *v == 0
+}
+
+impl Turn {
+    pub const NONE: Turn = Turn { degrees: 0, mirror: false };
+
+    pub fn is_none(&self) -> bool {
+        *self == Turn::NONE
+    }
+
+    /// 決まった角度か
+    pub fn is_valid(&self) -> bool {
+        self.degrees < 360 && self.degrees % 90 == 0
+    }
+
+    /// 横に倒すか（幅と高さが入れ替わる）
+    pub fn sideways(&self) -> bool {
+        self.degrees % 180 != 0
+    }
+
+    /// 大きさ `(幅, 高さ)` の絵を回したあとの大きさ（もう一度掛けると元に戻る）
+    pub fn size(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        if self.sideways() { (h, w) } else { (w, h) }
+    }
+
+    /// 今見えている絵を、さらに時計回りに `degrees` 度回す
+    pub fn turned(self, degrees: i32) -> Turn {
+        let d = if self.mirror { -degrees } else { degrees };
+        Turn { degrees: (self.degrees as i32 + d).rem_euclid(360) as u16, ..self }
+    }
+
+    /// 今見えている絵の、左右を反転する
+    pub fn mirrored(self) -> Turn {
+        Turn { mirror: !self.mirror, ..self }
+    }
+}
+
 /// 素材の映像の処理
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct SourceFx {
@@ -252,6 +300,9 @@ pub struct SourceFx {
     /// 絵を変える処理・映像トラックの指定とは一緒に使えない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tiles: Option<TileGrid>,
+    /// 絵の向き。ほかの処理をすべて掛けたあとの絵を回す（クロップは、回す前の絵での位置）
+    #[serde(default, skip_serializing_if = "Turn::is_none")]
+    pub turn: Turn,
 }
 
 fn even(x: f64) -> u32 {
@@ -264,9 +315,14 @@ impl SourceFx {
         !self.changes_picture() && self.video_stream.is_none() && !self.one_video_track && self.tiles.is_none()
     }
 
-    /// 絵を変えるか（解除・画素の縦横比・クロップ・プラグイン。映像トラックを選んだだけなら false）
+    /// 絵を変えるか（解除・画素の縦横比・クロップ・プラグイン・向き。映像トラックを選んだだけなら false）
     pub fn changes_picture(&self) -> bool {
-        !(self.deinterlace.is_off() && self.pixel_aspect.is_none_or(|a| a == Rational::ONE) && self.crop.is_none() && self.plugins.is_empty())
+        !(self.turn.is_none() && self.deinterlace.is_off() && self.pixel_aspect.is_none_or(|a| a == Rational::ONE) && self.crop.is_none() && self.plugins.is_empty())
+    }
+
+    /// 向きのほかはこのままの処理（回す前の絵を作るとき）
+    pub fn unturned(&self) -> SourceFx {
+        SourceFx { turn: Turn::NONE, ..self.clone() }
     }
 
     /// フレームを作り変えるフィルタ（解除・プラグイン・クロップ）が要るか。画素の縦横比だけなら要らない（出す大きさで反映する）
@@ -324,7 +380,7 @@ impl SourceFx {
         par * (src.width as f64 / f.width.max(1) as f64) / (src.height as f64 / f.height.max(1) as f64)
     }
 
-    /// 出す映像の形: クロップしたあと、画素の縦横比を正方形にした大きさ（縮めずに伸ばす。偶数）とフレームレート
+    /// 出す映像の形: クロップしたあと、画素の縦横比を正方形にし（縮めずに伸ばす。偶数）、向きを直した大きさとフレームレート
     pub fn output(&self, src: StreamShape) -> StreamShape {
         let f = self.pre_crop(src);
         let c = self.crop_in(src);
@@ -336,7 +392,8 @@ impl SourceFx {
         } else {
             (c.width, even(c.height as f64 / q))
         };
-        StreamShape { width: w, height: h, frame_rate: f.frame_rate }
+        let (width, height) = self.turn.size((w, h));
+        StreamShape { width, height, frame_rate: f.frame_rate }
     }
 
     /// 素材の映像の情報を、処理したあとの形に
@@ -356,17 +413,18 @@ impl SourceFx {
             out.scan = Some(Scan::Progressive);
         }
         out.sample_aspect = None;
+        out.turn = Turn::NONE;
         out
     }
 
-    /// 映像トラック `v` を、ファイルの情報どおりに使う処理（インターレースなら高品質の解除、ファイルに書かれた画素の縦横比）。
+    /// 映像トラック `v` を、ファイルの情報どおりに使う処理（インターレースなら高品質の解除、ファイルに書かれた画素の縦横比・向き）。
     /// 素材の映像の確認で設定した映像トラック（`Media::fx`）とは別の映像トラックを、タイムラインに一緒に置くとき用
     pub fn auto_for(v: &VideoInfo) -> SourceFx {
         let (deinterlace, field_order) = match v.scan {
             Some(Scan::Interlaced(fo)) if !v.still => (Deinterlace::Quality, fo),
             _ => (Deinterlace::Off, None),
         };
-        SourceFx { deinterlace, field_order, pixel_aspect: v.sample_aspect.filter(|a| *a != Rational::ONE), video_stream: Some(v.stream_index), ..Default::default() }
+        SourceFx { deinterlace, field_order, pixel_aspect: v.sample_aspect.filter(|a| *a != Rational::ONE), video_stream: Some(v.stream_index), turn: v.turn, ..Default::default() }
     }
 
     /// 表示の縦横比（幅 / 高さ）が `dar` になる、元のフレームの画素の縦横比
@@ -378,6 +436,17 @@ impl SourceFx {
     pub fn display_aspect(&self, src_w: u32, src_h: u32) -> Rational {
         self.pixel_aspect.unwrap_or(Rational::ONE) * Rational::new(src_w as i64, src_h.max(1) as i64)
     }
+}
+
+/// 1035i の、絵のある走査線の数（書き出しの都合で 1034・1036 本になったものも）
+pub const HIVISION_LINES: std::ops::RangeInclusive<u32> = 1034..=1036;
+
+/// 1035i（アナログハイビジョン = MUSE の世代。走査線 1125 本のうち、絵のある線が 1035 本）の素材なら、画素の縦横比。
+/// 1035 本で 16:9 の絵なので、1920x1035 を画素の形のまま（1.855:1 で）見せるのは間違いで、縦に伸ばして 1920x1080 にする（画素は 23:24）。
+/// `aspect` はファイルに書かれた画素の縦横比。1920x1035 の画素が正方形という前提の値（1440x1035 の 4:3 など）も直す
+pub fn hivision_aspect(w: u32, h: u32, interlaced: bool, aspect: Option<Rational>) -> Option<Rational> {
+    let shown = w as f64 * aspect.map_or(1.0, |a| a.as_f64()) / h.max(1) as f64;
+    (interlaced && HIVISION_LINES.contains(&h) && (shown - 1920.0 / 1035.0).abs() < 0.01).then(|| SourceFx::pixel_aspect_for(w, h, Rational::new(16, 9)))
 }
 
 /// よく使う表示の縦横比（元のフレーム全体の）
@@ -392,6 +461,27 @@ mod tests {
 
     fn ntsc(w: u32, h: u32) -> StreamShape {
         StreamShape { width: w, height: h, frame_rate: Rational::new(30000, 1001) }
+    }
+
+    /// 向き: 出す大きさの幅と高さが入れ替わる。続けて回せる。前に保存したものには書かれない
+    #[test]
+    fn turned_pictures() {
+        let s = StreamShape { width: 3840, height: 2160, frame_rate: Rational::integer(30) };
+        let cw = Turn { degrees: 90, mirror: false };
+        let fx = SourceFx { turn: cw, crop: Some(Crop { x: 0, y: 0, width: 1920, height: 1000 }), ..Default::default() };
+        assert_eq!((fx.output(s).width, fx.output(s).height), (1000, 1920));
+        assert_eq!((fx.unturned().output(s).width, fx.unturned().output(s).height), (1920, 1000));
+        assert!(fx.changes_picture() && SourceFx { turn: cw, ..Default::default() }.changes_picture() && SourceFx::default().is_identity());
+        assert_eq!(serde_json::to_string(&SourceFx { turn: cw, ..Default::default() }).unwrap(), r#"{"turn":{"degrees":90}}"#);
+        assert_eq!(serde_json::to_string(&SourceFx::default()).unwrap(), "{}");
+        // 右へ 4 回で元に戻る。反転した絵も、見えている向きで右へ回る
+        for t in [Turn::NONE, cw, cw.mirrored()] {
+            assert_eq!(t.turned(90).turned(90).turned(90).turned(90), t);
+            assert_eq!(t.turned(90).turned(-90), t);
+            assert_eq!(t.mirrored().mirrored(), t);
+        }
+        assert_eq!(Turn::NONE.mirrored().turned(90), Turn { degrees: 270, mirror: true });
+        assert!(!Turn { degrees: 45, mirror: false }.is_valid() && !Turn { degrees: 360, mirror: false }.is_valid());
     }
 
     #[test]
@@ -427,6 +517,21 @@ mod tests {
         // 1920x486 の 4:3 → 1920x1440
         let wide_ntsc = SourceFx { pixel_aspect: Some(SourceFx::pixel_aspect_for(1920, 486, Rational::new(4, 3))), ..Default::default() };
         assert_eq!((wide_ntsc.output(ntsc(1920, 486)).width, wide_ntsc.output(ntsc(1920, 486)).height), (1920, 1440));
+    }
+
+    /// 1035i は 16:9: 1920x1035 は 1920x1080 に伸ばす。プログレッシブ・1080i・もう 16:9 と書かれたものはそのまま
+    #[test]
+    fn hivision_is_16_by_9() {
+        let size = |w, h, a| {
+            let o = SourceFx { pixel_aspect: hivision_aspect(w, h, true, a), ..Default::default() }.output(ntsc(w, h));
+            (o.width, o.height)
+        };
+        assert_eq!(hivision_aspect(1920, 1035, true, None), Some(Rational::new(23, 24)));
+        assert_eq!((size(1920, 1035, None), size(1920, 1036, None), size(1920, 1034, None)), ((1920, 1080), (1920, 1080), (1920, 1080)));
+        assert_eq!(size(1440, 1035, Some(Rational::new(4, 3))), (1840, 1035));
+        for (w, h, i, a) in [(1920, 1035, false, None), (1920, 1080, true, None), (1920, 1038, true, None), (1920, 1035, true, Some(Rational::new(23, 24))), (720, 1035, true, None)] {
+            assert_eq!(hivision_aspect(w, h, i, a), None, "{w}x{h} {i} {a:?}");
+        }
     }
 
     #[test]

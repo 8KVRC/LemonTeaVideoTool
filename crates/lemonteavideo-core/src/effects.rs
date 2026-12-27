@@ -247,6 +247,7 @@ pub enum EffectKind {
     TextGradient,
     TextBorder,
     TextBackdrop,
+    TextShow,
 }
 
 /// 値の型
@@ -373,6 +374,54 @@ pub const KEYS: &[KeySpec] = &[
     col("tint_color", nt!("動きの頭の色")),
     // 下の映像を読む文字（後から足した値。番号を変えないよう最後に）
     choice("backdrop", nt!("やり方"), &[nt!("抜き文字"), nt!("映像で塗る"), nt!("下の明るさで色を変える")]),
+    // 文字の出し方・消し方（後から足した値。番号を変えないよう最後に）。選択肢の 1 番からは `TEXT_SHOWS` の並び
+    choice("show_in", nt!("登場"), &TEXT_SHOW_NAMES),
+    choice("show_out", nt!("退場"), &TEXT_SHOW_NAMES),
+    num("leave", nt!("退場の進み"), 0.0, 100.0, "%"),
+    choice("palette", nt!("飾りの色"), &[nt!("おまかせ"), nt!("選んだ色")]),
+];
+
+/// 文字の出し方・消し方の名前（`show_in`・`show_out` の選択肢。0 = なし、1 番からは `TEXT_SHOWS` の並び。後ろに足すだけにする）
+const TEXT_SHOW_NAMES: [&str; 26] = [nt!("なし"), nt!("星くず"), nt!("流れ星"), nt!("光でなぞる"), nt!("ぷるん"), nt!("花びら"), nt!("にじみ"), nt!("きらめき"), nt!("ネオン"), nt!("水面"), nt!("シャボン玉"), nt!("音符"), nt!("線から"), nt!("グリッチ"), nt!("折り紙"), nt!("歩く猫"), nt!("手書き"), nt!("タイプライター"), nt!("レモン"), nt!("オレンジ"), nt!("りんご"), nt!("ぶどう"), nt!("パイナップル"), nt!("桃"), nt!("さくらんぼ"), nt!("にんじん")];
+
+/// 文字の出し方・消し方の種類（render の `textshow`）
+pub struct TextShow {
+    /// 番号によらない名前（お気に入り・試験に使う）
+    pub id: &'static str,
+    pub label: &'static str,
+    /// 付けたときの登場・退場の長さ（秒）
+    pub in_secs: f64,
+    pub out_secs: f64,
+}
+
+/// 種類の一覧（値 `show_in`・`show_out` は、この並びの番号 + 1）
+pub const TEXT_SHOWS: &[TextShow] = &[
+    TextShow { id: "stardust", label: nt!("星くず"), in_secs: 1.6, out_secs: 1.3 },
+    TextShow { id: "shooting_star", label: nt!("流れ星"), in_secs: 1.4, out_secs: 1.2 },
+    TextShow { id: "trace", label: nt!("光でなぞる"), in_secs: 1.8, out_secs: 1.3 },
+    TextShow { id: "jelly", label: nt!("ぷるん"), in_secs: 1.4, out_secs: 0.9 },
+    TextShow { id: "petals", label: nt!("花びら"), in_secs: 1.6, out_secs: 1.4 },
+    TextShow { id: "ink", label: nt!("にじみ"), in_secs: 1.4, out_secs: 1.1 },
+    TextShow { id: "glint", label: nt!("きらめき"), in_secs: 1.2, out_secs: 1.0 },
+    TextShow { id: "neon", label: nt!("ネオン"), in_secs: 1.3, out_secs: 0.9 },
+    TextShow { id: "water", label: nt!("水面"), in_secs: 1.4, out_secs: 1.1 },
+    TextShow { id: "bubbles", label: nt!("シャボン玉"), in_secs: 1.9, out_secs: 1.5 },
+    TextShow { id: "notes", label: nt!("音符"), in_secs: 1.7, out_secs: 1.2 },
+    TextShow { id: "line", label: nt!("線から"), in_secs: 1.3, out_secs: 1.0 },
+    TextShow { id: "glitch", label: nt!("グリッチ"), in_secs: 0.9, out_secs: 0.8 },
+    TextShow { id: "origami", label: nt!("折り紙"), in_secs: 2.0, out_secs: 1.5 },
+    TextShow { id: "walking_cat", label: nt!("歩く猫"), in_secs: 2.2, out_secs: 2.0 },
+    TextShow { id: "handwriting", label: nt!("手書き"), in_secs: 2.4, out_secs: 1.0 },
+    TextShow { id: "typewriter", label: nt!("タイプライター"), in_secs: 1.6, out_secs: 0.8 },
+    // 果物と野菜
+    TextShow { id: "lemon", label: nt!("レモン"), in_secs: 1.9, out_secs: 1.3 },
+    TextShow { id: "orange", label: nt!("オレンジ"), in_secs: 1.6, out_secs: 1.4 },
+    TextShow { id: "apple", label: nt!("りんご"), in_secs: 1.9, out_secs: 1.4 },
+    TextShow { id: "grapes", label: nt!("ぶどう"), in_secs: 1.8, out_secs: 1.5 },
+    TextShow { id: "pineapple", label: nt!("パイナップル"), in_secs: 1.8, out_secs: 1.4 },
+    TextShow { id: "peach", label: nt!("桃"), in_secs: 2.0, out_secs: 1.6 },
+    TextShow { id: "cherries", label: nt!("さくらんぼ"), in_secs: 1.9, out_secs: 1.5 },
+    TextShow { id: "carrot", label: nt!("にんじん"), in_secs: 1.9, out_secs: 1.4 },
 ];
 
 /// 名前の番号（`KEYS` の並び）
@@ -572,6 +621,29 @@ pub const KINDS: &[KindSpec] = &[
         values: &[("backdrop", 0.0), ("dark", WHITE), ("light", 0x000000FF_u32 as f64), ("threshold", 50.0), ("softness", 20.0)],
         text_only: true,
     },
+    // 文字の出し方・消し方: 登場と退場を、星くず・流れ星・シャボン玉などの動きで見せる（タイトル・曲名向け。render の `textshow`）。
+    // 進み（登場）と退場の進みは、ふつうはクリップの長さから決まる（進め方の既定が「クリップの長さに合わせる」）
+    KindSpec {
+        kind: EffectKind::TextShow,
+        key: "text_show",
+        label: nt!("文字の出し方・消し方"),
+        group: nt!("文字"),
+        values: &[
+            ("show_in", 1.0),
+            ("in_secs", 1.6),
+            ("show_out", 1.0),
+            ("out_secs", 1.3),
+            ("unit", 0.0),
+            ("intensity", 100.0),
+            ("palette", 0.0),
+            ("color", 0xFFD966FF_u32 as f64),
+            ("seed", 0.0),
+            ("timing", 1.0),
+            ("progress", 100.0),
+            ("leave", 0.0),
+        ],
+        text_only: true,
+    },
 ];
 
 impl EffectKind {
@@ -610,8 +682,8 @@ impl EffectKind {
         )
     }
 
-    /// 文字のクリップだけのもの（並べ方を変える text_animate・text_path と、文字を描くときの色・形を変える text_karaoke・text_gradient・
-    /// text_border。プログラムには入らない）
+    /// 文字のクリップだけのもの（並べ方を変える text_animate・text_path・text_show と、文字を描くときの色・形を変える text_karaoke・
+    /// text_gradient・text_border。プログラムには入らない）
     pub fn is_text(self) -> bool {
         self.spec().text_only
     }
@@ -647,6 +719,18 @@ impl VideoEffect {
         let mut e = VideoEffect::new(kind, id);
         if !extended && e.values.contains_key("timing") {
             e.set("timing", 1.0);
+        }
+        e
+    }
+
+    /// 文字の出し方・消し方の `i` 番目（`TEXT_SHOWS`）を、登場と退場の両方に付けたもの（長さは種類ごとの既定）
+    pub fn text_show(i: usize, id: u32) -> Self {
+        let mut e = VideoEffect::new(EffectKind::TextShow, id);
+        if let Some(s) = TEXT_SHOWS.get(i) {
+            e.set("show_in", (i + 1) as f64);
+            e.set("show_out", (i + 1) as f64);
+            e.set("in_secs", s.in_secs);
+            e.set("out_secs", s.out_secs);
         }
         e
     }
@@ -1197,7 +1281,7 @@ pub fn compile(list: &[VideoEffect], ctx: &FxContext) -> FxProgram {
                 }
                 b.merge(op::OUTLINE_DRAW, base, p);
             }
-            EffectKind::TextAnimate | EffectKind::TextPath | EffectKind::TextKaraoke | EffectKind::TextGradient | EffectKind::TextBorder | EffectKind::TextBackdrop => {}
+            EffectKind::TextAnimate | EffectKind::TextPath | EffectKind::TextKaraoke | EffectKind::TextGradient | EffectKind::TextBorder | EffectKind::TextBackdrop | EffectKind::TextShow => {}
         }
     }
     FxProgram { passes: b.passes, result: b.cur, buffers: b.used }
@@ -1317,6 +1401,24 @@ mod tests {
         }
         // 進め方のない種類はそのまま
         assert!(!VideoEffect::new_for_ui(EffectKind::Blur, 1, false).values.contains_key("timing"));
+        // 文字の出し方・消し方は、どちらでも「クリップの長さに合わせる」
+        assert!([false, true].iter().all(|x| VideoEffect::new_for_ui(EffectKind::TextShow, 1, *x).get("timing") == 1.0));
+    }
+
+    /// 文字の出し方・消し方: 選択肢の名前と種類の一覧がそろっている。付けたときの値は範囲の中
+    #[test]
+    fn text_shows_match_choices() {
+        for name in ["show_in", "show_out"] {
+            let ValueKind::Choice(items) = key_spec(name).unwrap().kind else { panic!("{name}") };
+            assert_eq!(items[0], "なし");
+            assert_eq!(items[1..], TEXT_SHOWS.iter().map(|s| s.label).collect::<Vec<_>>());
+        }
+        for (i, s) in TEXT_SHOWS.iter().enumerate() {
+            let e = VideoEffect::text_show(i, 3);
+            assert_eq!((e.get("show_in"), e.get("show_out"), e.get("in_secs"), e.get("out_secs")), (i as f64 + 1.0, i as f64 + 1.0, s.in_secs, s.out_secs));
+            assert!(e.invalid().is_none(), "{}", s.id);
+            assert_eq!(TEXT_SHOWS.iter().filter(|x| x.id == s.id).count(), 1, "{}", s.id);
+        }
     }
 
     #[test]

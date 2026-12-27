@@ -103,6 +103,21 @@ pub fn on_screen(_ctx: &egui::Context, _pos: [f32; 2], _size: [f32; 2]) -> bool 
 /// ダイアログを別窓で出す。`key` は窓ごとの名前 (位置を覚える・自己テストの画像の名前)、`size` は初めの大きさ。
 /// `fit` なら大きさを変えられない窓にして中身に合わせ、そうでなければ大きさを変えられる窓にする。
 /// 窓の閉じるボタンが押されたら `open` を false にする。描いたら中身の返り値を返す
+/// 別の OS の窓で、マウスのボタンを離した・Enter・Tab を押した（メインの窓の入力には入らない）
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 別の OS の窓 `ctx` の入力を見て、値の操作の区切りを覚える（窓の中身を描いたあとに呼ぶ）
+pub fn note_release(ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.any_released() || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
+        RELEASED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 前に聞いたあと、別の窓で値の操作が終わったか
+pub fn take_released() -> bool {
+    RELEASED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn show<R>(ctx: &egui::Context, key: &'static str, title: &str, size: [f32; 2], fit: bool, open: &mut bool, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     if !*open {
         return None;

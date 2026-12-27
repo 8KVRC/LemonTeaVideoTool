@@ -390,7 +390,7 @@ mod compose_tests {
     }
 
     fn layer(content: LayerContent) -> Layer {
-        Layer { content, transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, shatter: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
+        Layer { content, transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
     }
 
     fn track(l: Layer) -> TrackFrame {

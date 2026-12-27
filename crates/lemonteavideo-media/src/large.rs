@@ -32,6 +32,11 @@ impl Tier {
         }
     }
 
+    /// この段階の大きさ `w` x `h` の呼び名（10K・12K も 16K の段階。呼び名のない大きさは段階の名前）
+    fn name(self, w: u32, h: u32) -> &'static str {
+        lemonteavideo_core::sizes::size_name(w, h).filter(|n| ["10K", "12K", "16K", "32K"].contains(n)).unwrap_or(self.label())
+    }
+
     /// 環境設定の項目の名前
     pub fn setting(self) -> &'static str {
         match self {
@@ -87,7 +92,7 @@ impl Allowed {
     /// 動画 `path` を読み込んでよいか。だめなら理由
     pub fn check_media(self, path: &Path, info: &MediaInfo) -> Result<(), String> {
         match self.blocks_info(info) {
-            Some((t, w, h)) => Err(tf!("「{}」は {} ({w}x{h}) の動画なので読み込みません。{}", name(path), t.label(), t.hint())),
+            Some((t, w, h)) => Err(tf!("「{}」は {} ({w}x{h}) の動画なので読み込みません。{}", name(path), t.name(w, h), t.hint())),
             None => Ok(()),
         }
     }
@@ -103,7 +108,7 @@ impl Allowed {
         for s in &p.sequences {
             let (w, h) = (s.settings.width, s.settings.height);
             if let Some(t) = self.blocks(w, h) {
-                found.push((t, tf!("「{}」の解像度: {} ({w}x{h})", s.name, t.label())));
+                found.push((t, tf!("「{}」の解像度: {} ({w}x{h})", s.name, t.name(w, h))));
             }
         }
         for m in &p.media {
@@ -113,7 +118,7 @@ impl Allowed {
     }
 
     fn media_line(self, path: &Path, info: &MediaInfo) -> Option<(Tier, String)> {
-        self.blocks_info(info).map(|(t, w, h)| (t, tf!("動画「{}」: {} ({w}x{h})", name(path), t.label())))
+        self.blocks_info(info).map(|(t, w, h)| (t, tf!("動画「{}」: {} ({w}x{h})", name(path), t.name(w, h))))
     }
 
     /// 調べたファイルを、読み込んでよいものと、止めた理由に分ける
@@ -188,6 +193,11 @@ mod tests {
         assert_eq!(Tier::of(7680, 4320), None);
         assert_eq!(Tier::of(8192, 8192), None);
         assert_eq!(Tier::of(8194, 4320), Some(Tier::K16));
+        // 10K・12K は 16K の段階。境目は 16384 まで
+        for (w, h, name) in [(10240, 5760, "10K"), (12288, 6912, "12K"), (12288, 6144, "12K"), (16384, 8192, "16K"), (8194, 4320, "16K"), (10240, 4320, "16K"), (12000, 5000, "16K")] {
+            assert_eq!((Tier::of(w, h), Tier::K16.name(w, h)), (Some(Tier::K16), name), "{w}x{h}");
+        }
+        assert_eq!((Tier::of(8193, 100), Tier::of(16385, 100)), (Some(Tier::K16), Some(Tier::K32)));
         assert_eq!(Tier::of(8640, 15360), Some(Tier::K16));
         assert_eq!(Tier::of(16384, 12288), Some(Tier::K16));
         assert_eq!(Tier::of(32768, 16384), Some(Tier::K32));

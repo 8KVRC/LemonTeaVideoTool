@@ -6,6 +6,7 @@
 //! - 未知の項目は `extra` に保持し、新しいバージョンで作られたファイルを古いアプリで開いて
 //!   保存しても情報が消えないようにする。
 
+use crate::vr::Vr;
 use crate::time::Rational;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -42,6 +43,11 @@ pub fn parse_app_version(s: &str) -> Option<(u64, u64, u64)> {
     let minor = it.next().and_then(Result::ok).unwrap_or(0);
     let patch = it.next().and_then(Result::ok).unwrap_or(0);
     Some((major, minor, patch))
+}
+
+/// `file` の版が 1.0.2 より前か（読めなければ true）。1.0.1 までは、動画の VR のメタデータ (`VideoInfo::vr`) を書いていない
+pub fn before_vr_marks(file: &str) -> bool {
+    parse_app_version(file).is_none_or(|v| v < (1, 0, 2))
 }
 
 /// `file` の版がこのアプリ（`APP_VERSION`）より新しいか
@@ -136,6 +142,26 @@ pub struct Collaboration {
     /// 渡した LUT（.cube）の、渡す前の PC でのパス
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub luts: Vec<String>,
+    /// 渡した人も、別の人から受け取っていたときの、その記録（渡した人の PC に戻ってきたら、元の記録に戻す）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<Box<Received>>,
+}
+
+/// 受け取ったプロジェクトをさらに別の人に渡したときに取っておく、前の記録（`Collaboration::received`）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Received {
+    /// 受け取ったときの記録
+    #[serde(default)]
+    pub record: Collaboration,
+    /// 素材の ID → 最初に渡した人の PC での場所（`Media::home_path`）
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub media: std::collections::BTreeMap<String, String>,
+    /// 素材の ID → プロキシの、最初に渡した人の PC での場所
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub proxies: std::collections::BTreeMap<String, String>,
+    /// LUT のパス → 最初に渡した人の PC での場所
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub luts: std::collections::BTreeMap<String, String>,
 }
 
 fn default_next_id() -> u64 {
@@ -194,6 +220,13 @@ pub struct SequenceSettings {
     /// 既定でドロップフレーム (false)、true でノンドロップ。ほかのレートでは使わない (いつもノンドロップ)
     #[serde(default, skip_serializing_if = "is_false")]
     pub non_drop_frame: bool,
+    /// VR の動画の種類。書き出した動画に、VR の動画と見分けるためのメタデータを付ける (合成する絵は変えない)
+    #[serde(default, skip_serializing_if = "Vr::is_flat")]
+    pub vr: Vr,
+    /// 立体の VR で、置いた文字・画像・普通の動画とトランジションの飾りに付ける視差の、瞳孔間距離（mm。`VrView::for_eye`）。
+    /// 素材を撮った左右のカメラの間隔に合わせると、距離の感じがそろう
+    #[serde(default = "vr_ipd_default", skip_serializing_if = "is_vr_ipd_default")]
+    pub vr_ipd: f64,
     /// 書き出しの音量の仕上げ（全体のラウドネスとピーク）
     #[serde(default, skip_serializing_if = "MasterLoudness::is_default")]
     pub loudness: MasterLoudness,
@@ -563,6 +596,8 @@ impl SequenceSettings {
             chroma: Some(src.chroma),
             bit_depth: Some(src.bit_depth),
             hdr_mastering: Some(src.hdr_mastering),
+            // メタデータのない素材 (録画ソフトの動画など) では、VR かどうか分からないので、選んだものを残す
+            vr: src.vr.is_vr().then_some(src.vr),
             ..Default::default()
         }
     }
@@ -571,6 +606,14 @@ impl SequenceSettings {
 /// 項目が書いてあれば、null でも Some にして読む（`Option<Option<T>>` の「null にする」と「変えない」を分ける）
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+fn vr_ipd_default() -> f64 {
+    crate::vr::VrView::IPD_DEFAULT
+}
+
+fn is_vr_ipd_default(v: &f64) -> bool {
+    *v == vr_ipd_default()
 }
 
 /// `SequenceSettings` の項目ごとの変更 (`Command::PatchTimelineSettings`)。None の項目は今の値のまま
@@ -624,6 +667,8 @@ settings_patch! {
     color_groups: Vec<crate::color::ColorGroup>,
     edit_extended: bool,
     non_drop_frame: bool,
+    vr: Vr,
+    vr_ipd: f64,
     loudness: MasterLoudness,
     audio_processing: AudioProcessing,
     // null は「自動に戻す」
@@ -651,6 +696,8 @@ impl Default for SequenceSettings {
             color_groups: Vec::new(),
             edit_extended: false,
             non_drop_frame: false,
+            vr: Vr::Flat,
+            vr_ipd: vr_ipd_default(),
             loudness: MasterLoudness::default(),
             audio_processing: AudioProcessing::default(),
             audio_priority: None,
@@ -1286,11 +1333,27 @@ pub struct Media {
     /// 映像の処理（インターレース解除・クロップ・画素の縦横比など。`source::SourceFx`）。None は何もしない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<crate::source::SourceFx>,
+    /// VR の映像の種類を手で決めたもの（メタデータのない録画など。`Flat` は「VR ではない」）。None はファイルのメタデータのとおり（`Media::vr_kind`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr: Option<Vr>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl Media {
+    /// VR の映像の種類: 手で決めたもの、なければファイルのメタデータ（メタデータもなければ、普通の平らな映像）
+    pub fn vr_kind(&self) -> Vr {
+        self.stream_vr(None)
+    }
+
+    /// 映像トラック `stream` の VR の種類（None は素材の映像トラック。`vr_kind`）
+    pub fn stream_vr(&self, stream: Option<u32>) -> Vr {
+        self.vr.unwrap_or_else(|| match self.other_video_stream(stream) {
+            Some(s) => self.video_tracks().into_iter().find(|v| v.stream_index == s).map_or(Vr::Flat, |v| v.vr),
+            None => self.info.as_ref().and_then(|i| i.video.as_ref()).map_or(Vr::Flat, |v| v.vr),
+        })
+    }
+
     /// 映像の処理（何もしなければ None）
     pub fn source_fx(&self) -> Option<&crate::source::SourceFx> {
         self.fx.as_ref().filter(|f| !f.is_identity())
@@ -1371,6 +1434,13 @@ impl Media {
         let v = i.video.as_ref()?;
         let prog = i.video_tracks.iter().find(|t| t.stream_index == v.stream_index).map(|t| &t.audio_streams).unwrap_or(&v.audio_streams);
         i.audio.iter().map(|a| a.stream_index).find(|s| prog.contains(s))
+    }
+
+    /// インターレースの素材か（ファイルの情報に書かれているもの、または、調べて解除することにしたもの）。画面の「480i」の表記に使う
+    pub fn interlaced(&self) -> bool {
+        use crate::source::{Deinterlace, Scan};
+        let tagged = self.info.as_ref().and_then(|i| i.video.as_ref()).is_some_and(|v| matches!(v.scan, Some(Scan::Interlaced(_))));
+        tagged || self.source_fx().is_some_and(|fx| matches!(fx.deinterlace, Deinterlace::Quality | Deinterlace::Bob | Deinterlace::Ivtc))
     }
 
     /// 出す映像の情報（処理をしたあとの大きさ・フレームレート）。元のファイルの情報は `info.video`
@@ -1463,6 +1533,20 @@ pub struct VideoInfo {
     /// HDR のマスタリングの情報 (ファイルに書かれていれば。`HdrMastering`。A87)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<HdrMastering>,
+    /// ファイルに付いている、VR の動画のメタデータ
+    #[serde(default, skip_serializing_if = "Vr::is_flat")]
+    pub vr: Vr,
+    /// ファイルに書かれた絵の向き（スマートフォンの縦の写真・動画など）。読み込むときに `Media::fx` に入れる（`Command::AddMedia`）。
+    /// 前の版で読み込んだ素材には、書かれていない
+    #[serde(default, skip_serializing_if = "crate::source::Turn::is_none")]
+    pub turn: crate::source::Turn,
+}
+
+impl VideoInfo {
+    /// ファイルに書かれた向きのとおりに立てたときの情報（読み込んだときに見える大きさ。`turn`）
+    pub fn upright(&self) -> VideoInfo {
+        crate::source::SourceFx { turn: self.turn, ..Default::default() }.apply_info(self)
+    }
 }
 
 /// マスタリングのディスプレイの原色 (ST 2086)
@@ -1843,8 +1927,22 @@ pub fn video_key(p: &Project, media_id: &str, stream: Option<u32>) -> String {
     }
 }
 
-/// `video_key` を素材の ID と映像トラックに分ける（素材の映像トラックなら None）
+/// VR の切り出しで読む素材の鍵の印（`vr_key`）
+const VR_KEY: char = '\u{1e}';
+
+/// VR の切り出し（`Clip::vr`）で読む素材の鍵。元の大きさのまま読むので、同じ素材を平らに置いたとき（画面の大きさに縮めて読む）と分ける
+pub fn vr_key(key: &str) -> String {
+    format!("{key}{VR_KEY}")
+}
+
+/// `vr_key` の印を外す（印がなければそのまま）
+pub fn plain_key(key: &str) -> &str {
+    key.strip_suffix(VR_KEY).unwrap_or(key)
+}
+
+/// `video_key` を素材の ID と映像トラックに分ける（素材の映像トラックなら None）。`vr_key` の印は外す
 pub fn split_video_key(key: &str) -> (&str, Option<u32>) {
+    let key = plain_key(key);
     match key.split_once(VIDEO_KEY_SEP) {
         Some((id, s)) => (id, s.parse().ok()),
         None => (key, None),
@@ -2135,6 +2233,10 @@ pub struct Clip {
     /// 手ブレ補正（スタビライザー）。動きの解析結果は素材ごとに別の場所に保存する（`lemonteavideo_media::stabilize`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilize: Option<Stabilize>,
+    /// VR での向き（`VrView`）: VR の映像を普通の画面に切り出す・VR のタイムラインで正面と水平を直す・平らな絵を VR の空間に置く。
+    /// 向き・画角・距離にはキーフレームを打てる（`Param::VR`）。切り出した画面に、手ブレ補正は掛からない（平らな映像の揺れを見るものなので）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr: Option<crate::vr::VrView>,
     /// 色補正（映像のクリップ。タイムラインの「色拡張」がオンのときだけ使える）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorCorrection>,
@@ -2364,8 +2466,64 @@ pub enum TransitionKind {
     PushLeft,
     /// 映像: プッシュ（次の映像が左から入り、前の映像を右へ押し出す）
     PushRight,
-    /// 映像: ガラスが割れる（殴られたように割れ、破片が前の映像ごと落ちて、後ろの次の映像が見えてくる）
+    /// 映像: ガラスが割れる（打った点からひびが走って割れ、破片が前の映像ごと手前へはじけて落ち、後ろの次の映像が見えてくる）
     GlassShatter,
+    /// 映像: 流れ星（星が光の尾を引いて横切り、通った跡が開いて次の映像になる）。ここから `Penlights` までは飾りのあるもの（`is_decor`）
+    ShootingStar,
+    /// 映像: 猫（猫の顔がまばたきし、顔の形の窓が広がる）
+    Cat,
+    /// 映像: ハート（鼓動しながら広がる）
+    Hearts,
+    /// 映像: 肉球（足あとが付き、大きくなってつながる）
+    PawPrints,
+    /// 映像: 桜吹雪（花びらの群れが横切る）
+    Sakura,
+    /// 映像: きらめき（光がまたたき、そこからにじみ出る）
+    Glitter,
+    /// 映像: シャボン玉（次の映像の入った玉が上り、大きな玉が画面を包む）
+    Bubbles,
+    /// 映像: 花火（開いた所から次の映像が見える）
+    Fireworks,
+    /// 映像: リボン（波打って横切る）
+    Ribbons,
+    /// 映像: 雪の結晶（咲くように広がる）
+    SnowCrystals,
+    /// 映像: 音符（音の棒がせり上がる）
+    MusicNotes,
+    /// 映像: にじ（雲の間に虹がかかり、内側が広がる）
+    Rainbow,
+    /// 映像: ペンライト（客席の光の波がせり上がる）
+    Penlights,
+    /// 映像: 万華鏡（光の輪が通ると鏡の模様になり、模様の中で入れ替わる）
+    Kaleidoscope,
+    /// 映像: 魔法陣（光の陣が描かれ、中に次の映像が開いて広がる）
+    MagicCircle,
+    /// 映像: 水彩（水で薄れ、次の映像が絵の具のようににじみ広がる）
+    Watercolor,
+    /// 映像: ページめくり（紙のようにめくれる）。ここから `Puzzle` までは、前の映像を形にして次の映像の上に重ねるもの（`is_stage`）
+    PageTurn,
+    /// 映像: カーテン（ひだの付いた幕になって左右に開く）
+    Curtain,
+    /// 映像: ファスナー（引き手が下りて左右に開く）
+    Zipper,
+    /// 映像: パズル（ピースに分かれて外れ、落ちていく）
+    Puzzle,
+    /// 映像: レモン（輪切りの房が 1 つずつ開き、輪が広がる）。ここから `Carrot` までは果物と野菜（`FRUIT`。`is_decor` に入る）
+    Lemon,
+    /// 映像: オレンジ（輪切りが転がって横切り、果汁の跡が次の映像になる）
+    Orange,
+    /// 映像: りんご（しゃくしゃくとかじられて、かじった跡が次の映像になる）
+    Apple,
+    /// 映像: ぶどう（粒が次々に実り、粒の中が次の映像になる）
+    Grapes,
+    /// 映像: パイナップル（皮のひし形が画面に広がり、1 つずつ開く）
+    Pineapple,
+    /// 映像: 桃（川を流れてきて、ぱかっと割れる）
+    Peach,
+    /// 映像: さくらんぼ（茎でつながった 2 つの実が揺れながら下りてきて、実の中から広がる）
+    Cherries,
+    /// 映像: にんじん（左右から飛び交い、通った跡が次の映像になる）
+    Carrot,
     /// 音声: コンスタントパワー（聴感上の音量を保つ）
     ConstantPower,
     /// 音声: コンスタントゲイン（直線）
@@ -2399,8 +2557,66 @@ impl TransitionKind {
         self == TransitionKind::GlassShatter
     }
 
+    /// 前の映像そのものを形にするもの（ページめくり・カーテン・ファスナー・パズル。render の `stage`）
+    pub fn is_stage(self) -> bool {
+        Self::STAGE.contains(&self)
+    }
+
+    /// 前の映像を形にして、次の映像の上に重ねるもの（ガラスが割れる・ページめくりなど）。次の映像はそのまま見えている
+    pub fn is_over(self) -> bool {
+        self.is_shatter() || self.is_stage()
+    }
+
+    /// 飾りのあるもの（流れ星・猫・ハートなど。形の窓で切り替え、上に光や粒を重ねる。render の `festive`）
+    pub fn is_decor(self) -> bool {
+        Self::DECOR.contains(&self) || Self::FRUIT.contains(&self)
+    }
+
+    /// 飾りのあるものを新しく置くときの長さ（秒）。動きを楽しめる長さにする（短いと何が起きたか分からない）
+    pub const DECOR_SECS: f64 = 2.0;
+
+    /// 新しく置くときの長さ（秒）が決まっているもの: 動きを見せるもの（飾りのあるもの・ガラスが割れる・ページめくりなど）。ほかは置く場所で決める（切れ目では短く）
+    pub fn own_secs(self) -> Option<f64> {
+        (self.is_decor() || self.is_over()).then_some(Self::DECOR_SECS)
+    }
+
+    /// 飾りのあるもの（一覧の並び。果物と野菜は `FRUIT`）
+    pub const DECOR: [TransitionKind; 16] = [
+        TransitionKind::ShootingStar,
+        TransitionKind::Cat,
+        TransitionKind::Hearts,
+        TransitionKind::PawPrints,
+        TransitionKind::Sakura,
+        TransitionKind::Glitter,
+        TransitionKind::Bubbles,
+        TransitionKind::Fireworks,
+        TransitionKind::Ribbons,
+        TransitionKind::SnowCrystals,
+        TransitionKind::MusicNotes,
+        TransitionKind::Rainbow,
+        TransitionKind::Penlights,
+        TransitionKind::Kaleidoscope,
+        TransitionKind::MagicCircle,
+        TransitionKind::Watercolor,
+    ];
+
+    /// 飾りのあるもののうち、果物と野菜（一覧の並び）
+    pub const FRUIT: [TransitionKind; 8] = [
+        TransitionKind::Lemon,
+        TransitionKind::Orange,
+        TransitionKind::Apple,
+        TransitionKind::Grapes,
+        TransitionKind::Pineapple,
+        TransitionKind::Peach,
+        TransitionKind::Cherries,
+        TransitionKind::Carrot,
+    ];
+
+    /// 前の映像そのものを形にするもの（一覧の並び）
+    pub const STAGE: [TransitionKind; 4] = [TransitionKind::PageTurn, TransitionKind::Curtain, TransitionKind::Zipper, TransitionKind::Puzzle];
+
     /// 色を変えるトランジション（色の計算が要るもの。タイムラインの「色拡張」がオンのときだけ選べる）。
-    /// 今はどれも該当しない（重みで混ぜる・見える範囲を変える・黒 / 白を重ねるだけ）。色を変えるものを足すときは、ここで true を返せば
+    /// 今はどれも該当しない（重みで混ぜる・見える範囲を変える・黒 / 白や飾りを重ねるだけ）。色を変えるものを足すときは、ここで true を返せば
     /// エフェクトの一覧での出し分け（editor の `fx_ui`）と、置くときの確かめ（`Command::SetClipTransition`）、色拡張をオフにできない理由（`Project::color_users`）に効く
     pub fn changes_color(self) -> bool {
         false
@@ -2415,7 +2631,7 @@ impl TransitionKind {
     pub const AUDIO: [(TransitionKind, &'static str); 2] = [(TransitionKind::ConstantPower, nt!("コンスタントパワー")), (TransitionKind::ConstantGain, nt!("コンスタントゲイン"))];
 
     /// 映像のトランジションの一覧（表示名つき）
-    pub const VIDEO: [(TransitionKind, &'static str); 10] = [
+    pub const VIDEO: [(TransitionKind, &'static str); 38] = [
         (TransitionKind::CrossDissolve, nt!("クロスディゾルブ")),
         (TransitionKind::DipToBlack, nt!("黒を経由")),
         (TransitionKind::DipToWhite, nt!("白を経由")),
@@ -2426,6 +2642,34 @@ impl TransitionKind {
         (TransitionKind::PushLeft, nt!("プッシュ (左へ)")),
         (TransitionKind::PushRight, nt!("プッシュ (右へ)")),
         (TransitionKind::GlassShatter, nt!("ガラスが割れる")),
+        (TransitionKind::ShootingStar, nt!("流れ星")),
+        (TransitionKind::Cat, nt!("猫")),
+        (TransitionKind::Hearts, nt!("ハート")),
+        (TransitionKind::PawPrints, nt!("肉球")),
+        (TransitionKind::Sakura, nt!("桜吹雪")),
+        (TransitionKind::Glitter, nt!("きらめき")),
+        (TransitionKind::Bubbles, nt!("シャボン玉")),
+        (TransitionKind::Fireworks, nt!("花火")),
+        (TransitionKind::Ribbons, nt!("リボン")),
+        (TransitionKind::SnowCrystals, nt!("雪の結晶")),
+        (TransitionKind::MusicNotes, nt!("音符")),
+        (TransitionKind::Rainbow, nt!("にじ")),
+        (TransitionKind::Penlights, nt!("ペンライト")),
+        (TransitionKind::Kaleidoscope, nt!("万華鏡")),
+        (TransitionKind::MagicCircle, nt!("魔法陣")),
+        (TransitionKind::Watercolor, nt!("水彩")),
+        (TransitionKind::Lemon, nt!("レモン")),
+        (TransitionKind::Orange, nt!("オレンジ")),
+        (TransitionKind::Apple, nt!("りんご")),
+        (TransitionKind::Grapes, nt!("ぶどう")),
+        (TransitionKind::Pineapple, nt!("パイナップル")),
+        (TransitionKind::Peach, nt!("桃")),
+        (TransitionKind::Cherries, nt!("さくらんぼ")),
+        (TransitionKind::Carrot, nt!("にんじん")),
+        (TransitionKind::PageTurn, nt!("ページめくり")),
+        (TransitionKind::Curtain, nt!("カーテン")),
+        (TransitionKind::Zipper, nt!("ファスナー")),
+        (TransitionKind::Puzzle, nt!("パズル")),
     ];
 }
 
@@ -2444,6 +2688,7 @@ impl Clip {
             gain_db: 0.0,
             transform: None,
             stabilize: None,
+            vr: None,
             color: None,
             chroma_key: None,
             keyframes: Default::default(),
@@ -2468,6 +2713,48 @@ impl Clip {
 
     pub fn end(&self) -> Rational {
         self.start + self.duration
+    }
+
+    /// VR の映像を普通の画面に切り出しているか（切り出した画面は、いつもタイムラインと同じ大きさ）
+    pub fn reframed(&self) -> bool {
+        self.vr.is_some_and(|v| v.kind.is_vr())
+    }
+
+    /// VR の切り出しをしないときの、拡大 100% の大きさ（素材の解像度。グループ・マルチカメラはそのタイムラインの解像度。アングルの素材が
+    /// マルチカメラの画面に収まるなら、素材の解像度）。文字・大きさの分からないものは None
+    pub fn picture_size(&self, p: &Project) -> Option<(u32, u32)> {
+        let media = |id: &str, stream: Option<u32>| p.media(id)?.stream_out(stream).map(|v| (v.width, v.height));
+        match &self.source {
+            ClipSource::Media { media_id, stream_index } => media(media_id, *stream_index),
+            ClipSource::Sequence { timeline_id, angle_id, .. } => {
+                let g = p.sequence(timeline_id)?;
+                let own = (g.settings.width, g.settings.height);
+                let angle = angle_id.as_ref().and_then(|a| g.angle_at(a, self.source_in)).and_then(|a| media(&a.media_id, a.stream_index));
+                Some(angle.filter(|a| a.0 <= own.0 && a.1 <= own.1).unwrap_or(own))
+            }
+            ClipSource::Text { .. } => None,
+        }
+        .filter(|s| s.0 > 0 && s.1 > 0)
+    }
+
+    /// 拡大 100% の大きさが変わったとき（`1 / k` 倍に）、画面の中での大きさを保つように拡大を `k` 倍にする。`inside`: 画面より大きくは
+    /// しない（はみ出していたものは、画面いっぱいで真ん中に）
+    pub(crate) fn rescale_picture(&mut self, k: f64, inside: bool) {
+        if let Some(keys) = self.keyframes.get_mut(&crate::keyframe::Param::Scale) {
+            for key in keys.iter_mut() {
+                key.value *= k;
+                if let Some(h) = &mut key.handles {
+                    (h[1], h[3]) = (h[1] * k, h[3] * k);
+                }
+            }
+        }
+        let mut t = self.transform.clone().unwrap_or(Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+        t.scale = (t.scale * k * 1e6).round() / 1e6;
+        if inside && t.scale >= 1.0 {
+            (t.scale, t.x, t.y) = (1.0, 0.0, 0.0);
+        }
+        let plain = t == Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 };
+        self.transform = (!plain).then_some(t);
     }
 
     /// 速度を変えているか
@@ -3019,6 +3306,39 @@ impl Project {
     /// タイムライン `seq_id` の映像を 32-bit float（RGBA32F）で処理するか: 「色拡張」がオン、または色を変えるエフェクトを使っている（中のグループも）
     pub fn color_extended(&self, seq_id: &str) -> bool {
         self.sequence(seq_id).is_some_and(|s| s.settings.color_extended) || !self.color_users(seq_id).is_empty()
+    }
+
+    /// クリップの中身の、VR の映像の種類: 素材の種類（`Media::vr_kind`）・グループのタイムライン設定。設定が VR でないグループも、中の映像が
+    /// どれも同じ種類の VR の素材をそのまま置いたものなら、その種類（素材の種類をあとから決めたとき）。文字と、混ざったものは平ら
+    pub fn content_vr(&self, source: &ClipSource) -> Vr {
+        self.content_vr_in(source, 0)
+    }
+
+    /// タイムライン `s` の VR の空間に、浮かぶ平らな画面として置くクリップか（VR のタイムラインの、VR の映像でないもの。文字・画像・普通の動画）
+    pub fn floats(&self, s: &Sequence, c: &Clip) -> bool {
+        s.settings.vr.is_vr() && !c.reframed() && self.content_vr(&c.source).is_flat()
+    }
+
+    fn content_vr_in(&self, source: &ClipSource, depth: u32) -> Vr {
+        match source {
+            ClipSource::Media { media_id, stream_index } => self.media(media_id).map_or(Vr::Flat, |m| m.stream_vr(*stream_index)),
+            ClipSource::Text { .. } => Vr::Flat,
+            ClipSource::Sequence { timeline_id, .. } => {
+                let Some(s) = self.sequence(timeline_id).filter(|_| depth < 8) else { return Vr::Flat };
+                if s.settings.vr.is_vr() {
+                    return s.settings.vr;
+                }
+                let mut kind = None;
+                for c in s.tracks.iter().filter(|t| t.kind == TrackKind::Video).flat_map(|t| &t.clips).filter(|c| !matches!(c.source, ClipSource::Text { .. })) {
+                    let k = if c.reframed() { Vr::Flat } else { self.content_vr_in(&c.source, depth + 1) };
+                    if k.is_flat() || kind.is_some_and(|x| x != k) {
+                        return Vr::Flat;
+                    }
+                    kind = Some(k);
+                }
+                kind.unwrap_or_default()
+            }
+        }
     }
 
     /// シーケンスの長さ（最後のクリップの終端）

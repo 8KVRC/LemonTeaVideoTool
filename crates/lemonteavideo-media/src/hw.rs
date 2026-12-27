@@ -455,7 +455,9 @@ fn load_cuda_scaler() -> Result<bool> {
     crate::init();
     // SAFETY: 作った装置・フレームの入れ物は、どの道でも最後に参照を外す。グラフは自分の参照を持つ
     unsafe {
-        let Some((mut dev, gpu)) = create_device(HwKind::Cuda) else { return Ok(false) };
+        // 翻訳している間は、その context を使う処理がすべて待たされる。デコーダーと共用の context では行わない（初めて使う PC で、
+        // 準備の 7 秒ほどの間、プレビューが動かなかった）。翻訳の結果はドライバーが残すので、共用の context ではすぐに読み込める
+        let Some((mut dev, gpu)) = create_device(HwKind::Cuda, true) else { return Ok(false) };
         let mut fc = ffi::av_hwframe_ctx_alloc(dev);
         let mut r = Err(MediaError::Other("av_hwframe_ctx_alloc".into()));
         if !fc.is_null() {
@@ -475,7 +477,7 @@ fn load_cuda_scaler() -> Result<bool> {
                 (*f.as_mut_ptr()).hw_frames_ctx = ffi::av_buffer_ref(fc);
                 LIVE.fetch_add(1, Ordering::Relaxed); // HwPipe の Drop で減る
                 let out = crate::video::OutFormat::Yuv420p;
-                let mut p = HwPipe { kind: HwKind::Cuda, codec: ptr::null(), device: ffi::av_buffer_ref(dev), graph: None, gains: Default::default(), gpu_graph: None, out_w: 320, out_h: 180, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444: false, matrix: Default::default(), processed: 0, gpu, quick: false, stopgap: false, #[cfg(windows)] own: Default::default() };
+                let mut p = HwPipe { kind: HwKind::Cuda, codec: ptr::null(), device: ffi::av_buffer_ref(dev), graph: None, wide: None, direct: None, staging: Default::default(), no_direct: true, gains: Default::default(), gpu_graph: None, out_w: 320, out_h: 180, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444: false, matrix: Default::default(), processed: 0, gpu, quick: false, stopgap: false, #[cfg(windows)] own: Default::default() };
                 p.build_graph_as(&f, ff::Rational(1, 30), false).map(|_| true)
             };
             ffi::av_buffer_unref(&mut fc);
@@ -518,6 +520,13 @@ pub struct HwPipe {
     codec: *const ffi::AVCodec,
     device: *mut ffi::AVBufferRef,
     graph: Option<ff::filter::Graph>,
+    /// グラフから出てくる 16 ビットのフレームを、8 ビットに丸めて渡す（`crate::narrow`）。Some は、そのフレームの入れ物
+    wide: Option<ff::frame::Video>,
+    /// `take_pinned` の、GPU の上だけで縮小・形式の変換をするグラフと、できる形式・受ける page-locked のメモリー
+    direct: Option<(ff::filter::Graph, ff::format::Pixel)>,
+    staging: crate::gpu_share::Staging,
+    /// この素材・出力では `take_pinned` を使えない
+    no_direct: bool,
     /// 16 ビットの RGBA で取り出したあとに掛ける数（`exact_rgb`）
     gains: crate::exact_rgb::Gains,
     /// 共有の経路（`process_gpu`）の、GPU の上だけで縮小・形式の変換をするグラフ（CPU へは取り出さない）
@@ -619,8 +628,9 @@ pub fn with_device<T>(index: Option<u32>, f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// 装置を作る（`with_device` の番号か、`LEMONTEAVIDEO_DECODE_DEVICE` があればその番号の GPU）。作れたら装置と GPU の名前
-unsafe fn create_device(kind: HwKind) -> Option<(*mut ffi::AVBufferRef, Option<String>)> {
+/// 装置を作る（`with_device` の番号か、`LEMONTEAVIDEO_DECODE_DEVICE` があればその番号の GPU）。作れたら装置と GPU の名前。
+/// `alone` なら、CUDA の context をデコーダーと共用しない
+unsafe fn create_device(kind: HwKind, alone: bool) -> Option<(*mut ffi::AVBufferRef, Option<String>)> {
     #[cfg(windows)]
     {
         static HOOK: std::sync::Once = std::sync::Once::new();
@@ -634,18 +644,30 @@ unsafe fn create_device(kind: HwKind) -> Option<(*mut ffi::AVBufferRef, Option<S
         .or_else(|| render_gpu_device(kind))
         .and_then(|s| std::ffi::CString::new(s.trim()).ok());
     let mut dev: *mut ffi::AVBufferRef = ptr::null_mut();
-    // CUDA の primary context（FFmpeg の CUDA の装置の "primary_ctx"）
-    let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
-    if kind == HwKind::Cuda && PRIMARY.with(|p| p.get()) {
-        unsafe { ffi::av_dict_set(&mut opts, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0) };
-    }
+    let must = PRIMARY.with(|p| p.get());
     CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
-    let r = unsafe { ffi::av_hwdevice_ctx_create(&mut dev, kind.device_type(), device.as_ref().map_or(ptr::null(), |d| d.as_ptr()), opts, 0) };
-    unsafe { ffi::av_dict_free(&mut opts) };
+    // CUDA は、どのデコーダーも GPU の primary context（FFmpeg の CUDA の装置の "primary_ctx"）で動かす。デコーダーごとに context を
+    // 作ると、それだけで GPU のメモリを 0.3 GB ずつ使い、カメラの多いマルチカメラで足りなくなる
+    // ほかの部品が先に別の待ち方で使い始めていて使えないときだけ、自分用の context で
+    for primary in if kind == HwKind::Cuda && (must || !(own_context() || alone)) { &[true, false][..] } else { &[false] } {
+        let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
+        if *primary {
+            unsafe { ffi::av_dict_set(&mut opts, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0) };
+        }
+        let r = unsafe { ffi::av_hwdevice_ctx_create(&mut dev, kind.device_type(), device.as_ref().map_or(ptr::null(), |d| d.as_ptr()), opts, 0) };
+        unsafe { ffi::av_dict_free(&mut opts) };
+        if r < 0 {
+            dev = ptr::null_mut();
+        }
+        if !dev.is_null() || must {
+            break;
+        }
+    }
     let lines = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    if r < 0 || dev.is_null() {
+    if dev.is_null() {
         return None;
     }
+    WORKED.fetch_or(1 << kind as u8, Ordering::Relaxed);
     let name = match kind {
         HwKind::Cuda => cuda_name(device.as_ref().and_then(|d| d.to_str().ok()?.parse().ok()).unwrap_or(0)),
         _ => parse_gpu_name(&lines),
@@ -654,6 +676,29 @@ unsafe fn create_device(kind: HwKind) -> Option<(*mut ffi::AVBufferRef, Option<S
         GPU_NAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(kind, n.clone());
     }
     Some((dev, name))
+}
+
+/// `LEMONTEAVIDEO_CUDA_CONTEXT=own` なら、CUDA のデコーダーごとに context を作る（比べるとき）
+fn own_context() -> bool {
+    std::env::var("LEMONTEAVIDEO_CUDA_CONTEXT").is_ok_and(|v| v == "own")
+}
+
+/// 一度でも装置を作れた経路（`HwKind` の番号のビット）
+static WORKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// GPU の経路を付けられなかった理由（`HwPipe::attach`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoHw {
+    /// この素材を扱えない・この PC にない経路。次の経路を試す
+    Unfit,
+    /// GPU のメモリが足りない。どの経路も同じメモリを使うので、CPU で読む
+    /// （FFmpeg の D3D12VA は、準備の途中でメモリが足りなくなると、片付けで落ちる。`ff_d3d12va_decode_uninit`）
+    Full,
+}
+
+/// GPU のメモリに、`w` x `h` のデコーダーをもう 1 本開く空きがあるか（調べられなければ、あるとみなす）
+fn has_room(w: i32, h: i32) -> bool {
+    crate::vram::query(None).is_none_or(|v| v.free() >= crate::vram::decoder_bytes(w.max(0) as u32, h.max(0) as u32) / 2 + (256 << 20))
 }
 
 /// FFmpeg の記録から GPU の名前を読む:
@@ -730,6 +775,7 @@ impl Drop for HwPipe {
         LIVE.fetch_sub(1, Ordering::Relaxed);
         self.graph = None;
         self.gpu_graph = None;
+        self.direct = None;
         unsafe { ffi::av_buffer_unref(&mut self.device) };
     }
 }
@@ -797,6 +843,11 @@ fn vulkan_scale(iw: u32, ih: u32, w: u32, h: u32) -> String {
     }
     steps.push((w, h));
     steps.iter().map(|(w, h)| format!("scale_vulkan=w={w}:h={h}:scaler=bilinear")).collect::<Vec<_>>().join(",")
+}
+
+/// デコーダーの画像を余分に持たない大きさか（`lean`）
+pub(crate) fn is_lean(w: u32, h: u32) -> bool {
+    lean::applies(w as _, h as _)
 }
 
 /// 8K より大きいフレーム（16K・32K のタイル）を NVDEC で読むときの、GPU のメモリの節約（docs/HIGH_RES_16K_32K.md の 6.14）。
@@ -873,15 +924,26 @@ mod lean {
 
 impl HwPipe {
     /// その経路の装置を作り、デコーダーのコンテキスト（open 前）に設定する。
-    /// 装置を作れない・その経路で扱えない素材（D3D12VA・Vulkan の 4:4:4 など）・デコーダーがその経路に対応していないときは None
-    pub fn attach(kind: HwKind, ctx: &mut ff::codec::context::Context, out_w: u32, out_h: u32, out: crate::video::OutFormat, src: SrcInfo) -> Option<HwPipe> {
+    /// 付けられなければ、その理由（`NoHw`）
+    pub fn attach(kind: HwKind, ctx: &mut ff::codec::context::Context, out_w: u32, out_h: u32, out: crate::video::OutFormat, src: SrcInfo) -> std::result::Result<HwPipe, NoHw> {
         if kind != HwKind::Cuda && !src.yuv420 {
-            return None;
+            return Err(NoHw::Unfit);
+        }
+        // SAFETY: 開く前のコーデックの文脈の、大きさを読むだけ
+        let (w, h) = unsafe { ((*ctx.as_ptr()).width, (*ctx.as_ptr()).height) };
+        // DirectX 12 の NV12・P010 は、幅か高さが奇数だと作れない（VP9・AV1 の画面の録画など）。失敗すると GPU の失敗とみなされ、
+        // ほかの素材にも使われなくなるので、はじめから使わない
+        if kind == HwKind::D3d12 && (w % 2 != 0 || h % 2 != 0) {
+            return Err(NoHw::Unfit);
+        }
+        if kind != HwKind::Cuda && !has_room(w, h) {
+            return Err(NoHw::Full);
         }
         unsafe {
             // その経路に対応しているデコーダーを探す（AV1 は、既定の libdav1d が GPU に対応していないので、FFmpeg 自身の av1 を使う）
-            let codec = hw_decoder((*ctx.as_ptr()).codec_id, kind)?;
-            let (dev, gpu) = create_device(kind)?;
+            let codec = hw_decoder((*ctx.as_ptr()).codec_id, kind).ok_or(NoHw::Unfit)?;
+            // 前に作れた装置を作れないのは、GPU のメモリが足りないとき
+            let (dev, gpu) = create_device(kind, false).ok_or(if WORKED.load(Ordering::Relaxed) & (1 << kind as u8) != 0 { NoHw::Full } else { NoHw::Unfit })?;
             (*ctx.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(dev);
             if kind == HwKind::Cuda {
                 (*ctx.as_mut_ptr()).get_format = Some(lean::get_format);
@@ -889,7 +951,7 @@ impl HwPipe {
             }
             let keep444 = kind == HwKind::Cuda && (src.yuv444 || matches!(out.with_depth(false), crate::video::OutFormat::Yuv444p | crate::video::OutFormat::Yuv422p));
             LIVE.fetch_add(1, Ordering::Relaxed);
-            Some(HwPipe { kind, codec, device: dev, graph: None, gains: Default::default(), gpu_graph: None, out_w, out_h, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444, matrix: Default::default(), processed: 0, gpu, quick: QUICK.with(|q| q.get()) && !PRIMARY.with(|p| p.get()), stopgap: false, #[cfg(windows)] own: Default::default() })
+            Ok(HwPipe { kind, codec, device: dev, graph: None, wide: None, direct: None, staging: Default::default(), no_direct: false, gains: Default::default(), gpu_graph: None, out_w, out_h, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444, matrix: Default::default(), processed: 0, gpu, quick: QUICK.with(|q| q.get()) && !PRIMARY.with(|p| p.get()), stopgap: false, #[cfg(windows)] own: Default::default() })
         }
     }
 
@@ -981,6 +1043,7 @@ impl HwPipe {
             self.csp = csp;
             self.graph = None;
             self.gpu_graph = None;
+            self.direct = None;
         }
     }
 
@@ -1000,30 +1063,20 @@ impl HwPipe {
             // フルレンジの素材は、フルレンジのまま取り出してから直す（`process`）
             format!("format={}", self.out.ff_name())
         };
-        // RGB にするフィルターに入る形式（下の `spec` の、縮めたあとの形式）
-        let mut before = sw_format.as_str();
         let (w, h) = (self.out_w, self.out_h);
         let (ew, eh) = (w.next_multiple_of(2), h.next_multiple_of(2));
         let fix = if (ew, eh) == (w, h) { String::new() } else { format!("scale=w={w}:h={h},") };
+        // 縮めて取り出したあとの形式（RGB にするフィルターに入る形式）
+        let before = if hw && self.kind == HwKind::Cuda { self.cuda_format(&sw_format) } else { sw_format.as_str() };
+        // 16 ビットの入れ物から 8 ビットへは、フィルターでなく `narrow` で（swscale より速い）
+        let narrow = (fix.is_empty() || self.kind == HwKind::Cuda) && crate::narrow::can(before, self.out);
+        self.wide = narrow.then(ff::frame::Video::empty);
+        let tail = if narrow { format!("format={before}") } else { tail };
         let spec = match self.kind {
             // 自前で縮小して取り出したあと（`process_d3d12`）
             _ if !hw => format!("{fix}{tail}"),
-            // GPU 上の縮小後の形式。素材か出力が 4:4:4 なら 4:4:4 のまま扱う
-            HwKind::Cuda => {
-                // 10 ビットで読むときは途中も 16 ビット（p010 / yuv444p16）
-                let mid = match (self.keep444, self.out.is_deep()) {
-                    (true, false) => "yuv444p",
-                    (false, false) => "yuv420p",
-                    (true, true) => "yuv444p16le",
-                    (false, true) => "p010le",
-                };
-                before = mid;
-                if stopgap {
-                    format!("hwdownload,format={sw_format},scale=w={w}:h={h}:flags=bicubic,format={mid},{tail}")
-                } else {
-                    format!("{},hwdownload,format={mid},{tail}", cuda_scale(f.width(), f.height(), w, h, mid))
-                }
-            }
+            HwKind::Cuda if stopgap => format!("hwdownload,format={sw_format},scale=w={w}:h={h}:flags=bicubic,format={before},{tail}"),
+            HwKind::Cuda => format!("{},hwdownload,format={before},{tail}", cuda_scale(f.width(), f.height(), w, h, before)),
             // 形式は変えずに縮小して取り出し、出力の形式へは CPU で（縮小したあとなので軽い）。D3D12VA は、比べるときだけここを通る
             // （1.0.0 と同じ読み方。普段は `process_d3d12`）
             // GPU の上の NV12・P010 は幅と高さが偶数でないと作れないので、奇数なら 1 つ大きくして、取り出してから合わせる
@@ -1127,9 +1180,14 @@ impl HwPipe {
         if crate::d3d12_read::is_empty(&own.taken) {
             return Err(MediaError::Other(tr!("GPU から取り出したフレームが空です (中身が全部 0)").into()));
         }
-        // 時刻・色の印などを引き継ぐ
+        // 時刻・色の印などを引き継ぐ。入れ物は使い回すので、前のコマの付加情報（回転・HDR・VR・字幕）は先に消す
+        // （`av_frame_copy_props` は足すだけなので、残すとコマごとに増え続け、読み進めるほど遅くなる）
         // SAFETY: どちらも生きているフレーム
-        let e = unsafe { ffi::av_frame_copy_props(own.taken.as_mut_ptr(), f.as_ptr()) };
+        let e = unsafe {
+            let t = own.taken.as_mut_ptr();
+            ffi::av_frame_side_data_free(&mut (*t).side_data, &mut (*t).nb_side_data);
+            ffi::av_frame_copy_props(t, f.as_ptr())
+        };
         if e < 0 {
             return Err(ff::Error::from(e).into());
         }
@@ -1137,9 +1195,108 @@ impl HwPipe {
         if self.graph.is_none() {
             self.build_graph(&taken, tb)?;
         }
-        let done = run_graph(self.graph.as_mut().unwrap(), &taken, out);
+        let done = self.run(&taken, out);
         self.own.taken = taken;
         done
+    }
+
+    /// CUDA の上で縮小したあとの形式。素材か出力が 4:4:4 なら 4:4:4 のまま扱う（`sw_format` は素材の形式）
+    /// 10 ビットで読むときは途中も 16 ビット（p010 / yuv444p16）。10 ビットの素材を 8 ビットで読むときも同じ: GPU の上で 8 ビットに
+    /// すると端数を捨てるだけなので（少し暗く、緑に寄る）、取り出してから CPU で丸める
+    fn cuda_format(&self, sw_format: &str) -> &'static str {
+        let deep_src = ["p010", "p016", "p10", "p12", "p16"].iter().any(|k| sw_format.contains(k));
+        match (self.keep444, self.out.is_deep() || deep_src) {
+            (true, false) => "yuv444p",
+            (false, false) => "yuv420p",
+            (true, true) => "yuv444p16le",
+            (false, true) => "p010le",
+        }
+    }
+
+    /// CUDA のフレームを縮小して page-locked のメモリーで受け、渡す形の中身（Y・U・V を並べたもの）にする
+    /// `hwdownload` は普通のメモリーに写すので、ドライバーの中でもう一度写すことになって遅く、受けたあとの写しも 1 回多い
+    /// この方法で扱えないもの（RGB・フルレンジ・ほかの形式への変換が要るもの・準備ができる前の 1 枚目）は None（`process` で）
+    pub(crate) fn take_pinned(&mut self, f: &ff::frame::Video, tb: ff::Rational) -> Result<Option<Vec<u8>>> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // 比べるときと、`process` の試験用の失敗を使うとき
+        let off = *OFF.get_or_init(|| ["LEMONTEAVIDEO_HW_FAIL_AT", "LEMONTEAVIDEO_HW_BLANK_AT", "LEMONTEAVIDEO_NO_PINNED"].iter().any(|k| std::env::var_os(k).is_some()));
+        if self.kind != HwKind::Cuda || off || self.no_direct || self.out.is_rgba() || !self.is_hw_frame(f) {
+            return Ok(None);
+        }
+        self.check_color(f);
+        let (w, h) = (self.out_w, self.out_h);
+        let Some(c) = crate::gpu_share::cuda().filter(|_| !self.full && self.is_ready() && w % 2 == 0 && h % 2 == 0) else { return Ok(None) };
+        if self.direct.is_none() {
+            let (mut g, sw_format) = self.new_graph(f, tb)?;
+            let mid = self.cuda_format(&sw_format);
+            let px: Option<ff::format::Pixel> = mid.parse().ok();
+            let Some(px) = px.filter(|_| mid == self.out.ff_name() || crate::narrow::can(mid, self.out) || (mid, self.out) == ("p010le", crate::video::OutFormat::Yuv420p10)) else {
+                self.no_direct = true;
+                return Ok(None);
+            };
+            let spec = cuda_scale(f.width(), f.height(), w, h, mid);
+            g.output("in", 0)?.input("out", 0)?.parse(&spec).map_err(|e| MediaError::Other(format!("parse({spec}): {e}")))?;
+            g.validate().map_err(|e| MediaError::Other(format!("validate: {e}")))?;
+            self.direct = Some((g, px));
+        }
+        let (g, px) = self.direct.as_mut().unwrap();
+        let mut on_gpu = ff::frame::Video::empty();
+        run_graph(g, f, &mut on_gpu)?;
+        let mut host = ff::frame::Video::empty();
+        // SAFETY: 装置の context で確保した page-locked のメモリーを、フレームの入れ物として渡す。フレームはこの関数の中だけで使い、
+        // メモリーは `staging` が持ち続ける（入れ物の片付けでは何もしない）
+        unsafe {
+            unsafe extern "C" fn keep(_: *mut std::ffi::c_void, _: *mut u8) {}
+            const ALIGN: i32 = 64;
+            let px = ffi::AVPixelFormat::from(*px);
+            let n = ffi::av_image_get_buffer_size(px, w as i32, h as i32, ALIGN);
+            let ctx = crate::gpu_share::device_context(self.device);
+            if n <= 0 || ctx.is_null() {
+                self.no_direct = true;
+                return Ok(None);
+            }
+            let staging = &mut self.staging;
+            let Ok(p) = crate::gpu_share::with_context(c, ctx, || Ok(staging.get(c, ctx, n as usize)?.as_mut_ptr())) else {
+                self.no_direct = true;
+                return Ok(None);
+            };
+            let a = host.as_mut_ptr();
+            ((*a).format, (*a).width, (*a).height) = (px as i32, w as i32, h as i32);
+            ffi::av_image_fill_arrays((*a).data.as_mut_ptr(), (*a).linesize.as_mut_ptr(), p, px, w as i32, h as i32, ALIGN);
+            (*a).extended_data = (*a).data.as_mut_ptr();
+            (*a).buf[0] = ffi::av_buffer_create(p, n as usize, Some(keep), ptr::null_mut(), 0);
+            if (*a).buf[0].is_null() {
+                return Ok(None);
+            }
+            let r = ffi::av_hwframe_transfer_data(a, on_gpu.as_ptr(), 0);
+            if r < 0 {
+                return Err(ff::Error::from(r).into());
+            }
+        }
+        let data = crate::narrow::to_vec(&host, self.out.is_deep(), crate::cpu::filter_threads()).unwrap_or_else(|| crate::video::copy_planes(&host, self.out, w, h));
+        // 空のまま取り出されたかもしれないもの（`is_blank`）は、今までの経路で確かめる
+        let step = (data.len() / 256).max(1);
+        if data.iter().step_by(step).all(|b| *b == 0) {
+            return Ok(None);
+        }
+        self.processed += 1;
+        Ok(Some(data))
+    }
+
+    /// 取り出しの準備（グラフ）ができているか。`process` を別のスレッドで呼ぶのは、できてから（準備のスレッドの載せ先を決めるため）
+    pub(crate) fn is_ready(&self) -> bool {
+        self.graph.is_some() && !self.stopgap
+    }
+
+    /// フレーム `f` をグラフに通して、出力の形式にしたものを `out` に
+    fn run(&mut self, f: &ff::frame::Video, out: &mut ff::frame::Video) -> Result<()> {
+        let g = self.graph.as_mut().unwrap();
+        let Some(wide) = self.wide.as_mut() else { return run_graph(g, f, out) };
+        run_graph(g, f, wide)?;
+        if !crate::narrow::to_8bit(wide, out, crate::cpu::filter_threads())? {
+            return Err(MediaError::Other(format!("narrow({:?})", wide.format())));
+        }
+        Ok(())
     }
 
     /// GPU 上のフレームを縮小してシステムメモリへ取り出す
@@ -1166,7 +1323,7 @@ impl HwPipe {
             if self.graph.is_none() {
                 self.build_graph(f, tb)?;
             }
-            run_graph(self.graph.as_mut().unwrap(), f, out)?;
+            self.run(f, out)?;
         }
         crate::exact_rgb::widen(out, self.gains, crate::cpu::convert_threads())?;
         if self.full && !self.out.is_rgba() {
@@ -1296,6 +1453,27 @@ mod tests {
             assert_eq!(v, gpu[1]);
         });
         assert_eq!(d.next_frame().unwrap().unwrap().data, gpu[1][1]);
+    }
+
+    /// CUDA の縮小の準備は、デコーダーと共用の context で行わない（行うと、初めて使う PC で、準備の間プレビューが動かない）
+    #[test]
+    fn cuda_warm_up_has_its_own_context() {
+        crate::init();
+        // 装置の context（FFmpeg の `AVCUDADeviceContext` の最初の項目）
+        let context = |alone: bool| unsafe {
+            let (mut dev, _) = create_device(HwKind::Cuda, alone)?;
+            let c = *((*((*dev).data as *mut ffi::AVHWDeviceContext)).hwctx as *const *const std::ffi::c_void);
+            ffi::av_buffer_unref(&mut dev);
+            Some(c)
+        };
+        // 共用のものを 1 つ開いたままにして比べる（閉じたあとに同じ番地が使われないように）
+        let Some((mut held, _)) = (unsafe { create_device(HwKind::Cuda, false) }) else { return };
+        let (shared, alone) = (context(false).unwrap(), context(true).unwrap());
+        unsafe { ffi::av_buffer_unref(&mut held) };
+        if !own_context() {
+            assert_eq!(context(false).unwrap(), shared);
+        }
+        assert_ne!(alone, shared);
     }
 
     /// D3D12VA の自前の縮小: 同じ大きさなら CPU でデコードした絵と 1 ビットも違わず、縮めた絵は CPU の縮小（Lanczos）とほぼ同じ。10 ビット・

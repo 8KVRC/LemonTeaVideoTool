@@ -70,6 +70,8 @@ pub enum Target {
     Video { format: usize, video: bool, audio: AudioMode },
     /// 音声の形式（動画からは音声だけ取り出して変換）
     Audio(AudioFormat),
+    /// 自分で決めたエンコーダーと引数で（「libmp3lame -b:a 128k」）。拡張子はエンコーダーの作る形式で決める
+    AudioRaw(&'static str),
     /// 音声をそのまま取り出す（変換しない。拡張子は元のコーデックで決める）
     AudioCopy,
     /// 何も作らない（音声だけのファイルで「音声を入れない」など）
@@ -122,7 +124,7 @@ const OUT_EN: &str = "{output}";
 
 /// 画面に出す形（日本語以外では `{input}` / `{output}`）
 pub fn shown(s: &str) -> String {
-    if lemonteavideo_i18n::lang() == lemonteavideo_i18n::Lang::Ja { s.to_string() } else { s.replace(IN, IN_EN).replace(OUT, OUT_EN) }
+    if lemonteavideo_i18n::lang().is_ja() { s.to_string() } else { s.replace(IN, IN_EN).replace(OUT, OUT_EN) }
 }
 
 /// 書かれた引数の `{input}` / `{output}` を `IN` / `OUT` にそろえる
@@ -163,6 +165,8 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                         StreamKind::Video => Action::Refuse(tf!("映像 ({}) は {} に入れられません。ほかのコンテナか、映像を作り直す「小さくして保存」などを選んでください", s.codec, f.label)),
                         StreamKind::Audio => match audio {
                             AudioMode::Remove => Action::Drop(tr!("音声を入れない").into()),
+                            // iPhone の空間オーディオなど: 写すことはできるが、変換できない
+                            _ if s.unreadable && !(audio == AudioMode::Keep && f.takes_audio(&s.codec)) => Action::Drop(tr!("読めない形式の音声").into()),
                             AudioMode::Raw(r) => Action::Convert(r.split(' ').next().unwrap_or(r).into()),
                             AudioMode::Convert(af) if allowed(f.audio, af.codec()) => Action::Convert(conv_name(af, s)),
                             AudioMode::Convert(af) => Action::Refuse(tf!("{} は {} に入れられません", af.name(), f.label)),
@@ -186,13 +190,35 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                         if s.kind == StreamKind::Video && s.codec == "hevc" && (f.ext == "mp4" || f.ext == "mov") {
                             codecs.extend([format!("-tag:{}", maps.len() / 2), "hvc1".to_string()]);
                         }
+                        // 圧縮していない映像は、MKV では AVI と同じ形で入れる (既定では断られる)
+                        if s.kind == StreamKind::Video && s.codec == "rawvideo" && f.ext == "mkv" {
+                            codecs.extend(["-allow_raw_vfw", "1"].map(String::from));
+                        }
                         maps.extend(["-map".to_string(), format!("0:{}", s.index)]);
                         if s.kind == StreamKind::Audio {
                             if let AudioMode::Raw(r) = audio {
                                 let r = split_args(r);
                                 codecs.extend([format!("-c:a:{a_out}"), r[0].clone()]);
                                 // 引数は、音声の全部に効く
+                                let own = r.clone();
                                 codecs.extend(r.into_iter().skip(1).filter(|_| a_out == 0));
+                                // いつものエンコーダーなら、並び・周波数・隙間の埋め方は、標準と同じに (自分で書いたものは、そちらを)
+                                let known = match own[0].as_str() {
+                                    "libopus" => Some(AudioFormat::Opus),
+                                    "libvorbis" => Some(AudioFormat::Vorbis),
+                                    "libmp3lame" => Some(AudioFormat::Mp3),
+                                    "mp2" | "libtwolame" => Some(AudioFormat::Mp2),
+                                    "wmav2" => Some(AudioFormat::Wma),
+                                    _ => None,
+                                };
+                                if let Some(k) = known {
+                                    let std = audio_args_in(f.ext, k, aac, a_out, s);
+                                    for p in std.chunks(2).filter(|p| ["-ar:a", "-ac:a", "-filter:a"].iter().any(|x| p[0].starts_with(x))) {
+                                        let base = &p[0][..p[0].find(":a").unwrap()];
+                                        let mine = own.iter().any(|a| a == base || a.starts_with(&format!("{base}:")) || base == "-filter" && a == "-af");
+                                        codecs.extend(p.iter().filter(|_| !mine).cloned());
+                                    }
+                                }
                             } else if matches!(act, Action::Convert(_)) {
                                 let to = if let AudioMode::Convert(af) = audio { af } else { f.audio_to };
                                 let mut s2 = s.clone();
@@ -244,6 +270,7 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
             let mut k = 0;
             for (i, s) in streams.iter().enumerate() {
                 let act = match s.kind {
+                    StreamKind::Audio if kept(i) && s.unreadable && target != Target::AudioCopy => Action::Drop(tr!("読めない形式の音声").into()),
                     StreamKind::Audio if kept(i) => {
                         k += 1;
                         let (ext, codec_args, act) = match target {
@@ -253,9 +280,23 @@ pub fn plan(streams: &[StreamInfo], keep: &[bool], target: Target, aac: AacEncod
                                 ("wav".to_string(), vec!["-c:a".to_string(), c.to_string()], Action::Convert(wav_label(c)))
                             }
                             Target::AudioCopy => (copy_ext(&s.codec).to_string(), vec!["-c:a".to_string(), "copy".to_string()], Action::Copy),
+                            Target::AudioRaw(r) => {
+                                let mut a = split_args(r);
+                                let enc = if a.is_empty() { "flac".to_string() } else { a.remove(0) };
+                                let ext = copy_ext(&lemonteavideo_media::encoders::codec_of(&enc)).to_string();
+                                a.splice(0..0, ["-c:a".to_string(), enc.clone()]);
+                                (ext, a, Action::Convert(enc))
+                            }
                             Target::Audio(af) => (
                                 af.ext().to_string(),
-                                audio_args(af, aac, 0, s),
+                                {
+                                    let mut a = audio_args(af, aac, 0, s);
+                                    // 動画から取り出すとき: 時刻を書く所がない形式では、途中の抜けを無音で埋める (詰まると、そこから先が動画とずれる)
+                                    if streams.iter().any(|s| s.kind == StreamKind::Video) && matches!(af, AudioFormat::Wav | AudioFormat::Flac | AudioFormat::Mp3 | AudioFormat::Mp2) {
+                                        a.extend(["-filter:a:0", "aresample=async=1"].map(String::from));
+                                    }
+                                    a
+                                },
                                 Action::Convert(match af {
                                     AudioFormat::Aac => aac.label_for(s),
                                     AudioFormat::Wav => wav_label(wav_codec(s)),

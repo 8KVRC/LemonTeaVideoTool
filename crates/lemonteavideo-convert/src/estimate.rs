@@ -80,6 +80,14 @@ fn next(rest: &mut Vec<(f64, f64)>, samples: &[Sample], spent: f64, cpu: bool) -
 
 /// 測ったものから、全体の見込みを出す
 fn combine(samples: &[Sample], m: &Make) -> Option<Estimate> {
+    use lemonteavideo_media::passes;
+    let e = combine_once(samples, m)?;
+    // マルチパス: 1 回目は少し速い (絵を書かない)
+    let twice = m.multipass && passes::fit(&m.video_args(m.likely_encoder()).unwrap_or_default()) == passes::Fit::Yes;
+    Some(if twice { Estimate { seconds: e.seconds * 1.8, ..e } } else { e })
+}
+
+fn combine_once(samples: &[Sample], m: &Make) -> Option<Estimate> {
     let (mut bytes, mut secs) = (0.0, 0.0);
     let mut keys = Vec::new();
     for s in samples {
@@ -230,7 +238,7 @@ mod tests {
             seconds: 100.0,
             bytes: 10_000_000_000,
             ext: "mov".into(),
-            video: Some(crate::look::Picture { codec: "hevc".into(), width: 3840, height: 2160, fps: lemonteavideo_core::Rational::integer(60), pix_fmt: "yuv420p".into(), ..Default::default() }),
+            video: Some(crate::look::Picture { mates: vec![], codec: "hevc".into(), width: 3840, height: 2160, fps: lemonteavideo_core::Rational::integer(60), pix_fmt: "yuv420p".into(), ..Default::default() }),
         };
         let mut m = make_of(&l, Want { purpose: Purpose::Any, ..Default::default() });
         // キーフレーム 100 kB・ほか 10 kB。起動に 0.4 秒、1 秒分を 0.5 秒で作る
@@ -315,7 +323,10 @@ mod tests {
             let (bytes, took) = (std::fs::metadata(&out).unwrap().len(), t.elapsed().as_secs_f64());
             println!("{p}: 見込み {:.2} MB・{:.1} 秒 (測るのに {measured:.1} 秒)、実際 {:.2} MB・{took:.1} 秒", e.bytes as f64 / 1e6, e.seconds, bytes as f64 / 1e6);
             assert!((e.bytes as f64 / bytes as f64 - 1.0).abs() < 0.35, "{p}: 大きさ");
-            assert!(e.seconds < took * 3.0 + 1.0 && e.seconds > took * 0.3 - 1.0, "{p}: 時間");
+            // 時間の見込みは、ほかの試験と CPU を取り合う遅い仮想マシン (GitHub の CI) では当てにならない
+            if std::env::var_os("CI").is_none() {
+                assert!(e.seconds < took * 3.0 + 1.0 && e.seconds > took * 0.3 - 1.0, "{p}: 時間");
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

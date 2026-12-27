@@ -21,6 +21,7 @@ use crate::{MediaError, Result};
 use ff::ffi;
 use ff::codec::packet::traits::{Mut, Ref};
 use ffmpeg_next as ff;
+use lemonteavideo_core::vr::Vr;
 use std::path::{Path, PathBuf};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -181,12 +182,16 @@ pub struct Options {
     pub turns: Option<bool>,
     /// MOV・MP4 の PCM の、時刻が空いた所を無音で埋める (`concat` で。`Pcm`)。ffmpeg.exe は前に詰めるので、つなぎ目のたびに音声が前へずれていく
     pub fill: bool,
+    /// VR の動画のメタデータ (`crate::vr`)。None なら元のまま (元に付いていれば、付ける)
+    pub vr: Option<Vr>,
     /// 書くたびに変わる番号・書いたソフトの名前を入れない (`-fflags +bitexact`。試験で比べるため)
     pub bitexact: bool,
 }
 
 /// 開いた入力と、次に書くパケット
 struct Reader {
+    /// 途中から写す（頭の音を含まない）
+    from_middle: bool,
     path: PathBuf,
     /// FFmpeg の部品 (concat) が、つなぐファイルを順に開いて読んでいる
     joined: bool,
@@ -260,6 +265,10 @@ impl Reader {
         // SAFETY: 開いた入力の項目を読み、頭出しをして、読まないストリームに印を付けるだけ
         let (offset, until) = unsafe {
             let ic = ictx.as_mut_ptr();
+            // TS・PS では、表示の時刻のないパケットがある。前後から埋める (MKV には、時刻のないパケットを書けない)
+            if (*(*ic).iformat).flags & ffi::AVFMT_TS_DISCONT as i32 != 0 {
+                (*ic).flags |= ffi::AVFMT_FLAG_GENPTS as i32;
+            }
             let list = std::slice::from_raw_parts((*ic).streams, n);
             let name = std::ffi::CStr::from_ptr((*(*ic).iformat).name).to_string_lossy();
             let mkv = name.split(',').any(|f| f == "matroska");
@@ -298,7 +307,7 @@ impl Reader {
             let frame = if fps > 0.0 { (1.0 / fps / f64::from(st.time_base())).round() as i64 } else { 1 };
             BigDts { inner: Dts::new(b.reorder as usize), delay: b.reorder as i64, n: 0, first: 0, frame: frame.max(1) }
         });
-        Ok(Reader { path: input.path.clone(), joined: name_of(&ictx) == "concat", streams, big, big_dts, offset, until, next: None, ictx })
+        Ok(Reader { path: input.path.clone(), from_middle: input.start > 0.0, joined: name_of(&ictx) == "concat", streams, big, big_dts, offset, until, next: None, ictx })
     }
 
     /// 次のパケットを用意して、その時刻 (マイクロ秒) を返す。もうなければ None
@@ -402,7 +411,7 @@ fn check(e: i32) -> Result<()> {
 }
 
 /// 出力のストリームを 1 本足す (ffmpeg_mux_init.c の ost_add・streamcopy_init)
-fn add_stream(octx: &mut ff::format::context::Output, ictx: &ff::format::context::Input, index: usize, path: &Path, big: Option<BigVideo>, tag: Option<[u8; 4]>, mp4: bool) -> Result<()> {
+fn add_stream(octx: &mut ff::format::context::Output, ictx: &ff::format::context::Input, index: usize, path: &Path, big: Option<BigVideo>, tag: Option<[u8; 4]>, mp4: bool, vr: Option<Vr>, from_middle: bool) -> Result<()> {
     if index >= ictx.nb_streams() as usize {
         return Err(err(tf!("ストリーム 0:{index} がありません")));
     }
@@ -426,6 +435,12 @@ fn add_stream(octx: &mut ff::format::context::Output, ictx: &ff::format::context
             ffi::av_channel_layout_uninit(&mut par.ch_layout);
             ffi::av_channel_layout_default(&mut par.ch_layout, n);
         }
+        // 途中から写すとき: 頭の捨てる分は、ファイルの頭にある音のもの。そのまま書くと (MKV の CodecDelay)、どこから切り出しても頭の音がその長さだけ
+        // 捨てられる。ふつうは 0.05 秒ほどで、復号の準備に要るのでそのまま。編集リストで頭を隠した MP4 では 1 秒になることもあるので、
+        // 長いものは書かない
+        if from_middle && par.initial_padding > 8192 {
+            par.initial_padding = 0;
+        }
         // 印: 出力の入れ物でも同じコーデックを指すもの・決まりのないコーデックは引き継ぐ。ほかは書き手に選ばせる
         par.codec_tag = match tag {
             Some(t) => u32::from_le_bytes(t),
@@ -448,6 +463,12 @@ fn add_stream(octx: &mut ff::format::context::Output, ictx: &ff::format::context
                 let sar = if ist.sample_aspect_ratio.num != 0 { ist.sample_aspect_ratio } else { par.sample_aspect_ratio };
                 (ost.sample_aspect_ratio, par.sample_aspect_ratio) = (sar, sar);
                 ost.r_frame_rate = ist.r_frame_rate;
+                // MP4・MOV では、書き終えてから目次に付ける (`tagged`)
+                if mp4 {
+                    crate::vr::mark(par, Vr::Flat)?;
+                } else if let Some(v) = vr.filter(|_| ist.disposition & ffi::AV_DISPOSITION_ATTACHED_PIC == 0) {
+                    crate::vr::mark(par, v)?;
+                }
             }
             _ => {}
         }
@@ -457,6 +478,10 @@ fn add_stream(octx: &mut ff::format::context::Output, ictx: &ff::format::context
         }
         ost.disposition = ist.disposition;
         check(ffi::av_dict_copy(&mut ost.metadata, ist.metadata, ffi::AV_DICT_DONT_OVERWRITE))?;
+        if vr.is_some() {
+            // MKV の立体の並びは、この名前の情報にも入っていて、書き手はそちらを先に見る
+            ffi::av_dict_set(&mut ost.metadata, c"stereo_mode".as_ptr(), null(), 0);
+        }
         if let Some(b) = big.filter(|b| b.stream == index) {
             par.width = b.width as i32;
             par.height = b.height as i32;
@@ -556,6 +581,30 @@ fn join_chapters(octx: &mut ff::format::context::Output, readers: &[Reader], by:
 /// `inputs` の中身を、`order` (入力の番号, ストリームの番号) の並びで `output` に写す。`output` の拡張子で入れ物を選ぶ
 pub fn copy(inputs: &[Input], order: &[(usize, usize)], output: &Path, opts: Options, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
     crate::init();
+    let vr = vr_for(&opts, inputs, order);
+    copy_file(inputs, order, output, opts, cancel, progress)?;
+    tagged(output, vr)
+}
+
+/// 出力に付ける VR のメタデータ: 選んだもの。選んでいなければ、元の最初の映像のもの
+fn vr_for(opts: &Options, inputs: &[Input], order: &[(usize, usize)]) -> Option<Vr> {
+    opts.vr.or_else(|| {
+        inputs.iter().enumerate().find_map(|(i, input)| {
+            let streams: Vec<usize> = order.iter().filter(|o| o.0 == i).map(|o| o.1).collect();
+            crate::vr::of(&input.path, &streams).filter(|_| !streams.is_empty())
+        })
+    })
+}
+
+/// 書き終えた MP4・MOV の目次に、VR のメタデータを付ける (ほかの入れ物では、FFmpeg の書き手が付けている)
+fn tagged(output: &Path, vr: Option<Vr>) -> Result<()> {
+    match vr {
+        Some(v) if v.is_vr() && is_mp4(output) => crate::vr::stamp(output, v),
+        _ => Ok(()),
+    }
+}
+
+fn copy_file(inputs: &[Input], order: &[(usize, usize)], output: &Path, opts: Options, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
     if opts.faststart && is_mp4(output) {
         return match copy_as(inputs, order, output, &opts, Some(Moov::Room), cancel, progress) {
             // 見込みより多かった (書き終える前に分かる)
@@ -620,7 +669,7 @@ fn write_all(octx: &mut ff::format::context::Output, mut readers: Vec<Reader>, o
     for (o, &(i, s)) in order.iter().enumerate() {
         let r = readers.get(i).ok_or_else(|| err(tf!("ストリーム {i}:{s} がありません")))?;
         let tag = opts.tags.iter().find(|t| t.0 == o).map(|t| t.1);
-        add_stream(octx, &r.ictx, s, &r.path, r.big, tag, mp4)?;
+        add_stream(octx, &r.ictx, s, &r.path, r.big, tag, mp4, opts.vr, r.from_middle)?;
     }
     set_default(octx);
     copy_chapters(octx, &readers)?;
@@ -792,7 +841,8 @@ pub fn join(parts: &[Part], output: &Path, opts: Options, cancel: &AtomicBool, p
     if r.is_ok() {
         progress(1.0);
     }
-    close(octx, sink, r)
+    close(octx, sink, r)?;
+    tagged(output, parts.first().and_then(|p| vr_for(&opts, &p.inputs, &p.order)))
 }
 
 /// 範囲の頭で、映像と音声が、先頭のキーフレームよりこれだけ (マイクロ秒) 後ろまでそろうのを待って、つなぐ所を決める
@@ -884,7 +934,7 @@ fn join_all(octx: &mut ff::format::context::Output, parts: &[Part], mp4: bool, o
     let mut readers = open(first)?;
     for (o, &(i, s)) in first.order.iter().enumerate() {
         let r = readers.get(i).ok_or_else(|| err(tf!("ストリーム {i}:{s} がありません")))?;
-        add_stream(octx, &r.ictx, s, &r.path, r.big, opts.tags.iter().find(|t| t.0 == o).map(|t| t.1), mp4)?;
+        add_stream(octx, &r.ictx, s, &r.path, r.big, opts.tags.iter().find(|t| t.0 == o).map(|t| t.1), mp4, opts.vr, r.from_middle)?;
     }
     set_default(octx);
     copy_metadata(octx, &readers[0])?;
@@ -1214,8 +1264,10 @@ pub fn concat(parts: &[PathBuf], output: &Path, opts: Options, cancel: &AtomicBo
     let first = parts.first().ok_or_else(|| err(tr!("つなぐファイルがありません")))?;
     let near: Vec<&Path> = parts.iter().map(PathBuf::as_path).collect();
     let gate = Gate::default();
+    let vr = opts.vr.or_else(|| crate::vr::of(first, &all_streams(first).ok()?));
     if big_video(first).is_some() {
-        return concat_big(parts, output, &opts, &gate, cancel, progress);
+        concat_big(parts, output, &opts, &gate, cancel, progress)?;
+        return tagged(output, vr);
     }
     // つなぎ目の時刻の決め方が同じになるように、ffmpeg.exe と同じ部品 (concat) に読ませる
     let total = parts.iter().filter_map(|p| ff::format::input(p).ok()).map(|i| i.duration().max(0)).sum();
@@ -1227,7 +1279,10 @@ pub fn concat(parts: &[PathBuf], output: &Path, opts: Options, cancel: &AtomicBo
     let maps: Vec<(usize, usize)> = streams_of(&ictx).into_iter().enumerate().map(|(o, s)| (s, o)).collect();
     let order: Vec<(usize, usize)> = maps.iter().map(|(s, _)| (0, *s)).collect();
     let r = Reader::start(ictx, &Input { path: first.clone(), ..Default::default() }, &maps)?;
-    write_file(vec![r], &order, &near, total, output, &opts, Moov::Last, &gate, cancel, progress)
+    // つなぐ部品 (concat) は、元のメタデータを渡さないことがあるので、読んでおいたものを
+    let opts = Options { vr, ..opts };
+    write_file(vec![r], &order, &near, total, output, &opts, Moov::Last, &gate, cancel, progress)?;
+    tagged(output, vr)
 }
 
 /// 大きすぎて FFmpeg が読めない映像のあるファイルを順につなぐ (前のファイルの長さだけずらす)
@@ -1241,7 +1296,7 @@ fn concat_big(parts: &[PathBuf], output: &Path, opts: &Options, gate: &Gate, can
             let ictx = ff::format::input(&parts[0])?;
             let big = big_of(&ictx);
             for &s in &streams {
-                add_stream(&mut octx, &ictx, s, &parts[0], big, None, is_mp4(output))?;
+                add_stream(&mut octx, &ictx, s, &parts[0], big, None, is_mp4(output), opts.vr, false)?;
             }
             octx.set_metadata(ictx.metadata().to_owned());
         }

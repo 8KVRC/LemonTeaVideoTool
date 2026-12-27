@@ -361,7 +361,8 @@ fn probed(path: &Path) -> Option<Probed> {
     }
     let l = match ff::format::input(path) {
         Ok(i) => (layout_of_input(&i), hevc_tiles_of_input(&i), streams_of_input(&i)),
-        Err(_) => (None, None, Vec::new()),
+        // 今だけ開けない (ネットワーク・外付けのドライブの一時的な失敗、ほかのソフトが使っているなど) ことがあるので、覚えない
+        Err(_) => return Some((None, None, Vec::new())),
     };
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (stamp.0, stamp.1, l.clone()));
     Some(l)

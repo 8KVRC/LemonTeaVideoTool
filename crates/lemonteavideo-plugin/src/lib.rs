@@ -251,7 +251,7 @@ pub struct PluginInfo {
 /// 文 `s`（`language` で書いたもの）の、今の画面の言語の訳（原文のままでよければ None）。
 /// 今の言語の訳がなければ英語の訳を使う（原文の言語が分からないときは使わない）
 pub(crate) fn translated<'a>(language: &str, translations: &'a BTreeMap<String, BTreeMap<String, String>>, s: &str) -> Option<&'a str> {
-    let now = lemonteavideo_i18n::lang().code();
+    let now = lemonteavideo_i18n::lang().base().code();
     if now == language {
         return None;
     }

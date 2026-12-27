@@ -164,6 +164,21 @@ pub(crate) fn fits(frames: &[TrackFrame], dst: Win, w: u32, h: u32, unit: f64, f
     let win = level_need(frames, dst, w, h, unit, target);
     win.check(max)?;
     for l in frames.iter().flat_map(|f| f.layers.iter().chain(f.matte.iter().flat_map(|(m, _)| m.iter()))) {
+        // VR のタイムラインの空間に置く平らな絵は、全体を作ってから貼る
+        if let LayerContent::Sphere { inner, map: crate::sphere::Map::Screen { canvas, .. }, view, onto, size } = &l.content {
+            if let LayerContent::Nested { frames, .. } = &**inner {
+                let (iw, ih) = crate::sphere::texture(view, *onto, *canvas, *size, w, h);
+                fits(frames, Win::full(iw, ih), iw, ih, iw as f64 / size.0 as f64, (iw as f64, ih as f64), target, max)?;
+            }
+            continue;
+        }
+        // VR の切り出しで写すグループは、どこを読むか決まっていないので全体を作る
+        // 片目ずつ描くグループも、もう片方の目の分まで作る
+        if let LayerContent::Vr { inner, .. } | LayerContent::Sphere { inner, .. } | LayerContent::Eye { inner, .. } = &l.content {
+            if let LayerContent::Nested { frames, width, height } = &**inner {
+                fits(frames, Win::full(*width, *height), *width, *height, 1.0, (*width as f64, *height as f64), target, max)?;
+            }
+        }
         if let LayerContent::Nested { frames, width, height } = &l.content {
             let n = Nested::of(l, fit, unit, w, h, *width, *height);
             if let Some(r) = source_of(&n.place, n.w, n.h, win, w, h, l.region) {
@@ -186,7 +201,7 @@ pub(crate) struct Nested {
 impl Nested {
     /// 段（`w` x `h`、収める枠 `fit`）の中のグループ（`width` x `height`）。解像度・縦横比が違う場合は画面に収まる大きさで合成する
     pub(crate) fn of(l: &Layer, fit: (f64, f64), unit: f64, w: u32, h: u32, width: u32, height: u32) -> Nested {
-        let k = crate::compose::nested_scale(fit, unit, width, height);
+        let k = crate::compose::nested_scale(fit, unit, width, height, l.transform.as_ref());
         let (nw, nh) = ((((width as f64 * k) as u32) & !1).max(2), (((height as f64 * k) as u32) & !1).max(2));
         let fs = crate::compose::fit_scale(fit, nw, nh, (width, height));
         Nested { w: nw, h: nh, unit: k, fit: (width as f64 * k, height as f64 * k), place: crate::compose::placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1) }
@@ -196,9 +211,17 @@ impl Nested {
 fn layer_need(l: &Layer, dst: Area, w: u32, h: u32, unit: f64, target: crate::hdr::Target) -> Area {
     let (fw, fh) = (w as f64, h as f64);
     let prog = crate::compose::post_program(l, w, h, unit, target);
+    // 飾りのあるトランジションの次の映像: 窓のレンズ（シャボン玉）で、少し離れた所を読む
+    let lens = l.reveal.iter().filter(|v| v.incoming).map(|v| crate::festive::scene(v.kind, v.p, &crate::wide::Area::of(v.view, w, h)).lens_reach() as f64).fold(0.0, f64::max);
+    let dst = if lens > 0.0 { dst.grow(lens + 2.0, lens + 2.0).clip(fw, fh) } else { dst };
     let mut r = dst;
-    if let Some(p) = l.shatter {
-        r = r.union(shatter_need(p, dst, w, h));
+    // 万華鏡はどこでも読む。水彩は、筆の目の分だけ広く
+    for v in l.reveal.iter().filter(|v| crate::stage::mixes(v.kind)) {
+        let full = Area { x0: 0.0, y0: 0.0, x1: fw, y1: fh };
+        r = if v.kind == lemonteavideo_core::TransitionKind::Kaleidoscope { full } else { r.union(dst.grow(w.min(h) as f64 / 120.0 + 4.0, w.min(h) as f64 / 120.0 + 4.0)) };
+    }
+    if let Some(o) = l.over {
+        r = r.union(over_need(o, dst, w, h));
     } else if prog.is_some() {
         // エフェクトの結果は画像として置く（双線形で隣の画素も読む）。プッシュはその位置をずらす
         let d = l.push * unit;
@@ -211,49 +234,28 @@ fn layer_need(l: &Layer, dst: Area, w: u32, h: u32, unit: f64, target: crate::hd
     r
 }
 
-/// ガラスの破片: `dst` に掛かる破片ごとに、元の絵のどこを読むか
-fn shatter_need(p: f32, dst: Area, w: u32, h: u32) -> Area {
-    let mut r = dst;
-    let f = crate::shatter::frame(p, w, h);
-    let jag = f.jag[0].abs() as f64 + 4.0;
-    for s in &f.shards {
-        let b = s.bbox.map(|v| v as f64);
-        let d = Area { x0: dst.x0.max(b[0].floor()), y0: dst.y0.max(b[1].floor()), x1: dst.x1.min(b[2].ceil()), y1: dst.y1.min(b[3].ceil()) };
-        if d.x0 >= d.x1 || d.y0 >= d.y1 || s.alpha <= 0.0 {
-            continue;
-        }
-        let m = s.inv.map(|v| v as f64);
-        let q = Area::of(d.corners().map(|(x, y)| (m[0] * x + m[1] * y + m[4] + s.refr[0] as f64, m[2] * x + m[3] * y + m[5] + s.refr[1] as f64)));
-        // 破片は元の絵の中の自分の形の所しか読まない（帯の四角形を戻した範囲のうち、形の外は描かない）
-        r = r.union(shard_box(&s.edges, q, jag));
+/// 前の映像を形にして重ねるもの: 元の絵のどこを読むか
+fn over_need(o: crate::timeline::Over, dst: Area, w: u32, h: u32) -> Area {
+    use lemonteavideo_core::TransitionKind::*;
+    let full = Area { x0: 0.0, y0: 0.0, x1: w as f64, y1: h as f64 };
+    match o.kind {
+        GlassShatter => shatter_need(o, dst, w, h),
+        // 横にだけ動く（カーテンのひだは、縦にも少し）
+        Curtain | Zipper => Area { y0: dst.y0, y1: dst.y1, ..full }.grow(0.0, w.min(h) as f64 / 90.0 + 4.0),
+        _ => full,
     }
-    r.grow(3.0, 3.0)
 }
 
-/// 範囲 `q` のうち、破片の形（4 つの辺の内側。割れ口のギザギザの分 `jag` の余裕つき）に入る部分を囲む範囲
-fn shard_box(edges: &[[f32; 3]; 4], q: Area, jag: f64) -> Area {
-    let mut poly: Vec<(f64, f64)> = vec![(q.x0, q.y0), (q.x1, q.y0), (q.x1, q.y1), (q.x0, q.y1)];
-    for e in edges {
-        let [a, b, c] = e.map(|v| v as f64);
-        let d = |p: (f64, f64)| a * p.0 + b * p.1 + c + jag;
-        let mut out = Vec::with_capacity(poly.len() + 1);
-        for i in 0..poly.len() {
-            let (p, n) = (poly[i], poly[(i + 1) % poly.len()]);
-            let (dp, dn) = (d(p), d(n));
-            if dp >= 0.0 {
-                out.push(p);
-            }
-            if (dp >= 0.0) != (dn >= 0.0) {
-                let t = dp / (dp - dn);
-                out.push((p.0 + (n.0 - p.0) * t, p.1 + (n.1 - p.1) * t));
-            }
-        }
-        poly = out;
-        if poly.is_empty() {
-            return Area { x0: (q.x0 + q.x1) / 2.0, x1: (q.x0 + q.x1) / 2.0, y0: (q.y0 + q.y1) / 2.0, y1: (q.y0 + q.y1) / 2.0 };
+/// ガラスの破片: `dst` に掛かる破片ごとに、元の絵のどこを読むか
+fn shatter_need(o: crate::timeline::Over, dst: Area, w: u32, h: u32) -> Area {
+    let mut r = dst;
+    let f = crate::shatter::frame(o.p, &crate::wide::Area::of(o.view, w, h));
+    for s in &f.shards {
+        if let Some([x0, y0, x1, y1]) = s.reads([dst.x0, dst.y0, dst.x1, dst.y1], &f) {
+            r = r.union(Area { x0, y0, x1, y1 });
         }
     }
-    Area::of(poly)
+    r.grow(3.0, 3.0)
 }
 
 /// 映像のエフェクトの 1 段: 結果の範囲 `r` を作るのに読む範囲（`gpu.wgsl` の `fs_fx`・`fs_fxblur` の式から）

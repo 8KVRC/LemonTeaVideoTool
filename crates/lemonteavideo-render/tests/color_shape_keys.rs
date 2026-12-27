@@ -28,6 +28,7 @@ fn info(w: u32, h: u32) -> MediaInfo {
             scan: None,
             sample_aspect: None,
             hdr: None,
+            vr: Default::default(), turn: Default::default(),
         }),
         audio: Vec::new(),
     }

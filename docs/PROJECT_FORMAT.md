@@ -1,7 +1,7 @@
 # プロジェクトファイル形式 (`.ltvproj`, スキーマ v1)
 
 UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きできることを重視しています。
-実例は [crates/lemonteavideo-core/tests/fixtures/v1_multicam.ltvproj](../crates/lemonteavideo-core/tests/fixtures/v1_multicam.ltvproj) を参照してください。
+実例は、公開した版で保存した見本 [crates/lemonteavideo-core/tests/fixtures/v1.0.1/](../crates/lemonteavideo-core/tests/fixtures/v1.0.1) の `compose.ltvproj` (ふつうの編集)・`all_features.ltvproj` (全部の機能) を参照してください。
 
 ## 互換性のルール
 
@@ -31,7 +31,7 @@ UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きで�
 ### 互換の試験
 
 `crates/lemonteavideo-core/tests/fixtures/v<版>/` に、公開した版ごとに、その版で保存したファイルと、そのときの既定値・選択肢・名前の控えを凍結します
-(**公開したあとは書き換えない**。1.0.0 の公開の前の今は `v1.0.0/` だけがあり、公開の直前に作り直します)。新しい版を公開するときは、直前にその版のフォルダを足します
+(**公開した版のフォルダ (`v1.0.0/`・`v1.0.1/`) は書き換えない**)。新しい版を公開するときは、直前にその版のフォルダを足します
 (手順は `docs/RELEASE_CHECK.md` の「公開の手順」)。`tests/compat_v1.rs` が、あるすべての版のフォルダについて次を確かめます。
 
 - どのファイルも開け、知らない値として退避するもの (規則 4) がない
@@ -66,6 +66,10 @@ Project
 │                                 画面の時刻・時刻の入力・マーカーのテキスト / CSV・書き出しのタイムコードのメタデータに使う
 │                      chroma = yuv420 (既定) | yuv422 | yuv444
 │                      bit_depth = "8" (既定・省略) | "10"  映像のビット深度。10 は 10 ビット以上の素材を 10 ビットのまま読み、yuv420p10le などで書き出す
+│                      vr_ipd = 瞳孔間距離 (mm。0〜500、省略で 64)。立体の VR で、置いた平らな絵とトランジションの飾りの視差に使う (1.0.2 から)
+│                      vr = "flat" (既定・省略) | "180_lr" | "180" | "360" | "360_tb" | "360_lr"  タイムラインの絵が VR の映像 (正距円筒) か (1.0.2 から)。
+│                                 VR のタイムラインでは、VR の素材 (media の vr・info.video.vr) は全体に貼り、ほかのクリップは空間に浮かぶ画面として置く (クリップの vr)
+│                                   _lr は立体の左右 (左が左目)、_tb は上下 (上が左目)。書き出した動画に、そのメタデータを付ける
 │                      color_extended = true | false (既定・省略)  色拡張。映像の内部処理を 32-bit float (RGBA32F) にし、色を変えるエフェクト
 │                                 (クリップの color (色補正)、chroma_key の spill (スピル除去)、色を変えるトランジション) を使えるようにする。
 │                                 それを持つクリップ (中のグループ・マルチカメラのものも) があるあいだは false にできない。false のタイムラインに
@@ -98,10 +102,11 @@ Project
 │                                 クリップのグループを貼り付け先に足して付け替える。グループ化で中に写したグループは同じ id のまま (外側のタイムラインで
 │                                 合成するときは、外側のグループのグレードを先に使う)。クリップが使っているグループを消す変更は断る
 ├─ media[]             素材ファイル
+│   ├─ vr                     VR の映像の種類を手で決めたもの (設定の vr と同じ名前。"flat" = VR ではない)。省略で info.video.vr (ファイルのメタデータ) のとおり (1.0.2 から)
 │   ├─ path / relative_path   絶対パスとプロジェクトからの相対パス (移動時は相対パスで解決)
 │   ├─ home_path              別の場所で開いて場所が変わったときの、もとの絶対パス (下の「ファイルの場所の解決」)
 │   ├─ fingerprint            {size, sample_hash} 再リンク時の照合用
-│   ├─ info                   {duration, video{..., alpha, still, color_space, scan, sample_aspect, hdr}, audio[...]} プローブ結果 (still = 静止画、audio は音声トラックごと)
+│   ├─ info                   {duration, video{..., alpha, still, color_space, scan, sample_aspect, hdr, vr (VR の動画のメタデータ。設定の vr と同じ名前。1.0.2 から)}, audio[...]} プローブ結果 (still = 静止画、audio は音声トラックごと)
 │   │                          scan = "progressive" | {"interlaced": "tff" | "bff" | null}  ファイルに書かれた走査の方式 (なければ省略)
 │   │                          hdr = {primaries, max_nits, min_nits, max_cll, max_fall}  ファイルに書かれた HDR のマスタリングの情報 (なければ省略)
 │   │                          sample_aspect = "8/9" など  ファイルに書かれた画素の縦横比 (1:1・不明なら省略)。そのままは使わず、確認画面で fx に入れる
@@ -111,10 +116,12 @@ Project
 │   ├─ imported_from          素材の読み込みのプラグインが変換した中間ファイルのとき: {original: 元のファイル, relative_original: プロジェクトからの相対,
 │   │                          home_original: 別の PC で開かれる前の元の場所,
 │   │                          plugin / plugin_name / plugin_version: 使ったプラグイン, values: ファイルごとの値, item: 曲の一覧から選んだ曲}。中間ファイルがなければ、元のファイルから作り直す
-│   ├─ proxy                  {path, relative_path, home_path, origin: auto|manual, source_fx}
+│   ├─ proxy                  {path, relative_path, home_path, origin: auto|manual, source_fx, alpha}
+│   │                          alpha = 透過付きの素材のプロキシの、透明の情報の持ち方: "matte" (隣の <名前>.alpha.<拡張子> に白黒の映像で) |
+│   │                          "embedded" (プロキシの中に)。省略 = 透明の情報なし (透過付きの素材では、そのプロキシを使わない)
 │   │                          source_fx = どの映像の処理で作ったか (fx を JSON にした文字列。処理なしなら省略)。今の fx と違えば (読んだ中身で比べる)
 │   │                          プロキシを使わない (元素材がないときだけ使う)。プロキシは処理を焼き込んで作る (処理したあとの大きさ・フレームレート)
-│   ├─ fx                     映像の処理 (なければ省略 = 何もしない)。順: 解除 → plugins → crop → 画素の縦横比
+│   ├─ fx                     映像の処理 (なければ省略 = 何もしない)。順: 解除 → plugins → crop → 画素の縦横比 → turn
 │   │   ├─ deinterlace         "off" (既定・省略) | "quality" (高品質。bwdif、フレームレート 2 倍) | "bob" (各フィールドを 1 フレームに。
 │   │   │                      フレームレート 2 倍、フレームの縦は半分で、出すときは縦横比に合わせて伸ばす) | "ivtc" (fieldmatch + decimate。4/5 倍)
 │   │   │                      | "field_shift" (フィールドの組み合わせを 1 つずらす。フレームレートは同じ)
@@ -127,12 +134,19 @@ Project
 │   │   └─ plugins[]           {id, params, output: {width, height, frame_rate}}  素材の外部プラグインのフィルタ (将来。今は形だけ。
 │   │                          クリップ・トラックのプラグインのエフェクト video_plugins / audio_plugins とは別のもの)。
 │   │                          output は設定したときにプラグインが答えた出力の形 (プラグインがない PC でも時刻と大きさはこれで計算する)
+│   │   tiles                  {cols, rows, down}  映像トラックが何本もあるファイルを、格子に並べて 1 枚の映像にする (映像を分けて入れた 16K・32K の
+│   │                          録画)。cols x rows 枚。down = true なら左の列から上から下へ、省略 = false は上の行から左から右へ並べる。並びが
+│   │                          分かるファイルでは省略 (自動)。解除・crop などのほかの処理・video_stream とは一緒に使えない
 │   │   video_stream           使う映像トラック (ファイルの中のストリームの番号。省略はいちばん良いもの)。映像が何本もあるファイル
 │   │                          (放送の録画の .ts のワンセグなど) で選ぶ。info.video はこのトラックの情報 (SetMediaFx の video で替える)
 │   │   one_video_track        true = 映像が何本もあるファイルをタイムラインに 1 本 (video_stream) だけ置く (省略 = false: 映像トラックの本数だけ
 │   │                          映像トラックに重ねて置く。映像 1 (ファイルの並びの最初) がいちばん下)。絵は変えない (proxy.source_fx には入れない)。
 │   │                          true なら音声も 1 本だけ置く: 素材の映像トラックの audio_streams の最初の音声 (分からなければファイルの最初の音声)。
 │   │                          true にすると、置いてある別の映像トラックのクリップと、ほかの音声のクリップは消し、映像の残りは stream_index を省略にする
+│   │   turn                   {degrees, mirror}  絵の向き: 時計回りに degrees 度 (90・180・270。省略 = 0) 回してから、mirror = true なら左右を
+│   │                          反転する。素材を足すとき (AddMedia) に、ファイルに書かれた向き (info.video.turn。同じ形) が入る。
+│   │                          1.0.1 までに読み込んだ素材にはどちらもないので、これまでと同じ向きのまま (右クリックの「向き」で直せる)。
+│   │                          crop の位置は、回す前の絵でのもの
 │   │                      素材の時刻 (秒) は処理で変わらない (クリップの位置・速度・文字起こし・同期はそのまま)。素材の大きさ・フレームレートが
 │   │                      要る所 (画面に収める大きさ・手ブレ補正・タイムライン設定を合わせる) は処理のあと (Media::video_out) を使う
 │   └─ folder                 入れているフォルダ (folders[] の ID。なければ一番上)
@@ -143,7 +157,9 @@ Project
 │   └─ segments[] {start, end, text, hidden}   hidden = 字幕に使わない (誤認識など)
 ├─ collaboration       「協力者に渡す」で渡したときの記録 (渡した ZIP・フォルダのプロジェクトにだけある。省略可)
 │                      {media: [渡した素材の ID], plugins: [使っていた外部プラグインの ID], fonts: [使っていたフォント], luts: [渡した LUT の元のパス]}
-│                      「協力依頼者に返す」で、これにない素材・プラグイン・フォント・LUT を「受け取った側で足したもの」とする
+│                      「協力依頼者に返す」で、これにない素材・プラグイン・フォント・LUT を「受け取った側で足したもの」とする。
+│                      received = 渡した人も別の人から受け取っていたときの、その記録 (省略可): {record: collaboration と同じ形, media: {素材の ID: 最初の
+│                      人の PC での場所}, proxies: {同じくプロキシ}, luts: {LUT の path: 同じく場所}}。渡した人の PC に戻ってきたら、元の記録に戻す
 ├─ lut_files[] {path, relative_path, home_path}   色補正で使っている LUT (.cube) のファイルの場所 (省略可)。path はクリップ・ノード・
 │                      グループの lut.path、keyframes の lut_keys と同じ文字。保存のたびに使っている LUT から作り直し、relative_path を作る。
 │                      開くときは素材と同じ順で探し (下の「ファイルの場所の解決」。4 の代わりにプロジェクトのフォルダの LUTs/)、見つけた場所に
@@ -173,7 +189,7 @@ Project
         │   │        matte = {track_id, mode: alpha|alpha_inverted|luma|luma_inverted|luma_on_black} (トラックマット。luma_on_black は
         │   │                黒い背景で録画した本体用: 明るさで切り抜き、半透明の縁を黒と混ざる前の色に戻す)
         │   │        後ろのトラックほど上に重なる
-        │   └─ clips[] {id, source, start, source_in, duration, speed, change_pitch, freeze, reverse, gain_db, transform, stabilize, color, chroma_key, effects, blend, keyframes, loudness,
+        │   └─ clips[] {id, source, start, source_in, duration, speed, change_pitch, freeze, reverse, gain_db, transform, stabilize, vr, color, chroma_key, effects, blend, keyframes, loudness,
         │               transition_in, transition_out, audio_transition_in, audio_transition_out, link, video_plugins, audio_plugins, muted, disabled}
         │        video_plugins / audio_plugins = 外部プラグイン (OpenFX・CLAP・VST3・LTV) のエフェクト。上から順に掛ける (なければ省略)。
         │                [{id: "ofx:…" | "clap:…" | "vst3:…" | "ltv:…", name, enabled (既定 true・省略), params {鍵: 数}, text {鍵: 文字},
@@ -293,7 +309,8 @@ Project
         │                位置・大きさの値 (radius・x・y・width・height・size・spacing など、単位 px) はタイムラインの画素 (x・y は画面中央が 0)。
         │                kind: invert / threshold / posterize / gradient_map / fill / noise / block_noise / scanlines / blur / directional_blur / radial_blur /
         │                glow / sharpen / light_rays / mask / outline / transform_3d / tile / lens / ripple / wave / mosaic / rgb_split / edges /
-        │                text_animate・text_path (文字のクリップだけ。文字の並べ方を変える)・text_karaoke・text_gradient・text_border (文字のクリップだけ。文字を描くときの色・形を変える。下の映像を読まない)。ここまでの文字のエフェクトは色拡張がオフでも使える。
+        │                text_animate・text_path (文字のクリップだけ。文字の並べ方を変える)・text_karaoke・text_gradient・text_border (文字のクリップだけ。文字を描くときの色・形を変える。下の映像を読まない)・
+        │                text_show (文字のクリップだけ。登場と退場の動き。下の「文字の出し方・消し方」。1.0.2 から)。ここまでの文字のエフェクトは色拡張がオフでも使える。
         │                text_backdrop (文字のクリップだけ。文字の形で下の映像を変えるので、色拡張がオンのときだけ)
         │        blend = normal (既定・省略) | add | screen | multiply | overlay | difference | lighten | darken  合成モード。このクリップのトラックの絵を
         │                下のトラックに重ねるときの色の混ぜ方 (トランジションの途中は重みの大きいほうのクリップのもの。トラックの中の足し合わせは今までどおり)
@@ -309,6 +326,7 @@ Project
         │                color・gradient.color・gradient.angle。その要素・グラデーションがあるときだけ)、shadow_color / shadow_opacity / shadow_blur / shadow_distance / shadow_angle (style.shadow の値。付けると
         │                shadow も付く)、key_color / key_tolerance / key_softness / key_spill (chroma_key の値。chroma_key があるときだけ。key_color は色の値で
         │                不透明度は使わない。key_spill は色拡張もオンのとき)、stabilize_strength (stabilize.strength。stabilize があるときだけ)、
+        │                vr_yaw・vr_pitch・vr_roll・vr_fov・vr_distance (vr の値。vr があるときだけ。1.0.2 から)、
         │                pan_x / pan_y (pan.x・pan.y。音声トラックの素材のクリップだけ。打つと pan も付く)、
         │                fx<id>.<値の名前> (effects の id のエフェクトの値。例 "fx1.radius"・"fx2.progress"。色の値は 0xRRGGBBAA の数。選ぶ値・オン / オフの値にも
         │                打てるが、途中の値は丸める)。
@@ -328,13 +346,26 @@ Project
         │                下線 (style.underline) の太さ・距離は、text_size のキーフレームで大きさが変わると、style.size との割合で一緒に変わる。
         │                配置の自動調整 (解像度の変更) では x / y / scale (文字は text_size / outline_width / shadow_blur / shadow_distance) と、
         │                エフェクトの単位が px・px/秒 の値 (fx<id>.x など) の値も同じ倍率で直す
+        │        vr = {kind, right_eye, yaw, pitch, roll, fov, distance}  VR での向き (1.0.2 から)。yaw (右が正)・pitch (上が正、-90〜90)・roll (絵を時計回り) は度。
+        │                    kind が VR の種類 (設定の vr と同じ名前。素材の種類が分かっていれば、そちらを使う) で、普通のタイムラインにあるとき: VR の映像を
+        │                    普通の画面に切り出す。right_eye = 立体の右目の絵を使う (省略で左目)、fov = 画面の長い方の辺の画角 (10〜150 度、省略で 90)。
+        │                    拡大 100% は、クリップのあるタイムラインの画面いっぱい。
+        │                    kind が VR の種類で、VR のタイムラインにあるとき: 球をまるごと回して、この向きを正面にする (fov は使わない)。
+        │                    kind が "flat" で、VR のタイムラインにあるとき: 平らな絵 (文字・画像・普通の動画) を、空間のこの向きに置く。fov = タイムラインに
+        │                    収まる最大の 16:9 の枠の幅が何度に見えるか、distance = 枠までの距離 (メートル。0.3〜100、省略で 2。両目の視差)。拡大 100% は、
+        │                    枠に収めた大きさ (文字の大きさ・位置は、枠の中のタイムラインの画素)。vr を省略した平らな絵は、yaw・pitch・roll が 0、
+        │                    fov が 60、distance が 2。普通のタイムラインでは何もしない
         │        stabilize = {smooth_secs, zoom, strength}  手ブレ補正。smooth_secs = なめらかさ (秒)、zoom = 拡大率 (省略で自動)、
         │                    strength = 強さ (0〜100%。解析した揺れを打ち消す割合。省略で 100。拡大率は強さによらない)。
         │                    動きの解析結果はプロジェクトには入れず、素材ごとに %LOCALAPPDATA%\lemonteavideo\stabilize に保存する (素材の指紋で見分ける)
         │        loudness = {integrated_lufs}  ラウドネスを揃える (音声トラックのクリップ)。クリップの音 (音量・フェードの前) を測り、
         │                   目標との差をゲインとして掛ける (上げるのは +24 dB まで)。プレビューと書き出しで同じ。ピークはタイムラインの settings.loudness で全体をまとめて抑える。
         │                   測った値はプロジェクトには入れず、クリップの音の中身から作った鍵で %LOCALAPPDATA%\lemonteavideo\loudness に保存する
-        │        transition = {kind: cross_dissolve|dip_to_black|dip_to_white|wipe_right|wipe_left|wipe_down|wipe_up|push_left|push_right|glass_shatter|constant_power|constant_gain, duration}
+        │        transition = {kind: cross_dissolve|dip_to_black|dip_to_white|wipe_right|wipe_left|wipe_down|wipe_up|push_left|push_right|glass_shatter|
+        │                      shooting_star|cat|hearts|paw_prints|sakura|glitter|bubbles|fireworks|ribbons|snow_crystals|music_notes|rainbow|penlights|
+        │                      kaleidoscope|magic_circle|watercolor|page_turn|curtain|zipper|puzzle|
+        │                      lemon|orange|apple|grapes|pineapple|peach|cherries|carrot (shooting_star からここまでの 28 種は 1.0.2 から)|
+        │                      constant_power|constant_gain, duration}
         └─ markers[] {id, time, duration, name, comment, chapter, color}  duration = 範囲の長さ (省略は 0 = 時点だけ)。  color = yellow (既定) / green / red / purple / orange / blue / cyan / white
 ```
 
@@ -409,11 +440,31 @@ LUT (`lut_files`) も同じ順で、4 の代わりにプロジェクトのフォ
 - 映像のフェードイン・フェードアウト (クロスディゾルブと、黒・白を経由) は、端の 1 フレームで消えきります: 最初のフレームと最後のフレームの
   クリップの重みは 0 で (下に何もなければ完全な黒。白を経由は白)、N フレームのフェードの重みは内側へ 1/N ずつ増えます (前後対称)。
   1 フレームは、書き出すフレームレート (プレビューではタイムラインのフレームレート) の 1 枚です。グループの中でも同じです。
+- 飾りのあるもの (`shooting_star` 流れ星・`cat` 猫・`hearts` ハート・`paw_prints` 肉球・`sakura` 桜吹雪・`glitter` きらめき・`bubbles` シャボン玉・`fireworks` 花火・
+  `ribbons` リボン・`snow_crystals` 雪の結晶・`music_notes` 音符・`rainbow` にじ・`penlights` ペンライト・`kaleidoscope` 万華鏡・`magic_circle` 魔法陣・`watercolor` 水彩・`lemon` レモン・`orange` オレンジ・`apple` りんご・`grapes` ぶどう・`pineapple` パイナップル・`peach` 桃・`cherries` さくらんぼ・`carrot` にんじん。1.0.2 から) は、重みではなく形で切り替えます: 次の映像の見える割合を画素ごとに
+  決め (前の映像は 1 からその割合を引いたもの)、上に光と粒を重ねます。絵は区間の進み具合だけで決まります (散り方の値は持ちません)。クリップの端でも同じ形で現れ・消えます。
+- しかけのあるもの (`page_turn` ページめくり・`curtain` カーテン・`zipper` ファスナー・`puzzle` パズル。1.0.2 から) は、`glass_shatter` と同じく、前の映像を形にして次の映像の上に重ねます。
+  クリップの端 (前後に接するクリップがない所) では、黒い画面 (フェードイン) か、そのクリップの映像 (フェードアウト) が形になります。
 - 映像 (`transition_*`) と音声 (`audio_transition_*`) は別々に設定します。マルチカメラのクリップは映像トラックにあり、
   その音声には `audio_transition_*` が効きます。
 - 長さの上限はクリップの長さ (切れ目の `transition_in` は前後の短い方のクリップの長さ) です。分割・トリム・速度の変更・移動などで
   クリップが短くなると、上限まで詰めます (`command::transition_limit`)。
 - 切れ目のクロスディゾルブで素材の外にはみ出す所 (のりしろ) は、素材・グループ・マルチカメラのどのクリップも、端のフレームで止めて使います。
+
+### 文字の出し方・消し方 (`text_show`。1.0.2 から)
+
+文字のクリップの映像のエフェクト (`effects`) の 1 つで、値は次のとおりです。
+
+| 値 | 意味 |
+|---|---|
+| `show_in`・`show_out` | 登場・退場の種類。0 なし / 1 星くず / 2 流れ星 / 3 光でなぞる / 4 ぷるん / 5 花びら / 6 にじみ / 7 きらめき / 8 ネオン / 9 水面 / 10 シャボン玉 / 11 音符 / 12 線から / 13 グリッチ / 14 折り紙 / 15 歩く猫 / 16 手書き / 17 タイプライター / 18 レモン / 19 オレンジ / 20 りんご / 21 ぶどう / 22 パイナップル / 23 桃 / 24 さくらんぼ / 25 にんじん (番号は変えない。増やすときは後ろに足す) |
+| `in_secs`・`out_secs` | 登場・退場の長さ (秒)。合わせてクリップより長いときは、同じ割合で縮めて使う |
+| `unit` | まとまり (`text_animate` と同じ。0 = 1 文字 / 1 = 単語 / 2 = 行)。手書きは、いつも 1 文字ずつ |
+| `intensity` | 光と粒の強さ (%。100 がふつう) |
+| `palette`・`color` | 飾りの色。0 = 種類ごとの色、1 = `color` の色にそろえる |
+| `seed` | 粒の散り方 |
+| `timing` | 1 (既定) = クリップの頭と終わりに合わせて動く。0 = `progress`・`leave` で動かす (キーフレームを打てる) |
+| `progress`・`leave` | 登場の進み・退場の進み (%)。登場は 100 でいつもの文字、退場は 0 でいつもの文字・100 で消える |
 
 ### 文字起こしとタイムラインの時刻
 
@@ -421,8 +472,8 @@ LUT (`lut_files`) も同じ順で、4 の代わりにプロジェクトのフォ
 (`crates/lemonteavideo-core/src/transcript.rs`)。そのため、アングルの同期位置を調整したり、
 クリップを分割・移動したりしても、文字起こしをやり直す必要はありません。
 
-- マルチカメラ: タイムライン時刻 = 素材時刻 + アングルの `offset` (`resyncs` があれば、その時刻から先はその `offset`)
-- タイムライン: クリップの `start` / `source_in` / `duration` で変換し、クリップの外は表示しない
+- クリップの `start` / `source_in` / `duration` / `speed` で変換し、クリップの外は表示しない。マルチカメラも同じ (アングルは 1 本のトラックで、
+  同期位置はそのクリップの `start` - `source_in`。途中から同期位置を変えた所はクリップが分かれている)
 - 同じ範囲を文字起こしし直すと (`add_transcript`)、その範囲の古い行は置き換わる
 
 ## 編集コマンド (AI 操作の入口)

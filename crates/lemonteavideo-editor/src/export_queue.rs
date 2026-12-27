@@ -138,6 +138,9 @@ pub struct QueueJob {
     /// 結果の文
     #[serde(default)]
     pub message: String,
+    /// 書き出せたが、注意がある (開けない音声があったなど)
+    #[serde(default)]
+    pub warned: bool,
     /// 履歴に移したもの (キューの一覧には出さず、履歴の画面に出す)
     #[serde(default)]
     pub history: bool,
@@ -465,21 +468,25 @@ pub fn submit(job: &QueueJob) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// 保存先 `want` が `taken` と同じなら「名前 (2)」のように番号を付ける
+/// 保存先 `want` が `taken` と同じなら「名前 (2)」のように番号を付ける。番号を付けたものが、もうあるファイルと同じなら、次の番号にする
+/// （もとの名前については、書き出しの画面が「上書きします」と知らせている）
 pub fn unique_output(want: &Path, taken: &[PathBuf]) -> PathBuf {
-    if !taken.iter().any(|t| t == want) {
+    // Windows のファイル名は、大文字と小文字を区別しない
+    let key = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let taken: std::collections::HashSet<String> = taken.iter().map(|p| key(p)).collect();
+    if !taken.contains(&key(want)) {
         return want.to_path_buf();
     }
     let stem = want.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = want.extension().map(|x| x.to_string_lossy().into_owned());
-    (2..1000)
+    (2..100_000)
         .map(|n| {
             want.with_file_name(match &ext {
                 Some(e) => format!("{stem} ({n}).{e}"),
                 None => format!("{stem} ({n})"),
             })
         })
-        .find(|p| !taken.contains(p))
+        .find(|p| !taken.contains(&key(p)) && !p.exists())
         .unwrap_or_else(|| want.to_path_buf())
 }
 
@@ -493,6 +500,13 @@ mod tests {
         assert_eq!(unique_output(&a, &[]), a);
         assert_eq!(unique_output(&a, &[a.clone()]), PathBuf::from("C:/x/a (2).mov"));
         assert_eq!(unique_output(&a, &[a.clone(), PathBuf::from("C:/x/a (2).mov")]), PathBuf::from("C:/x/a (3).mov"));
+        // 大文字と小文字だけの違いも同じ。番号を付けた名前のファイルがもうあれば、上書きしない
+        assert_eq!(unique_output(&a, &[PathBuf::from("c:\\X\\A.mov")]), PathBuf::from("C:/x/a (2).mov"));
+        let dir = std::env::temp_dir().join(format!("ltv-queue-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b (2).mov"), "前に書き出したもの").unwrap();
+        assert_eq!(unique_output(&dir.join("b.mov"), &[dir.join("B.mov")]), dir.join("b (3).mov"));
+        let _ = std::fs::remove_dir_all(&dir);
         let s = JobSettings {
             timeline_id: "s1".into(),
             output: a,
@@ -507,7 +521,7 @@ mod tests {
             sample_rate: 48000,
             channels: 2,
         };
-        let j = QueueJob { label: "l".into(), project_path: None, project: "{}".into(), settings: s, state: JobState::Waiting, message: String::new(), history: false, direct: false, finished: String::new() };
+        let j = QueueJob { label: "l".into(), project_path: None, project: "{}".into(), settings: s, state: JobState::Waiting, message: String::new(), warned: false, history: false, direct: false, finished: String::new() };
         let back: QueueJob = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
         assert!(matches!(back.settings.kind, JobKind::Site { ref options } if options == "niconico,premium,hq"));
         assert_eq!(back.state, JobState::Waiting);
@@ -548,7 +562,7 @@ mod tests {
             sample_rate: 48000,
             channels: 2,
         };
-        let j = QueueJob { label: "l".into(), project_path: None, project: "{}".into(), settings: s, state: JobState::Waiting, message: String::new(), history: false, direct: false, finished: String::new() };
+        let j = QueueJob { label: "l".into(), project_path: None, project: "{}".into(), settings: s, state: JobState::Waiting, message: String::new(), warned: false, history: false, direct: false, finished: String::new() };
         let a = submit(&j).unwrap();
         let b = submit(&QueueJob { history: true, ..j.clone() }).unwrap();
         let (mut l, mut jobs) = (Listing::default(), Vec::new());

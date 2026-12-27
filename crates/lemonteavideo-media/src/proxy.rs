@@ -20,7 +20,7 @@
 use lemonteavideo_core::Rational;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 環境設定（全機能共通の設定ファイル）の項目名: 解像度（"360" / "480" / "720"）
@@ -763,6 +763,9 @@ pub fn build_args(
 ) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1"].iter().map(|s| s.to_string()).collect();
     a.extend(backend.device_args());
+    // 絵の向き（`SourceFx::turn`）は、縮めたあとに直す（`src_size` は、回す前の大きさ）
+    let turn = crate::source_fx::lookup(input).and_then(|f| crate::turn::filter(f.turn));
+    let tail = turn.map_or_else(|| backend.upload_filter().to_string(), |t| format!("{t},{}", backend.upload_filter()));
     // 素材の映像の処理（インターレース解除・クロップ。`source_fx`）を先に掛けるときは CPU でデコードする
     let hw_decode = hw_decode && backend.hw_decode() && pre.is_none() && alpha.is_none();
     if hw_decode {
@@ -780,8 +783,17 @@ pub fn build_args(
         }
         a.extend(["-f".into(), "nut".into(), "-i".into(), "-".into()]);
     }
+    let main = main_video(input);
+    // 入れ物の切り抜きの印のとおりに、ffmpeg に切り抜かせない（このアプリは、切り抜かずに読む）
+    if main.is_some_and(|m| m.crop_mark) {
+        a.extend(["-apply_cropping", "codec"].map(String::from));
+    }
     // 回転の情報（スマートフォンの縦撮りなど）で ffmpeg に絵を回させない: このアプリは元素材を回さずに読むので、向きと大きさをそろえる
     a.push("-noautorotate".into());
+    // 向きを直して作るときは、元のメタデータを外す（残すと、ほかのソフトがもう一度回して見せる）
+    if turn.is_some() {
+        a.extend(["-display_rotation", "0"].map(String::from));
+    }
     a.extend(["-i".into(), input.to_string_lossy().into_owned()]);
     // タイルの素材（`tiles`。16K を 2x2 に分けたものなど）: タイルごとに縮めてから 1 枚につなぐ（NVENC なら縮小は GPU の上で）
     let tiles = if pre.is_none() { merged.clone().or_else(|| crate::tiles::for_open(input, crate::source_fx::lookup(input).as_ref())) } else { None };
@@ -790,15 +802,18 @@ pub fn build_args(
         let audio_in = if merged.is_some() { "1:a?" } else { "0:a?" };
         a.extend(["-filter_complex".into(), tile_filter(l, pw, ph, hw_decode && matches!(backend, Backend::Nvenc { .. }), backend.upload_filter()), "-map".into(), "[v]".into(), "-map".into(), audio_in.into()]);
     }
-    // 映像トラック: 素材に選んだもの（`SourceFx::video_stream`）か、最初のもの
-    let vmap = crate::source_fx::lookup(input).and_then(|f| f.video_stream).map(|i| format!("0:{i}")).unwrap_or_else(|| "0:v:0".into());
+    // 映像トラック: 素材に選んだもの（`SourceFx::video_stream`）か、主な映像（`video::pick_video`。ファイルの 1 本目とは限らない）
+    let vmap = main.map(|m| format!("0:{}", m.stream)).unwrap_or_else(|| "0:v:0".into());
+    // RGB の素材は、読むときの行列（BT.709）で YUV にする（決めないと BT.601 で計算され、色がずれる）
+    let matrix = if main.is_some_and(|m| m.rgb) { crate::codecs::rgb_to_yuv(lemonteavideo_core::ColorSpace::Bt709) } else { String::new() };
     let alpha = alpha.filter(|_| tiles.is_none());
     if tiles.is_none() && alpha.is_none() {
         a.extend(["-map".into(), vmap.clone(), "-map".into(), "0:a?".into()]);
     }
     let (pw, ph) = proxy_size_for(src_size.0, src_size.1, s.resolution.long_side(), backend, enc.cpu);
     let vf = if hw_decode && matches!(backend, Backend::Nvenc { .. }) {
-        crate::hw::cuda_scale(src_size.0, src_size.1, pw, ph, "yuv420p")
+        let scale = crate::hw::cuda_scale(src_size.0, src_size.1, pw, ph, "yuv420p");
+        turn.map_or(scale.clone(), |t| format!("{scale},hwdownload,format=yuv420p,{t}"))
     } else {
         // 画素の縦横比は、処理したあとの大きさ（`src_size`）に伸ばして正方形にする
         // （処理したときは、縮小のあと画素を正方形と書く。scale は表示の縦横比を保とうとして画素の縦横比を書き換えるため）
@@ -808,11 +823,11 @@ pub fn build_args(
             None => (String::new(), ""),
         };
         if let Some(k) = alpha {
-            let fc = k.filter(&vmap, &pre, &format!("scale=w={pw}:h={ph}:flags=lanczos{sar}"), backend.upload_filter());
+            let fc = k.filter(&vmap, &pre, &format!("scale=w={pw}:h={ph}:flags=lanczos{sar}"), &tail);
             a.extend(["-filter_complex", &fc, "-map", "[v]", "-map", "0:a?"].map(String::from));
             a.extend(["-metadata".into(), format!("{}={}", crate::matte::ALPHA_TAG, crate::matte::ALPHA_KIND)]);
         }
-        format!("{pre}scale=w={pw}:h={ph}:flags=lanczos{sar},{}", backend.upload_filter())
+        format!("{pre}scale=w={pw}:h={ph}:flags=lanczos{matrix}{sar},{tail}")
     };
     if tiles.is_none() && alpha.is_none() {
         a.extend(["-vf".into(), vf]);
@@ -840,6 +855,23 @@ pub fn build_args(
         a.push(lemonteavideo_core::io::alpha_matte_path(output).to_string_lossy().into_owned());
     }
     a
+}
+
+/// プロキシにする映像: ストリームの番号・画素が RGB か・入れ物に切り抜きの印があるか
+#[derive(Clone, Copy)]
+struct MainVideo {
+    stream: usize,
+    rgb: bool,
+    crop_mark: bool,
+}
+
+fn main_video(input: &Path) -> Option<MainVideo> {
+    crate::init();
+    let want = crate::source_fx::lookup(input).and_then(|f| f.video_stream);
+    let ictx = ffmpeg_next::format::input(input).ok()?;
+    let stream = crate::video::pick_video(&ictx, want)?.index();
+    let rgb = crate::probe::probe(input).ok().and_then(|i| i.video).is_some_and(|v| crate::probe::is_rgb(&v.pix_fmt));
+    Some(MainVideo { stream, rgb, crop_mark: crate::probe::picture_flags(input, stream).is_ok_and(|f| f.crop) })
 }
 
 /// 映像の始まりが、ファイル全体の始まり（ふつうは音声の始まり）よりどれだけ遅いか（秒。分からなければ 0）
@@ -994,6 +1026,23 @@ fn output_place(input: &Path, skip_beside: bool) -> std::result::Result<PathBuf,
     Ok(spare)
 }
 
+/// `out` を作る途中のファイルの名前。動画編集を 2 つ開いて同じ素材のプロキシを同時に作っても、同じファイルに書かないように、
+/// このプロセスだけの名前にする
+fn work_file(out: &Path, what: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    out.with_extension(format!("{}-{}.{what}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// `out` の今の中身の目印（大きさと更新時刻）
+fn stamp(out: &Path) -> Option<(u64, std::time::SystemTime)> {
+    std::fs::metadata(out).ok().map(|m| (m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))
+}
+
+/// できた `tmp` を `out` に置く。作っている間に、ほかのプロセスが同じプロキシを置いていて (`before` と違う)、置き換えられないときは、それを使う
+fn put_or_use(tmp: &Path, out: &Path, before: Option<(u64, std::time::SystemTime)>) -> std::result::Result<(), String> {
+    put_in_place(tmp, out).or_else(|e| if stamp(out).is_some_and(|s| Some(s) != before) { Ok(()) } else { Err(e) })
+}
+
 /// `out` に作っている間の印。同じ中身・同じ名前の素材が 2 つの書けないフォルダにあると、どちらも `io::spare_proxy_path` の同じ場所になるので、
 /// 途中のファイルを取り合わないように、ほかのスレッドが作り終わるまで待つ
 struct Making(PathBuf);
@@ -1071,7 +1120,8 @@ fn create_at(ffmpeg: &Path, input: &Path, out: &Path, s: &ProxySettings, backend
     let v = info.video.as_ref().ok_or_else(|| tf!("{}: 映像がありません", input.display()))?;
     // 素材の映像の処理（登録したもの）を焼き込む: 処理したあとの大きさ・フレームレートで作る
     // 映像トラックを選んだだけのとき（絵は変えない）は、処理なしと同じに作る
-    let fx = crate::source_fx::lookup(input).filter(|f| f.changes_picture());
+    // 向きを直すだけなら、ほかは処理なしと同じに（GPU のデコードも使う）。回すのは縮めたあと（`build_args`）
+    let fx = crate::source_fx::lookup(input).map(|f| f.unturned()).filter(|f| f.changes_picture());
     let shape = crate::source_fx::shape_of(v);
     // 画素の縦横比だけのときは空の文字列（CPU でデコードし、画素を正方形と書く）
     let pre = fx.as_ref().map(|f| crate::source_fx::lavfi_chain(f, shape, v.scan).unwrap_or_default());
@@ -1088,7 +1138,8 @@ fn create_at(ffmpeg: &Path, input: &Path, out: &Path, s: &ProxySettings, backend
     let plans: Vec<AudioPlan> = src_audio.iter().map(|a| audio_plan(a, s.audio)).collect();
     let fallback: Vec<AudioPlan> = plans.iter().map(|p| p.fallback(s.audio)).collect();
     let enc = encoders(ffmpeg);
-    let tmp = out.with_extension("partial.mkv");
+    let stamp_of_matte = stamp(&lemonteavideo_core::io::alpha_matte_path(out));
+    let (tmp, before) = (work_file(out, "partial.mkv"), stamp(out));
     // (エンコーダー, GPU でデコード, 音声の扱い)
     let mut attempts: Vec<(Backend, bool, &[AudioPlan])> = Vec::new();
     if backend.hw_decode() {
@@ -1129,12 +1180,12 @@ fn create_at(ffmpeg: &Path, input: &Path, out: &Path, s: &ProxySettings, backend
                 // アルファマットを先に置く（色のファイルだけがあると、透明にできないため）
                 if alpha.is_some() {
                     let matte = lemonteavideo_core::io::alpha_matte_path;
-                    if let Err(e) = put_in_place(&matte(&tmp), &matte(out)) {
+                    if let Err(e) = put_or_use(&matte(&tmp), &matte(out), stamp_of_matte) {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e);
                     }
                 }
-                return put_in_place(&tmp, out);
+                return put_or_use(&tmp, out, before);
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -1233,7 +1284,9 @@ fn times_match(input: &Path, out: &Path, cuts: &[f64], lead: f64, fps: f64) -> b
         let i = px.partition_point(|t| *t < c - half);
         i > 0 && i < px.len() && (px[i] - px[i - 1] - 1.0 / fps).abs() < half
     };
-    ((src_last - src_first) - (px_last - px_first)).abs() < half && cuts.iter().all(joint)
+    // コマの抜けた録画では、1 つ目の区間が区切りを通り越して読むので、つなぎ目のあとに余分なコマが重なる（同じ時刻に何枚も並ぶ）
+    let apart = px.windows(2).all(|w| w[1] - w[0] > half);
+    apart && ((src_last - src_first) - (px_last - px_first)).abs() < half && cuts.iter().all(joint)
 }
 
 /// ファイル全体の始まりの時刻（秒）
@@ -1431,10 +1484,10 @@ fn try_split(ffmpeg: &Path, input: &Path, s: &ProxySettings, backends: &[Backend
     if made {
         return Ok(Some(Created::Existing(out)));
     }
-    let tmp = out.with_extension("partial.mkv");
-    let parts: Vec<PathBuf> = (0..nseg).map(|j| out.with_extension(format!("part{j}.mkv"))).collect();
-    let audio_tmp = out.with_extension("partaudio.mkv");
-    let list = out.with_extension("parts.txt");
+    let (tmp, before) = (work_file(&out, "partial.mkv"), stamp(&out));
+    let parts: Vec<PathBuf> = (0..nseg).map(|j| work_file(&out, &format!("part{j}.mkv"))).collect();
+    let audio_tmp = work_file(&out, "partaudio.mkv");
+    let list = work_file(&out, "parts.txt");
     let cleanup = || {
         for p in parts.iter().chain([&audio_tmp, &list]) {
             let _ = std::fs::remove_file(p);
@@ -1536,7 +1589,7 @@ fn try_split(ffmpeg: &Path, input: &Path, s: &ProxySettings, backends: &[Backend
         if (n != src_frames || (d - src_dur).abs() > 0.5 / fps) && !times_match(input, &tmp, &cuts, lead, fps) {
             return Err(tf!("区間をつないだプロキシが元と合いません (フレーム {n} / {src_frames}、長さ {d:.4} / {src_dur:.4} 秒)"));
         }
-        put_in_place(&tmp, &out)
+        put_or_use(&tmp, &out, before)
     })();
     cleanup();
     match r {
@@ -1695,7 +1748,31 @@ pub fn run_piped(ffmpeg: &Path, args: &[String], cancel: &AtomicBool, read: &mut
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let r = read(child.stdout.take().unwrap());
+    // 元のファイルのドライブが応答しなくなると、ffmpeg から何も来ずに待ち続けるので、中止されたら別のスレッドから止める
+    let stdout = child.stdout.take().unwrap();
+    let (held, done) = (Mutex::new(&mut child), AtomicBool::new(false));
+    let r = std::thread::scope(|s| {
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let w = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = held.lock().unwrap().kill();
+                    return;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(100));
+            }
+        });
+        let end = Done(&done);
+        let r = read(stdout);
+        drop(end);
+        w.thread().unpark();
+        r
+    });
     if r.is_err() {
         // もう読まない (すでに終わっていれば、何も起きない)
         let _ = child.kill();
@@ -2463,6 +2540,67 @@ mod tests {
             assert!(info.audio.is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 途中のファイルの名前は、作るたびに違う（ほかのプロセスと同じファイルに書かない）。置き換えられないときは、ほかのプロセスが
+    /// 作っている間に置いたものを使い、前からあったものなら失敗にする
+    #[cfg(windows)]
+    #[test]
+    fn two_makers_do_not_share_work_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("ltv-two-makers-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let out = d.join("a_Proxy.mkv");
+        let (x, y) = (work_file(&out, "partial.mkv"), work_file(&out, "partial.mkv"));
+        assert!(x != y && x.parent() == out.parent() && x.to_string_lossy().contains(&std::process::id().to_string()));
+        let before = stamp(&out);
+        std::fs::write(&x, b"mine").unwrap();
+        std::fs::write(&out, b"theirs").unwrap();
+        let open = std::fs::OpenOptions::new().read(true).share_mode(3).open(&out).unwrap();
+        assert!(put_or_use(&x, &out, before).is_ok() && !x.exists());
+        std::fs::write(&y, b"mine").unwrap();
+        assert!(put_or_use(&y, &out, stamp(&out)).is_err());
+        drop(open);
+        assert_eq!(std::fs::read(&out).unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// つなぎ目のあとに同じ時刻のコマが重なっているものは、時刻が合っているとしない
+    #[test]
+    fn stacked_frames_after_a_joint_are_found() {
+        let ff = crate::builder::find_ffmpeg();
+        let d = std::env::temp_dir().join(format!("ltv-stacked-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let make = |vf: &str, name: &str| {
+            let p = d.join(name);
+            let a = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x36:r=30:d=2", "-vf", vf, "-fps_mode", "passthrough", "-c:v", "ffv1"];
+            std::process::Command::new(&ff).args(a).arg(&p).status().is_ok_and(|s| s.success()).then_some(p)
+        };
+        let Some(plain) = make("null", "plain.mkv") else { return };
+        let stacked = make("setpts='if(between(N,30,33),30,N)/30/TB'", "stacked.mkv").unwrap();
+        assert!(times_match(&plain, &plain, &[1.0], 0.0, 30.0));
+        assert!(!times_match(&plain, &stacked, &[1.0], 0.0, 30.0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ffmpeg から何も来なくても、中止するとすぐに戻る
+    #[test]
+    fn a_silent_pipe_can_be_cancelled() {
+        use std::io::Read;
+        let cancel = AtomicBool::new(false);
+        let args: Vec<String> = "-v error -re -f lavfi -i color=s=16x16:r=0.01 -f rawvideo pipe:1".split(' ').map(String::from).collect();
+        let began = std::time::Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_piped(&crate::builder::find_ffmpeg(), &args, &cancel, &mut |mut out| {
+                let mut b = vec![0u8; 1 << 20];
+                out.read_exact(&mut b).map_err(|e| e.to_string())
+            })
+        });
+        assert!(r.is_err() && began.elapsed().as_secs() < 10, "{r:?} {:?}", began.elapsed());
     }
 }
 

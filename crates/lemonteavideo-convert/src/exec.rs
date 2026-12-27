@@ -15,8 +15,9 @@
 
 use crate::make::{Decode, Encoder, Make};
 use crate::plan;
+use lemonteavideo_core::vr::Vr;
 use lemonteavideo_media::{own_video, parts};
-use lemonteavideo_media::presets;
+use lemonteavideo_media::{passes, presets};
 use lemonteavideo_media::remux;
 use lemonteavideo_media::coreaudio_aac as ca;
 use lemonteavideo_media::cut::{self, StreamKind};
@@ -26,11 +27,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// ffmpeg を `-progress` 付きで実行する (映像のエンコーダーが ffmpeg にないものなら、`own_video` で)
+/// マルチパス（`passes`）なら 2 回通す
 fn ffmpeg(exe: &Path, args: &[String], total: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
+    if !passes::wanted(args) {
+        return ffmpeg_once(exe, args, total, cancel, progress);
+    }
+    if passes::fit(args) == passes::Fit::Yes {
+        let log = passes::Log::new(TEMP).map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
+        let [first, second] = passes::split(args, &log);
+        let both = ffmpeg_once(exe, &first, total, cancel, &mut |p| progress(p / 2.0)).and_then(|_| ffmpeg_once(exe, &second, total, cancel, &mut |p| progress(0.5 + p / 2.0)));
+        match both {
+            Err(e) if !cancel.load(Ordering::Relaxed) && !out_of_space(&e) => eprintln!("マルチパスで作れなかったので、1 回で作ります: {}", e.lines().last().unwrap_or("")),
+            r => return r,
+        }
+    }
+    ffmpeg_once(exe, &passes::strip(args), total, cancel, progress)
+}
+
+fn ffmpeg_once(exe: &Path, args: &[String], total: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     if let Some(r) = own_video::run(exe, args, total, cancel, progress) {
         return r;
     }
     let mut a = args.to_vec();
+    // TS・PS・AVI を写すとき: 表示の時刻のないパケットを、前後から埋める (MKV には、時刻のないパケットを書けない。AVI の B フレームは、
+    // そのままだと MP4・MOV でコマが前後する)
+    let timeless = |p: &str| Path::new(p).extension().is_some_and(|e| ["avi", "divx"].iter().any(|x| e.eq_ignore_ascii_case(x))) || lemonteavideo_media::probe::restarts_clock(Path::new(p));
+    let first = a.iter().position(|x| x == "-i").filter(|i| a.get(i + 1).is_some_and(|p| timeless(p)));
+    if let Some(i) = first.filter(|_| a.iter().any(|x| x == "copy")) {
+        a.splice(i..i, ["-fflags", "+genpts"].map(String::from));
+    }
+    // 撮影日時 (creation_time) は、はっきり書かないと写されない
+    if let Some(i) = a.iter().rposition(|x| x == "-i").filter(|i| i + 2 < a.len() && !a.iter().any(|x| x == "-map_metadata")) {
+        a.splice(i + 2..i + 2, ["-map_metadata", "0"].map(String::from));
+    }
     a.splice(0..0, ["-progress", "pipe:1", "-nostats"].map(String::from));
     lemonteavideo_media::proxy::run(exe, &a, total.max(0.001), cancel, progress)
 }
@@ -80,7 +109,21 @@ pub fn encoder_for(exe: &Path, m: &Make) -> Option<(Encoder, Vec<String>)> {
 pub fn command(exe: &Path, m: &Make) -> Vec<String> {
     let e = first(exe, m);
     let m = m.for_encoder(e);
-    m.args(&m.video_args(e).unwrap_or_default(), m.decodes(e)[0], m.work.tone.map(|_| Path::new("hdr.cube")))
+    m.args(&with_passes(&m, m.video_args(e).unwrap_or_default()), m.decodes(e)[0], m.work.tone.map(|_| Path::new("hdr.cube")))
+}
+
+/// 映像の引数に、マルチパスの印を付ける (選んであって、できるときだけ)
+fn with_passes(m: &Make, mut video: Vec<String>) -> Vec<String> {
+    if m.multipass {
+        passes::add(&mut video);
+    }
+    video
+}
+
+/// `m` で使うエンコーダーと設定で、マルチパスができるか (まだ確かめていなければ、はじめに試すエンコーダーで)
+pub fn passes_fit(exe: &Path, m: &Make) -> passes::Fit {
+    let e = first(exe, m);
+    passes::fit(&m.for_encoder(e).video_args(e).unwrap_or_default())
 }
 
 /// 途中のファイルを置く、一時フォルダの中の名前 (うしろにプロセスの番号が付く)
@@ -156,14 +199,24 @@ pub fn sample(exe: &Path, input: &Path, m: &Make, at: f64, len: f64, decode: &mu
 }
 
 /// HDR から SDR にする LUT のファイル (終わったら消す)
-struct Lut(PathBuf);
+struct Lut(PathBuf, lemonteavideo_media::still::Trc);
 
 impl Lut {
     fn new(src: lemonteavideo_media::still::Trc) -> std::io::Result<Lut> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let p = std::env::temp_dir().join(format!("{TEMP}{}-{}.cube", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::write(&p, lemonteavideo_media::tone::sdr_cube(src))?;
-        Ok(Lut(p))
+        let l = Lut(p, src);
+        l.write()?;
+        Ok(l)
+    }
+
+    fn write(&self) -> std::io::Result<()> {
+        std::fs::write(&self.0, lemonteavideo_media::tone::sdr_cube(self.1))
+    }
+
+    /// 変換を始めるたびに確かめる: 1 時間を超える変換では、別に開いた「変換」が古いものとして片付けていることがある（`sweep`）
+    fn ready(&self) -> std::io::Result<()> {
+        if self.0.is_file() { Ok(()) } else { self.write() }
     }
 }
 
@@ -187,6 +240,10 @@ fn split_coreaudio(args: &[String]) -> Option<(Vec<String>, Vec<String>)> {
         if codec {
             sound.extend([k.to_string(), "aac_at".into()]);
             first.extend([k.to_string(), "pcm_f32le".into()]);
+            // 途中の MOV の PCM には隙間を書けない: 抜けた所を無音で埋める
+            if !args.iter().any(|a| a == "-af" || a.starts_with("-filter:a")) {
+                first.extend([k.replacen("-c:a", "-filter:a", 1).replacen("-codec:a", "-filter:a", 1), plan::FILL.to_string()]);
+            }
             i += 2;
         } else if k == "-b:a" || k.starts_with("-b:a:") {
             sound.extend(args[i..i + 2].iter().cloned());
@@ -212,15 +269,28 @@ fn split_coreaudio(args: &[String]) -> Option<(Vec<String>, Vec<String>)> {
 
 /// 映像を作り直す。読み方は速い順に試し (GPU で読めない形式など)、大きさの上限を超えたら、ビットレートを下げて作り直す (2 回まで)
 #[allow(clippy::too_many_arguments)]
+///
+/// `progress` には、作り直した回数を足した進み具合を渡す (1.3 = 2 回目の 30%。`round_of`)
 pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Make, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<Made, String> {
     let mut m = m.clone();
     let (enc, mut video) = encoder_for(exe, &m).ok_or_else(|| tf!("この PC で使える {} のエンコーダーがありません", m.codec.label()))?;
     m = m.for_encoder(enc);
+    video = with_passes(&m, video);
     let lut = m.work.tone.map(Lut::new).transpose().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
     let mut decodes = m.decodes(enc);
     for redone in 0.. {
+        // 読み方を変えて始めからになっても、進み具合は戻さない
+        let mut top = 0.0;
+        let progress = &mut |p: f64| {
+            // `max` は、数でない値 (長さ 0 の素材での 0 ÷ 0) を無視する
+            top = p.max(top).min(1.0);
+            progress(redone as f64 + top);
+        };
         let mut last = Err(String::new());
         for (k, d) in decodes.clone().into_iter().enumerate() {
+            if let Some(l) = &lut {
+                l.ready().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
+            }
             last = make_once(exe, fdk, input, output, &m, &video, d, lut.as_ref().map(|l| l.0.as_path()), cancel, progress);
             // エンコーダーが何も書かないまま、成功で終わることがある (短い動画の H.266 など。起きない設定にしてあるが、念のため)
             if last.is_ok() && !lemonteavideo_media::probe::has_picture(output) {
@@ -245,7 +315,9 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
             Some(limit) if bytes > limit && redone < 2 => {
                 eprintln!("{bytes} バイトは上限 {limit} を超えたので、ビットレートを下げて作り直します");
                 m.shrink(bytes);
-                video = m.video_args(enc).unwrap_or(video);
+                // 小さくした大きさも、エンコーダーが開ける大きさに (Kvazaar は 8 の倍数)
+                m = m.for_encoder(enc);
+                video = m.video_args(enc).map_or(video, |v| with_passes(&m, v));
             }
             Some(limit) if bytes > limit => {
                 let _ = std::fs::remove_file(output);
@@ -260,9 +332,16 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
     unreachable!("上で返す")
 }
 
+/// `make` の進み具合を、(作り直した回数, その回の 0〜1) に分ける
+pub fn round_of(p: f64) -> (usize, f64) {
+    let k = (p.ceil() as usize).saturating_sub(1);
+    (k, p - k as f64)
+}
+
 /// ディスクの空きがない (読み方を変えても同じ)
 fn out_of_space(e: &str) -> bool {
-    e.contains("No space left on device")
+    // ffmpeg.exe は英語、このアプリの中で書くときは Windows の言葉の文になる (番号は同じ: 112 = ディスクの空き、39 = ディスクがいっぱい)
+    ["No space left on device", "os error 112)", "os error 39)"].iter().any(|k| e.contains(k))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,8 +369,27 @@ fn audio_codec_slots(args: &[String], codec: &str) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// できた動画に、VR の動画のメタデータを付ける (None なら、何もしない)。メタデータを付けられなくても、できた動画は残す (止めたときだけ消す)
+pub fn finish_vr(output: &Path, vr: Option<Vr>, cancel: &AtomicBool) -> Result<(), String> {
+    let Some(v) = vr else { return Ok(()) };
+    lemonteavideo_media::vr::set(output, v, cancel).map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(output);
+            tr!("中止しました").into()
+        } else {
+            tf!("動画はできましたが、VR のメタデータを付けられませんでした ({}): {e}", output.display())
+        }
+    })
+}
+
 /// 1 つの出力を作る。`args` は `{入力}` / `{出力}` を埋めたもの。`fdk` は libfdk_aac が入っているときの、使う ffmpeg
 pub fn run(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, args: &[String], total: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
+    run_marked(exe, fdk, input, output, args, total, None, cancel, progress)
+}
+
+/// `run` で、VR の動画のメタデータを `vr` にするもの (None なら元のまま)。アプリの中で写すときは、写しながら付ける
+#[allow(clippy::too_many_arguments)]
+pub fn run_marked(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, args: &[String], total: f64, vr: Option<Vr>, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     let big = remux::big_video(input);
     let job = match &big {
         Some(b) => copy_job(args, &[b.stream], false),
@@ -299,7 +397,7 @@ pub fn run(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, args: &[
     };
     if let Some(job) = job {
         let mut only = big.is_some();
-        let r = run_copy(exe, fdk, input, output, &job, total, cancel, progress, &mut only);
+        let r = run_copy(exe, fdk, input, output, &job, total, vr, cancel, progress, &mut only);
         if r.is_err() {
             let _ = std::fs::remove_file(output);
         }
@@ -404,9 +502,9 @@ fn fast_job(args: &[String], input: &Path, output: &Path) -> Option<CopyJob> {
 
 /// 映像はこのアプリの中で写し、残り (音声・字幕) は先に ffmpeg で作っておいて一緒にまとめる。`only`: ffmpeg.exe でやり直しても同じなら true にする
 #[allow(clippy::too_many_arguments)]
-fn run_copy(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, job: &CopyJob, total: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64), only: &mut bool) -> Result<(), String> {
+fn run_copy(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, job: &CopyJob, total: f64, vr: Option<Vr>, cancel: &AtomicBool, progress: &mut dyn FnMut(f64), only: &mut bool) -> Result<(), String> {
     let src = |p: &Path| remux::Input { path: p.to_path_buf(), ..Default::default() };
-    let opts = remux::Options { faststart: job.faststart, tags: job.tags.clone(), ..Default::default() };
+    let opts = remux::Options { faststart: job.faststart, tags: job.tags.clone(), vr, ..Default::default() };
     let mut why = |e: lemonteavideo_media::MediaError| {
         *only |= matches!(e, lemonteavideo_media::MediaError::Io(_));
         e.to_string()
@@ -506,6 +604,13 @@ fn run_coreaudio(exe: &Path, input: &Path, output: &Path, args: &[String], total
             a_out += 1;
         }
     }
+    // TS・PS では、ffmpeg.exe がその回に使うトラックだけで始まりの時刻を決める。音声の取り出しと、まとめるのを別の回でするので、
+    // どちらの回でも同じトラックを選んでおく (使わない分は、写すだけで捨てる)。選ばないと、映像と音声の始まりの差が消えてずれる
+    let restarts = lemonteavideo_media::probe::restarts_clock(input);
+    let unused = |list: &mut dyn Iterator<Item = usize>| -> Vec<String> {
+        let maps: Vec<String> = list.filter(|_| restarts).flat_map(|i| ["-map".to_string(), format!("0:{i}")]).collect();
+        if maps.is_empty() { maps } else { maps.into_iter().chain(["-c", "copy", "-f", "null", "-"].map(String::from)).collect() }
+    };
     let steps = targets.len() as f64 + 1.0;
     let tmp_base = std::env::temp_dir().join(format!("lemonteavideo-convert-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
     let mut tmps: Vec<PathBuf> = Vec::new();
@@ -531,6 +636,7 @@ fn run_coreaudio(exe: &Path, input: &Path, output: &Path, args: &[String], total
                 .chain([input.to_string_lossy().into_owned(), "-map".into(), format!("0:{}", s.index)])
                 .chain(FILL.map(String::from))
                 .chain(["-ac".into(), ch.to_string(), "-ar".into(), rate.to_string(), "-f".into(), "f32le".into(), pcm.to_string_lossy().into_owned()])
+                .chain(unused(&mut maps.iter().map(|m| m.1).filter(|i| *i != s.index)))
                 .collect();
             let base = k as f64;
             ffmpeg(exe, &a, total, cancel, &mut |p| progress((base + p * 0.8) / steps))?;
@@ -541,6 +647,18 @@ fn run_coreaudio(exe: &Path, input: &Path, output: &Path, args: &[String], total
         }
         // 3. 差し替えてまとめる
         let mut a: Vec<String> = args.to_vec();
+        // 言語と題名は、元のストリームのものを (音声の分だけを書くと、ほかのストリームのものが写されなくなるので、全部)。音声の「既定」の印も
+        let defaults = lemonteavideo_media::probe::defaults(input);
+        let written: Vec<(usize, String)> = args.iter().enumerate().filter(|(i, _)| *i > 0 && args[i - 1] == "-map").map(|(i, v)| (i, v.clone())).collect();
+        for (k, (i, v)) in written.iter().enumerate() {
+            let Some(x) = v.strip_prefix("0:").and_then(|x| x.parse::<usize>().ok()) else { continue };
+            let at = a.len() - 1;
+            a.splice(at..at, [format!("-map_metadata:s:{k}"), format!("0:s:{x}")]);
+            if targets.iter().any(|t| t.0 == *i) {
+                let at = a.len() - 1;
+                a.splice(at..at, [format!("-disposition:{k}"), if defaults.contains(&x) { "default" } else { "0" }.to_string()]);
+            }
+        }
         for (j, (pos, _, n)) in targets.iter().enumerate() {
             a[*pos] = format!("{}:0", j + 1);
             for key in [format!("-c:a:{n}"), format!("-codec:a:{n}")] {
@@ -581,6 +699,10 @@ fn run_coreaudio(exe: &Path, input: &Path, output: &Path, args: &[String], total
         if trim {
             let out = a.pop().unwrap();
             a.extend(["-movie_timescale".to_string(), encoded[0].2.to_string(), out]);
+        }
+        // (アプリの中で映像を作る形式では、`own_video` が同じことをする)
+        if !own_video::uses(&a) {
+            a.extend(unused(&mut targets.iter().map(|t| t.1.index)));
         }
         let base = targets.len() as f64;
         ffmpeg(exe, &a, total, cancel, &mut |p| progress((base + p) / steps))?;
@@ -650,9 +772,15 @@ mod tests {
         run("-f lavfi -i mandelbrot=s=720x480:r=60000/1001 -t 3 -vf separatefields,select='eq(mod(n\\,4)\\,0)+eq(mod(n\\,4)\\,3)',weave=first_field=top,fps=30000/1001,setfield=tff,setsar=32/27 -c:v mpeg2video -flags +ilme+ildct -b:v 9M", "old.mpg");
         // PQ の信号の値が 0x887c70 の一色 (SDR の色域に入る色)
         run("-f lavfi -i color=c=0x887c70:s=640x360:r=30:d=1,format=rgb24 -vf scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc -c:v ffv1", "hdr.mkv");
+        // 曲線の印だけがある HDR (行列・原色の印がない)
+        run("-f lavfi -i color=c=0x887c70:s=640x360:r=30:d=1,format=rgb24 -vf scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=color_primaries=unknown:color_trc=smpte2084:colorspace=unknown -c:v ffv1", "hdr_half.mkv");
+        // 音声が、映像より前に入っているファイル
+        // (testsrc2 は、細かい模様がインターレースと間違えられる)
+        run(&format!("-f lavfi -i mandelbrot=s=640x360:r=30 {tone} -map 1 -map 0 -t 3 -c:v wmv2 -b:v 2M -c:a wmav2"), "first.wmv");
         // 字幕のある動画
         std::fs::write(p("s.srt"), "1\n00:00:00,500 --> 00:00:02,000\nこんにちは\n").unwrap();
         run(&format!("-i {} -i {} -map 0 -map 1 -c copy -c:s srt", p("flat.mp4").display(), p("s.srt").display()), "subs.mkv");
+        run(&format!("-i {} -i {} -map 0 -map 1 -c copy -c:s mov_text", p("flat.mp4").display(), p("s.srt").display()), "subs.mp4");
         // 5.1 (AC-3) の音声
         run(&format!("{} -f lavfi -i anoisesrc=r=48000:d=3:a=0.1,aformat=channel_layouts=mono,asplit=6[a][b][c][d][e][f];[a][b][c][d][e][f]amerge=6,aformat=channel_layouts=5.1(side) -c:v mpeg4 -q:v 5 -c:a ac3 -b:a 448k", pic("s=640x360:r=60:d=3")), "surround.mkv");
         run("-f lavfi -i nullsrc=s=640x360:r=30:d=8,geq=random(1)*255:128:128 -c:v mpeg2video -q:v 2", "noise.mp4");
@@ -685,10 +813,16 @@ mod tests {
             // カスタム: コンテナとコーデックの組み合わせ・字幕
             ("a.mov", custom("mp4", Codec::Hevc, AudioMode::Keep), (1280, 720), "hevc", 180, Some("aac")),
             ("a.mov", custom("mov", Codec::H264, AudioMode::Keep), (1280, 720), "h264", 180, Some("pcm_s16le")),
+            ("a.mov", custom("mp4", Codec::Av1, AudioMode::Keep), (1280, 720), "av1", 180, Some("aac")),
+            ("first.wmv", custom("mp4", Codec::Hevc, AudioMode::Keep), (640, 360), "hevc", 90, Some("aac")),
+            ("first.wmv", custom("mov", Codec::Hevc, AudioMode::Keep), (640, 360), "hevc", 90, Some("aac")),
             ("a.mov", custom("mkv", Codec::Av1, AudioMode::Convert(AudioFormat::Flac)), (1280, 720), "av1", 180, Some("flac")),
             ("a.mov", custom("webm", Codec::Av1, AudioMode::Convert(AudioFormat::Opus)), (1280, 720), "av1", 180, Some("opus")),
             ("subs.mkv", custom("mkv", Codec::Hevc, AudioMode::Convert(AudioFormat::Aac)), (640, 360), "hevc", 90, Some("aac")),
+            ("subs.mp4", custom("mp4", Codec::Hevc, AudioMode::Convert(AudioFormat::Aac)), (640, 360), "hevc", 90, Some("aac")),
+            ("subs.mp4", custom("mp4", Codec::Av1, AudioMode::Convert(AudioFormat::Aac)), (640, 360), "av1", 90, Some("aac")),
             ("hdr.mkv", base, (640, 360), "h264", 30, None),
+            ("hdr_half.mkv", base, (640, 360), "h264", 30, None),
             ("noise.mp4", Want { limits: [Some(1); 4], ..base }, (0, 0), "h264", 0, None),
             ("noise.mp4", Want { purpose: Purpose::Web, limits: [Some(1); 4], ..base }, (0, 0), "av1", 0, None),
             ("noise.mp4", Want { limits: [Some(1); 4], ..custom("mp4", Codec::Hevc, AudioMode::Keep) }, (0, 0), "hevc", 0, None),
@@ -705,9 +839,11 @@ mod tests {
             let o = i.video.clone().unwrap();
             println!("{name} → {}: {}x{} {} ({}) {:.1} 秒、{} バイト", w.purpose.id(), o.width, o.height, o.codec, r.encoder, t.elapsed().as_secs_f64(), std::fs::metadata(&out).unwrap().len());
             assert_eq!(o.codec, codec, "{name}");
-            assert!(shown.last() == Some(&1.0) && shown.windows(2).all(|s| s[1] > s[0] - 0.02), "{name}: {shown:?}");
+            // 進み具合は戻らず、作り直した回数を足したもので終わる (上限を超えるかは、使えるエンコーダーによる)
+            assert!(shown.last() == Some(&(r.redone as f64 + 1.0)) && shown.windows(2).all(|s| s[1] >= s[0]), "{name}: {shown:?}");
+            assert_eq!(round_of(*shown.last().unwrap()), (r.redone as usize, 1.0));
             assert_eq!(cut::streams(&out).unwrap().iter().find(|s| s.kind == StreamKind::Audio).map(|s| s.codec.clone()).as_deref(), sound, "{name}");
-            if name == "subs.mkv" {
+            if name.starts_with("subs.") {
                 assert_eq!(cut::streams(&out).unwrap().iter().filter(|s| s.kind == StreamKind::Subtitle).count(), 1, "字幕");
             }
             if name == "surround.mkv" {
@@ -739,7 +875,7 @@ mod tests {
                 let d = lemonteavideo_media::source_fx::detect(&out, 60, true).unwrap();
                 assert!(l.video.as_ref().unwrap().interlaced() && !d.interlaced() && !d.idet_suggests(), "縞が残っている: {d:?}");
             }
-            if name == "hdr.mkv" {
+            if name.starts_with("hdr") {
                 let c = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24", "-f", "rawvideo", "-"]).output().unwrap().stdout;
                 let at = 3 * (180 * 640 + 320);
                 let want = lemonteavideo_media::tone::hdr_to_sdr(lemonteavideo_media::still::Trc::Pq, [0x88, 0x7c, 0x70].map(|x| x as f64 / 255.0)).map(|x| x * 255.0);
@@ -752,6 +888,67 @@ mod tests {
         let Kind::Make(m) = decide(&l, &l.first_choice(), fix, &base, aac).kind else { panic!() };
         assert!(make(&ff, None, &p("a.mov"), &p("stop.mp4"), &m, &AtomicBool::new(true), &mut |_| {}).is_err() && !p("stop.mp4").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// VR の動画のメタデータ: どの用途・入れ物でも、元のメタデータが残り、選んだものが付く (画面と同じ順に、作ってからメタデータを付ける)
+    #[test]
+    fn keeps_and_adds_vr_marks() {
+        use crate::look::look;
+        use crate::make::{decide, Codec, Custom, Fix, Kind, Preset, Purpose, VideoMode, Want};
+        use crate::plan::{AacEncoder, AudioFormat, AudioMode, VIDEO_FORMATS};
+        use lemonteavideo_media::vr;
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        let dir = std::env::temp_dir().join(format!("ltv-convert-vr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 録画ソフトの MKV (H.264 + PCM。メタデータなし) と、それにメタデータを付けた MOV
+        let plain = dir.join("plain.mkv");
+        let mut a = v("-v error -y -f lavfi -i testsrc2=s=640x320:r=30:d=2 -f lavfi -i sine=440:r=48000:d=2 -c:v libopenh264 -g 15 -pix_fmt yuv420p -c:a pcm_s16le");
+        a.push(plain.to_string_lossy().into_owned());
+        assert!(quiet(&ff).args(&a).status().unwrap().success());
+        let marked = dir.join("marked.mov");
+        remux::copy(&[remux::Input { path: plain.clone(), ..Default::default() }], &[(0, 0), (0, 1)], &marked, remux::Options { vr: Some(Vr::HalfLeftRight), ..Default::default() }, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let at = |e: &str| VIDEO_FORMATS.iter().position(|f| f.ext == e).unwrap();
+        let remux = |e: &str, audio| Want { purpose: Purpose::Remux, container: at(e), audio, ..Default::default() };
+        let make = |e: &str, video| Want { purpose: Purpose::Custom, keep: false, custom: Custom { container: at(e), video, audio: AudioMode::Convert(AudioFormat::Aac), ..Want::default().custom }, ..Default::default() };
+        let wants = [
+            remux("mp4", AudioMode::Convert(AudioFormat::Aac)),
+            remux("mov", AudioMode::Keep),
+            remux("mkv", AudioMode::Keep),
+            Want { purpose: Purpose::Web, ..Default::default() },
+            Want { purpose: Purpose::Any, any_preset: Preset::Mp4, keep: false, ..Default::default() },
+            Want { purpose: Purpose::Site, ..Default::default() },
+            make("mkv", VideoMode::Make(Codec::Hevc)),
+            make("mov", VideoMode::Raw("prores_ks")),
+        ];
+        for (i, w) in wants.into_iter().enumerate() {
+            for (src, now) in [(&plain, Vr::Flat), (&marked, Vr::HalfLeftRight)] {
+                for vr in [None, Some(Vr::Full), Some(Vr::Flat)] {
+                    let l = look(src).unwrap();
+                    assert_eq!(l.video.as_ref().unwrap().vr, now);
+                    let w = Want { vr, ..w };
+                    let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::Ffmpeg);
+                    let what = format!("{i} {} {vr:?} {:?}", src.extension().unwrap().to_string_lossy(), d.kind);
+                    let go = AtomicBool::new(false);
+                    let ext = d.plan.outputs.first().map(|o| o.ext.clone()).unwrap_or_default();
+                    let out = dir.join(format!("out.{ext}"));
+                    match &d.kind {
+                        Kind::Ready(_) => continue,
+                        Kind::Make(m) => super::make(&ff, None, src, &out, m, &go, &mut |_| {}).map(|_| ()).unwrap(),
+                        Kind::Copy | Kind::Raw(..) => run_marked(&ff, None, src, &out, &plan::fill(&d.plan.outputs[0].args, src, &out), 2.0, d.vr, &go, &mut |_| {}).unwrap_or_else(|e| panic!("{what}: {e}")),
+                        Kind::Refused => panic!("{what}: {:?}", d.plan.refused),
+                    }
+                    finish_vr(&out, d.vr, &go).unwrap();
+                    let want = vr.unwrap_or(now);
+                    assert_eq!(vr::of(&out, &remux::all_streams(&out).unwrap()).unwrap_or_default(), want, "{what}");
+                    // 音声が残り、終わりまで読める
+                    let s = cut::streams(&out).unwrap();
+                    assert!(s.iter().any(|s| s.kind == StreamKind::Audio), "{what}: {s:?}");
+                    let log = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap().stderr;
+                    assert!(log.is_empty(), "{what}: {}", String::from_utf8_lossy(&log));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// カスタムで、ffmpeg のエンコーダーと引数を自分で決めたもの: 選んだとおりの形式・引数で作る。大きさ・コマの数・レターボックスの直しも効く
@@ -805,6 +1002,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 点検 (2026-12-28) で見つかったもの: コマの間隔が不ぞろいな録画は、画面に出した数のコマになる。AVI の B フレームは、写しても順番どおり。
+    /// 途中の抜けた音声は、MOV の PCM にしても同じ時刻に鳴る。抜けのある録画を、マルチパスで MPG にできる
+    #[test]
+    fn keeps_frames_and_sound_in_place() {
+        use crate::look::look;
+        use crate::make::{decide, Codec, Custom, Fix, Kind, Purpose, Size, VideoMode, Want};
+        use crate::plan::{AacEncoder, AudioFormat, AudioMode, VIDEO_FORMATS};
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        let dir = std::env::temp_dir().join(format!("ltv-convert-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, args: &str| {
+            let p = dir.join(name);
+            let mut a = v(args);
+            a.push(p.to_string_lossy().into_owned());
+            assert!(quiet(&ff).args(&a).status().unwrap().success(), "{name}");
+            p
+        };
+        // はじめの 2 秒は 1 秒に 3 コマ、あとは 60 コマで、間隔が揺れる。音声は 1〜2 秒が抜けていて、3 秒に鳴る
+        let uneven = mk("uneven.mp4", "-v error -y -f lavfi -i testsrc2=s=320x180:r=60:d=4 -f lavfi -i aevalsrc=if(between(t\\,3\\,3.1)\\,sin(6283*t)\\,0):s=48000:d=4 -vf settb=1/1000,select=if(lt(t\\,2)\\,not(mod(n\\,20))\\,1),setpts=(PTS*TB+0.003*random(0))/TB -af aselect=not(between(t\\,1\\,2)) -fps_mode passthrough -c:v mpeg4 -q:v 3 -c:a flac -strict -2");
+        let avi = mk("b.avi", "-v error -y -f lavfi -i testsrc2=s=320x180:r=30:d=3 -c:v mpeg4 -bf 2 -q:v 3 -g 30");
+        let run_it = |src: &Path, w: Want, name: &str| {
+            let l = look(src).unwrap();
+            let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::Ffmpeg);
+            let o = &d.plan.outputs[0];
+            let out = dir.join(format!("{name}.{}", o.ext));
+            let stop = AtomicBool::new(false);
+            match &d.kind {
+                Kind::Make(m) => drop(make(&ff, None, src, &out, m, &stop, &mut |_| {}).unwrap_or_else(|e| panic!("{name}: {e}"))),
+                Kind::Copy | Kind::Raw(..) => run_marked(&ff, None, src, &out, &plan::fill(&o.args, src, &out), 4.0, d.vr, &stop, &mut |_| {}).unwrap_or_else(|e| panic!("{name}: {e}")),
+                k => panic!("{name}: {k:?} {:?}", d.plan.refused),
+            }
+            out
+        };
+        let custom = |ext: &str, video, audio| Want {
+            purpose: Purpose::Custom,
+            custom: Custom { container: VIDEO_FORMATS.iter().position(|f| f.ext == ext).unwrap(), video, audio, size: Size::Original, video_args: None, audio_args: None },
+            ..Default::default()
+        };
+        let frames = |p: &Path| {
+            let o = quiet(&ff.with_file_name("ffprobe.exe")).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(p).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim_end_matches(',').parse().unwrap_or(f64::NAN)).collect::<Vec<f64>>()
+        };
+        assert!(lemonteavideo_media::probe::probe(&uneven).unwrap().video.unwrap().vfr_suspected);
+        // 動く所に足りる 60 コマで、4 秒分
+        let out = run_it(&uneven, Want { keep: false, ..custom("mov", VideoMode::Make(Codec::Mpeg4), AudioMode::Convert(AudioFormat::Wav)) }, "even");
+        let n = frames(&out).len();
+        assert!((230..=245).contains(&n), "{n} コマ");
+        // 音は 3 秒に
+        let pcm = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-f", "f32le", "-ac", "1", "-ar", "48000", "-"]).output().unwrap().stdout;
+        let first = pcm.as_chunks::<4>().0.iter().position(|b| f32::from_le_bytes(*b).abs() > 0.2).unwrap() as f64 / 48000.0;
+        assert!((first - 3.0).abs() < 0.03, "音が {first} 秒に鳴る");
+        // マルチパスで MPG に
+        run_it(&uneven, Want { multipass: true, ..custom("mpg", VideoMode::Make(Codec::H262), AudioMode::Convert(AudioFormat::Mp2)) }, "passes");
+        // AVI を写す
+        for ext in ["mkv", "mov", "mp4"] {
+            let f = frames(&run_it(&avi, custom(ext, VideoMode::Keep, AudioMode::Keep), &format!("copy-{ext}")));
+            let mut sorted = f.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let steps: Vec<f64> = sorted.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(f.len() == 90 && steps.iter().all(|s| (s - 1.0 / 30.0).abs() < 0.002), "{ext}: {:?}", &f[..12]);
+            // 表示の順に復号しても、絵が後戻りしない (時刻の順と、コマの並べ替えが合っている)
+            let d = quiet(&ff).args(["-v", "error", "-i"]).arg(dir.join(format!("copy-{ext}.{ext}"))).args(["-fps_mode", "passthrough", "-f", "framemd5", "-"]).output().unwrap();
+            let src = quiet(&ff).args(["-v", "error", "-i"]).arg(&avi).args(["-fps_mode", "passthrough", "-f", "framemd5", "-"]).output().unwrap();
+            let sums = |o: &[u8]| String::from_utf8_lossy(o).lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.rsplit(',').next().map(|x| x.trim().to_string())).collect::<Vec<_>>();
+            assert_eq!(sums(&d.stdout), sums(&src.stdout), "{ext}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// マルチパス: 2 回通して、1 回だけのときと違うものができる。決めたビットレートに近づき、記録は残らない。
+    /// 対応しないエンコーダーと、画質を固定した設定では、選んでも何も変わらない
+    #[test]
+    fn makes_in_two_passes() {
+        use crate::look::look;
+        use crate::make::{decide, Codec, Custom, Fix, Kind, Purpose, Size, VideoMode, Want};
+        use crate::plan::{AacEncoder, AudioFormat, AudioMode, VIDEO_FORMATS};
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        let dir = std::env::temp_dir().join(format!("ltv-convert-passes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.mov");
+        // 前半は止まった絵、後半は細かく動く絵
+        let mut a = v("-v error -y -f lavfi -i color=gray:s=640x360:r=30:d=3 -f lavfi -i mandelbrot=s=640x360:r=30:start_scale=2:end_scale=0.01 -f lavfi -i sine=440:r=48000 -filter_complex [1:v]trim=0:3[m];[0:v][m]concat=n=2:v=1[o] -map [o] -map 2:a -t 6 -c:v mpeg4 -q:v 2 -g 30 -pix_fmt yuv420p -c:a pcm_s16le");
+        a.push(src.to_string_lossy().into_owned());
+        assert!(quiet(&ff).args(&a).status().unwrap().success());
+        let l = look(&src).unwrap();
+        let custom = |video, args| Want {
+            purpose: Purpose::Custom,
+            custom: Custom { container: VIDEO_FORMATS.iter().position(|f| f.ext == "mkv").unwrap(), video, audio: AudioMode::Convert(AudioFormat::Opus), size: Size::Original, video_args: args, audio_args: None },
+            ..Default::default()
+        };
+        for (video, args, two) in [
+            (VideoMode::Make(Codec::Vp9), None, true),
+            (VideoMode::Make(Codec::H262), None, true),
+            (VideoMode::Raw("mpeg4"), Some("-b:v 500k"), true),
+            (VideoMode::Raw("mpeg4"), Some("-q:v 5"), false),
+            (VideoMode::Raw("libopenh264"), Some("-b:v 500k"), false),
+        ] {
+            let go = |multipass: bool| {
+                let w = Want { multipass, ..custom(video, args) };
+                let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::Ffmpeg);
+                let o = &d.plan.outputs[0];
+                let out = dir.join(format!("out-{multipass}.{}", o.ext));
+                let (stop, mut top) = (AtomicBool::new(false), 0.0f64);
+                match &d.kind {
+                    Kind::Make(m) => {
+                        assert_eq!(command(&ff, m).iter().any(|a| a == "-pass"), multipass && two);
+                        make(&ff, None, &src, &out, m, &stop, &mut |p| top = top.max(p)).unwrap();
+                    }
+                    Kind::Raw(..) => run_marked(&ff, None, &src, &out, &plan::fill(&o.args, &src, &out), 6.0, d.vr, &stop, &mut |p| top = top.max(p)).unwrap(),
+                    k => panic!("{k:?} {:?}", d.plan.refused),
+                }
+                assert!((0.9..=1.0).contains(&top), "進み具合 {top}");
+                assert!(cut::streams(&out).unwrap().iter().any(|s| s.kind == StreamKind::Audio), "音声が入っていない");
+                std::fs::read(&out).unwrap()
+            };
+            let (one, both) = (go(false), go(true));
+            println!("{}: {} → {} バイト", video.label(), one.len(), both.len());
+            if two {
+                assert_ne!(one.len(), both.len(), "{}: 2 回通していない", video.label());
+            }
+            if let (true, Some("-b:v 500k")) = (two, args) {
+                // 映像 500 kbps + 音声で 6 秒: 1 回だけだと、はじめの止まった絵の分を取り戻せない
+                let kbps = |n: usize| n as f64 * 8.0 / 6.0 / 1000.0;
+                assert!((450.0..800.0).contains(&kbps(both.len())), "{} kbps", kbps(both.len()));
+            }
+        }
+        let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{TEMP}{}-pass", std::process::id()))).count();
+        assert_eq!(left, 0, "1 回目の記録が残っている");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// レターボックスのある映像を、実際に変換する: できたものに帯が残らず、絵も余計に削られない。回して見せる映像・H.261・上限に収めるときも
     #[test]
     fn trims_letterboxed_files() {
@@ -828,7 +1156,7 @@ mod tests {
         run(&format!("{} -vf {},pad=1280:720:0:92 {enc}", picture(1280, 536), marks(1280, 536)), "scope.mov");
         run(&format!("{} -vf {},pad=1280:720:160:0 {enc}", picture(960, 720), marks(960, 720)), "pillar.mov");
         run(&format!("{} -vf {},pad=1280:720:0:0 {enc}", picture(1280, 688), marks(1280, 688)), "taskbar.mov");
-        // 縦に持って撮ったスマートフォンの映像のように、90 度回して見せる印を付ける
+        // 縦に持って撮ったスマートフォンの映像のように、90 度回して見せるメタデータを付ける
         // (90 は反時計回り。帯が下だけにあるもので、時計回りと 180 度も)
         run(&format!("-display_rotation 90 -i {} -c copy", p("pillar.mov").display()), "turned.mov");
         run(&format!("-display_rotation -90 -i {} -c copy", p("taskbar.mov").display()), "right.mov");
@@ -876,6 +1204,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// RGB で記録した動画の色が、変わらない (大きい映像は BT.709、小さい映像は BT.601 の印で)
+    #[test]
+    fn rgb_keeps_its_color() {
+        use crate::look::look;
+        use crate::make::{Codec, Custom, Fix, Kind, Purpose, VideoMode, Want, decide};
+        use crate::plan::AacEncoder;
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        let dir = std::env::temp_dir().join(format!("ltv-convert-rgb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, args) in [
+            ("big.mkv", "-f lavfi -i color=0xDC2832:s=1280x720:r=30:d=1 -pix_fmt bgr0 -c:v ffv1"),
+            ("small.avi", "-f lavfi -i color=0xDC2832:s=640x360:r=30:d=1 -pix_fmt bgr24 -c:v rawvideo"),
+        ] {
+            let src = dir.join(name);
+            assert!(quiet(&ff).args(v(&format!("-v error -y {args}"))).arg(&src).status().unwrap().success(), "{name}");
+            let l = look(&src).unwrap();
+            let raw = VideoMode::Raw("libopenh264");
+            for (k, w) in [Want { purpose: Purpose::Any, keep: false, ..Default::default() }, Want { purpose: Purpose::Custom, custom: Custom { video: VideoMode::Make(Codec::Mpeg4), ..Want::default().custom }, ..Default::default() }, Want { purpose: Purpose::Custom, custom: Custom { video: raw, ..Want::default().custom }, ..Default::default() }].into_iter().enumerate() {
+                let d = decide(&l, &[true], Fix::AUTO, &w, AacEncoder::Ffmpeg);
+                let out = dir.join(format!("{name}-{k}.mp4"));
+                match &d.kind {
+                    Kind::Make(m) => drop(make(&ff, None, &src, &out, m, &AtomicBool::new(false), &mut |_| {}).unwrap()),
+                    _ => ffmpeg(&ff, &crate::plan::fill(&d.plan.outputs[0].args, &src, &out), 1.0, &AtomicBool::new(false), &mut |_| {}).unwrap(),
+                }
+                // 書いた印のとおりに (印がなければ、大きさから) 読む
+                let i = lemonteavideo_media::probe::probe(&out).unwrap().video.unwrap();
+                let matrix = if i.color_space.unwrap_or(lemonteavideo_media::codecs::untagged(i.width, i.height)) == lemonteavideo_core::ColorSpace::Bt601 { "bt601" } else { "bt709" };
+                let o = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-frames:v", "1", "-vf", &format!("scale=in_color_matrix={matrix}:in_range=tv,format=rgb24"), "-f", "rawvideo", "-"]).output().unwrap().stdout;
+                let c = &o[(200 * 640 + 300) * 3..][..3];
+                assert!(c.iter().zip([0xDC, 0x28, 0x32]).all(|(a, b)| a.abs_diff(b) <= 5), "{name} {k}: {c:?} ({matrix}、{:?})", d.plan.outputs[0].args);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// カスタムの、GPU で作らない形式 (H.266・VP9・H.261〜H.263・WMV・VC-1・MPEG-4・Sorenson Video・MPEG-1・Cinepak): コンテナごとに作り、
     /// 映像と音声の時刻がそろったままか・上限に収まるかを見る
     #[test]
@@ -899,6 +1262,9 @@ mod tests {
         run("-f lavfi -i color=c=black:s=854x480:r=60:d=2,drawbox=c=white:t=fill:enable='gte(t,1)' -itsoffset 0.5 -f lavfi -i aevalsrc='if(gte(t,0.5),0.5*sin(2*PI*1000*t),0)':d=1.5:s=48000 -c:v mpeg4 -q:v 3 -c:a pcm_s16le", "wait.mkv");
         std::fs::write(p("s.srt"), "1\n00:00:00,500 --> 00:00:01,500\nこんにちは\n").unwrap();
         run(&format!("-i {} -i {} -map 0 -map 1 -c copy -c:s srt", p("flash.mov").display(), p("s.srt").display()), "subs.mkv");
+        for n in ["late", "wait"] {
+            run(&format!("-i {} -c:v mpeg2video -q:v 3 -bf 0 -c:a mp2", p(&format!("{n}.mkv")).display()), &format!("{n}.ts"));
+        }
         run(&format!("-i {} -map 0:v -c copy -metadata title=TitleOfThis", p("flash.mov").display()), "titled.mkv");
         run("-f lavfi -i nullsrc=s=640x360:r=30:d=4,geq=random(1)*255:128:128 -c:v mpeg2video -q:v 2", "noise.mp4");
         // `makes_every_purpose` と同じ、HDR の一色と、インターレース
@@ -942,6 +1308,9 @@ mod tests {
             ("hdr.mkv", "avi", Codec::Cinepak, keep, None, None),
             ("old.mpg", "wmv", Codec::Wmv, keep, None, None),
             ("old.mpg", "mpg", Codec::H262, keep, None, None),
+            ("late.ts", "mov", Codec::Cinepak, to(AudioFormat::Aac), Some("aac"), None),
+            ("late.ts", "wmv", Codec::Wmv, keep, Some("wmav2"), None),
+            ("wait.ts", "mkv", Codec::Sorenson, to(AudioFormat::Aac), Some("aac"), None),
             ("titled.mkv", "wmv", Codec::Wmv, keep, None, None),
             ("titled.mkv", "mp4", Codec::Vvc, keep, None, None),
             ("noise.mp4", "mp4", Codec::Vvc, keep, None, Some(1)),
@@ -1195,6 +1564,10 @@ mod tests {
             ("late_opus.mkv", format!("{pic}-itsoffset 0.5123 {tone} -c:a libopus")),
             ("first.mov", format!("-itsoffset 0.3 {pic}{tone} -c:a pcm_s16le")),
             ("hole.mkv", format!("{pic}{tone} -af aselect=not(between(t\\,1\\,1.5)) -c:a pcm_s16le")),
+            // TS・PS: ffmpeg.exe が、その回に使うトラックだけで始まりの時刻を決める形式
+            ("late.ts", format!("{pic}-itsoffset 0.5123 {tone} -c:v libopenh264 -pix_fmt yuv420p -c:a mp2")),
+            ("first.ts", format!("-itsoffset 0.3 {pic}{tone} -c:v libopenh264 -pix_fmt yuv420p -c:a mp2")),
+            ("first.mpg", format!("-itsoffset 0.3 {pic}{tone} -c:v mpeg2video -bf 0 -c:a mp2")),
         ];
         // 5 ミリ秒ごとに、鳴っているか (ファイルのいちばん早い所から)。それと、映像の最初のコマがその何番目か (入れ物によっては、映像も音声も
         // 同じだけ後ろにずれる)
@@ -1203,7 +1576,8 @@ mod tests {
             let video = i.streams().find(|s| s.parameters().medium() == lemonteavideo_media::ffmpeg::media::Type::Video).unwrap();
             // SAFETY: 開いた入力の項目を読むだけ
             let head = video.start_time() as f64 * f64::from(video.time_base()) - unsafe { (*i.as_ptr()).start_time } as f64 / 1e6;
-            let o = quiet(&ff).args(["-v", "error", "-i"]).arg(p).args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]).output().unwrap();
+            // (TS・PS では、映像も選んでおかないと、音声の始まりが 0 になる)
+            let o = quiet(&ff).args(["-v", "error", "-i"]).arg(p).args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-", "-map", "0:v", "-c", "copy", "-f", "null", "-"]).output().unwrap();
             let v: Vec<f32> = o.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             (v.chunks(240).map(|c| c.iter().any(|x| x.abs() > 0.02)).collect(), (head * 200.0).round() as i64)
         };
@@ -1215,7 +1589,8 @@ mod tests {
             assert!(quiet(&ff).args(&args).status().unwrap().success(), "{name}");
             let (want, from) = loud(&src);
             let first = want.iter().position(|l| *l).unwrap();
-            assert_eq!(first, if name.starts_with("late") { 102 } else { 0 }, "{name}");
+            // (MP2 は、頭に少し無音が付く)
+            assert!((if name.starts_with("late") { 102..=108 } else { 0..=6 }).contains(&first), "{name}: {first}");
             let streams = cut::streams(&src).unwrap();
             let video: Vec<usize> = streams.iter().filter(|s| s.kind == StreamKind::Video).map(|s| s.index).collect();
             for f in VIDEO_FORMATS.iter().enumerate().filter(|f| ["mp4", "mkv"].contains(&f.1.ext)) {
@@ -1224,13 +1599,17 @@ mod tests {
                         continue;
                     }
                     let p = plan(&streams, &[], Target::Video { format: f.0, video: true, audio: AudioMode::Convert(AudioFormat::Aac) }, aac);
-                    let o = p.outputs.first().unwrap();
+                    // (MPEG-2 の映像は MP4 に入れない)
+                    let Some(o) = p.outputs.first() else {
+                        assert_eq!((name, f.1.ext), ("first.mpg", "mp4"));
+                        continue;
+                    };
                     for app in [false, true] {
                         let out = dir.join(format!("out.{}", o.ext));
                         let args = fill(&o.args, &src, &out);
                         if app {
                             let job = copy_job(&args, &video, true).unwrap();
-                            run_copy(&ff, None, &src, &out, &job, 3.0, &go, &mut |_| {}, &mut false).unwrap();
+                            run_copy(&ff, None, &src, &out, &job, 3.0, None, &go, &mut |_| {}, &mut false).unwrap();
                         } else if audio_codec_slots(&args, "aac_at").is_empty() {
                             ffmpeg(&ff, &args, 3.0, &go, &mut |_| {}).unwrap();
                         } else {
@@ -1422,7 +1801,7 @@ mod tests {
                 let args = fill(&o.args, src, &mine);
                 let job = copy_job(&args, &video, true).unwrap_or_else(|| panic!("{args:?}"));
                 assert_eq!(job.rest.is_some(), args.iter().any(|a| a.starts_with("-c:a")));
-                run_copy(ff, None, src, &mine, &job, 5.0, &go, &mut |_| {}, &mut false).unwrap();
+                run_copy(ff, None, src, &mine, &job, 5.0, None, &go, &mut |_| {}, &mut false).unwrap();
                 let (a, b) = (look(&mine), look(&theirs));
                 println!("{name} → {} {audio:?}: パケット {} 同じ {}", f.1.label, a.0.len(), a == b);
                 if a != b {
@@ -1481,7 +1860,7 @@ mod tests {
                     }
                     last = p;
                 };
-                run_copy(&ff, None, &src, &out, &copy_job(&args, &video, true).unwrap(), secs, &go, on, &mut false).unwrap();
+                run_copy(&ff, None, &src, &out, &copy_job(&args, &video, true).unwrap(), secs, None, &go, on, &mut false).unwrap();
             } else if way == "app" {
                 println!("アプリの中で写す: {}", fast_job(&args, &src, &out).is_some());
                 run(&ff, None, &src, &out, &args, secs, &go, &mut |_| {}).unwrap();

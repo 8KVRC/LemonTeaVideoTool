@@ -1,5 +1,6 @@
 //! 「元に戻す」の履歴の 1 段。プロジェクトを丸ごと写すと、大きな編集では 500 段で何 GB にもなるので、
 //! 前の段と同じ素材・文字起こし・クリップは同じもの (`Arc`) を指し、変わったものだけを持つ
+use crate::plugin::PluginEffect;
 use crate::project::{Clip, Media, Project, Transcript};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,16 +12,55 @@ pub(crate) struct Snap {
     transcripts: Vec<Arc<Transcript>>,
     /// タイムラインごと・トラックごとのクリップ
     clips: Vec<Vec<Vec<Arc<Clip>>>>,
+    /// タイムラインごとの、全体の音声のエフェクトと、トラックごとの音声のエフェクト (中に大きな状態を持つことがある)
+    plugins: Vec<(Arc<Vec<PluginEffect>>, Vec<Arc<Vec<PluginEffect>>>)>,
     /// この段で新しく持ったものの大きさの目安 (バイト)
     pub(crate) bytes: usize,
 }
 
+const KEY: usize = std::mem::size_of::<crate::keyframe::Keyframe>();
+
+/// 外部プラグインのエフェクトの大きさの目安 (状態・文字の値・キーフレーム)
+fn plugin_bytes(list: &[PluginEffect]) -> usize {
+    let of = |e: &PluginEffect| {
+        let text: usize = e.text.iter().map(|(k, v)| k.len() + v.len()).sum();
+        std::mem::size_of::<PluginEffect>() + e.state.as_ref().map_or(0, String::len) + text + e.params.len() * 48 + e.keyframes.values().map(|k| k.len() * KEY).sum::<usize>()
+    };
+    list.iter().map(of).sum()
+}
+
 fn clip_bytes(c: &Clip) -> usize {
-    let keys: usize = c.keyframes.values().map(|k| k.len()).sum::<usize>() + c.video_plugins.iter().chain(&c.audio_plugins).flat_map(|e| e.keyframes.values()).map(|k| k.len()).sum::<usize>();
-    std::mem::size_of::<Clip>() + 256 + keys * std::mem::size_of::<crate::keyframe::Keyframe>()
+    let keys: usize = c.keyframes.values().map(|k| k.len()).sum();
+    std::mem::size_of::<Clip>() + 256 + keys * KEY + plugin_bytes(&c.video_plugins) + plugin_bytes(&c.audio_plugins)
 }
 
 impl Snap {
+    /// 素材 `id`（ファイルが `path` のもの）のプロキシを `proxy` にする。同じものを指していた段は、直したあとも同じものを指す（`made`: 前のもの →
+    /// 直したもの）。その素材がなければ false
+    pub(crate) fn set_proxy(&mut self, id: &str, path: &str, proxy: &crate::project::ProxyRef, made: &mut HashMap<usize, Arc<Media>>) -> bool {
+        let mut found = false;
+        for m in self.media.iter_mut().filter(|m| m.id == id && m.path == path) {
+            let new = made.entry(Arc::as_ptr(m) as usize).or_insert_with(|| Arc::new(Media { proxy: Some(proxy.clone()), ..(**m).clone() }));
+            *m = Arc::clone(new);
+            found = true;
+        }
+        found
+    }
+
+    /// 素材 `id`（ファイルが `path` のもの）の、ファイルに付いている VR のメタデータを `vr` にする（`set_proxy` と同じ）
+    pub(crate) fn set_vr(&mut self, id: &str, path: &str, vr: crate::vr::Vr, made: &mut HashMap<usize, Arc<Media>>) {
+        for m in self.media.iter_mut().filter(|m| m.id == id && m.path == path) {
+            let new = made.entry(Arc::as_ptr(m) as usize).or_insert_with(|| {
+                let mut x = (**m).clone();
+                if let Some(v) = x.info.as_mut().and_then(|i| i.video.as_mut()) {
+                    v.vr = vr;
+                }
+                Arc::new(x)
+            });
+            *m = Arc::clone(new);
+        }
+    }
+
     /// `p` を 1 段にする。`near` (隣の段) にある同じものは写さずに指す
     pub(crate) fn new(mut p: Project, near: Option<&Snap>) -> Snap {
         let mut bytes = 4096;
@@ -68,7 +108,30 @@ impl Snap {
                     .collect()
             })
             .collect();
-        Snap { base: p, media, transcripts, clips, bytes }
+        // エフェクトの列: 隣の段の同じ場所のものと同じなら、それを指す
+        let mut share = |now: Vec<PluginEffect>, old: Option<&Arc<Vec<PluginEffect>>>| match old {
+            Some(o) if **o == now => Arc::clone(o),
+            _ => {
+                bytes += plugin_bytes(&now);
+                Arc::new(now)
+            }
+        };
+        let old_plugins: HashMap<(&str, Option<&str>), &Arc<Vec<PluginEffect>>> = near
+            .iter()
+            .flat_map(|n| n.base.sequences.iter().zip(&n.plugins))
+            .flat_map(|(s, (whole, tracks))| std::iter::once(((s.id.as_str(), None), whole)).chain(s.tracks.iter().zip(tracks).map(|(t, x)| ((s.id.as_str(), Some(t.id.as_str())), x))))
+            .collect();
+        let plugins = p
+            .sequences
+            .iter_mut()
+            .map(|s| {
+                let id = s.id.clone();
+                let whole = share(std::mem::take(&mut s.settings.audio_plugins), old_plugins.get(&(id.as_str(), None)).copied());
+                let tracks = s.tracks.iter_mut().map(|t| share(std::mem::take(&mut t.audio_plugins), old_plugins.get(&(id.as_str(), Some(t.id.as_str()))).copied())).collect();
+                (whole, tracks)
+            })
+            .collect();
+        Snap { base: p, media, transcripts, clips, plugins, bytes }
     }
 
     pub(crate) fn next_id(&self) -> u64 {
@@ -83,6 +146,12 @@ impl Snap {
         for (s, tracks) in p.sequences.iter_mut().zip(self.clips) {
             for (t, clips) in s.tracks.iter_mut().zip(tracks) {
                 t.clips = clips.into_iter().map(Arc::unwrap_or_clone).collect();
+            }
+        }
+        for (s, (whole, tracks)) in p.sequences.iter_mut().zip(self.plugins) {
+            s.settings.audio_plugins = Arc::unwrap_or_clone(whole);
+            for (t, x) in s.tracks.iter_mut().zip(tracks) {
+                t.audio_plugins = Arc::unwrap_or_clone(x);
             }
         }
         p
@@ -120,5 +189,34 @@ mod tests {
         assert!(ed.project.sequences.is_empty());
         while ed.redo() {}
         assert_eq!(ed.project, end);
+    }
+
+    /// トラック・タイムライン全体のプラグインの大きな状態は、変えていない段では写さず、大きさにも数える
+    #[test]
+    fn plugin_states_are_shared_and_counted() {
+        let state = "x".repeat(3_000_000);
+        let fx = |v: f64| {
+            let mut e = PluginEffect { id: "clap:a".into(), state: Some(state.clone()), ..Default::default() };
+            e.params.insert("gain".into(), v);
+            vec![e]
+        };
+        let mut p = Project::new("t", SequenceSettings::default());
+        let mut ed = Editor::new(p.clone());
+        let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
+        ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Audio, name: "A1".into() }).unwrap();
+        p = ed.project.clone();
+        let q = p.sequence_mut(&s).unwrap();
+        (q.settings.audio_plugins, q.tracks[0].audio_plugins) = (fx(1.0), fx(2.0));
+        let a = Snap::new(p.clone(), None);
+        assert!(a.bytes > 6_000_000);
+        let mut later = p.clone();
+        later.name = "別の名前".into();
+        let b = Snap::new(later.clone(), Some(&a));
+        assert!(b.bytes < 100_000, "{}", b.bytes);
+        assert!(Arc::ptr_eq(&a.plugins[0].0, &b.plugins[0].0) && Arc::ptr_eq(&a.plugins[0].1[0], &b.plugins[0].1[0]));
+        later.sequence_mut(&s).unwrap().tracks[0].audio_plugins = fx(3.0);
+        let c = Snap::new(later.clone(), Some(&b));
+        assert!((3_000_000..3_100_000).contains(&c.bytes), "{}", c.bytes);
+        assert_eq!((a.into_project(), c.into_project()), (p, later));
     }
 }

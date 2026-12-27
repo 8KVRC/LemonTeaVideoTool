@@ -9,12 +9,27 @@ use eframe::egui::{self, Color32, FontId, Rect, Stroke, StrokeKind, pos2, vec2};
 use lemonteavideo_core::command::Command;
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_core::{ClipSource, Rational};
-use lemonteavideo_playback::timeline::preview_path_ex;
 use lemonteavideo_playback::video::AngleStream;
 use std::path::PathBuf;
 
 const TILE_W: u32 = 640;
 const TILE_H: u32 = 360;
+/// この台数より多いときは、タイル 1 枚のデコードを 1 本のスレッドにして、画面と音声に譲る
+const MANY: usize = 12;
+/// プロキシのない大きな素材のタイルを、全部同時に読む大きさの上限（元の画素数の合計。8K を 8 台）。超えたら交代で読む
+const BIG_PIXELS: u64 = 8 * 7680 * 4320;
+
+/// タイルを読む大きさ（`tile_px` は表示の幅、物理画素）。小さいタイルは小さく読む（640x360 のままだと、100 台では縮小前の絵を
+/// 毎コマ 90 MB 送ることになる）
+fn tile_size(tile_px: f32) -> (u32, u32) {
+    match tile_px {
+        w if w <= 168.0 => (160, 90),
+        w if w <= 336.0 => (320, 180),
+        _ => (TILE_W, TILE_H),
+    }
+}
+/// VR の切り出しのアングルで読む大きさの枠（絵の一部を広げて見せる。画角 90° で、タイル 1 枚に 480 画素ほど）
+const VR_TILE: (u32, u32) = (1920, 1080);
 /// オリジナル画質のタイルの幅の上限 (2K)
 const FULL_MAX_W: u32 = 1920;
 /// プレビューのフレームが来なくて自分で読むことにしてから、もう一度プレビューのフレームを使ってみるまで
@@ -33,6 +48,8 @@ struct OpenKey {
     fx: u64,
     /// YUV → RGB の行列（タイムラインの色空間。メインのプレビューの合成と同じ色にする。A94）
     matrix: lemonteavideo_media::video::Matrix,
+    /// 台数が多い（`MANY`）
+    light: bool,
 }
 
 struct AngleView {
@@ -62,6 +79,19 @@ struct AngleView {
     share_timeout_at: Option<std::time::Instant>,
     /// 開いてから、プレビューのフレームを 1 枚でも受け取ったか（受け取る前は、プレビューのデコーダーを開く時間の分も待つ）
     share_got: bool,
+    /// VR の切り出しのアングルで、同じ素材・同じ時刻を先に読んでいるアングルの番号。その絵を使い、自分では読まない
+    /// （1 本の録画を何台ものカメラにしても、デコードは 1 回）
+    same_as: Option<usize>,
+    /// 交代で読むタイル（`Turns`。自分のデコーダーは持たない）
+    turn: bool,
+}
+
+/// VR の切り出しのアングル: 今映している中のクリップと、その向き
+struct TileView {
+    clip: lemonteavideo_core::Clip,
+    view: lemonteavideo_core::vr::VrView,
+    /// 素材の時刻
+    time: f64,
 }
 
 #[derive(Default)]
@@ -71,7 +101,9 @@ pub struct MulticamUi {
     multicam_id: Option<String>,
     angles: Vec<AngleView>,
     /// 前のフレームで表示したネスト時刻と再生状態（シークの検出用）
-    last: Option<(f64, bool)>,
+    last: Option<(f64, bool, std::time::Instant)>,
+    /// 大きな素材が多すぎるとき、交代で読むもの
+    turns: Option<lemonteavideo_playback::turns::Turns>,
     /// マルチカメラ画面を 2 つ同時に出したとき、読むタイルの大きさを大きい方にそろえる
     /// （それぞれの大きさで開き直すと、オリジナル画質で毎フレーム開き直してしまう）。(描画の番号, この描画の最大, 前の描画の最大)
     tile_px_max: (u64, f32, f32),
@@ -79,6 +111,8 @@ pub struct MulticamUi {
     pub open_adjust: bool,
     /// 環境設定「プロキシOFFの時マルチカメラのタイルのプロキシ強制を緩和」
     pub full_quality: bool,
+    /// タイルの場所 (自己テストのマウスの操作用)
+    pub tile_places: Vec<Rect>,
     /// タイルの表示の更新回数 (自己テストの計測用)
     pub tile_updates: u64,
     /// そのうちプレビューの合成のフレームを使った回数 (自己テストの計測用)
@@ -147,9 +181,16 @@ fn clip_key(p: &lemonteavideo_core::Project, c: &lemonteavideo_core::Clip) -> Op
 fn preview_reads(frames: &[lemonteavideo_render::timeline::TrackFrame], media_id: &str, t: f64, fd: f64) -> bool {
     use lemonteavideo_render::timeline::LayerContent;
     frames.iter().any(|f| {
-        f.layers.iter().chain(f.matte.iter().flat_map(|m| m.0.iter())).any(|l| match &l.content {
+        // 立体の VR を片目ずつ合成するときは、両目の絵のほうを見る
+        f.layers.iter().chain(f.matte.iter().flat_map(|m| m.0.iter())).any(|l| match if let LayerContent::Eye { inner, .. } = &l.content { inner } else { &l.content } {
             LayerContent::Media { media_id: m, time, still: false, .. } => m == media_id && l.plugins.is_empty() && (time - t).abs() <= fd,
             LayerContent::Nested { frames, .. } => preview_reads(frames, media_id, t, fd),
+            // VR の切り出しで写す前の絵
+            LayerContent::Vr { inner, .. } | LayerContent::Sphere { inner, .. } if l.plugins.is_empty() => match &**inner {
+                LayerContent::Media { media_id: m, time, still: false, .. } => lemonteavideo_core::plain_key(m) == media_id && (time - t).abs() <= fd,
+                LayerContent::Nested { frames, .. } => preview_reads(frames, media_id, t, fd),
+                _ => false,
+            },
             _ => false,
         })
     })
@@ -172,11 +213,18 @@ pub fn multicam_at(doc: &Doc, t: f64) -> Option<(String, f64, Option<String>)> {
     None
 }
 
+/// タイルが読むファイル。描くたびに全部のアングルで調べるので、ファイルがあるかは、別のスレッドで調べて覚えたもの (`file_check`) を使う
+/// (つながらない共有フォルダに問い合わせると、画面が何秒も止まる)
+fn tile_path(p: &lemonteavideo_core::Project, media_id: &str, use_proxy: bool) -> Option<PathBuf> {
+    lemonteavideo_render::media_path_with(p, media_id, use_proxy, |x| crate::file_check::exists(x))
+}
+
 impl MulticamUi {
     /// 別のプロジェクトに替わる: 前のプロジェクトのアングルの表示を捨てる（同じ ID でも素材が違う）
     pub fn leave_project(&mut self) {
         self.multicam_id = None;
         self.angles.clear();
+        self.turns = None;
         self.last = None;
     }
 
@@ -187,7 +235,7 @@ impl MulticamUi {
 
     /// タイルのデコーダーがデコードしたフレームの合計 (自己テストの計測用)
     pub fn decoded_total(&self) -> u64 {
-        self.angles.iter().filter_map(|a| a.stream.as_ref()).map(|s| s.shared.0.lock().unwrap().decoded).sum()
+        self.angles.iter().filter_map(|a| a.stream.as_ref()).map(|s| s.shared.0.lock().unwrap().decoded).sum::<u64>() + self.turns.as_ref().map_or(0, |t| t.decoded())
     }
 
     /// タイルの読み込み方の要約 (自己テストの表示用): 「名前: プロキシ / 元素材 幅x高さ」
@@ -237,6 +285,8 @@ impl MulticamUi {
                 share_wait: None,
                 share_timeout_at: None,
                 share_got: false,
+                same_as: None,
+                turn: false,
             })
             .collect();
         self.multicam_id = Some(mc_id.to_string());
@@ -247,41 +297,44 @@ impl MulticamUi {
     /// 通常はプロキシ (なければ元素材) を 640x360 で読む。
     /// 「プロキシ強制を緩和」の設定が ON で、プレビューがプロキシ OFF (またはプロキシが 1 つもない) なら、アングルを
     /// タイルの表示画素数 (128 画素ごと、2K・元素材の幅まで) で、GPU デコードで読む。
-    fn open_key(&self, doc: &Doc, media_id: &str, tile_px: f32) -> (OpenKey, bool) {
+    /// `vr`: 絵の一部を広げて見せるアングル（VR の切り出し）なので、大きめに読む
+    fn open_key(&self, doc: &Doc, media_id: &str, tile_px: f32, vr: bool) -> (OpenKey, bool) {
         let p = &doc.editor.project;
         let (id, stream) = lemonteavideo_core::split_video_key(media_id);
         // 別の映像トラックはプロキシに入っていない
         let proxy = p.media(id).filter(|m| stream.is_none() && m.proxy_matches_fx()).and_then(|m| m.proxy.as_ref()).map(|px| PathBuf::from(&px.path)).filter(|px| crate::file_check::exists(px));
         let src_w = p.media(id).and_then(|m| m.stream_out(stream)).map(|v| v.width).unwrap_or(0);
         let matrix = lemonteavideo_media::video::Matrix::of(doc.seq().settings.color_space);
+        let light = self.angles.len() > MANY;
         let normal = || {
-            let path = preview_path_ex(p, media_id, true);
+            let path = tile_path(p, media_id, true);
             let using_proxy = proxy.is_some() && path == proxy;
             // プロキシのない大きな元素材 (2K より大きい) は GPU でデコードする
             // (8K の元素材を CPU でデコードして 640x360 にすると、止めた直後のタイルが 1 秒以上黒いままだった)
             let hw = !using_proxy && src_w > FULL_MAX_W;
-            (OpenKey { path, stream, w: TILE_W, h: TILE_H, hw, fx: lemonteavideo_media::source_fx::generation(), matrix }, using_proxy)
+            let (w, h) = if vr { VR_TILE } else { tile_size(tile_px) };
+            (OpenKey { path, stream, w, h, hw, fx: lemonteavideo_media::source_fx::generation(), matrix, light }, using_proxy)
         };
         // プロキシ ON の状態 (プロキシがあって ON) では、読めるものはすべてプロキシ、ないものは 640x360 で読む (設定は効かない)。
         // 設定が効くのは、プロキシ OFF のときと、プロキシが 1 つもないとき (ボタンが押せない「プロキシ OFF」) だけ
         let proxy_on = doc.use_proxy && p.media.iter().any(|m| m.proxy.is_some());
-        if !self.full_quality || proxy_on {
+        if !self.full_quality || proxy_on || (vr && proxy.is_none()) {
             return normal();
         }
         let (sw, sh) = p.media(id).and_then(|m| m.stream_out(stream)).map(|v| (v.width, v.height)).unwrap_or((1920, 1080));
         let cap = FULL_MAX_W.min(sw.max(2));
-        let w = ((((tile_px / 128.0).ceil() * 128.0) as u32).clamp(TILE_W.min(cap), cap)) & !1;
+        let w = if vr { VR_TILE.0.min(cap) } else { (((tile_px / 128.0).ceil() * 128.0) as u32).clamp(TILE_W.min(cap), cap) } & !1;
         // プロキシ OFF でも、タイルがプロキシ (640x360) 以下の大きさなら元素材にしても見た目は変わらず重くなるだけなので、プロキシのまま
         // (8K 4 アングルの 2x2 の並びで元素材を読むと、メインのプレビューが 33 fps → 2 fps 程度まで落ちた)
         if proxy.is_some() && w <= TILE_W {
             return normal();
         }
-        let path = preview_path_ex(p, media_id, false);
+        let path = tile_path(p, media_id, false);
         if proxy.is_some() && path == proxy {
             return normal(); // 元素材が見つからない (プロキシだけ受け取った PC など)
         }
         let h = ((w as u64 * sh.max(1) as u64).div_ceil(sw.max(1) as u64) as u32).max(2);
-        (OpenKey { path, stream, w, h, hw: true, fx: lemonteavideo_media::source_fx::generation(), matrix }, false)
+        (OpenKey { path, stream, w, h, hw: true, fx: lemonteavideo_media::source_fx::generation(), matrix, light }, false)
     }
 
     /// プレビューの合成がデコードしたフレームを使えるアングル: プレビューが今、そのアングルの素材を同じファイルから、タイルと同じ時刻で
@@ -303,7 +356,7 @@ impl MulticamUi {
                 continue;
             }
             let Some(path) = v.key.as_ref().and_then(|k| k.path.as_ref()) else { continue };
-            if preview_path_ex(proj, &v.media_id, doc.use_proxy).as_ref() != Some(path) {
+            if tile_path(proj, &v.media_id, doc.use_proxy).as_ref() != Some(path) {
                 continue;
             }
             let (t, _) = angle_tile_time(mc, &a.id, nest, fd);
@@ -315,18 +368,47 @@ impl MulticamUi {
     }
 
     /// 読み込み方が変わったアングルを開き直す (設定・プロキシ ON / OFF・タイルの大きさの変化をすぐに反映)
-    fn reconcile(&mut self, ctx: &egui::Context, doc: &Doc, tile_px: f32) {
-        for i in 0..self.angles.len() {
-            if self.angles[i].audio_only {
-                continue;
-            }
-            let (key, using_proxy) = self.open_key(doc, &self.angles[i].media_id, tile_px);
+    fn reconcile(&mut self, ctx: &egui::Context, doc: &Doc, tile_px: f32, views: &[Option<TileView>]) {
+        let keys: Vec<Option<(OpenKey, bool)>> = self.angles.iter().zip(views).map(|(a, v)| (!a.audio_only).then(|| self.open_key(doc, &a.media_id, tile_px, v.is_some()))).collect();
+        // プロキシのない大きな素材が多すぎると、全部は同時に開けない
+        let pixels = |a: &AngleView| {
+            let (id, stream) = lemonteavideo_core::split_video_key(&a.media_id);
+            doc.editor.project.media(id).and_then(|m| m.stream_out(stream)).map_or(0, |v| v.width as u64 * v.height as u64)
+        };
+        let is_big = |i: usize| views[i].is_none() && keys[i].as_ref().is_some_and(|k| k.0.hw);
+        let turns = (0..self.angles.len()).filter(|&i| is_big(i)).map(|i| pixels(&self.angles[i])).sum::<u64>() > BIG_PIXELS;
+        let big: Vec<bool> = (0..self.angles.len()).map(|i| turns && is_big(i)).collect();
+        if !turns {
+            self.turns = None;
+        } else if self.turns.is_none() {
+            let c = ctx.clone();
+            self.turns = Some(lemonteavideo_playback::turns::Turns::new(std::sync::Arc::new(move || c.request_repaint())));
+        }
+        for (i, key) in keys.into_iter().enumerate() {
+            let Some((key, using_proxy)) = key else { continue };
+            // 同じ録画の、向きだけが違うアングルは、先のアングルが読んだ絵を使う
+            let same = views[i].as_ref().and_then(|me| {
+                (0..i).find(|&j| {
+                    let a = &self.angles[j];
+                    views[j].as_ref().is_some_and(|o| o.time == me.time) && a.same_as.is_none() && a.media_id == self.angles[i].media_id && a.key.as_ref() == Some(&key)
+                })
+            });
             let v = &mut self.angles[i];
-            if v.key.as_ref() == Some(&key) {
+            if v.key.as_ref() == Some(&key) && v.same_as == same && v.turn == big[i] {
                 continue;
             }
             v.stream = None; // 先に閉じる (デコードのスレッドを止める)
-            let (stream, error) = match key.path.clone().map(|p| AngleStream::open_matrix(p, key.stream, key.w, key.h, key.hw, key.matrix)) {
+            v.same_as = same;
+            v.turn = big[i];
+            if v.turn {
+                (v.key, v.error, v.using_proxy, v.shared) = (Some(key), None, using_proxy, false);
+                continue;
+            }
+            if same.is_some() {
+                (v.key, v.texture, v.error, v.using_proxy, v.shared) = (Some(key), None, None, using_proxy, false);
+                continue;
+            }
+            let (stream, error) = match key.path.clone().map(|p| AngleStream::open_matrix(p, key.stream, key.w, key.h, key.hw, key.matrix, key.light)) {
                 Some(Ok(s)) => (Some(s), None),
                 Some(Err(e)) => (None, Some(format!("{e:#}"))),
                 None => (None, Some(tr!("素材がありません").into())),
@@ -368,14 +450,33 @@ impl MulticamUi {
 
         // 並べ方: アングル数に合わせた格子
         let n = self.angles.len().max(1);
-        let header = 22.0;
+        let mut header = 22.0;
+        if self.turns.is_some() {
+            let note = tr!("プロキシのない大きな素材が多いので、タイルは交代で更新します。プロキシを作ると、すべて動いて見えます");
+            let g = painter.layout(note.into(), FontId::proportional(11.0), lemonteavideo_ui::theme::Pal::of(ui).text_weak(), (rect.width() - 12.0).max(40.0));
+            painter.galley(rect.left_top() + vec2(6.0, header), g.clone(), Color32::WHITE);
+            header += g.size().y + 4.0;
+        }
         let grid = Rect::from_min_max(pos2(rect.left(), rect.top() + header), rect.max);
         painter.text(rect.left_top() + vec2(6.0, 3.0), egui::Align2::LEFT_TOP, tf!("{}  (1〜9: 映像 / Shift+1〜9: 音声)", mc.name), FontId::proportional(12.0), lemonteavideo_ui::theme::Pal::of(ui).text_weak());
         let btn = Rect::from_min_size(pos2(rect.right() - 170.0, rect.top() + 1.0), vec2(166.0, 20.0));
         if ui.put(btn, egui::Button::new(egui::RichText::new(tr!("同期と音声の調整...")).size(12.0))).on_hover_text(tr!("波形を見ながら同期位置を合わせる、アングルごとの音声の設定、音声トラックへの展開")).clicked() {
             self.open_adjust = true;
         }
-        let aspect = self.angles.iter().find_map(|a| a.stream.as_ref().map(|s| s.size.0 as f32 / s.size.1.max(1) as f32)).unwrap_or(16.0 / 9.0);
+        // VR の切り出しのアングル: 今の向き。タイルは、読んだ絵をその向きで見たものにする (マルチカメラの画面と同じ形)
+        let views: Vec<Option<TileView>> = mc_angles
+            .iter()
+            .map(|a| {
+                let clip = angle_clip(mc, &a.id, nest).filter(|c| c.vr.is_some())?.clone();
+                let view = clip.vr_at(clip.local_time(Rational::from_seconds_f64(nest, 1_000_000)).as_f64())?;
+                Some(TileView { clip, view, time: angle_tile_time(mc, &a.id, nest, fd).0 })
+            })
+            .collect();
+        let aspect = if views.iter().any(|v| v.is_some()) {
+            mc.settings.width as f32 / mc.settings.height.max(1) as f32
+        } else {
+            self.angles.iter().find_map(|a| a.stream.as_ref().map(|s| s.size.0 as f32 / s.size.1.max(1) as f32)).unwrap_or(16.0 / 9.0)
+        };
         // 列数: タイルが最も大きくなるもの
         let cols = (1..=n)
             .max_by(|&a, &b| {
@@ -399,18 +500,25 @@ impl MulticamUi {
         for (v, a) in self.angles.iter_mut().zip(&mc_angles) {
             v.media_id = angle_clip(mc, &a.id, nest).and_then(|c| clip_key(&proj, c)).unwrap_or_else(|| a.media_id.clone());
         }
-        self.reconcile(ui.ctx(), doc, tile_px.max(self.tile_px_max.1).max(self.tile_px_max.2));
+        self.reconcile(ui.ctx(), doc, tile_px.max(self.tile_px_max.1).max(self.tile_px_max.2), &views);
 
         // シークの検出: 停止中に位置が変わった、再生開始、再生中に大きく飛んだ
         let playing = doc.playing;
+        // 画面の更新が遅れた分は、続きとみなす（クリップの速度は 4 倍まで見込む）。飛んだとみなして毎回シークし直すと、デコードが
+        // 間に合う前に捨てることになり、どのタイルも絵が出ないまま、さらに遅くなる
+        let step = 0.5 + self.last.map_or(0.0, |l| l.2.elapsed().as_secs_f64()) * doc.speed.abs().max(1.0) * 4.0;
         let need_seek = match self.last {
             None => true,
-            Some((last, was_playing)) => (!playing && (nest - last).abs() > 1e-6) || (playing && !was_playing) || (playing && !(0.0..=0.5).contains(&(nest - last))),
+            Some((last, was_playing, _)) => (!playing && (nest - last).abs() > 1e-6) || (playing && !was_playing) || (playing && !(0.0..=step).contains(&(nest - last))),
         };
-        self.last = Some((nest, playing));
+        self.last = Some((nest, playing, std::time::Instant::now()));
         // プレビューに映っているアングルは、プレビューの合成がデコードしたフレームを使う (同じ素材を二重にデコードしない)
         let share = self.share_target(doc, &proj, mc, &mc_angles, nest, pos, fd);
-        lemonteavideo_render::tap::want(&share.iter().filter_map(|&i| Some((self.angles[i].media_id.clone(), self.angles[i].key.as_ref()?.path.clone()?))).collect::<Vec<_>>());
+        let wants = share.iter().filter_map(|&i| {
+            let v = &self.angles[i];
+            Some((v.media_id.clone(), v.key.as_ref()?.path.clone()?, v.stream.as_ref()?.size))
+        });
+        lemonteavideo_render::tap::want(&wants.collect::<Vec<_>>());
         let conv = self.to_rgba.get_or_insert_with(Default::default);
         for (i, (v, a)) in self.angles.iter_mut().zip(&mc_angles).enumerate() {
             let Some(st) = &v.stream else { continue };
@@ -420,7 +528,7 @@ impl MulticamUi {
             let clip = angle_clip(mc, &a.id, nest).map(|c| c.id.clone()).unwrap_or_default();
             let (jumped, backward) = match &v.last_src {
                 None => (true, false),
-                Some((c, l)) => (!(-1e-6..=0.5).contains(&(t - l)), *c == clip && t < *l && l - t < 0.5),
+                Some((c, l)) => (!(-1e-6..=step).contains(&(t - l)), *c == clip && t < *l && l - t < 0.5),
             };
             v.last_src = Some((clip, t));
             if share.contains(&i) {
@@ -505,6 +613,31 @@ impl MulticamUi {
             }
         }
 
+        // 交代で読むタイル
+        if let Some(turns) = &self.turns {
+            let shots = self.angles.iter().zip(&mc_angles).filter(|(v, _)| v.turn).filter_map(|(v, a)| {
+                let k = v.key.as_ref()?;
+                let t = angle_tile_time(mc, &a.id, nest, fd).0.max(0.0);
+                Some((v.id.clone(), lemonteavideo_playback::turns::Shot { path: k.path.clone()?, stream: k.stream, size: (k.w, k.h), matrix: k.matrix, t }))
+            });
+            turns.want(shots.collect(), playing);
+            for v in self.angles.iter_mut().filter(|v| v.turn) {
+                match turns.take(&v.id) {
+                    Some(Ok(f)) => {
+                        let img = lemonteavideo_ui::rgba_image(f.width as usize, f.height as usize, &f.data);
+                        match &mut v.texture {
+                            Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                            None => v.texture = Some(ui.ctx().load_texture(format!("mc-{}", v.id), img, egui::TextureOptions::LINEAR)),
+                        }
+                        v.error = None;
+                        self.tile_updates += 1;
+                    }
+                    Some(Err(e)) => v.error = Some(e),
+                    None => {}
+                }
+            }
+        }
+
         // 再生位置のクリップの音声の扱い（どのアングルの音が鳴っているか）
         let audio_mode = doc.multicam_clip_at(pos).and_then(|(_, c)| match c.source {
             ClipSource::Sequence { audio_mode, .. } => Some(audio_mode),
@@ -518,24 +651,37 @@ impl MulticamUi {
         let mut resync_remove: Option<(String, Rational)> = None;
         let mut audio_change: Option<(String, lemonteavideo_core::AngleAudio)> = None;
         let mut track_change: Option<(String, bool)> = None;
+        let mut turned: Option<(usize, lemonteavideo_core::vr::VrView)> = None;
+        let mut turn_stopped = false;
+        self.tile_places.clear();
         for (i, v) in self.angles.iter().enumerate() {
             let cell = Rect::from_min_size(pos2(grid.left() + (i % cols) as f32 * cw, grid.top() + (i / cols) as f32 * ch), vec2(cw, ch)).shrink(3.0);
             let w = cell.width().min(cell.height() * aspect);
             let img = Rect::from_center_size(cell.center(), vec2(w, w / aspect));
             painter.rect_filled(img, 0.0, Color32::from_gray(10));
+            self.tile_places.push(img);
             let off = mc.angle_offset(&mc_angles[i].id, Rational::from_seconds_f64(nest, 1_000_000)).as_f64();
             // このアングルに素材がない時刻（収録の前後・クリップの間の空白）は、収録の端のフレームを止めて出し、
             // 少し暗くして下に小さく「収録前」などの帯を重ねる (絵は見えるように控えめに)
             let gap = if v.audio_only { None } else { angle_tile_time(mc, &mc_angles[i].id, nest, fd).1 };
-            if let Some(tex) = &v.texture {
-                painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            match (v.same_as.map_or(&v.texture, |j| &self.angles[j].texture), &views[i]) {
+                (Some(tex), Some(t)) => {
+                    painter.with_clip_rect(img.intersect(rect)).add(lemonteavideo_ui::look::mesh(tex.id(), tex.resolution(), &t.view, img, Color32::WHITE));
+                }
+                (Some(tex), None) => {
+                    painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                _ => {}
             }
             if let Some(g) = gap {
                 painter.rect_filled(img, 0.0, Color32::from_black_alpha(70));
                 let galley = painter.layout_no_wrap(g.label().into(), FontId::proportional(12.0), Color32::from_gray(235));
-                let band = Rect::from_min_max(pos2(img.left(), img.bottom() - galley.size().y - 6.0), img.right_bottom());
-                painter.rect_filled(band, 0.0, Color32::from_black_alpha(140));
-                painter.galley(pos2(band.center().x - galley.size().x * 0.5, band.top() + 3.0), galley, Color32::WHITE);
+                // 帯の文が入らない小さいタイルは、暗くするだけ
+                if galley.size().x + 6.0 <= img.width() {
+                    let band = Rect::from_min_max(pos2(img.left(), img.bottom() - galley.size().y - 6.0), img.right_bottom());
+                    painter.rect_filled(band, 0.0, Color32::from_black_alpha(140));
+                    painter.galley(pos2(band.center().x - galley.size().x * 0.5, band.top() + 3.0), galley, Color32::WHITE);
+                }
             }
             let active = active_angle.as_deref() == Some(v.id.as_str());
             // アングルの色（タイムラインのクリップと同じ）の枠。使用中のアングルは太い白の枠（アングルの色と重ならない）
@@ -553,10 +699,16 @@ impl MulticamUi {
             // プロキシで表示しているタイルにだけ「(プロキシ)」を付ける (元素材のときは何も付けない。メインのプレビューの印と同じ方針)
             // 「(使用中の丸) 番号 名前 (鳴っている音声の音符) (プロキシ)」。丸と音符はアイコン
             let text_col = if active { Color32::BLACK } else { Color32::WHITE };
-            let name_g = painter.layout_no_wrap(format!("{} {}", i + 1, v.name), FontId::proportional(13.0), text_col);
+            // 小さいタイルでは、札が絵を隠して隣にはみ出すので、小さい字にして、入らないもの（「(プロキシ)」、次に名前）を省く
+            let label_px = if img.height() < 70.0 { 10.0 } else { 13.0 };
+            let room = img.width() - 16.0 - if active { 15.0 } else { 0.0 } - if sounding { 17.0 } else { 0.0 };
+            let lay = |s: String, col: Color32| painter.layout_no_wrap(s, FontId::proportional(label_px), col);
+            let full_g = lay(format!("{} {}", i + 1, v.name), text_col);
+            let named = full_g.size().x <= room;
+            let name_g = if named { full_g } else { lay(format!("{}", i + 1), text_col) };
             // メインのプレビューの「プロキシ」の印と同じ青系 (白い地の使用中のアングルでは濃く)
             let proxy_col = if active { Color32::from_rgb(20, 80, 170) } else { Color32::from_rgb(130, 185, 255) };
-            let proxy_g = v.using_proxy.then(|| painter.layout_no_wrap(tr!(" (プロキシ)").into(), FontId::proportional(13.0), proxy_col));
+            let proxy_g = v.using_proxy.then(|| lay(tr!(" (プロキシ)").into(), proxy_col)).filter(|g| named && name_g.size().x + g.size().x <= room);
             let icon_w = 15.0;
             let w = if active { icon_w } else { 0.0 } + name_g.size().x + if sounding { icon_w + 2.0 } else { 0.0 } + proxy_g.as_ref().map_or(0.0, |g| g.size().x);
             let lr = Rect::from_min_size(img.left_top() + vec2(4.0, 4.0), vec2(w + 8.0, name_g.size().y + 4.0));
@@ -586,7 +738,15 @@ impl MulticamUi {
                 icons::paint_at(&painter, pos2(x0 + 8.0, img.center().y), 15.0, Icon::Audio, Color32::from_gray(170));
                 painter.galley(pos2(x0 + 20.0, img.center().y - g.size().y / 2.0), g, Color32::from_gray(170));
             }
-            let resp = ui.interact(img, egui::Id::unique(("mc-tile", &v.id)), egui::Sense::click());
+            let sense = if views[i].is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+            let resp = ui.interact(img, egui::Id::unique(("mc-tile", &v.id)), sense);
+            // VR の切り出しのアングル: ドラッグで向き、ホイールで画角
+            if let Some(t) = &views[i] {
+                if let Some(new) = crate::vr_ui::steer(ui, &resp, img, &t.view, t.view.focal(img.width() as f64, img.height() as f64) as f32) {
+                    turned = Some((i, new));
+                }
+                turn_stopped |= resp.drag_stopped();
+            }
             if resp.clicked() {
                 if v.audio_only {
                     // 音声だけのアングルは映像に使えないので、クリックで音声をこのアングルにする
@@ -604,6 +764,9 @@ impl MulticamUi {
                     tr!("クリック: 再生位置のクリップ全体をこのアングルに (再生中は、ここから先) / 右クリック: 音声・同期位置\n名前の後ろの音符 = 今鳴っている音声")
                 }
             };
+            // 札に名前が入らないタイルは、マウスを乗せると出す
+            let hover = if named { hover.to_string() } else { format!("{} {}\n{hover}", i + 1, v.name) };
+            let hover = if views[i].is_some() { format!("{hover}\n{}", tr!("ドラッグ: このカメラの向き / ホイール: 画角")) } else { hover };
             resp.on_hover_text(hover).context_menu(|ui| {
                 ui.label(egui::RichText::new(tr!("音声")).strong());
                 let key = if i < 9 { format!("  Shift+{}", i + 1) } else { String::new() };
@@ -693,6 +856,19 @@ impl MulticamUi {
         if let Some(i) = clicked {
             *msg = Some(doc.switch_angle(i).unwrap_or_else(|e| e));
         }
+        if let Some((t, new)) = turned.and_then(|(i, new)| Some((views[i].as_ref()?, new))) {
+            // キーフレームのある値は、再生位置のコマに置く
+            let fps = mc.settings.frame_rate;
+            let at = Rational::from_seconds_f64(nest + 0.5 / fps.as_f64().max(1.0), 1_000_000).snap_to_frame(fps);
+            if let Some(c) = crate::vr_ui::values_cmd(&mc_id, &t.clip, at, &t.view, &new) {
+                if let Err(e) = doc.apply_merged(c, &format!("vrt:{}", t.clip.id)) {
+                    *msg = Some(e);
+                }
+            }
+        }
+        if turn_stopped {
+            doc.editor.end_merge();
+        }
         if let Some((mode, in_out)) = audio_set {
             *msg = Some(doc.set_multicam_audio(mode, in_out).unwrap_or_else(|e| e));
         }
@@ -763,7 +939,7 @@ mod tests {
         let v = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "cam".into() }).unwrap().created[0].clone();
         let info = MediaInfo { video_tracks: Vec::new(),
             duration: r(100),
-            video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(10), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None , scan: None, sample_aspect: None, hdr: None }),
+            video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(10), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None , scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }),
             audio: vec![],
         };
         let m = ed.apply(Command::AddMedia { path: "x.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();

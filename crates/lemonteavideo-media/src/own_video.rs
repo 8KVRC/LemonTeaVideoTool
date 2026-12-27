@@ -31,7 +31,9 @@ enum Way {
 #[derive(Debug, PartialEq)]
 struct Split {
     way: Way,
+    /// 色の行列と、原色・曲線（小さい映像は、行列だけが BT.601 のことがある: `codecs::Work::tags`）
     color: ColorSpace,
+    primaries: ColorSpace,
     /// 入力まで (`-i` の値も)
     inputs: Vec<String>,
     /// 入力の数
@@ -80,7 +82,9 @@ fn split(args: &[String]) -> Option<Split> {
     let mut options = vec!["-c:v".to_string(), encoder(args)?.to_string()];
     let last_input = args.iter().rposition(|a| a == "-i")? + 1;
     let (mut picture, mut maps, mut rest) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut quality, mut bps, mut buffer, mut average, mut color) = (95, None, None, false, ColorSpace::Bt709);
+    let (mut quality, mut bps, mut buffer, mut average, mut color) = (95, None, None, None, ColorSpace::Bt709);
+    let (mut primaries, mut fixed) = (None, false);
+    let sd = |v: &str| if v == "smpte170m" || v == "bt470bg" { ColorSpace::Bt601 } else { ColorSpace::Bt709 };
     let mut i = last_input + 1;
     while i + 1 < args.len() {
         let (k, v) = (args[i].as_str(), args[i + 1].as_str());
@@ -92,12 +96,13 @@ fn split(args: &[String]) -> Option<Split> {
             "-q:v" | "-g" | "-motion_est" | "-max_strips" | "-min_strips" | "-skip_empty_cb" | "-max_extra_cb_iterations" | "-strip_number_adaptivity" if kind.is_none() => options.extend(pair),
             "-vf" | "-filter:v" | "-r" | "-r:v" => picture.extend(pair),
             "-c:v" | "-codec:v" | "-vcodec" | "-c:v:0" => {}
-            "-rate_control" => average = v != "quality",
-            "-quality" | "-q:v" => quality = v.parse().unwrap_or(quality),
+            "-rate_control" => average = Some(v != "quality"),
+            "-quality" | "-q:v" => (quality, fixed) = (v.parse().unwrap_or(quality), true),
             "-b:v" => bps = kbps(v),
             "-bufsize" => buffer = kbps(v),
-            "-colorspace" => color = if v == "smpte170m" || v == "bt470bg" { ColorSpace::Bt601 } else { ColorSpace::Bt709 },
-            "-color_primaries" | "-color_trc" | "-color_range" | "-maxrate" | "-g" | "-pix_fmt" | "-fps_mode" | "-profile:v" | "-preset" => {}
+            "-colorspace" => color = sd(v),
+            "-color_primaries" => primaries = Some(sd(v)),
+            "-color_trc" | "-color_range" | "-maxrate" | "-g" | "-pix_fmt" | "-fps_mode" | "-profile:v" | "-preset" => {}
             // 値のない引数
             _ if v.starts_with('-') && v.parse::<f64>().is_err() || i > args.len() - 1 => {
                 rest.push(args[i - 2].clone());
@@ -106,18 +111,20 @@ fn split(args: &[String]) -> Option<Split> {
             _ => rest.extend(pair),
         }
     }
+    // 「-b:v 5M」だけを書いたときも、ほかのエンコーダーと同じく、そのビットレートで作る
+    let average = average.unwrap_or(!fixed);
     let way = |kind: Kind| Way::Os(kind, match bps.filter(|_| average) {
         Some(b) => Rate::Average { bps: b.max(1000), buffer_ms: buffer.map_or(5000, |x| (x as u64 * 1000 / b.max(1) as u64).clamp(500, 20_000) as u32) },
         None => Rate::Quality(quality),
     });
     let way = kind.map_or_else(|| Way::Parts(options), way);
     let inputs = args[..=last_input].to_vec();
-    Some(Split { way, color, count: inputs.iter().filter(|a| *a == "-i").count(), inputs, picture, maps, rest, output: args.last()?.clone() })
+    Some(Split { way, color, primaries: primaries.unwrap_or(color), count: inputs.iter().filter(|a| *a == "-i").count(), inputs, picture, maps, rest, output: args.last()?.clone() })
 }
 
 /// OS のエンコーダーの設定
-fn settings(kind: Kind, rate: Rate, color: ColorSpace, (width, height): (u32, u32), fps: Rational) -> Settings {
-    Settings { kind, width, height, fps, rate, key_seconds: crate::codecs::KEY_SECONDS, color }
+fn settings(kind: Kind, rate: Rate, s: &Split, (width, height): (u32, u32), fps: Rational) -> Settings {
+    Settings { kind, width, height, fps, rate, key_seconds: crate::codecs::KEY_SECONDS, color: s.color, primaries: s.primaries }
 }
 
 impl Way {
@@ -144,7 +151,15 @@ impl Split {
         a.extend(["-map".to_string(), map.to_string()]);
         a.extend(self.picture.iter().cloned());
         a.extend(["-fps_mode", "cfr", "-an", "-sn", "-dn", "-pix_fmt", "yuv420p", "-strict", "-1", "-f", "yuv4mpegpipe", "pipe:1"].map(String::from));
+        if self.restarts() {
+            a.extend(["-map", "0:a?", "-c", "copy", "-f", "null", "-"].map(String::from));
+        }
         a
+    }
+
+    /// 元が TS・PS か (`probe::restarts_clock`)。映像を読む回とまとめる回で、同じトラックを選んでおく
+    fn restarts(&self) -> bool {
+        self.inputs.iter().position(|x| x == "-i").and_then(|i| self.inputs.get(i + 1)).is_some_and(|p| crate::probe::restarts_clock(Path::new(p)))
     }
 
     /// 2. できた映像 `made` (1 秒に `fps` コマ) と、残りをまとめる引数。`at` は、映像の `-map` の位置
@@ -162,6 +177,9 @@ impl Split {
         a.extend(self.rest.iter().cloned());
         // コマの数は、書かないと、AVI では時刻の単位から決まってしまう (`make::avi_rate`)
         a.extend(s(&["-c:v", "copy", "-r", &format!("{}/{}", fps.num(), fps.den()), &self.output]));
+        if self.restarts() {
+            a.extend(s(&["-map", "0:v", "-map", "0:a?", "-c", "copy", "-f", "null", "-"]));
+        }
         a
     }
 }
@@ -197,7 +215,7 @@ pub fn works(args: &[String], size: (u32, u32), rate: Rational) -> Option<bool> 
     a.extend(args.iter().cloned());
     a.push(String::new());
     kind_of(args)?;
-    Some(split(&a).is_some_and(|s| matches!(s.way, Way::Os(k, r) if wmv_encoder::works(&settings(k, r, s.color, size, rate)))))
+    Some(split(&a).is_some_and(|s| matches!(s.way, Way::Os(k, r) if wmv_encoder::works(&settings(k, r, &s, size, rate)))))
 }
 
 /// このアプリで映像を作る引数なら、それで作る (ffmpeg に任せるなら None)
@@ -216,7 +234,7 @@ pub fn try_part(exe: &Path, args: &[String], out: &Path, cancel: &AtomicBool) ->
         let mut r = BufReader::with_capacity(4 << 20, o);
         let mut line = String::new();
         r.read_line(&mut line).map_err(|e| e.to_string())?;
-        let (size, fps) = header(&line).ok_or("映像が来ません")?;
+        let (size, fps) = header(&line).ok_or_else(|| tr!("映像が来ません").to_string())?;
         let one = size.0 as usize * size.1 as usize * 3 / 2;
         loop {
             line.clear();
@@ -294,7 +312,7 @@ fn encode(exe: &Path, s: &Split, out: impl Read, frames: &mut dyn FnMut(Rational
     let mut line = String::new();
     r.read_line(&mut line).map_err(|e| e.to_string())?;
     // ffmpeg が読めなければ、何も来ない (理由は ffmpeg の知らせに)
-    let (size, fps) = header(&line).ok_or("映像が来ません")?;
+    let (size, fps) = header(&line).ok_or_else(|| tr!("映像が来ません").to_string())?;
     let mut next = |frame: &mut [u8]| -> std::io::Result<bool> {
         let mut mark = Vec::new();
         if r.read_until(b'\n', &mut mark)? == 0 {
@@ -304,7 +322,7 @@ fn encode(exe: &Path, s: &Split, out: impl Read, frames: &mut dyn FnMut(Rational
     };
     let mut on_frame = |n: u64| on_frame(n, fps);
     match &s.way {
-        Way::Os(k, r) => wmv_encoder::encode(&mut next, &settings(*k, *r, s.color, size, fps), made, cancel, &mut on_frame).map(|_| ())?,
+        Way::Os(k, r) => wmv_encoder::encode(&mut next, &settings(*k, *r, s, size, fps), made, cancel, &mut on_frame).map(|_| ())?,
         Way::Parts(a) => parts::encode(exe, &mut next, size, fps, a, rgb_from(a, s.color), frames(fps), made, cancel, &mut on_frame)?,
     }
     Ok(fps)
@@ -363,6 +381,14 @@ mod tests {
         let s = split(&v("-i in.mov -map 0:0 -map 0:1 -c copy -vf scale=640:480 -c:v cinepak -q:v 3 -g 30 -colorspace bt709 out.avi")).unwrap();
         assert_eq!((s.way.clone(), s.color), (Way::Parts(v("-c:v cinepak -q:v 3 -g 30")), ColorSpace::Bt709));
         assert_eq!(s.join("p.mov", sixty, Some(0)).join(" "), "-i in.mov -i p.mov -map 1:0 -map 0:1 -c copy -c:v copy -r 60/1 out.avi");
+        // ビットレートだけを書いたら、そのビットレートで。画質も書いてあれば画質で
+        let way = |x: &str| split(&v(&format!("-i in.mov -c:v vc1_mf {x} out.mkv"))).unwrap().way;
+        assert_eq!(way("-b:v 5M"), Way::Os(Kind::Vc1, Rate::Average { bps: 5_000_000, buffer_ms: 5000 }));
+        assert_eq!(way("-quality 80 -b:v 5M"), Way::Os(Kind::Vc1, Rate::Quality(80)));
+        assert_eq!(way("-rate_control quality -b:v 5M"), Way::Os(Kind::Vc1, Rate::Quality(95)));
+        // 小さい映像は、行列だけが BT.601 (原色は元のまま)
+        let s = split(&v("-i in.mov -c:v vc1_mf -color_primaries bt709 -color_trc bt709 -colorspace smpte170m out.mkv")).unwrap();
+        assert_eq!((s.color, s.primaries), (ColorSpace::Bt601, ColorSpace::Bt709));
         // ほかのエンコーダー
         assert_eq!(split(&v("-i in.mov -c:v libx264 out.mkv")), None);
         assert_eq!(works(&v("-c:v libx264"), (640, 360), Rational::integer(30)), None);

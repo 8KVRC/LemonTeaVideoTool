@@ -48,6 +48,8 @@ pub struct Entry {
     pub source: Option<PathBuf>,
     /// 自動保存した日時
     pub saved: Option<SystemTime>,
+    /// 元のプロジェクトは、この自動保存より後に保存してある
+    pub older: bool,
 }
 
 impl Entry {
@@ -88,11 +90,36 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Entry> {
                 continue;
             }
             let source = source.map(|s| moved_source(&s, d).unwrap_or(s));
-            out.push(Entry { saved: f.metadata().and_then(|m| m.modified()).ok(), file: p, source });
+            let saved = f.metadata().and_then(|m| m.modified()).ok();
+            let older = source.as_deref().is_some_and(|s| is_older(saved, s));
+            out.push(Entry { saved, file: p, source, older });
         }
     }
     out.sort_by(|a, b| b.saved.cmp(&a.saved));
     out
+}
+
+/// 自動保存 (日時 `saved`) より後に、プロジェクト `source` が保存してあるか (ファイルシステムの日時の粗さの分は見逃す)
+fn is_older(saved: Option<SystemTime>, source: &Path) -> bool {
+    let project = std::fs::metadata(source).and_then(|m| m.modified()).ok();
+    project.zip(saved).is_some_and(|(p, s)| p.duration_since(s).is_ok_and(|d| d.as_secs() >= 2))
+}
+
+/// 自動保存のファイル `file` より後に、プロジェクト `source` が保存してあるか
+pub fn is_older_than(file: &Path, source: &Path) -> bool {
+    is_older(std::fs::metadata(file).and_then(|m| m.modified()).ok(), source)
+}
+
+/// 保存できたプロジェクトの、前の自動保存（落ちた・終わった動画編集が書いたもの）を消す。残しておくと、次の起動で「保存していない作業」として出て、
+/// 復元して保存すると、新しい内容を古い内容で上書きしてしまう
+fn forget(project: &Path) {
+    let dirs: Vec<PathBuf> = dir_for(Some(project)).into_iter().chain(dir_for(None)).collect();
+    let same = |a: &Path| std::path::absolute(a).ok().map(|p| p.to_string_lossy().to_lowercase());
+    for e in list(&dirs).iter().filter(|e| e.older || e.source.as_deref().is_some_and(|s| is_older(e.saved.map(|t| t - std::time::Duration::from_secs(2)), s))) {
+        if e.source.as_deref().is_some_and(|s| same(s) == same(project)) {
+            let _ = std::fs::remove_file(&e.file);
+        }
+    }
 }
 
 /// 元のプロジェクト `source` がなく、自動保存のフォルダ `dir` の上に同じ名前のプロジェクトがあれば、それ
@@ -164,6 +191,12 @@ pub struct AutoSaver {
     error_shown: bool,
     /// プロジェクトのフォルダに書けなかったので、既定の保存先 (ドキュメント) に書く
     fallback: bool,
+    /// 書けなくなる前に書いてあったもの（あとで書けたら・保存したら消す）
+    leftover: Vec<PathBuf>,
+    /// プロジェクトのファイルの日時（変わったら、保存した）
+    saved_at: Option<SystemTime>,
+    /// 今の `tick` で、開いたばかり
+    opened: bool,
     /// 書けなかったので、この時刻になったら (変更がなくても) もう一度書く
     retry: Option<Instant>,
     /// シャットダウンに備えて預けた編集 (Doc の番号, 編集の版, 変更があるか, 場所)
@@ -182,7 +215,16 @@ impl AutoSaver {
         if let Some(f) = self.file.take() {
             self.remove(f);
         }
+        self.clear_leftover();
         self.written_rev = None;
+    }
+
+    fn clear_leftover(&mut self) {
+        for f in std::mem::take(&mut self.leftover) {
+            if self.file.as_ref() != Some(&f) {
+                self.remove(f);
+            }
+        }
     }
 
     /// 別のプロジェクトに替わったら、今のプロジェクトの自動保存を消す（「保存せずに開く」など。開けなかった・やめたときは残す）
@@ -204,13 +246,14 @@ impl AutoSaver {
                 Ok(Ok(())) => {
                     self.error_shown = false;
                     self.retry = None;
+                    self.clear_leftover();
                 }
                 r => {
                     // 書けた印を消して、少し待ってから書き直す。次は既定の保存先へ
                     self.written_rev = None;
                     self.retry = Some(Instant::now() + std::time::Duration::from_secs(RETRY_SECS));
                     self.fallback = true;
-                    self.file = None;
+                    self.leftover.extend(self.file.take());
                     self.set_error(match r {
                         Ok(Err(e)) => e,
                         _ => tr!("自動保存の途中で問題が起きました").into(),
@@ -254,6 +297,9 @@ impl AutoSaver {
                 self.discard();
             }
             self.wait();
+            self.leftover.clear();
+            // 開いたばかりのときの日時の変わりは、保存ではない (名前を付けて保存したときは、保存)
+            self.opened = self.key.as_ref().is_none_or(|k| k.0 != doc.id);
             self.key = Some(key);
             self.file = self.adopt.take();
             self.written_rev = None;
@@ -263,11 +309,20 @@ impl AutoSaver {
             self.fallback = false;
             self.retry = None;
         }
+        // 保存した: 前に落ちたときなどの、古い自動保存はもういらない (読んで確かめるので、裏で)
+        let at = doc.saved_at();
+        if std::mem::replace(&mut self.saved_at, at) != at && !doc.editor.dirty {
+            if let (Some(p), Some(_)) = (doc.path.clone().filter(|_| !std::mem::take(&mut self.opened)), at) {
+                std::thread::spawn(move || forget(&p));
+            }
+        }
+        self.opened = false;
         if !doc.editor.dirty {
             if self.job.is_none() {
                 if let Some(f) = self.file.take() {
                     let _ = std::fs::remove_file(f);
                 }
+                self.clear_leftover();
             }
             self.written_rev = None;
             self.dirty_since = None;
@@ -308,7 +363,10 @@ impl AutoSaver {
                 Some(p) => p.file_stem()?.to_string_lossy().into_owned(),
                 None => tf!("無題 {}", stamp()),
             };
-            Some(dir.join(format!("{name}.ltvproj")))
+            let file = dir.join(format!("{name}.ltvproj"));
+            // 同じプロジェクトを開いている、ほかの動画編集が書いているなら、別の名前で (互いに上書き・削除しないように)
+            let taken = read_meta(&file).is_some_and(|(_, pid, started)| pid != 0 && pid != std::process::id() && process::alive(pid) && (started == 0 || process::started(pid) == Some(started)));
+            Some(if taken { dir.join(format!("{name} {}.ltvproj", std::process::id())) } else { file })
         })
     }
 
@@ -338,7 +396,11 @@ pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> st
     }
     // 素材の相対パスは元のプロジェクトのまま（io::save と違い、自動保存のフォルダから数え直さない）
     let tmp = file.with_extension("ltvproj.tmp");
-    std::fs::write(&tmp, io::to_string(&p))?;
+    // ディスクに書き終えてから置き換える（置き換えだけが先に記録されると、直後の停電・ブルースクリーンで、前の自動保存も失う）
+    let mut f = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, io::to_string(&p).as_bytes())?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, file)
 }
 
@@ -525,6 +587,32 @@ mod tests {
         doc.save_as(path2.clone()).unwrap();
         s.tick_secs(&doc, Some(0));
         assert!(!file.exists());
+        // 前に落ちた動画編集が残した、同じプロジェクトの古い自動保存: 保存すると消える。ほかのプロジェクトのものは残る
+        let stale = |name: &str, source: &Path| {
+            let f = dir.join(DIR_NAME).join(name);
+            write(&doc.editor.project, Some(source), &f).unwrap();
+            let s = std::fs::read_to_string(&f).unwrap().replace(&format!("\"pid\": {}", std::process::id()), "\"pid\": 0");
+            std::fs::write(&f, s).unwrap();
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+            f
+        };
+        let (old, other) = (stale("old.ltvproj", &path2), stale("other.ltvproj", &dir.join("else.ltvproj")));
+        assert!(find_for(&path2).is_some_and(|e| e.older), "保存したファイルの方が新しい");
+        // 開いただけでは消さない (復元するかを選べるように)
+        let mut fresh = AutoSaver::default();
+        fresh.tick_secs(&doc, Some(0));
+        fresh.tick_secs(&doc, Some(0));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(old.exists());
+        crate::timeline_ui::add_track(&mut doc, lemonteavideo_core::TrackKind::Audio).unwrap();
+        fresh.tick_secs(&doc, Some(3600));
+        doc.save().unwrap();
+        fresh.tick_secs(&doc, Some(3600));
+        let t0 = Instant::now();
+        while old.exists() && t0.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!old.exists() && other.exists());
         drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
     }

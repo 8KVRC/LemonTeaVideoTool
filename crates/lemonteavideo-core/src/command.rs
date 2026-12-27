@@ -28,6 +28,11 @@ pub enum Command {
         media_id: String,
         proxy: Option<ProxyRef>,
     },
+    /// 素材の VR の映像の種類を手で決める（メタデータのない録画など）。`flat` は「VR ではない」、None はファイルのメタデータのとおりに戻す
+    SetMediaVr {
+        media_id: String,
+        vr: Option<crate::vr::Vr>,
+    },
     /// 素材の映像の処理（インターレース解除・クロップ・画素の縦横比など）を設定する。何もしない設定なら外す。
     /// 処理が変わると、前の処理で作ったプロキシは使わなくなる（`Media::proxy_matches_fx`。作り直す）
     SetMediaFx {
@@ -81,6 +86,12 @@ pub enum Command {
         #[serde(default)]
         before: Option<String>,
     },
+    /// フォルダの一覧の並びを変える: `folder_ids` をこの順に、フォルダ `before` の前（None は最後）へ。入っている所は変えない（`MoveToFolder`）
+    ReorderFolders {
+        folder_ids: Vec<String>,
+        #[serde(default)]
+        before: Option<String>,
+    },
     /// タイムライン・グループの一覧の並びを変える: `timeline_ids` をこの順に、`before` の前（None は最後）へ
     ReorderTimelines {
         timeline_ids: Vec<String>,
@@ -114,7 +125,7 @@ pub enum Command {
         angle_id: String,
         offset: Rational,
     },
-    /// アングルの、ネスト内の時刻 `at` のクリップだけ同期位置を変える（位置と長さはそのまま、素材の中身をずらす）。
+    /// アングルの、ネスト内の時刻 `at` のクリップだけ同期位置を変える（頭の位置はそのまま、素材の中身をずらす）。
     /// 組の音声トラックの同じ区間のクリップも同じだけずらす（音声のクリップが区間の端をまたいでいれば、そこで分ける）。
     /// 途中から大きくずれたアングルを、分割したあとその部分だけ合わせ直すときに使う
     SetAngleOffsetAt {
@@ -458,6 +469,14 @@ pub enum Command {
         clip_id: String,
         stabilize: Option<Stabilize>,
     },
+    /// クリップの VR での向き（`VrView`）を設定・解除する（None で解除）。映像のトラックのクリップだけ。`kind` が VR の種類なら、VR の映像を普通の
+    /// 画面に切り出す（VR のタイムラインでは、正面と水平を直す）。`kind` が `flat` なら、VR のタイムラインの空間に置く向き・大きさ・距離。
+    /// 切り出しを付ける・外すときは、画面の中での大きさが変わらないように拡大を直す
+    SetClipVr {
+        timeline_id: String,
+        clip_id: String,
+        vr: Option<crate::vr::VrView>,
+    },
     /// 色補正（基本補正・色相環・トーンカーブ・LUT）を設定・解除する（None で解除）。映像のクリップだけ。タイムラインの「色拡張」がオンのときだけ設定できる
     SetClipColor {
         timeline_id: String,
@@ -791,7 +810,12 @@ fn adjust_layout(p: &mut Project, timeline_id: &str, from: (u32, u32), to: (u32,
                     let base = (b.width, b.height);
                     b.ratio = if keep { same_aspect_ratio(mode, base, (from[0], from[1]), (to[0], to[1]), r0) } else { mode.ratio(base, (to[0], to[1])) };
                 }
-                if let (true, Some(g)) = (in_group, b.group) {
+                // VR から切り出した画面は、いつもタイムラインと同じ大きさなので、拡大は変えない（位置だけを直す）
+                let vr = c.reframed();
+                if vr {
+                    b.group_ratio = b.ratio;
+                }
+                if let (true, Some(g)) = (in_group && !vr, b.group) {
                     let base = (g[0], g[1]);
                     b.group_ratio = if keep { same_aspect_ratio(mode, base, (from[0], from[1]), (to[0], to[1]), g0) } else { mode.ratio(base, (to[0], to[1])) };
                 }
@@ -852,6 +876,9 @@ pub struct NewAngle {
     pub name: Option<String>,
     #[serde(default)]
     pub offset: Rational,
+    /// VR の映像なら、このアングルに切り出す向きと画角（`Clip::vr`）。1 本の録画を、向きの違う何台ものカメラにするとき
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr: Option<crate::vr::VrView>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -879,7 +906,7 @@ fn check_locked(p: &Project, cmd: &Command) -> CResult<()> {
         Command::DeleteClip { timeline_id, clip_id } | Command::SplitClip { timeline_id, clip_id, .. } | Command::TrimClip { timeline_id, clip_id, .. } => (timeline_id, vec![clip_id], None),
         Command::JoinClips { timeline_id, clip_id } | Command::SetClipAngle { timeline_id, clip_id, .. } | Command::InsertFreezeFrame { timeline_id, clip_id, .. } => (timeline_id, vec![clip_id], None),
         Command::MoveClip { timeline_id, clip_id, track_id, .. } => (timeline_id, vec![clip_id], track_id.as_deref()),
-        Command::MoveClips { timeline_id, clip_ids, .. } | Command::RippleDelete { timeline_id, clip_ids } | Command::SetClipDuration { timeline_id, clip_ids, .. } => (timeline_id, clip_ids.iter().map(|s| s.as_str()).collect(), None),
+        Command::MoveClips { timeline_id, clip_ids, .. } | Command::RippleDelete { timeline_id, clip_ids } | Command::SetClipDuration { timeline_id, clip_ids, .. } | Command::SetClipSpeed { timeline_id, clip_ids, .. } => (timeline_id, clip_ids.iter().map(|s| s.as_str()).collect(), None),
         Command::TrimClips { timeline_id, trims } => (timeline_id, trims.iter().map(|t| t.clip_id.as_str()).collect(), None),
         Command::SwapClips { timeline_id, clip_a, clip_b, .. } => (timeline_id, vec![clip_a, clip_b], None),
         Command::AddClip { timeline_id, track_id, .. } | Command::CloseGap { timeline_id, track_id, .. } | Command::SwitchAngleAt { timeline_id, track_id, .. } | Command::SetMulticamAudioRange { timeline_id, track_id, .. } => (timeline_id, Vec::new(), Some(track_id)),
@@ -1055,6 +1082,9 @@ fn param_allowed(s: &Sequence, clip_id: &str, param: crate::keyframe::Param) -> 
     if param == Param::StabStrength && c.stabilize.is_none() {
         return Err(CommandError::Invalid(tf!("{} を使うには、先に手ブレ補正を付けてください", param.label())));
     }
+    if param.is_vr() && c.vr.is_none() {
+        return Err(CommandError::Invalid(tf!("{} を使うには、先に VR の切り出しを付けてください", param.label())));
+    }
     if (param.is_color() || param == Param::KeySpill) && !s.settings.color_extended {
         return Err(CommandError::Invalid(tf!("{} は色を変えるので、タイムライン設定で「色拡張」をオンにしてください", param.label())));
     }
@@ -1068,6 +1098,10 @@ fn pan_allowed(s: &Sequence, clip_id: &str) -> Result<(), CommandError> {
         return Err(CommandError::Invalid(tr!("パンは音声トラックの素材のクリップにだけ使えます").into()));
     }
     Ok(())
+}
+
+fn bad_vr(n: &str) -> CommandError {
+    CommandError::Invalid(tf!("VR の向きの {n} が使えない値です (kind は 180_lr・180・360・360_tb・360_lr・flat、pitch は -90〜90、fov は 10〜150、distance は 0.3〜100)"))
 }
 
 fn clip_mut<'a>(p: &'a mut Project, seq_id: &str, clip_id: &str) -> CResult<&'a mut Clip> {
@@ -1160,6 +1194,12 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
     match cmd {
         Command::AddMedia { path, info, proxy, fingerprint } => {
             let id = p.alloc_id("m");
+            // ファイルに書かれた向きのとおりに見せる。同じファイルの素材がもうあれば、それと同じ向き（処理はファイルごとに 1 つなので、
+            // 別の向きにすると、前からあるクリップの見え方まで変わる）
+            let turn = match p.media.iter().find(|m| m.path == *path) {
+                Some(m) => m.fx.as_ref().map(|f| f.turn).unwrap_or_default(),
+                None => info.as_ref().and_then(|i| i.video.as_ref()).map(|v| v.turn).unwrap_or_default(),
+            };
             p.media.push(Media {
                 id: id.clone(),
                 path: path.clone(),
@@ -1169,7 +1209,8 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 info: info.clone(),
                 proxy: proxy.clone(),
                 folder: None,
-                fx: None,
+                fx: (!turn.is_none() && turn.is_valid()).then(|| crate::source::SourceFx { turn, ..Default::default() }),
+                vr: None,
                 // 素材の読み込みのプラグインで変換した中間ファイルなら、元のファイルとプラグインを残す
                 extra: crate::io::imported_extra(path),
             });
@@ -1178,6 +1219,13 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
         Command::SetProxy { media_id, proxy } => {
             let m = p.media.iter_mut().find(|m| &m.id == media_id).ok_or_else(|| nf("media", media_id))?;
             m.proxy = proxy.clone();
+        }
+        Command::SetMediaVr { media_id, vr } => {
+            let m = p.media.iter_mut().find(|m| &m.id == media_id).ok_or_else(|| nf("media", media_id))?;
+            if m.info.as_ref().is_some_and(|i| i.video.is_none()) {
+                return Err(CommandError::Invalid(tr!("映像のない素材に、VR の種類は付けられません").into()));
+            }
+            m.vr = *vr;
         }
         Command::SetMediaFx { media_id, fx, video } => {
             let m = p.media.iter_mut().find(|m| &m.id == media_id).ok_or_else(|| nf("media", media_id))?;
@@ -1191,6 +1239,9 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 if v.is_some_and(|v| !c.fits(v.width, v.height)) {
                     return Err(CommandError::Invalid(tr!("クロップが映像からはみ出しています").into()));
                 }
+            }
+            if !fx.turn.is_valid() {
+                return Err(CommandError::Invalid(tr!("絵の向きは 0・90・180・270 度のどれかです").into()));
             }
             if fx.pixel_aspect.is_some_and(|a| a <= Rational::ZERO) {
                 return Err(CommandError::Invalid(tr!("画素の縦横比が 0 以下です").into()));
@@ -1268,6 +1319,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             }
         }
         Command::ReorderMedia { media_ids, before } => reorder(&mut p.media, |m| m.id.as_str(), media_ids, before.as_deref(), "media")?,
+        Command::ReorderFolders { folder_ids, before } => reorder(&mut p.folders, |f| f.id.as_str(), folder_ids, before.as_deref(), "folder")?,
         Command::ReorderTimelines { timeline_ids, before } => reorder(&mut p.sequences, |s| s.id.as_str(), timeline_ids, before.as_deref(), "timeline")?,
         Command::MoveToFolder { media_ids, folder_ids, folder } => {
             if let Some(dest) = folder {
@@ -1292,6 +1344,9 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 let m = p.media(&a.media_id).ok_or_else(|| nf("media", &a.media_id))?;
                 let d = m.info.as_ref().map(|i| i.duration).filter(|d| *d > Rational::ZERO);
                 durs.push(d.ok_or_else(|| CommandError::Invalid(tf!("{} の長さが分かりません (メディア情報が未取得)", a.media_id)))?);
+            }
+            if let Some(n) = angles.iter().find_map(|a| a.vr.and_then(|v| if v.kind.is_flat() { Some("kind") } else { v.invalid() })) {
+                return Err(bad_vr(n));
             }
             let min_off = angles.iter().map(|a| a.offset).min().unwrap();
             let settings = settings.clone().unwrap_or_else(|| p.settings.clone());
@@ -1336,6 +1391,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                     let mut t = Track::new(p.alloc_id("a"), TrackKind::Video, name.clone());
                     let mut c = Clip::new(p.alloc_id("c"), src.clone(), start, Rational::ZERO, d);
                     c.link = link.clone();
+                    c.vr = a.vr;
                     t.clips.push(c);
                     video_id = Some(t.id.clone());
                     video.push(t);
@@ -1407,20 +1463,18 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 .collect();
             let ids: Vec<String> = splits.iter().map(|_| p.alloc_id("c")).collect();
             let s = seq_mut(p, timeline_id)?;
-            let c = &mut s.tracks[ti].clips[ci];
-            let off = c.start - c.source_in;
-            reoffset(c, off + delta, &durs)?;
+            reoffset(&mut s.tracks[ti], ci, delta, &durs)?;
             for ((ai, x), id) in splits.into_iter().zip(ids) {
                 let k = s.tracks[ai].clip_index_at(x).unwrap();
                 split(&mut s.tracks[ai], k, x, id.clone())?;
                 out.created.push(id);
             }
             for ai in audio {
-                for c in s.tracks[ai].clips.iter_mut().filter(|c| c.start >= vs && c.end() <= ve) {
-                    let off = c.start - c.source_in;
-                    reoffset(c, off + delta, &durs)?;
+                let t = &mut s.tracks[ai];
+                for k in (0..t.clips.len()).filter(|&k| t.clips[k].start >= vs && t.clips[k].end() <= ve).collect::<Vec<_>>() {
+                    reoffset(t, k, delta, &durs)?;
                 }
-                s.tracks[ai].sort_clips();
+                t.sort_clips();
             }
         }
         Command::SetAngleAudio { timeline_id, angle_id, audio } => {
@@ -1452,13 +1506,14 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             let s = seq_mut(p, timeline_id)?;
             let (ti, ci) = s.find_clip(clip_id).ok_or_else(|| nf("clip", clip_id))?;
             let at = s.tracks[ti].clips[ci].start;
-            join(&mut s.tracks[ti], ci, &durs)?;
+            let multicam = s.kind == SequenceKind::Multicam;
+            join(&mut s.tracks[ti], ci, &durs, multicam)?;
             // マルチカメラのアングル: 組の音声トラックの同じ切れ目もつなげる（つなげられるものだけ）
             if s.kind == SequenceKind::Multicam && s.tracks[ti].angle.is_none() {
                 let angle = s.tracks[ti].id.clone();
                 for ai in s.angle_track_indices(&angle).into_iter().filter(|&i| i != ti) {
                     if let Some(k) = s.tracks[ai].clips.iter().position(|c| c.start == at) {
-                        let _ = join(&mut s.tracks[ai], k, &durs);
+                        let _ = join(&mut s.tracks[ai], k, &durs, true);
                     }
                 }
             }
@@ -1622,18 +1677,33 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             let old_ids: Vec<String> = used.iter().map(|i| s.tracks[*i].id.clone()).collect();
             let mattes: Vec<Option<TrackMatte>> = used.iter().map(|i| s.tracks[*i].matte.clone()).collect();
             // 置く場所: まとめた中で一番下の映像トラック（なければ一番下のトラック）
-            let target_ti = used.iter().copied().find(|i| s.tracks[*i].kind == TrackKind::Video).unwrap_or(used[0]);
+            // 非表示のトラックは、表示しているものをほかにまとめているなら、置く先に選ばない（全部が見えなくなる）
+            let videos = || used.iter().copied().filter(|i| s.tracks[*i].kind == TrackKind::Video);
+            let some_shown = videos().any(|i| !s.tracks[i].muted);
+            let mut target_ti = videos().find(|i| !some_shown || !s.tracks[*i].muted).unwrap_or(used[0]);
             // 音声トラックの音量・ミュート・エフェクトは、グループの中のトラックに写す（グループにしても鳴り方が変わらないように）。
             // ただしグループの音を鳴らす外のトラック（グループの音声のクリップを置くトラック）の分は、外で掛かるので写さない（二重になる）
             let free = |i: usize| !s.tracks[i].clips.iter().any(|c| !clip_ids.contains(&c.id) && c.start < t1 && t0 < c.end());
             let has_video_src = used.iter().any(|i| s.tracks[*i].kind == TrackKind::Video);
             let first_audio = used.iter().copied().find(|i| s.tracks[*i].kind == TrackKind::Audio);
-            let carrier = if has_video_src { first_audio.filter(|i| free(*i)) } else { Some(target_ti) };
+            // 音声トラックを 2 本以上まとめると、グループの音は 1 つのクリップから一緒に鳴る。置くトラックに音量・ミュート・エフェクトがあると、
+            // ほかのトラックの音にも掛かるので、そのときは全部を中に写し、何も掛けていない音声トラック（空いていなければ新しいもの）に置く
+            let plain = |i: usize| s.tracks[i].gain_db == 0.0 && !s.tracks[i].muted && s.tracks[i].audio_plugins.is_empty();
+            let is_audio = |i: &usize| s.tracks[*i].kind == TrackKind::Audio;
+            let mixed = used.iter().filter(|i| is_audio(i)).count() >= 2 && first_audio.is_some_and(|i| !plain(i));
+            let home = if mixed { used.iter().copied().chain(0..s.tracks.len()).filter(is_audio).find(|i| plain(*i) && free(*i) && !s.tracks[*i].locked) } else { None };
+            // 新しい音声トラックを差し込む所（まとめた音声トラックのすぐ下）と、その名前
+            let fresh = (mixed && home.is_none()).then(|| (used.iter().copied().filter(is_audio).max().unwrap_or(0) + 1, TrackKind::Audio.next_default_name(&s.tracks)));
+            let carrier = if mixed { None } else if has_video_src { first_audio.filter(|i| free(*i)) } else { Some(target_ti) };
             let audio_settings: Vec<Option<(f64, bool, Vec<crate::plugin::PluginEffect>)>> = used
                 .iter()
                 .map(|i| {
                     let t = &s.tracks[*i];
-                    (t.kind == TrackKind::Audio && carrier != Some(*i)).then(|| (t.gain_db, t.muted, t.audio_plugins.clone()))
+                    match t.kind {
+                        TrackKind::Audio => (carrier != Some(*i)).then(|| (t.gain_db, t.muted, t.audio_plugins.clone())),
+                        // 全部が非表示なら、外のトラックで隠れているので写さない
+                        TrackKind::Video => some_shown.then(|| (t.gain_db, t.muted, Vec::new())),
+                    }
                 })
                 .collect();
             let new_id = p.alloc_id("s");
@@ -1682,9 +1752,15 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             }
             let nest_clip = p.alloc_id("c");
             // 映像と音声の両方をまとめた場合は、音声トラックにもグループの音声のクリップを置く（波形が見える。映像とリンク）
-            let audio_ti = used.iter().copied().find(|i| s_kind_of(&src_tracks, &used, *i) == Some(TrackKind::Audio));
+            let mut audio_ti = used.iter().copied().find(|i| s_kind_of(&src_tracks, &used, *i) == Some(TrackKind::Audio));
+            if mixed {
+                audio_ti = home.or(fresh.as_ref().map(|f| f.0));
+            }
+            let fresh = fresh.map(|(at, name)| (at, Track::new(p.alloc_id("t"), TrackKind::Audio, name)));
             let has_video = used.iter().any(|i| s_kind_of(&src_tracks, &used, *i) == Some(TrackKind::Video));
-            let audio_clip = (has_video && audio_ti.is_some()).then(|| p.alloc_id("c"));
+            // 音声のクリップを置くトラックに、まとめないクリップがかかっていれば置かない（新しく足すトラックは空いている）
+            let audio_free = audio_ti.is_some_and(|i| fresh.as_ref().is_some_and(|f| f.0 == i) || p.sequence(timeline_id).is_some_and(|s| !s.tracks[i].clips.iter().any(|c| !clip_ids.contains(&c.id) && c.start < t1 && t0 < c.end())));
+            let audio_clip = (has_video && audio_free).then(|| p.alloc_id("c"));
             let link = audio_clip.as_ref().map(|c| format!("g{c}"));
             p.sequences.push(Sequence {
                 id: new_id.clone(),
@@ -1697,8 +1773,18 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 extra: Map::new(),
             });
             let s = seq_mut(p, timeline_id)?;
+            let mut cuts = cut_transitions(s);
             for t in &mut s.tracks {
                 t.clips.retain(|c| !clip_ids.contains(&c.id));
+            }
+            let new_track = fresh.as_ref().map(|f| f.1.id.clone());
+            if let Some((at, t)) = fresh {
+                s.tracks.insert(at, t);
+                target_ti += (target_ti >= at) as usize;
+            }
+            // 音声だけのグループも、音の置き場所に合わせる
+            if let Some(i) = audio_ti.filter(|_| mixed && !has_video) {
+                target_ti = i;
             }
             let t = &mut s.tracks[target_ti];
             if t.clips.iter().any(|c| c.start < t1 && t0 < c.end()) {
@@ -1711,16 +1797,24 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             t.sort_clips();
             if let (Some(ac), Some(ati)) = (&audio_clip, audio_ti) {
                 let at = &mut s.tracks[ati];
-                if !at.clips.iter().any(|c| c.start < t1 && t0 < c.end()) {
-                    let mut c = Clip::new(ac.clone(), src, t0, Rational::ZERO, t1 - t0);
-                    c.link = link;
-                    at.clips.push(c);
-                    at.sort_clips();
+                let mut c = Clip::new(ac.clone(), src, t0, Rational::ZERO, t1 - t0);
+                c.link = link;
+                at.clips.push(c);
+                at.sort_clips();
+            }
+            // まとめたクリップのすぐ後ろのクリップの、切れ目のトランジション: グループのクリップが代わりに接している所だけ残す
+            // （ほかのトラックでは切れ目がなくなり、残すと頭のフェードインに変わる）
+            for (next, prev) in cuts.iter_mut().filter(|x| clip_ids.contains(&x.1)) {
+                let before = s.find_clip(next).filter(|x| x.1 > 0).map(|(ti, ci)| &s.tracks[ti].clips[ci - 1].id);
+                if let Some(id) = before.filter(|id| **id == nest_clip || Some(*id) == audio_clip.as_ref()) {
+                    *prev = id.clone();
                 }
             }
+            drop_broken_cuts(s, &cuts);
             out.created.push(new_id);
             out.created.push(nest_clip);
             out.created.extend(audio_clip);
+            out.created.extend(new_track);
         }
         Command::SetClipMulticam { timeline_id, clip_id, multicam } => {
             let target = match &p.sequence(timeline_id).and_then(|s| s.find_clip(clip_id).map(|(ti, ci)| s.tracks[ti].clips[ci].source.clone())) {
@@ -2062,7 +2156,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             let new_id = p.alloc_id("c");
             let s = seq_mut(p, timeline_id)?;
             let (ti, ci) = s.find_clip(clip_id).ok_or_else(|| nf("clip", clip_id))?;
-            split(&mut s.tracks[ti], ci, *at, new_id.clone())?;
+            split_in(s, ti, ci, *at, new_id.clone())?;
             out.created.push(new_id);
         }
         Command::SetClipAngle { timeline_id, clip_id, angle_id } => {
@@ -2080,7 +2174,8 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             }
             let new_id = p.alloc_id("c");
             let s = seq_mut(p, timeline_id)?;
-            let t = s.tracks.iter_mut().find(|t| &t.id == track_id).ok_or_else(|| nf("track", track_id))?;
+            let ti = s.tracks.iter().position(|t| &t.id == track_id).ok_or_else(|| nf("track", track_id))?;
+            let t = &s.tracks[ti];
             let ci = t.clip_index_at(*at).ok_or_else(|| CommandError::Invalid(tf!("時刻 {at} にクリップがありません")))?;
             // 既に同じアングルなら何もしない（無駄な分割を作らない）
             if matches!(&t.clips[ci].source, ClipSource::Sequence { angle_id: Some(a), .. } if a == angle_id) {
@@ -2090,11 +2185,11 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             let target = if t.clips[ci].start == *at {
                 ci
             } else {
-                split(t, ci, *at, new_id.clone())?;
+                split_in(s, ti, ci, *at, new_id.clone())?;
                 out.created.push(new_id);
                 ci + 1
             };
-            set_angle(&mut t.clips[target], angle_id)?;
+            set_angle(&mut s.tracks[ti].clips[target], angle_id)?;
         }
         Command::SetMulticamAudioRange { timeline_id, track_id, start, end, audio_mode } => {
             let (mc_id, run_end, old_mode, split_start, split_end) = {
@@ -2139,18 +2234,18 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             let id1 = split_start.then(|| p.alloc_id("c"));
             let id2 = split_end.then(|| p.alloc_id("c"));
             let s = seq_mut(p, timeline_id)?;
-            let t = s.tracks.iter_mut().find(|t| &t.id == track_id).ok_or_else(|| nf("track", track_id))?;
+            let ti = s.tracks.iter().position(|t| &t.id == track_id).ok_or_else(|| nf("track", track_id))?;
             if let Some(id) = id1 {
-                let ci = t.clip_index_at(*start).unwrap();
-                split(t, ci, *start, id.clone())?;
+                let ci = s.tracks[ti].clip_index_at(*start).unwrap();
+                split_in(s, ti, ci, *start, id.clone())?;
                 out.created.push(id);
             }
             if let Some(id) = id2 {
-                let ci = t.clip_index_at(run_end).unwrap();
-                split(t, ci, run_end, id.clone())?;
+                let ci = s.tracks[ti].clip_index_at(run_end).unwrap();
+                split_in(s, ti, ci, run_end, id.clone())?;
                 out.created.push(id);
             }
-            for c in t.clips.iter_mut().filter(|c| c.start >= *start && c.end() <= run_end) {
+            for c in s.tracks[ti].clips.iter_mut().filter(|c| c.start >= *start && c.end() <= run_end) {
                 if let ClipSource::Sequence { timeline_id: m, audio_mode: am, .. } = &mut c.source {
                     if *m == mc_id {
                         *am = audio_mode.clone();
@@ -2240,9 +2335,9 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                     let ids: Vec<String> = (0..n_split).map(|_| p.alloc_id("c")).collect();
                     let s = seq_mut(p, timeline_id)?;
                     let mut ids = ids.into_iter();
-                    for t in s.tracks.iter_mut().filter(|t| !t.locked) {
-                        while let Some(ci) = t.clips.iter().position(|c| c.start < *at && *at < c.end()) {
-                            split(t, ci, *at, ids.next().unwrap())?;
+                    for ti in (0..s.tracks.len()).filter(|&i| !s.tracks[i].locked).collect::<Vec<_>>() {
+                        while let Some(ci) = s.tracks[ti].clips.iter().position(|c| c.start < *at && *at < c.end()) {
+                            split_in(s, ti, ci, *at, ids.next().unwrap())?;
                         }
                     }
                     // 切れ目は分割の後で数える (分割した右側は新しい ID なので、前に数えると次の切れ目のトランジションが外れる)
@@ -2488,6 +2583,29 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 c.keyframes.remove(&crate::keyframe::Param::StabStrength);
             }
         }
+        Command::SetClipVr { timeline_id, clip_id, vr } => {
+            if let Some(n) = vr.and_then(|v| v.invalid()) {
+                return Err(bad_vr(n));
+            }
+            let s = p.sequence(timeline_id).ok_or_else(|| nf("timeline", timeline_id))?;
+            let (ti, ci) = s.find_clip(clip_id).ok_or_else(|| nf("clip", clip_id))?;
+            let text = matches!(s.tracks[ti].clips[ci].source, ClipSource::Text { .. });
+            if s.tracks[ti].kind != TrackKind::Video || (text && vr.is_some_and(|v| v.kind.is_vr())) {
+                return Err(CommandError::Invalid(tr!("VR の切り出しは映像のクリップにだけ使えます").into()));
+            }
+            // 拡大 100% の大きさが、素材の大きさ ⇔ タイムラインの大きさと変わる分
+            let k = s.tracks[ti].clips[ci].picture_size(p).map_or(1.0, |(w, h)| crate::native_ratio(w, h, s.settings.width, s.settings.height));
+            let c = clip_mut(p, timeline_id, clip_id)?;
+            let cut = vr.is_some_and(|v| v.kind.is_vr());
+            if c.reframed() != cut {
+                c.rescale_picture(if cut { k } else { 1.0 / k }, cut);
+                c.layout_base = None;
+            }
+            c.vr = *vr;
+            if vr.is_none() {
+                c.keyframes.retain(|k, _| !k.is_vr());
+            }
+        }
         Command::SetClipChromaKey { timeline_id, clip_id, key } => {
             if let Some(k) = key {
                 if let Some(n) = k.invalid() {
@@ -2609,6 +2727,10 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                     }
                     c.keyframes.remove(param);
                     c.set_static(*param, param.limit(first.value));
+                    // 手で変えた値なので、配置の自動調整の前の値は捨てる（次の調整で、前の値に戻さないように）
+                    if param.is_transform() || param.is_text() {
+                        c.layout_base = None;
+                    }
                 }
             } else {
                 if param.is_color() && c.color.is_none() {
@@ -2696,6 +2818,9 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 } else {
                     c.set_static(*param, *v);
                     touched_tf |= param.is_transform();
+                    if param.is_text() {
+                        c.layout_base = None;
+                    }
                 }
             }
             if touched_tf {
@@ -2884,7 +3009,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                         let new_id = p.alloc_id("c");
                         let s = seq_mut(p, timeline_id)?;
                         let (ti, ci) = s.find_clip(&id).ok_or_else(|| nf("clip", &id))?;
-                        split(&mut s.tracks[ti], ci, at, new_id)?;
+                        split_in(s, ti, ci, at, new_id)?;
                     }
                 }
                 // 中のクリップを消し、中のマーカーを頭へ寄せてから詰める
@@ -3338,6 +3463,10 @@ fn check_settings(settings: &SequenceSettings) -> CResult<()> {
     if settings.frame_rate <= Rational::ZERO || settings.sample_rate == 0 {
         return Err(CommandError::Invalid(tr!("フレームレートとサンプリングレートは正にしてください").into()));
     }
+    let (lo, hi) = crate::vr::VrView::IPD;
+    if !(lo..=hi).contains(&settings.vr_ipd) {
+        return Err(CommandError::Invalid(tf!("瞳孔間距離は {lo}〜{hi} mm にしてください")));
+    }
     Ok(())
 }
 
@@ -3358,6 +3487,9 @@ fn check_speed(speed: Rational) -> CResult<()> {
 
 /// 長さ・速度の見込み（`lengths::plan`・`lengths::speed_plan`）のとおりに、クリップとトラックのエフェクトのキーフレームを変える
 fn apply_length_plan(s: &mut Sequence, plan: &crate::lengths::LengthPlan) -> CResult<()> {
+    if !plan.hidden.is_empty() {
+        return Err(CommandError::Invalid(tf!("リンクした音声 {} 個が、前後の音にすべて隠れてしまいます。前後の音を短くするか、「リンク」をオフにしてから変えてください", plan.hidden.len())));
+    }
     let cuts = cut_transitions(s);
     let mut touched = std::collections::BTreeSet::new();
     // 速度だけを先に変える（素材の範囲は同じなので、キーフレームは中身と一緒に伸び縮みする）
@@ -3373,7 +3505,10 @@ fn apply_length_plan(s: &mut Sequence, plan: &crate::lengths::LengthPlan) -> CRe
     for m in &plan.moves {
         let (ti, ci) = s.find_clip(&m.clip_id).ok_or_else(|| nf("clip", &m.clip_id))?;
         let c = &mut s.tracks[ti].clips[ci];
-        let (ns, ni, nd) = (m.start.unwrap_or(c.start), m.source_in.unwrap_or(c.source_in), m.duration.unwrap_or(c.duration));
+        // 頭の移動は、前のクリップの長さが変わってずれた分（トリムではない）。先に動かしてから、終わりを切る・伸ばす
+        // （まとめて `set_range` に渡すと、逆再生のクリップのキーフレームが、ずれた分だけ中身から離れる）
+        c.start = m.start.unwrap_or(c.start);
+        let (ns, ni, nd) = (c.start, m.source_in.unwrap_or(c.source_in), m.duration.unwrap_or(c.duration));
         set_range(c, ns, ni, nd);
         touched.insert(ti);
     }
@@ -3392,14 +3527,17 @@ fn apply_length_plan(s: &mut Sequence, plan: &crate::lengths::LengthPlan) -> CRe
                 match e.scaled_from {
                     None if e.by.is_negative() => close_keys(keys, e.at + e.by, e.at),
                     from => {
+                        let (still, ratio) = e.scale.unwrap_or((e.at, Rational::ONE));
                         for k in keys.iter_mut() {
                             if k.time >= e.at {
                                 k.time = k.time + e.by;
-                            } else if let Some(a) = from.filter(|a| k.time > *a) {
+                            } else if from.is_some_and(|a| k.time >= a) {
                                 // 速度を変えたクリップの上のものは、中身と同じだけ縮む・伸びる
-                                k.time = a + (k.time - a) * (e.at + e.by - a) / (e.at - a);
+                                k.time = still + (k.time - still) * ratio;
                             }
                         }
+                        // 映像とずれた音声では、前後の音に隠れる所のキーフレームが、となりのものを越えることがある
+                        crate::keyframe::normalize(keys);
                     }
                 }
             }
@@ -3524,6 +3662,25 @@ fn split_link(link: &str, at: Rational) -> String {
     format!("L{h:032x}")
 }
 
+/// `split_link` の名前を、分ける相手（同じ時刻で分けた、リンクした映像と音声）だけで使うように決める。
+/// 前に同じ時刻で分けて、離しておいたクリップが同じ名前を使っていれば、別の名前にする（使い回すと、離れたクリップまで
+/// 一緒に動く・消える）
+fn split_link_in(s: &Sequence, link: &str, at: Rational) -> String {
+    // その名前を使っているのは、いま同じ所で分けたばかりの右側だけか（すぐ左に、元のリンクのクリップが接している）
+    let ours = |t: &Track, i: usize| t.clips[i].start == at && i > 0 && t.clips[i - 1].end() == at && t.clips[i - 1].link.as_deref() == Some(link);
+    let free = |name: &str| s.tracks.iter().all(|t| (0..t.clips.len()).all(|i| t.clips[i].link.as_deref() != Some(name) || ours(t, i)));
+    let name = |k: usize| if k == 0 { split_link(link, at) } else { split_link(&format!("{link}#{k}"), at) };
+    (0..1000).map(name).find(|n| free(n)).unwrap_or_else(|| name(1000))
+}
+
+/// トラック `ti` のクリップ `ci` を `at` で分ける（`split`。リンクの名前は `split_link_in`）
+fn split_in(s: &mut Sequence, ti: usize, ci: usize, at: Rational, new_id: String) -> CResult<()> {
+    let link = s.tracks[ti].clips[ci].link.as_deref().map(|l| split_link_in(s, l, at));
+    split(&mut s.tracks[ti], ci, at, new_id)?;
+    s.tracks[ti].clips[ci + 1].link = link;
+    Ok(())
+}
+
 fn split(t: &mut Track, ci: usize, at: Rational, new_id: String) -> CResult<()> {
     let c = &t.clips[ci];
     if !(c.start < at && at < c.end()) {
@@ -3588,9 +3745,11 @@ fn angle_track_index(s: &Sequence, angle_id: &str) -> CResult<usize> {
 
 /// 映像に使えるアングルか（音声だけのアングルは使えない）
 fn video_angle_ok(p: &Project, mc_id: &str, angle_id: &str) -> CResult<()> {
-    match p.sequence(mc_id).and_then(|s| s.track(angle_id)) {
+    let Some(s) = p.sequence(mc_id) else { return Ok(()) };
+    match s.track(angle_id) {
         Some(t) if t.kind == TrackKind::Audio => Err(CommandError::Invalid(tr!("音声だけのアングルは映像には使えません").into())),
-        _ => Ok(()),
+        Some(_) => Ok(()),
+        None => Err(nf("angle", angle_id)),
     }
 }
 
@@ -3606,32 +3765,36 @@ fn media_duration_of(durs: &std::collections::HashMap<String, Rational>, c: &Cli
     }
 }
 
-/// クリップの同期位置（`start - source_in`）を `offset` にする。位置と長さはそのまま素材の中身をずらし、素材の範囲を出る分は詰める
-fn reoffset(c: &mut Clip, offset: Rational, durs: &std::collections::HashMap<String, Rational>) -> CResult<()> {
+/// クリップの同期位置（`start - source_in`）を `offset` にする。頭の位置はそのまま素材の中身をずらし、素材の範囲を出る分は詰める
+///
+/// 素材の端まで使っている側は、素材の端に付いて動く（隣のクリップは越えない）。ずらしすぎて素材の外に出た分が削れても、
+/// 戻せば長さも元に戻るように（波形のドラッグは、途中の位置を 1 つずつ当てていく）
+fn reoffset(t: &mut Track, ci: usize, delta: Rational, durs: &std::collections::HashMap<String, Rational>) -> CResult<()> {
+    let (lo, hi) = (ci.checked_sub(1).map(|i| t.clips[i].end()), t.clips.get(ci + 1).map(|c| c.start));
+    let c = &mut t.clips[ci];
     let md = media_duration_of(durs, c);
-    let mut si = c.start - offset;
-    let (mut start, mut dur) = (c.start, c.duration);
-    if si.is_negative() {
-        start = start - si;
-        dur = dur + si;
-        si = Rational::ZERO;
+    let offset = c.start - c.source_in + delta;
+    let (mut start, mut end) = (c.start, c.end());
+    if c.source_in == Rational::ZERO {
+        start = offset.max(lo.unwrap_or_else(|| start.min(Rational::ZERO)));
     }
     if let Some(md) = md {
-        if si + dur > md {
-            dur = md - si;
+        if c.source_in + c.duration == md {
+            end = hi.map_or(offset + md, |h| h.min(offset + md));
         }
+        end = end.min(offset + md);
     }
-    if dur <= Rational::ZERO {
+    start = start.max(offset);
+    if end <= start {
         return Err(CommandError::Invalid(tr!("この同期位置ではクリップの範囲に素材がありません").into()));
     }
-    c.start = start;
-    c.source_in = si;
-    c.duration = dur;
+    (c.start, c.source_in, c.duration) = (start, start - offset, end - start);
     Ok(())
 }
 
-/// トラックのクリップ `ci` を直前の隣接するクリップ（同じ素材）とつなげる。右側は左側の同期位置に合わせる
-fn join(t: &mut Track, ci: usize, durs: &std::collections::HashMap<String, Rational>) -> CResult<()> {
+/// トラックのクリップ `ci` を直前の隣接するクリップ（同じ素材）とつなげる。右側は左側の同期位置に合わせる。
+/// `whole`（マルチカメラのアングル）なら、右側が素材の終わりまで使っていれば、つなげたあとも素材の終わりまで（次のクリップの手前まで）
+fn join(t: &mut Track, ci: usize, durs: &std::collections::HashMap<String, Rational>, whole: bool) -> CResult<()> {
     if ci == 0 || t.clips[ci - 1].end() != t.clips[ci].start || t.clips[ci - 1].source != t.clips[ci].source || t.clips[ci - 1].speed != t.clips[ci].speed {
         return Err(CommandError::Invalid(tr!("直前に隣接する同じ素材のクリップがありません").into()));
     }
@@ -3644,6 +3807,7 @@ fn join(t: &mut Track, ci: usize, durs: &std::collections::HashMap<String, Ratio
     }
     let md = media_duration_of(durs, &t.clips[ci]).filter(|_| !t.clips[ci].freeze);
     let right = t.clips.remove(ci);
+    let next = t.clips.get(ci).map(|c| c.start);
     let left = &mut t.clips[ci - 1];
     if left.reverse && !left.freeze {
         // 逆再生: 右側は左側の範囲の手前 (前の時刻) に続く。左側の頭に映る所を変えずに、範囲を手前へ広げる
@@ -3662,7 +3826,11 @@ fn join(t: &mut Track, ci: usize, durs: &std::collections::HashMap<String, Ratio
     join_keyframes(left, &right);
     let mut dur = left.duration + right.duration;
     if let Some(md) = md {
-        dur = dur.min((md - left.source_in) / left.speed);
+        let all = (md - left.source_in) / left.speed;
+        if whole && right.source_end() == md {
+            dur = dur.max(next.map_or(all, |n| all.min(n - left.start)));
+        }
+        dur = dur.min(all);
     }
     left.duration = dur;
     left.transition_out = right.transition_out;
@@ -3810,13 +3978,15 @@ pub struct Editor {
     pub dirty: bool,
     /// 変更のたびに増える番号（Undo/Redo を含む）。再生エンジンなどが変更を検出するのに使う
     pub revision: u64,
+    /// 履歴に積んだ段の数（消した分も数える。`undo_mark`）
+    pushes: u64,
     /// 直前の操作のまとめキー（`apply_merged`）
     merge_key: Option<String>,
 }
 
 impl Editor {
     pub fn new(project: Project) -> Self {
-        Editor { project, undo: vec![], redo: vec![], undo_bytes: 0, dirty: false, revision: 0, merge_key: None }
+        Editor { project, undo: vec![], redo: vec![], undo_bytes: 0, pushes: 0, dirty: false, revision: 0, merge_key: None }
     }
 
     pub fn apply(&mut self, cmd: Command) -> CResult<Outcome> {
@@ -3828,8 +3998,10 @@ impl Editor {
     /// 直前の操作と `key` が同じなら、Undo の履歴を増やさない。
     pub fn apply_merged(&mut self, cmd: Command, key: &str) -> CResult<Outcome> {
         let same = self.merge_key.as_deref() == Some(key);
+        let before = self.revision;
         let r = self.apply_inner(cmd, !same);
-        if r.is_ok() {
+        // 何も変わらなかったら、段を足していない。まとめ始めると、次の変更が 1 つ前の別の操作に入ってしまう
+        if r.is_ok() && (same || self.revision != before) {
             self.merge_key = Some(key.to_string());
         }
         r
@@ -3848,8 +4020,9 @@ impl Editor {
             return Ok(Vec::new());
         }
         let same = self.merge_key.as_deref() == Some(key);
+        let before = self.revision;
         let r = self.batch_inner(cmds, !same);
-        if r.is_ok() {
+        if r.is_ok() && (same || self.revision != before) {
             self.merge_key = Some(key.to_string());
         }
         r
@@ -3867,6 +4040,10 @@ impl Editor {
                 }
             }
         }
+        // 何も変わらない操作は履歴に足さない（`apply_inner` と同じ。掴んだだけで「やり直し」が消えないように）
+        if self.project == snapshot {
+            return Ok(outs);
+        }
         if new_undo {
             self.push_undo(snapshot);
         } else {
@@ -3875,6 +4052,71 @@ impl Editor {
             self.revision += 1;
         }
         Ok(outs)
+    }
+
+    /// 裏で読んだ、ファイルに付いている VR のメタデータを、素材 `media_id` に入れる（`register_proxy` と同じく、ユーザーの操作ではない）。
+    /// ファイルから読み直せるものなので、「保存していない」にもしない
+    pub fn register_vr(&mut self, media_id: &str, path: &str, vr: crate::vr::Vr) {
+        let mut made = HashMap::new();
+        for s in self.undo.iter_mut().chain(&mut self.redo) {
+            s.set_vr(media_id, path, vr, &mut made);
+        }
+        if let Some(v) = self.project.media.iter_mut().find(|m| m.id == media_id && m.path == path).and_then(|m| m.info.as_mut()?.video.as_mut()) {
+            v.vr = vr;
+            self.revision += 1;
+        }
+    }
+
+    /// 裏で作ったプロキシを、素材 `media_id` に登録する（`path` は、作り始めたときの元のファイル）。ユーザーの操作ではないので、履歴に載せない:
+    /// 「元に戻す」は増えず、やり直しも消えない。履歴の中の同じ素材にも付けるので、元に戻しても外れない。
+    /// どこにもその素材がない・別のファイルに替わっていたら、何もせずに false
+    pub fn register_proxy(&mut self, media_id: &str, path: &str, proxy: &ProxyRef) -> bool {
+        let mut made = HashMap::new();
+        let mut found = false;
+        for s in self.undo.iter_mut().chain(&mut self.redo) {
+            found |= s.set_proxy(media_id, path, proxy, &mut made);
+        }
+        if let Some(m) = self.project.media.iter_mut().find(|m| m.id == media_id && m.path == path) {
+            m.proxy = Some(proxy.clone());
+            self.dirty = true;
+            self.revision += 1;
+            found = true;
+        }
+        found
+    }
+
+    /// 履歴の段の数（`cancel_to`）
+    /// ここまでに履歴に積んだ段の数（`join_undo` に渡す）
+    pub fn undo_mark(&self) -> u64 {
+        self.pushes
+    }
+
+    /// `mark`（`undo_mark`）のあとの操作を、1 回の「元に戻す」にまとめる（1 つのボタンで、いくつかの操作を続けて当てたとき）
+    pub fn join_undo(&mut self, mark: u64) {
+        while self.pushes > mark + 1 {
+            self.pushes -= 1;
+            if let Some(s) = self.undo.pop() {
+                self.undo_bytes -= s.bytes;
+            }
+        }
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// 断った編集を取り消す: プロジェクトを、編集の前の `before` に戻し、`len` より後ろに増えた段を捨てる。続けて動かしている途中の、
+    /// 前の分（1 段にまとめているもの）は残る
+    pub fn cancel_to(&mut self, mut before: Project, len: usize) {
+        while self.undo.len() > len {
+            if let Some(s) = self.undo.pop() {
+                self.undo_bytes -= s.bytes;
+            }
+        }
+        before.next_id = before.next_id.max(self.project.next_id);
+        self.project = before;
+        self.merge_key = None;
+        self.revision += 1;
     }
 
     /// 直前の操作に足して適用する（Undo の履歴を増やさない。取り消すと直前の操作と一緒に戻る）。
@@ -3895,6 +4137,7 @@ impl Editor {
         let snap = Snap::new(snapshot, self.undo.last());
         self.undo_bytes += snap.bytes;
         self.undo.push(snap);
+        self.pushes += 1;
         // 段の数と、大きさの目安の両方で切る (多くのクリップを何度も動かすと、1 段でも大きい)。少なくとも 20 段は残す
         while self.undo.len() > UNDO_MAX || (self.undo_bytes > UNDO_BYTES && self.undo.len() > 20) {
             self.undo_bytes -= self.undo.remove(0).bytes;
@@ -3909,7 +4152,7 @@ impl Editor {
         match apply(&mut self.project, &cmd) {
             // 何も変わらない操作は履歴に足さない（空の「元に戻す」が増えて、やり直しの履歴が消えるため）。まとめている途中の
             // 同じ値の繰り返し（掴んだまま止めているときなど）も、版を進めない（進めるとプレビューを作り直し続ける）
-            Ok(o) if o.unchanged || (!new_undo && self.project == snapshot) => {
+            Ok(o) if o.unchanged || self.project == snapshot => {
                 self.project = snapshot;
                 Ok(o)
             }

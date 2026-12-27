@@ -27,6 +27,7 @@ fn load_project(path: &Path) -> std::result::Result<(lemonteavideo_core::Project
     for n in lemonteavideo_plugin::import::restore_missing(&mut p, &lemonteavideo_media::ffmpeg_exe::find()) {
         eprintln!("{n}");
     }
+    lemonteavideo_media::vr::read_marks(&mut p);
     Ok((p, r))
 }
 
@@ -150,6 +151,9 @@ enum Cmd {
         /// 音声なし: 音声トラックを入れずに、映像だけを書き出す（音声だけの wav では使えない）
         #[arg(long)]
         no_audio: bool,
+        /// マルチパス: 最初から最後まで 2 回通して、ビットレートをうまく割り振る（CPU で作る VP9・AV1・MPEG など、対応するエンコーダーだけ。時間は 2 倍近く掛かる）
+        #[arg(long)]
+        multipass: bool,
         /// 開始位置（秒）
         #[arg(long)]
         from: Option<f64>,
@@ -226,6 +230,9 @@ enum Cmd {
         /// 複数範囲を 1 ファイルに結合する（省略時は区間ごとに別ファイル）
         #[arg(long)]
         merge: bool,
+        /// VR の動画のメタデータ: 180_lr (180 度 立体 (左右))・180・360・360_tb (立体 (上下))・360_lr・flat (外す)。省略時は元のまま
+        #[arg(long)]
+        vr: Option<String>,
         #[arg(long)]
         ffmpeg: Option<PathBuf>,
     },
@@ -438,7 +445,7 @@ fn main() -> Result<()> {
             };
             let mut ed = Editor::new(p);
             for (i, c) in cmds.into_iter().enumerate() {
-                let o = ed.apply(c).map_err(|e| anyhow::anyhow!("コマンド {}: {e}", i + 1))?;
+                let o = ed.apply(with_info(c)).map_err(|e| anyhow::anyhow!("コマンド {}: {e}", i + 1))?;
                 println!("{}", serde_json::to_string(&o)?);
             }
             let out = output.unwrap_or(project);
@@ -503,38 +510,56 @@ fn main() -> Result<()> {
                 println!("{a} → {:.6}", lemonteavideo_media::cut::keyframe_at_or_before(&k, t));
             }
         }
-        Cmd::Cut { input, ranges, output, merge, ffmpeg } => {
+        Cmd::Cut { input, ranges, output, merge, vr, ffmpeg } => {
             use lemonteavideo_media::cut;
             let ff = find_ffmpeg(ffmpeg)?;
             let segs: Vec<cut::Segment> =
                 ranges.iter().map(|r| cut::parse_range(r).with_context(|| format!("範囲の形式が不正です: {r}"))).collect::<Result<_>>()?;
             let kfs = cut::keyframes(&input).unwrap_or_default();
             let run = |args: Vec<String>| -> Result<()> {
-                let o = std::process::Command::new(&ff).args(&args).output().with_context(|| format!("ffmpeg を起動できません: {}", ff.display()))?;
-                if !o.status.success() {
-                    bail!("ffmpeg が失敗しました: {}", String::from_utf8_lossy(&o.stderr).trim());
-                }
-                Ok(())
+                // 素材を途中で読めなくなっても ffmpeg.exe は成功で終わるので、画面と同じ確かめをする
+                let never = std::sync::atomic::AtomicBool::new(false);
+                lemonteavideo_media::proxy::run(&ff, &args, 0.0, &never, &mut |_| {}).map_err(|e| anyhow::anyhow!(e))
             };
             let go = std::sync::atomic::AtomicBool::new(false);
+            let vr = vr.map(|v| lemonteavideo_core::vr::Vr::from_id(&v).with_context(|| format!("VR の種類が不正です: {v} (180_lr・180・360・360_tb・360_lr・flat)"))).transpose()?;
+            if let Some(e) = output.extension().map(|e| e.to_string_lossy()).filter(|e| vr.is_some_and(|v| v.is_vr()) && !lemonteavideo_media::vr::can_hold(e)) {
+                bail!("{e} には VR のメタデータを付けられません (mp4・mov・mkv・webm だけ)");
+            }
+            // --vr がなければ、元の映像のメタデータを残す (ffmpeg.exe で写すと消えるので、付け直す)
+            let kept = || {
+                let videos: Vec<usize> = cut::streams(&input).ok()?.iter().filter(|s| s.kind == cut::StreamKind::Video).map(|s| s.index).collect();
+                lemonteavideo_media::vr::of(&input, &videos).filter(|v| v.is_vr())
+            };
+            let mark = vr.or_else(kept).filter(|_| output.extension().is_some_and(|e| lemonteavideo_media::vr::can_hold(&e.to_string_lossy())));
             // 残すストリーム: 全部 (どの入れ物にも書けないデータは除く)
             let maps: Vec<usize> = cut::streams(&input)?.iter().filter(|s| s.kind != cut::StreamKind::Data || s.codec != "none").map(|s| s.index).collect();
             let single = segs.len() == 1;
-            anyhow::ensure!(!cut::same_file(&input, &output), "出力が元のファイルと同じです: {}", output.display());
-            // 開始は、その前のキーフレームに (キーフレームが分からなければそのまま)
-            let real = |s: &cut::Segment| if kfs.is_empty() { s.start } else { cut::keyframe_at_or_before(&kfs, s.start) };
-            for (i, s) in segs.iter().enumerate() {
-                let real = real(s);
+            // 実際に書く全部の出力 (区間ごとの _part001 なども) を、元のファイルと比べる。同じだと、読む前に元の動画が消える
+            let outputs: Vec<PathBuf> = if single || merge { vec![output.clone()] } else { (0..segs.len()).map(|i| cut::part_path(&output, i)).collect() };
+            if let Some(o) = std::iter::once(&output).chain(&outputs).find(|o| cut::same_file(&input, o)) {
+                bail!("出力が元のファイルと同じです: {}", o.display());
+            }
+            // 開始は、その前のキーフレームに (一覧のない形式では、ファイルを読んで探す)
+            let starts: Vec<f64> = segs.iter().map(|s| cut::real_start(&input, &kfs, s.start)).collect();
+            for (i, (s, &real)) in segs.iter().zip(&starts).enumerate() {
                 if (real - s.start).abs() > 1e-3 {
                     eprintln!("区間 {}: 開始 {:.3} → キーフレーム {:.3} から ({:.3} 秒早まります)", i + 1, s.start, real, s.start - real);
                 }
             }
-            let pieces: Vec<Vec<cut::CutInput>> = segs.iter().map(|s| vec![cut::CutInput { path: input.clone(), start: real(s), end: s.end, maps: maps.clone() }]).collect();
+            let pieces: Vec<Vec<cut::CutInput>> = segs.iter().zip(&starts).map(|(s, &start)| vec![cut::CutInput { path: input.clone(), start, end: s.end, maps: maps.clone() }]).collect();
             let list: Vec<&[cut::CutInput]> = pieces.iter().map(Vec::as_slice).collect();
             let merge = merge && !single;
             // 元から 1 回で書けない形式なら、区間ごとに切り出す (結合するなら、それをつなぐ)
+            // 別の名前で書いて、できてから置き換える (失敗しても、前からあったファイルは残る)
+            let put = |out: &std::path::Path, make: &dyn Fn(&std::path::Path) -> Result<()>| -> Result<()> {
+                let w = cut::WorkDir::beside(out)?;
+                let tmp = w.file(&format!("new.{}", out.extension().unwrap_or_default().to_string_lossy()));
+                make(&tmp)?;
+                std::fs::rename(&tmp, out).with_context(|| format!("{} に置き換えられません", out.display()))
+            };
             if merge && cut::joins_at_once(&list, &output) {
-                cut::join_at_once(&list, &output, &go, &mut |_| {})?;
+                put(&output, &|tmp| Ok(cut::join_at_once(&list, tmp, vr, &go, &mut |_| {})?))?;
                 println!("結合: {}", output.display());
                 return Ok(());
             }
@@ -548,26 +573,37 @@ fn main() -> Result<()> {
                     Some(w) => w.file(&format!("part{:03}.{ext}", i + 1)),
                     None => cut::part_path(&output, i),
                 };
-                if !merge && cut::joins_at_once(&[part], &out) {
-                    cut::join_at_once(&[part], &out, &go, &mut |_| {})?;
-                } else if cut::in_app(part, &out) {
-                    cut::copy_segment(part, &out, &go, &mut |_| {})?;
-                } else {
-                    run(cut::multi_segment_args(part, &out))?;
-                }
+                put(&out, &|tmp| {
+                    if !merge && cut::joins_at_once(&[part], tmp) {
+                        cut::join_at_once(&[part], tmp, vr, &go, &mut |_| {})?;
+                    } else if cut::in_app(part, tmp) {
+                        cut::copy_segment(part, tmp, vr, &go, &mut |_| {})?;
+                    } else {
+                        if let Some(why) = cut::refuse(part) {
+                            bail!("{why}");
+                        }
+                        run(cut::multi_segment_args(part, tmp))?;
+                        mark.map_or(Ok(()), |v| lemonteavideo_media::vr::set(tmp, v, &go))?;
+                    }
+                    Ok(())
+                })?;
                 if work.is_none() {
                     println!("作成: {}", out.display());
                 }
                 parts.push(out);
             }
             if let Some(w) = &work {
-                if cut::join_in_app(&parts, &output) {
-                    cut::join_files(&parts, &output, &go, &mut |_| {})?;
-                } else {
-                    let list = w.file("concat.txt");
-                    std::fs::write(&list, cut::concat_list(&parts))?;
-                    run(cut::concat_args(&list, &output))?;
-                }
+                put(&output, &|tmp| {
+                    if cut::join_in_app(&parts, tmp) {
+                        cut::join_files(&parts, tmp, vr, &go, &mut |_| {})?;
+                    } else {
+                        let list = w.file("concat.txt");
+                        std::fs::write(&list, cut::concat_list(&parts))?;
+                        run(cut::concat_args(&list, tmp))?;
+                        mark.map_or(Ok(()), |v| lemonteavideo_media::vr::set(tmp, v, &go))?;
+                    }
+                    Ok(())
+                })?;
                 println!("結合: {}", output.display());
             }
         }
@@ -583,7 +619,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Export { project, output, timeline, preset, format, args, split, audio_codec, no_audio, from, duration, size, chroma, bit_depth, fps, proxy, decode, no_chapters, cpu_compose, ffmpeg } => {
+        Cmd::Export { project, output, timeline, preset, format, args, split, audio_codec, no_audio, multipass, from, duration, size, chroma, bit_depth, fps, proxy, decode, no_chapters, cpu_compose, ffmpeg } => {
             let decode = lemonteavideo_media::vram::DecodeMode::parse(&decode).with_context(|| format!("--decode は auto / cpu / gpu のどれかです: {decode}"))?;
             let bit_depth = match bit_depth {
                 None => None,
@@ -618,7 +654,7 @@ fn main() -> Result<()> {
                 }
             };
             let encoder_args = match (&args, pr) {
-                (Some(a), _) => a.split_whitespace().map(String::from).collect(),
+                (Some(a), _) => presets::split_args(a),
                 (None, None) => unreachable!("上で決めた"),
                 (None, Some(pr)) => match audio_codec.as_deref() {
                     Some(ac) => presets::build(pr, split, Some(ac)),
@@ -663,6 +699,12 @@ fn main() -> Result<()> {
                 }
                 lemonteavideo_render::presets::drop_audio(&mut encoder_args);
             }
+            if multipass {
+                if let Some(why) = lemonteavideo_media::passes::fit(&encoder_args).why_not() {
+                    bail!("--multipass: {why}");
+                }
+                lemonteavideo_media::passes::add(&mut encoder_args);
+            }
             let gpu = if cpu_compose || audio_only {
                 None
             } else {
@@ -691,6 +733,9 @@ fn main() -> Result<()> {
             }
             if let Some(d) = &report.decode {
                 println!("{d}");
+            }
+            for w in &report.warnings {
+                println!("注意: {w}");
             }
             println!("合成したフレーム {} / そのまま使ったフレーム {}", report.composed_frames, report.fast_frames);
             if std::env::var_os("LEMONTEAVIDEO_PROFILE").is_some() {
@@ -862,7 +907,14 @@ fn transcribe(a: TranscribeArgs) -> Result<()> {
     };
     eprintln!("モデル読み込み: {}", model.display());
     let t0 = std::time::Instant::now();
-    let tr_engine = lemonteavideo_transcribe::Transcriber::load(&model, !a.cpu)?;
+    let tr_engine = lemonteavideo_transcribe::Transcriber::load(&model, !a.cpu).or_else(|e| {
+        // GPU で読み込めない (GPU のメモリがほかのソフトで埋まっているなど) ときは、画面と同じく CPU で
+        if a.cpu {
+            return Err(e);
+        }
+        eprintln!("GPU でモデルを読み込めないので、CPU で動かします: {e}");
+        lemonteavideo_transcribe::Transcriber::load(&model, false)
+    })?;
     eprintln!("  {:.1} 秒 ({}){}", t0.elapsed().as_secs_f64(), tr_engine.device, if tr_engine.vad_model.is_some() { "(音声区間検出あり)" } else { "" });
 
     let opts = lemonteavideo_transcribe::Options {
@@ -965,6 +1017,21 @@ fn transcribe(a: TranscribeArgs) -> Result<()> {
 
 /// 読み込んで、あとで保存するプロジェクト。新しい版で保存されたファイルは、同じ場所に上書きすると
 /// 知らない項目・形式が古い形で書き戻されて失われるので断る (動画編集の画面・MCP からの操作と同じ)。別の保存先 (`output`) なら読む
+/// 素材の情報のない `add_media` に、調べた情報・作ってあるプロキシ・中身の印を足す（画面や AI の操作で素材を入れたときと同じ）。
+/// 読めないファイルは、指定のまま登録する
+fn with_info(c: Command) -> Command {
+    let Command::AddMedia { path, info: None, proxy, fingerprint } = c else { return c };
+    let p = Path::new(&path);
+    let Ok(info) = lemonteavideo_media::probe::probe(p) else { return Command::AddMedia { path, info: None, proxy, fingerprint } };
+    let proxy = proxy.or_else(|| {
+        let px = io::find_conventional_proxy(p)?;
+        let alpha = lemonteavideo_media::proxy::carries_alpha(Some(&info), &px);
+        Some(lemonteavideo_core::ProxyRef { path: px.to_string_lossy().into_owned(), relative_path: None, home_path: None, origin: lemonteavideo_core::ProxyOrigin::Auto, source_fx: None, alpha })
+    });
+    let fingerprint = fingerprint.or_else(|| io::fingerprint(p).ok());
+    Command::AddMedia { path, info: Some(info), proxy, fingerprint }
+}
+
 fn load_for_save(path: &Path, output: Option<&Path>) -> Result<lemonteavideo_core::Project> {
     let (p, r) = load_project(path)?;
     if r.newer_than_app && output.is_none_or(|o| o == path || std::fs::canonicalize(o).ok().is_some_and(|x| std::fs::canonicalize(path).ok() == Some(x))) {
@@ -1115,6 +1182,7 @@ mod tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             video_tracks: vec![],
             audio: vec![AudioInfo { stream_index: 2, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
@@ -1122,7 +1190,7 @@ mod tests {
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m = ed.apply(Command::AddMedia { path: "a.mov".into(), info: Some(info.clone()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let m2 = ed.apply(Command::AddMedia { path: "b.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-        let angle = |m: &str, o: i64| lemonteavideo_core::command::NewAngle { media_id: m.into(), name: None, offset: r(o) };
+        let angle = |m: &str, o: i64| lemonteavideo_core::command::NewAngle { media_id: m.into(), name: None, offset: r(o), vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![angle(&m, 5), angle(&m2, 0)], settings: None }).unwrap().created[0].clone();
         let an = ed.project.sequence(&mc).unwrap().angles()[0].id.clone();
         ed.apply(Command::SetAngleAudio { timeline_id: mc.clone(), angle_id: an.clone(), audio: AngleAudio { enabled: true, gain_db: 0.0, stream_index: Some(2) } }).unwrap();

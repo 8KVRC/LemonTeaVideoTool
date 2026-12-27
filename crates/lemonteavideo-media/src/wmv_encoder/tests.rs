@@ -34,7 +34,7 @@ fn frames_come_back() {
         let (w, h) = (854u32, 482u32);
         let src = raw(&["-f", "lavfi", "-i", &format!("testsrc2=s={w}x{h}:r=30000/1001:d=6")]);
         let out = dir.join(format!("{codec}.mkv"));
-        let s = Settings { kind, width: w, height: h, fps: Rational::new(30000, 1001), rate: Rate::Quality(95), key_seconds: 4.0, color: ColorSpace::Bt601 };
+        let s = Settings { kind, width: w, height: h, fps: Rational::new(30000, 1001), rate: Rate::Quality(95), key_seconds: 4.0, color: ColorSpace::Bt601, primaries: ColorSpace::Bt601 };
         assert_eq!(encode_all(&src, &s, &out), Ok(180));
         let i = crate::probe::probe(&out).unwrap().video.unwrap();
         assert_eq!((i.codec.as_str(), i.width, i.height, i.color_space), (codec, w, h, Some(ColorSpace::Bt601)));
@@ -66,7 +66,7 @@ fn average_and_cancel() {
     }
     let out = std::env::temp_dir().join(format!("ltv-wmv-average-{}.mkv", std::process::id()));
     let src = raw(&["-f", "lavfi", "-i", "mandelbrot=s=640x360:r=30", "-t", "8"]);
-    let mut s = Settings { kind: Kind::Vc1, width: 640, height: 360, fps: Rational::integer(30), rate: Rate::Average { bps: 400_000, buffer_ms: 2000 }, key_seconds: 4.0, color: ColorSpace::Bt709 };
+    let mut s = Settings { kind: Kind::Vc1, width: 640, height: 360, fps: Rational::integer(30), rate: Rate::Average { bps: 400_000, buffer_ms: 2000 }, key_seconds: 4.0, color: ColorSpace::Bt709, primaries: ColorSpace::Bt709 };
     let mut size = |bps| {
         s.rate = Rate::Average { bps, buffer_ms: 2000 };
         assert_eq!(encode_all(&src, &s, &out), Ok(240));

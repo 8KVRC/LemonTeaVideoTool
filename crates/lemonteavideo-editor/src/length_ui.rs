@@ -26,6 +26,8 @@ pub struct LengthUi {
     follow: [Option<LengthFollow>; 2],
     /// 「速度を変えて合わせる」（覚えているもの, 今の画面のもの。インスペクターの「速度」から開いたときは、今の画面だけオン）
     fit: [bool; 2],
+    /// 前のコマで、どの欄にもカーソルがなかった
+    idle: bool,
 }
 
 /// 入力した文字を長さに。頭に + / - があれば、今の長さに足す・引く長さ（全角の数字・記号も読む）
@@ -82,6 +84,7 @@ fn summary(plan: &LengthPlan, fps: f64) -> (String, Vec<String>) {
         notes.push(tf!("速度: {a} → {b}"));
     }
     for (k, text) in [
+        (plan.hidden.len(), nt!("リンクした音声 {k} 個が前後の音にすべて隠れるので、変えられません (前後の音を短くするか、「リンク」をオフに)")),
         (count(LengthStop::Source), nt!("{k} 個は、素材の足りる所までになります")),
         (count(LengthStop::Neighbor), nt!("{k} 個は、隣のクリップに当たる所までになります")),
         (count(LengthStop::OneFrame), nt!("{k} 個は、1 フレームまでになります")),
@@ -126,10 +129,14 @@ impl LengthUi {
             return;
         };
         if ask {
+            // タイムラインを別の窓に出していて、メインの窓から開いたとき: 打つ文字がこの窓に届くように、前に出す
+            if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             // 右クリックしたもの・最後に押したものの長さ。なければ一番前のもの
             let first = now.targets.iter().find(|t| doc.focus_clip.as_ref() == Some(&t.clip_id)).unwrap_or(&now.targets[0]);
             self.text = Some(fmt_tc(first.before.as_f64(), rate));
-            self.focus = true;
+            (self.focus, self.idle) = (true, false);
             self.fit[1] = self.fit[0] || ask_fit;
         }
         // 文字・静止画だけなら、速度では合わせられない
@@ -140,7 +147,7 @@ impl LengthUi {
         let keep = &mut self.fit;
         let linked = linked(doc, &ids);
         let Some(text) = self.text.as_mut() else { return };
-        let (mut open, mut done, mut cancel) = (true, false, false);
+        let (mut open, mut done, mut cancel, mut enter) = (true, false, false, false);
         let n = now.targets.len();
         egui::Window::new(tr!("長さを指定"))
             .id(egui::Id::unique("clip-length"))
@@ -192,8 +199,11 @@ impl LengthUi {
                         *slot = Some(v);
                     }
                 }
-                // 入力欄を離れていても Enter で決める（ほかの欄に入力しているときは除く）
-                done |= ui.ctx().memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // 入力欄を離れていても Enter で決める（ほかの欄に入力しているときは除く。1 行の欄は、Enter を受け取った
+                // 瞬間にカーソルを外すので、前のコマにもカーソルがなかったときだけ）
+                let idle = ui.ctx().memory(|m| m.focused()).is_none();
+                enter |= idle && self.idle && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                self.idle = idle;
                 cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
                 ui.add_space(6.0);
                 let by = parse_length(text, fps);
@@ -214,7 +224,8 @@ impl LengthUi {
                         }
                     }
                 });
-                let can = plan.as_ref().is_some_and(|p| !p.moves.is_empty());
+                let can = plan.as_ref().is_some_and(|p| !p.moves.is_empty() && p.hidden.is_empty());
+                done |= enter && can;
                 ui.horizontal(|ui| {
                     done |= ui.add_enabled(can, egui::Button::new(tr!("適用"))).on_hover_text("Enter").clicked();
                     cancel |= ui.button(tr!("キャンセル")).on_hover_text("Esc").clicked();

@@ -37,6 +37,7 @@ const C_SIZE: &str = "convert_custom_size";
 const C_VIDEO_ARGS: &str = "convert_custom_video_args";
 const C_AUDIO_ARGS: &str = "convert_custom_audio_args";
 const NO_AUDIO: &str = "convert_no_audio";
+const MULTIPASS: &str = "convert_multipass";
 const KEEP: &str = "convert_keep";
 const FIX_AUTO: &str = "convert_fix_auto";
 const LETTERBOX: &str = "convert_letterbox";
@@ -155,11 +156,13 @@ impl Saved {
                 quality: s(QUALITY).and_then(|x| Quality::ALL.into_iter().find(|q| q.id() == x)).unwrap_or(w.quality),
                 limits,
                 no_audio: b(NO_AUDIO, w.no_audio),
+                multipass: b(MULTIPASS, w.multipass),
                 keep: b(KEEP, w.keep),
                 container,
                 audio,
                 sound: if s(SOUND).is_some() { format(SOUND) } else if audio_only { format(AUDIO) } else { w.sound },
                 custom,
+                vr: None,
                 adjust: false,
             },
             letterbox: b(LETTERBOX, d.letterbox),
@@ -204,6 +207,7 @@ impl Saved {
             (C_VIDEO_ARGS, w.custom.video_args.into()),
             (C_AUDIO_ARGS, w.custom.audio_args.into()),
             (NO_AUDIO, w.no_audio.into()),
+            (MULTIPASS, w.multipass.into()),
             (KEEP, w.keep.into()),
             (LETTERBOX, self.letterbox.into()),
             (FIX_AUTO, self.fix_auto.into()),
@@ -261,6 +265,7 @@ pub fn read(path: Option<&Path>) -> Value {
 }
 
 /// 設定ファイル `path` から読む（無い・壊れたファイルなら既定の値）
+#[cfg(test)]
 pub fn load_from(path: Option<&Path>, aac_choices: &[AacEncoder]) -> Saved {
     Saved::from_json(&read(path), aac_choices)
 }
@@ -273,8 +278,18 @@ pub fn save_experience(path: &Path, e: Experience) -> std::io::Result<()> {
 /// `old` から `new` で変わった項目だけを設定ファイル `path` に書く（ほかの項目・ほかの機能の設定はそのまま）。
 /// 変わっていない項目は書かないので、今は使えないエンコーダーなどで既定の値に戻した項目も、ファイルには前の値が残る
 pub fn save_changes(path: &Path, old: &Saved, new: &Saved) -> std::io::Result<()> {
-    let changed: Vec<(&str, Value)> = new.entries().into_iter().zip(old.entries()).filter(|(n, o)| n.1 != o.1).map(|(n, _)| n).collect();
-    if changed.is_empty() { Ok(()) } else { write_keys(path, changed) }
+    let mut changed: Vec<(&str, Value)> = new.entries().into_iter().zip(old.entries()).filter(|(n, o)| n.1 != o.1).map(|(n, _)| n).collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    // 1.0.0 の「音声だけ」の形 (入れ物の項目が "audio") は、入れ物・音声・取り出す形式の 3 つで読み分けている。
+    // 一部だけを書くと、次に開いたときに別の意味になるので、3 つとも今の形で書く
+    let file: Option<Value> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+    if file.is_some_and(|v| v.get(CONTAINER).and_then(Value::as_str) == Some("audio")) {
+        let more: Vec<(&str, Value)> = new.entries().into_iter().filter(|(k, _)| [CONTAINER, AUDIO, SOUND].contains(k) && !changed.iter().any(|c| c.0 == *k)).collect();
+        changed.extend(more);
+    }
+    write_keys(path, changed)
 }
 
 fn write_keys(path: &Path, changed: Vec<(&str, Value)>) -> std::io::Result<()> {
@@ -339,11 +354,13 @@ pub mod tests {
                 quality: Quality::Fine,
                 limits: [None, Some(25), Some(10), Some(700)],
                 no_audio: true,
+                multipass: true,
                 keep: false,
                 container: VIDEO_FORMATS.iter().position(|f| f.ext == "mkv").unwrap(),
                 audio: AudioMode::Convert(AudioFormat::Flac),
                 sound: Some(AudioFormat::Opus),
                 custom: Custom { container: VIDEO_FORMATS.iter().position(|f| f.ext == "mov").unwrap(), video: VideoMode::Make(crate::make::Codec::H264), audio: AudioMode::Convert(AudioFormat::Wav), size: Size::P480, video_args: Some("-b:v 9M"), audio_args: Some("") },
+                vr: None,
                 adjust: false,
             },
             letterbox: false,
@@ -464,6 +481,22 @@ pub mod tests {
         assert_eq!(v["convert_aac"], "coreaudio");
         assert_eq!(v["convert_keep"], false);
         assert!(v.get("convert_container").is_none());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// 1.0.0 の「音声だけ」が残っている設定ファイル: 一部だけを変えて保存しても、次に開いたときに同じ設定になる
+    #[test]
+    fn audio_only_of_1_0_0_is_rewritten_whole() {
+        let p = temp_settings("audio_only");
+        std::fs::write(&p, r#"{"convert_container": "audio", "convert_audio": "opus"}"#).unwrap();
+        let load = || Saved::from_json(&serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap(), ALL_AAC);
+        let old = load();
+        assert_eq!(old.want.sound, Some(AudioFormat::Opus));
+        let mut new = old.clone();
+        (new.want.purpose, new.want.audio) = (Purpose::Remux, AudioMode::Convert(AudioFormat::Flac));
+        save_changes(&p, &old, &new).unwrap();
+        let again = load();
+        assert_eq!((again.want.audio, again.want.sound, again.want.container), (new.want.audio, new.want.sound, new.want.container));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

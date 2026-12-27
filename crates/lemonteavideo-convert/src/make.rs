@@ -8,7 +8,8 @@
 //! - 動画サイト向けは、書き出しと同じ上限の表と決め方 (`sites`)
 
 use crate::look::{Look, Picture};
-use crate::plan::{self, AacEncoder, Action, AudioFormat, AudioMode, FilePlan, Group, Output, Target, IN, OUT, VIDEO_FORMATS};
+use crate::plan::{self, AacEncoder, Action, AudioFormat, AudioMode, FilePlan, Output, Target, IN, OUT, VIDEO_FORMATS};
+use lemonteavideo_core::vr::Vr;
 use lemonteavideo_core::source::{Crop, Deinterlace, StreamShape};
 use lemonteavideo_core::{BitDepth, ColorSpace, Rational, SourceFx};
 pub use lemonteavideo_media::codecs::{Codec, Quality, Work};
@@ -22,7 +23,7 @@ use lemonteavideo_media::presets::{self, Backend};
 use lemonteavideo_media::sites::{self, Refusal};
 use lemonteavideo_media::source_fx;
 use lemonteavideo_media::still::Trc;
-use lemonteavideo_ui::labels::{fps_decimal, resolution_label};
+use lemonteavideo_ui::labels::{footage_label, fps_decimal};
 use std::path::Path;
 
 /// すること (画面で選ぶ 6 つ)
@@ -285,6 +286,8 @@ pub struct Want {
     /// 大きさを決める: 上限 (MB。10^6 バイト。None は決めない)。`Purpose` の番号の順 (動画サイト向けでは使わない)
     pub limits: [Option<u32>; 4],
     pub no_audio: bool,
+    /// 対応するエンコーダーで、2 回通して作る (マルチパス)
+    pub multipass: bool,
     /// 作り直さなくてよい映像は、そのまま入れる
     pub keep: bool,
     /// 「形式だけ変える」の入れ物 (`VIDEO_FORMATS` の番号) と音声
@@ -293,18 +296,25 @@ pub struct Want {
     /// 「音声だけ取り出す」の形式 (None はそのまま)
     pub sound: Option<AudioFormat>,
     pub custom: Custom,
+    /// VR の動画のメタデータ (None は元のまま)。「その動画が何か」なので、次に開いたときには残さない
+    pub vr: Option<Vr>,
     /// 設定に合わない素材を、断らずに自動で調整する (一括設定のとき。画面が決める。覚えない)
     pub adjust: bool,
 }
 
 impl Default for Want {
     fn default() -> Self {
-        Want { purpose: Purpose::Web, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, any_size: Size::K2, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
-            custom: Custom { container: 0, video: VideoMode::Make(Codec::Hevc), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, adjust: false }
+        Want { purpose: Purpose::Web, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, any_size: Size::K2, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
+            custom: Custom { container: 0, video: VideoMode::Make(Codec::Hevc), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, vr: None, adjust: false }
     }
 }
 
 impl Want {
+    /// `v` をこの設定で変換したあとの、VR の動画のメタデータ
+    pub fn vr_of(&self, v: &Picture) -> Vr {
+        self.vr.unwrap_or(v.vr)
+    }
+
     /// 映像を作り直すことがあるか
     pub fn makes(&self) -> bool {
         match self.purpose {
@@ -399,16 +409,22 @@ pub enum Note {
     Trimmed(f64),
     /// 映像を作り直さないので、レターボックスが残る
     BandsLeft,
+    /// VR の動画のメタデータを付ける・替える (平らなら、外す)
+    VrMark(Vr),
+    /// 選んだ形式には、VR のメタデータを付けられない
+    VrLost,
     /// HDR から SDR にする
     FromHdr,
     /// 音声が何本もあるうちの 1 本だけを入れる
     OneAudio(usize),
+    /// 字幕を入れない (下の一覧で選べば入る)
+    NoSubtitles(usize),
     /// 上限に収めるために、画質がかなり落ちる
     Rough,
     /// コマの数が割り切れない (元の数・減らした数)
     Uneven(Rational, Rational),
-    /// 自動の調整: 元が選んだ解像度より小さい・選んだ数よりコマが少ないので、変えない (元の値)
-    SmallSource(u32, u32),
+    /// 自動の調整: 元が選んだ解像度より小さい・選んだ数よりコマが少ないので、変えない (元の値。大きさの true はインターレース)
+    SmallSource(u32, u32, bool),
     SlowSource(Rational),
     /// 自動の調整: 選んだコンテナに入れられない映像なので、別のものにする (`VIDEO_FORMATS` の番号)
     Instead(usize, usize),
@@ -431,11 +447,15 @@ impl Note {
             Note::Aspect(w, h) => tf!("比率を反映 ({w}x{h})"),
             Note::StripesLeft => tr!("インターレースのままなので、動きのある所に横じまが残ります").into(),
             Note::Trimmed(r) => tf!("レターボックスを削る ({})", letterbox::ratio_name(r)),
+            Note::VrMark(v) if v.is_vr() => tf!("VR のメタデータを付ける ({})", v.label()),
+            Note::VrMark(_) => tr!("VR のメタデータを外す").into(),
+            Note::VrLost => tr!("この形式には、VR のメタデータを付けられません (再生すると、平らな絵のままになります)").into(),
             Note::BandsLeft => tr!("映像はそのままなので、レターボックスは残ります").into(),
             Note::FromHdr => tr!("HDR を普通の明るさの色に直します").into(),
             Note::OneAudio(n) => tf!("音声 {n} 本のうち 1 本だけを入れます (下の一覧で変えられます)"),
+            Note::NoSubtitles(n) => tf!("字幕 {n} 本は入れません (下の一覧で選ぶと入ります)"),
             Note::Rough => tr!("画質はかなり落ちます").into(),
-            Note::SmallSource(w, h) => tf!("元が {} なので、大きさは変えません", resolution_label(w, h)),
+            Note::SmallSource(w, h, i) => tf!("元が {} なので、大きさは変えません", footage_label(w, h, i)),
             Note::SlowSource(r) => tf!("元が {} fps なので、コマの数は変えません", fps_decimal(r)),
             Note::Instead(a, b) => tf!("{} に入れられない映像なので、{} にします", VIDEO_FORMATS[a].label, VIDEO_FORMATS[b].label),
             Note::SoundRate(f, k) => tf!("音声は、上限に収まるように {k}kbps の {f} にします"),
@@ -448,7 +468,7 @@ impl Note {
     }
 
     pub fn warns(self) -> bool {
-        matches!(self, Note::StripesLeft | Note::Rough)
+        matches!(self, Note::StripesLeft | Note::Rough | Note::VrLost)
     }
 }
 
@@ -473,6 +493,8 @@ pub struct Decision {
     /// ストリームごとの扱いと、出力 (作り直すときの引数は、画面に出すための例。使うエンコーダーは実行のときに決める)
     pub plan: FilePlan,
     pub notes: Vec<Note>,
+    /// できた動画に付ける、VR の動画のメタデータ (None なら、何もしない)
+    pub vr: Option<Vr>,
 }
 
 /// 映像のエンコーダー (試す順)
@@ -539,8 +561,12 @@ pub struct Make {
     audio: Vec<String>,
     /// 字幕も入れる
     pub subtitles: bool,
+    /// 入れ物に切り抜きの印がある (ffmpeg.exe に、印のとおりに切り抜かせない。大きさ・位置は、切り抜く前の絵で決めてある)
+    pub crop_mark: bool,
     /// 音声の大きさの見込み (1 秒あたりのバイト)
     pub audio_rate: f64,
+    /// マルチパス (`Want::multipass`)
+    pub multipass: bool,
 }
 
 impl Make {
@@ -596,6 +622,8 @@ impl Make {
                 return match self.codec {
                     Codec::H264 => Some(s(&["-c:v", "libopenh264", "-profile:v", "high", "-b:v", &k(bps), "-maxrate", &k(self.cap.map_or(bps * 2, |c| c.max_bps))])),
                     // Kvazaar には頭打ちの設定がない (超えたら、下げて作り直す)
+                    // Kvazaar は 8 ビットだけなので、HDR のままでは作らない (階調が足りず、段になる)
+                    Codec::Hevc if self.deep && self.work.to.is_hdr() => None,
                     Codec::Hevc => Some(s(&["-c:v", "libkvazaar", "-b:v", &k(bps), "-tag:v", "hvc1"])),
                     _ => None,
                 };
@@ -604,8 +632,10 @@ impl Make {
         let mut a = presets::video_args_for(self.codec.id(), self.cq, backend);
         if let Some(c) = self.cap {
             // 上限があるとき: 画質を固定できるものは頭打ちだけ、できないものは平均ビットレートで
-            let (max, buf, target) = (k(c.max_bps), k(c.max_bps * 2), k(c.target_bps));
             let enc = a[1].clone();
+            // SVT-AV1 は 100 Mbps までしか受け取らない (短い動画に大きな上限を選んだとき)
+            let most = if enc == "libsvtav1" { c.max_bps.min(100_000_000) } else { c.max_bps };
+            let (max, buf, target) = (k(most), k(most * 2), k(c.target_bps));
             a = match e {
                 Encoder::Qsv => s(&["-c:v", &enc, "-preset", "veryslow", "-b:v", &target]),
                 Encoder::Amf => s(&["-c:v", &enc, "-quality", "high_quality", "-rc", "vbr_peak", "-b:v", &target]),
@@ -640,9 +670,11 @@ impl Make {
 
     /// 途中のファイル (映像と PCM の音声) の拡張子。MOV なら、コマの時刻が丸められない。MOV に入れられない映像・字幕があるときは、ほかのもの
     pub fn mid_ext(&self) -> &'static str {
+        // MP4・MOV の字幕 (mov_text) は MKV にそのままでは入らず、MKV などの字幕は MOV に入らない
         match self.codec {
-            _ if self.subtitles => "mkv",
-            Codec::Vp9 => "mp4",
+            _ if self.subtitles && !matches!(self.ext, "mp4" | "mov") => "mkv",
+            // MOV には入れられない
+            Codec::Vp9 | Codec::Av1 => "mp4",
             Codec::Wmv | Codec::Vc1 => "mkv",
             _ => "mov",
         }
@@ -678,6 +710,9 @@ impl Make {
             Decode::Gpu(k) => a.extend(s(&["-hwaccel", k])),
             Decode::Cpu => {}
         }
+        if self.crop_mark {
+            a.extend(s(&["-apply_cropping", "codec"]));
+        }
         a.extend(s(&["-i", IN]));
         for m in &self.maps {
             a.extend(["-map".to_string(), format!("0:{m}")]);
@@ -689,8 +724,8 @@ impl Make {
         if self.site.is_none() {
             let (p, t, m) = self.work.tags();
             a.extend(s(&["-color_primaries", p, "-color_trc", t, "-colorspace", m, "-color_range", "tv"]));
-            a.extend(self.audio.iter().cloned());
         }
+        a.extend(self.audio.iter().cloned());
         a.extend(plan::muxer_args(self.ext, self.codec.id()).iter().map(|x| x.to_string()));
         a.push(OUT.into());
         a
@@ -720,6 +755,11 @@ impl Make {
                 let g = if self.player { 16 } else { self.codec.grid() };
                 let near = |v: u32, least: u32| ((v as f64 * s / g as f64).round() as u32 * g).max(least.min(v));
                 self.size = if self.codec == Codec::H261 { (176, 144) } else { (near(self.size.0, 192), near(self.size.1, 128)) };
+                // 色の行列は、できあがりの大きさで決まる形式がある (小さければ BT.601)
+                let to = self.codec.color(self.work.from, self.size);
+                if to != self.work.to {
+                    (self.work.to, self.work.tag) = (to, true);
+                }
             }
             let k = (0.95 / over).min(0.9);
             c.max_bps = ((c.max_bps as f64 * k) as u64).max(1000);
@@ -739,27 +779,54 @@ fn shape(v: &Picture, fx: &SourceFx) -> (u32, u32, Rational) {
     if v.turn % 180 != 0 { (o.height, o.width, o.frame_rate) } else { (o.width, o.height, o.frame_rate) }
 }
 
+/// 1035i (アナログハイビジョンの世代) に黒い帯を付けて、1080i に入れた映像か。そうなら、帯を削る範囲。
+/// 残る 1035 本は 1.855:1 の絵ではなく、16:9 の絵を画素の形を変えて入れたもの (`source::hivision_aspect`)。1.85:1 の映画 (1038 本) とは線の数で見分ける
+fn boxed_hivision(v: &Picture, fix: Fix) -> Option<Crop> {
+    let b = v.letterbox.as_ref().filter(|_| fix.letterbox && fix.aspect && v.interlaced() && v.height == 1080)?.bars;
+    let wide = v.width as f64 * v.scan.sample_aspect.map_or(1.0, |a| a.as_f64()) / 1080.0;
+    let lines = 1080u32.saturating_sub(b.top + b.bottom);
+    if (wide - 16.0 / 9.0).abs() > 0.01 || b.left + b.right > 0 || !(1033..=1036).contains(&lines) {
+        return None;
+    }
+    // 帯が残らないように、内側へそろえる (インターレースのまま残すなら 4 の倍数)
+    let step = if fix.deinterlace { 2 } else { 4 };
+    let (y, end) = (b.top.div_ceil(step) * step, (1080 - b.bottom) / step * step);
+    Some(Crop { x: 0, y, width: v.width / 2 * 2, height: end - y })
+}
+
+/// 出すときに反映する画素の縦横比
+fn pixel_aspect(v: &Picture, fix: Fix) -> Option<Rational> {
+    match boxed_hivision(v, fix) {
+        Some(c) => Some(SourceFx::pixel_aspect_for(c.width, c.height, Rational::new(16, 9))),
+        None => v.scan.sample_aspect.filter(|_| v.stretched() && fix.aspect),
+    }
+}
+
 /// レターボックスを削るときの、切り抜く範囲 (回す前の向き)
 pub fn trimmed(v: &Picture, fix: Fix) -> Option<Trim> {
+    if let Some(crop) = boxed_hivision(v, fix) {
+        return Some(Trim { crop, ratio: 16.0 / 9.0 });
+    }
     let l = v.letterbox.as_ref().filter(|_| fix.letterbox)?;
     // インターレースのまま残すなら、上下の位置を 4 の倍数に (色の並びがずれない)
     let step = if v.interlaced() && !fix.deinterlace { 4 } else { 2 };
     letterbox::trim(l.bars, (v.width, v.height), v.scan.sample_aspect.map_or(1.0, |a| a.as_f64()), step)
 }
 
-/// 切り抜く範囲を、時計回りに `turn` 度回した向きに (ffmpeg は、回してからフィルターを掛ける)
-fn turned(c: Crop, (w, h): (u32, u32), turn: i32) -> Crop {
-    match turn.rem_euclid(360) {
-        90 => Crop { x: h - c.y - c.height, y: c.x, width: c.height, height: c.width },
-        180 => Crop { x: w - c.x - c.width, y: h - c.y - c.height, ..c },
-        270 => Crop { x: c.y, y: w - c.x - c.width, width: c.height, height: c.width },
-        _ => c,
-    }
+/// 切り抜く範囲を、時計回りに `turn` 度回して、`mirror` なら左右を反転した向きに (ffmpeg は、回してからフィルターを掛ける)
+fn turned(c: Crop, (w, h): (u32, u32), turn: i32, mirror: bool) -> Crop {
+    let (c, w) = match turn.rem_euclid(360) {
+        90 => (Crop { x: h - c.y - c.height, y: c.x, width: c.height, height: c.width }, h),
+        180 => (Crop { x: w - c.x - c.width, y: h - c.y - c.height, ..c }, w),
+        270 => (Crop { x: c.y, y: w - c.x - c.width, width: c.height, height: c.width }, h),
+        _ => (c, w),
+    };
+    if mirror { Crop { x: w - c.x - c.width, ..c } } else { c }
 }
 
 /// 直したあとの、元の映像の大きさ
 pub fn source_size(v: &Picture, fix: Fix) -> (u32, u32) {
-    let fx = SourceFx { pixel_aspect: v.scan.sample_aspect.filter(|_| v.stretched() && fix.aspect), crop: trimmed(v, fix).map(|t| t.crop), ..Default::default() };
+    let fx = SourceFx { pixel_aspect: pixel_aspect(v, fix), crop: trimmed(v, fix).map(|t| t.crop), ..Default::default() };
     let (w, h, _) = shape(v, &fx);
     (w, h)
 }
@@ -790,6 +857,27 @@ const LEAST_SOUND: u32 = 64;
 /// 圧縮しない・可逆の音声か
 fn lossless(codec: &str) -> bool {
     codec.starts_with("pcm_") || matches!(codec, "flac" | "alac" | "wavpack" | "truehd")
+}
+
+/// 圧縮した音声をそのまま入れたときのビットレート (kbps。書かれていなければ、その形式でよくあるいちばん高いもの)
+fn kept_kbps(s: &StreamInfo) -> f64 {
+    match s.codec.as_str() {
+        c if lossless(c) => whole_kbps(s, false),
+        _ if s.kbps > 0.0 => s.kbps,
+        "aac" | "mp3" => 320.0,
+        "mp2" => 384.0,
+        "opus" | "vorbis" => 500.0,
+        "dts" | "eac3" => 1536.0,
+        _ => 640.0,
+    }
+}
+
+/// 音声 `s` を形式 `f` に変換したときのビットレート (kbps)
+fn made_kbps(f: AudioFormat, s: &StreamInfo) -> f64 {
+    match f {
+        AudioFormat::Wav | AudioFormat::Flac => whole_kbps(s, f == AudioFormat::Flac),
+        f => plan::usual_kbps(f, s.channels),
+    }
 }
 
 /// 圧縮しない・可逆のまま入れたときの、だいたいのビットレート (kbps。24 ビットとみなす)
@@ -865,10 +953,17 @@ fn within(limit: u64, secs: f64, codec: Codec, size: (u32, u32), rate: Rational,
         let k = (rate.as_f64().max(1.0) / base).sqrt() * codec.weight() * margin;
         ladder.iter().map(|(c, bps)| (codec.fit(*c, size), *c, *bps)).find(|(s, c, bps)| max as f64 >= bps * k * (s.0 as f64 * s.1 as f64) / (c.0 as f64 * c.1 as f64)).map(|x| (x.0, rate))
     };
+    // 枠より大きいもの (VR の 8192x4096 など) は、まずその大きさのまま入るかを見る。画素あたりのビットレートは、いちばん大きい枠と同じ
+    let area = |s: (u32, u32)| s.0 as f64 * s.1 as f64;
+    let ladder = |l: &[((u32, u32), f64)]| -> Vec<((u32, u32), f64)> {
+        let whole = (size.0 > l[0].0.0 || size.1 > l[0].0.1).then(|| (size, l[0].1 * area(size) / area(l[0].0)));
+        whole.into_iter().chain(l.iter().copied()).collect()
+    };
+    let (many, few) = (ladder(&LADDER_60), ladder(&LADDER_30));
     let halve = |over: f64| std::iter::successors(Some(rate), |r| Some(*r * Rational::new(1, 2))).find(|r| r.as_f64() <= over).unwrap_or(rate);
     // 60 コマより多いものは、余裕があるときだけそのまま。720 より小さくする前に 30 コマまで減らす
-    let full = pick(&LADDER_60[..1], rate, 60.0, 2.0).filter(|_| rate.as_f64() > 60.5);
-    let (size, rate) = full.or_else(|| pick(&LADDER_60, halve(60.5), 60.0, 1.0)).or_else(|| pick(&LADDER_30, halve(40.0), 30.0, 1.0)).unwrap_or((codec.fit((426, 240), size), halve(40.0)));
+    let full = pick(&many[..1], rate, 60.0, 2.0).filter(|_| rate.as_f64() > 60.5);
+    let (size, rate) = full.or_else(|| pick(&many, halve(60.5), 60.0, 1.0)).or_else(|| pick(&few, halve(40.0), 30.0, 1.0)).unwrap_or((codec.fit((426, 240), size), halve(40.0)));
     let fps = rate.as_f64().max(1.0);
     let enough = 0.9e6 * codec.weight() * (size.0 as f64 * size.1 as f64) / (1280.0 * 720.0) * (fps / 60.0).sqrt();
     let target = max.min((sites::enough_bps(size.0, size.1, fps) as f64 * 0.8 * codec.weight()) as u64);
@@ -882,16 +977,16 @@ fn format_of(ext: &str) -> usize {
 impl Decision {
     fn refused(look: &Look, why: String) -> Decision {
         let streams = look.streams.iter().map(|s| (s.clone(), Action::Drop(tr!("入れない").into()))).collect();
-        Decision { kind: Kind::Refused, plan: FilePlan { streams, outputs: vec![], refused: Some(why) }, notes: vec![] }
+        Decision { kind: Kind::Refused, plan: FilePlan { streams, outputs: vec![], refused: Some(why) }, notes: vec![], vr: None }
     }
 
     fn copied(plan: FilePlan, notes: Vec<Note>) -> Decision {
-        Decision { kind: if plan.refused.is_some() { Kind::Refused } else { Kind::Copy }, plan, notes }
+        Decision { kind: if plan.refused.is_some() { Kind::Refused } else { Kind::Copy }, plan, notes, vr: None }
     }
 
     fn ready(look: &Look, why: String) -> Decision {
         let streams = look.streams.iter().map(|s| (s.clone(), Action::Copy)).collect();
-        Decision { kind: Kind::Ready(why), plan: FilePlan { streams, outputs: vec![], refused: None }, notes: vec![] }
+        Decision { kind: Kind::Ready(why), plan: FilePlan { streams, outputs: vec![], refused: None }, notes: vec![], vr: None }
     }
 }
 
@@ -910,7 +1005,7 @@ fn avi_rate(mut p: FilePlan, v: Option<&Picture>) -> FilePlan {
 
 /// カスタムの映像の、エンコーダーの名前と標準の引数。`look` は例にするファイル (なければ 2K の 60 fps)、`first` は使えるエンコーダーを選ぶもの
 pub fn standard_video(look: Option<&Look>, w: &Want, first: impl Fn(&Make) -> Encoder) -> Option<(String, String)> {
-    let video = Picture { codec: "none".into(), width: 1920, height: 1080, fps: Rational::integer(60), pix_fmt: "yuv420p".into(), color: Some(ColorSpace::Bt709), bands_known: true, ..Default::default() };
+    let video = Picture { mates: vec![], codec: "none".into(), width: 1920, height: 1080, fps: Rational::integer(60), pix_fmt: "yuv420p".into(), color: Some(ColorSpace::Bt709), bands_known: true, ..Default::default() };
     let stream = StreamInfo { kind: StreamKind::Video, codec: "none".into(), ..Default::default() };
     let example = Look { streams: vec![stream], seconds: 60.0, bytes: 100_000_000, ext: "mov".into(), video: Some(video) };
     let l = look.unwrap_or(&example);
@@ -925,6 +1020,25 @@ pub fn standard_video(look: Option<&Look>, w: &Want, first: impl Fn(&Make) -> En
 /// ファイル 1 つですることを決める。`keep` は、残すストリーム (`Look::streams` の並び)
 pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -> Decision {
     let w = &Want { custom: w.custom.with_sound(aac), ..*w };
+    let Some(v) = look.video.as_ref().filter(|_| w.purpose != Purpose::Audio) else { return decide_flat(look, keep, fix, w, aac, false) };
+    let vr = w.vr_of(v);
+    // VR の動画では、画面いっぱいが決まった範囲の全部。絵のない所を削ったり、画素の縦横比を直したりしない
+    let fix = if vr.is_vr() { Fix { letterbox: false, aspect: false, ..fix } } else { fix };
+    let mut d = decide_flat(look, keep, fix, w, aac, vr != v.vr);
+    let shows = d.plan.streams.iter().any(|(s, a)| s.index == v.stream && matches!(a, Action::Copy | Action::Convert(_)));
+    if (vr.is_vr() || vr != v.vr) && shows && matches!(d.kind, Kind::Copy | Kind::Make(_) | Kind::Raw(..)) {
+        if d.plan.outputs.iter().all(|o| lemonteavideo_media::vr::can_hold(&o.ext)) {
+            d.vr = Some(vr);
+            d.notes.extend((vr != v.vr).then_some(Note::VrMark(vr)));
+        } else if vr.is_vr() {
+            d.notes.push(Note::VrLost);
+        }
+    }
+    d
+}
+
+/// `decide` の、VR のメタデータのほか。`retag` なら、メタデータを付け替えるので、そのままでよいファイルも写す
+fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, retag: bool) -> Decision {
     let copy = |t: Target, keep: &[bool]| avi_rate(plan::plan(&look.streams, keep, t, aac), look.video.as_ref());
     let sound = |f: Option<AudioFormat>| f.map_or(Target::AudioCopy, Target::Audio);
     let Some(v) = look.video.as_ref().filter(|_| w.purpose != Purpose::Audio) else {
@@ -933,7 +1047,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             AudioMode::Keep => Target::AudioCopy,
             AudioMode::Convert(f) => Target::Audio(f),
             AudioMode::Remove => Target::Nothing,
-            AudioMode::Raw(r) => AudioFormat::ALL.into_iter().find(|f| r.split(' ').next() == Some(encoders::sound_encoder(*f))).map_or(Target::AudioCopy, Target::Audio),
+            AudioMode::Raw(r) => Target::AudioRaw(r),
         };
         let t = match w.purpose {
             Purpose::Audio => sound(w.sound),
@@ -994,9 +1108,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             notes.push(Note::StripesLeft);
         }
     }
-    if v.stretched() && fix.aspect {
-        fx.pixel_aspect = v.scan.sample_aspect;
-    }
+    fx.pixel_aspect = pixel_aspect(v, fix);
     let trim = trimmed(v, fix);
     fx.crop = trim.map(|t| t.crop);
     let changed = fx.changes_picture();
@@ -1011,12 +1123,13 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
     let filter = {
         let s = StreamShape { width: v.width, height: v.height, frame_rate: v.fps };
         let shown = if v.turn % 180 != 0 { StreamShape { width: v.height, height: v.width, ..s } } else { s };
-        let fx = SourceFx { crop: fx.crop.map(|c| turned(c, (v.width, v.height), v.turn)), ..fx.clone() };
+        let fx = SourceFx { crop: fx.crop.map(|c| turned(c, (v.width, v.height), v.turn, v.mirror)), ..fx.clone() };
         source_fx::lavfi_chain(&fx, shown, v.scan.tag)
     };
     if w.adjust {
         // 選んだ値より元が小さい・少ないので、変えなかったこと
-        notes.extend(w.size().larger_than((sw, sh)).then_some(Note::SmallSource(sw, sh)));
+        let small = if v.interlaced() { Note::SmallSource(v.width, v.height, true) } else { Note::SmallSource(sw, sh, false) };
+        notes.extend(w.size().larger_than((sw, sh)).then_some(small));
         notes.extend(w.rate().filter(|r| *r * Rational::new(1000, 1001) > rate).map(|_| Note::SlowSource(rate)));
     }
     // 選んだ数まで減らす
@@ -1030,10 +1143,14 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
         }
     }
     let no_audio = if w.purpose == Purpose::Custom { w.custom.audio == AudioMode::Remove } else { w.no_audio };
-    let audio: Vec<&StreamInfo> = if no_audio { vec![] } else { look.audio().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|a| a.1).collect() };
+    let audio: Vec<&StreamInfo> = if no_audio { vec![] } else { look.audio().filter(|(i, s)| keep.get(*i).copied().unwrap_or(true) && !s.unreadable).map(|a| a.1).collect() };
     let tracks = look.audio().count();
     if audio.len() == 1 && tracks > 1 {
         notes.push(Note::OneAudio(tracks));
+    }
+    let left = look.streams.iter().enumerate().filter(|(i, s)| s.kind == StreamKind::Subtitle && !keep.get(*i).copied().unwrap_or(true)).count();
+    if left > 0 && w.makes() {
+        notes.push(Note::NoSubtitles(left));
     }
     // 元のファイルのままで、選んだとおりの音声が鳴るか (何本もあるときは、1 本目が鳴る)
     let heard = audio.first().map(|a| a.index) == look.audio().next().map(|a| a.1.index);
@@ -1043,13 +1160,16 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
     let work = |to: ColorSpace, thin: Option<Rational>| Work {
         fx: filter.clone(),
         square: fx.pixel_aspect.is_some() || !v.stretched(),
-        turned: v.turn != 0,
+        turned: v.turn != 0 || v.mirror,
+        deep: v.deep(),
         tone: (color.is_hdr() && !to.is_hdr()).then_some(if color == ColorSpace::Bt2020Hlg { Trc::Hlg } else { Trc::Pq }),
         from: color,
         to,
         full_range: v.full_range,
+        rgb: v.rgb(),
         tag: v.color.is_none() || v.full_range || color != to,
-        thin,
+        // 間隔が不ぞろいな映像は、いつも決めた数にそろえる (ffmpeg に任せると、平均の数や時刻の目盛りで作る)
+        thin: thin.or(v.uneven.then_some(rate)),
         source: (v.width, v.height),
         frame: None,
     };
@@ -1080,7 +1200,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             })
             .collect();
         let args = m.args(&m.video_args(m.likely_encoder()).unwrap_or_default(), Decode::Cpu, m.work.tone.map(|_| Path::new("hdr.cube")));
-        Decision { plan: FilePlan { streams, outputs: vec![Output { ext: m.ext.into(), suffix, args }], refused: None }, kind: Kind::Make(Box::new(m)), notes }
+        Decision { plan: FilePlan { streams, outputs: vec![Output { ext: m.ext.into(), suffix, args }], refused: None }, kind: Kind::Make(Box::new(m)), notes, vr: None }
     };
     let mut notes = notes;
     // カスタムで、ffmpeg のエンコーダーを選んだとき: 直しと大きさだけをこちらで決めて、あとは引数のとおりに
@@ -1095,8 +1215,16 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
         let mut p = plan::plan(&streams, &kept, Target::Video { format: w.custom.container, video: true, audio: w.custom.audio }, aac);
         let mut chain: Vec<String> = filter.iter().cloned().collect();
         chain.extend(thin.map(|r| format!("fps={}/{}", r.num(), r.den())));
-        chain.extend((size != (sw, sh)).then(|| format!("scale=w={}:h={}:flags=lanczos", size.0, size.1)));
+        // RGB の映像は、YUV で書くエンコーダーのために、色の行列を決めておく (決めないと BT.601 で計算される)
+        let matrix = if v.rgb() { lemonteavideo_media::codecs::rgb_to_yuv(color) } else { String::new() };
+        // 画素の縦横比の直しは、フィルターには入っていない (`lavfi_chain`) ので、実際の画素の数と比べて、大きさを変える
+        let (pw, ph, _) = shape(v, &SourceFx { pixel_aspect: None, ..fx.clone() });
+        chain.extend((size != (pw, ph) || v.rgb()).then(|| format!("scale=w={}:h={}:flags=lanczos{matrix}", size.0, size.1)));
+        chain.extend(fx.pixel_aspect.is_some().then(|| "setsar=1".to_string()));
         for o in &mut p.outputs {
+            if let Some(i) = o.args.iter().position(|x| x == "-i").filter(|_| v.crop_mark) {
+                o.args.splice(i..i, ["-apply_cropping", "codec"].map(String::from));
+            }
             let at = o.args.iter().position(|x| x == "-c").map_or(o.args.len() - 1, |i| i + 2);
             let mut a = if chain.is_empty() { vec![] } else { vec!["-vf".to_string(), chain.join(",")] };
             a.extend(["-c:v".to_string(), enc.to_string()]);
@@ -1107,6 +1235,9 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             if (f.ext == "mp4" || f.ext == "mov") && Codec::from_encoder(enc) == Some(Codec::Hevc) && !own.contains("-tag") {
                 a.extend(["-tag:v", "hvc1"].map(String::from));
             }
+            if w.multipass {
+                lemonteavideo_media::passes::add(&mut a);
+            }
             o.args.splice(at..at, a);
         }
         for (s, act) in p.streams.iter_mut().filter(|(s, _)| s.index == v.stream) {
@@ -1114,7 +1245,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             *act = Action::Convert(format!("{enc} {}x{}", size.0, size.1));
         }
         let kind = if p.refused.is_some() { Kind::Refused } else { Kind::Raw(enc, size) };
-        return Decision { kind, plan: p, notes };
+        return Decision { kind, plan: p, notes, vr: None };
     }
     match w.purpose {
         Purpose::Any | Purpose::Web | Purpose::Custom => {
@@ -1128,6 +1259,8 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             let custom = w.purpose == Purpose::Custom;
             let most = match w.purpose {
                 Purpose::Any => presets::find("legacy").and_then(|p| p.max_size).unwrap_or((1920, 1080)),
+                // VR では、横が 8192 の録画 (8192x4096 など) もそのまま
+                _ if w.vr_of(v).is_vr() && codec.most().is_none() => (8192, 8192),
                 _ => codec.most().map_or((7680, 4320), |m| m.0),
             };
             let ext = VIDEO_FORMATS[format].ext;
@@ -1156,7 +1289,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             if w.keep && !changed && size == (sw, sh) && thin.is_none() && fits && limit.is_none_or(|l| look.bytes <= l) {
                 let (to, ok) = preset.unwrap_or(Preset::Mp4).sound();
                 let sound_ok = if custom { w.custom.audio == AudioMode::Keep && audio.iter().all(|a| VIDEO_FORMATS[format].takes_audio(&a.codec)) } else { audio.iter().all(|a| ok.contains(&a.codec.as_str())) };
-                if look.ext == ext && sound_ok && heard {
+                if look.ext == ext && sound_ok && heard && !retag {
                     let why = match w.purpose {
                         Purpose::Any => tr!("もう、どこでも再生できる形です (変換は要りません)"),
                         Purpose::Web => tr!("もう WebM です (変換は要りません)"),
@@ -1165,7 +1298,17 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
                     return Decision::ready(look, why.into());
                 }
                 let mode = if custom { w.custom.audio } else if audio.is_empty() { AudioMode::Remove } else if sound_ok { AudioMode::Keep } else { AudioMode::Convert(to) };
-                return Decision::copied(copy(Target::Video { format, video: true, audio: mode }, &kept), notes);
+                // 音声の変換で大きくなる分も、上限に入れる (入らなければ、作り直す)
+                let more: f64 = audio.iter().map(|s| match mode {
+                    AudioMode::Convert(f) => made_kbps(f, s) - s.kbps,
+                    AudioMode::Keep if !VIDEO_FORMATS[format].takes_audio(&s.codec) => made_kbps(VIDEO_FORMATS[format].audio_to, s) - s.kbps,
+                    AudioMode::Raw(r) if lossless(r.split(' ').next().unwrap_or(r)) => whole_kbps(s, false) - s.kbps,
+                    AudioMode::Raw(_) => 320.0 - s.kbps,
+                    _ => 0.0,
+                }).sum();
+                if limit.is_none_or(|l| look.bytes as f64 + more.max(0.0) * 125.0 * look.seconds <= l as f64) {
+                    return Decision::copied(copy(Target::Video { format, video: true, audio: mode }, &kept), notes);
+                }
             }
             if color.is_hdr() && !codec.deep() {
                 notes.push(Note::FromHdr);
@@ -1182,8 +1325,11 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             // 音声に使ってよいビットレート (kbps)
             let room = limit.filter(|_| !audio.is_empty() && secs > 0.0).map(|l| l as f64 * 8.0 / secs * 0.12 / 1000.0);
             let tight = |flac: bool| room.is_some_and(|r| audio.iter().any(|s| whole_kbps(s, flac) > r));
+            // そのまま入れる音声が、使ってよい分を超えるか (圧縮した音声も数える。数えないと、映像をいくら下げても収まらない)
+            let heavy = room.is_some_and(|r| audio.iter().any(|s| VIDEO_FORMATS[format].takes_audio(&s.codec) && kept_kbps(s) > r.max(LEAST_SOUND as f64)));
             let mode = match w.custom.audio {
-                AudioMode::Keep if tight(false) && audio.iter().any(|s| lossless(&s.codec)) => AudioMode::Convert(lossy),
+                AudioMode::Keep if heavy => AudioMode::Convert(lossy),
+                AudioMode::Raw(r) if lossless(r.split(' ').next().unwrap_or(r)) && tight(false) => AudioMode::Convert(lossy),
                 AudioMode::Convert(f @ (AudioFormat::Flac | AudioFormat::Wav)) if tight(f == AudioFormat::Flac) => AudioMode::Convert(lossy),
                 m => m,
             };
@@ -1201,6 +1347,10 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
                 let a = &p.outputs[0].args;
                 let (from, end) = (a.iter().position(|x| x == "-c").unwrap_or(0), a.len() - 1 - plan::muxer_args(ext, codec.id()).len());
                 pre = a[from..end].to_vec();
+                // 写すつもりの H.265 の印は、もとの並びの番号で付いている (音声が先のファイルでは、音声に付く)。映像の引数にもあるので外す
+                while let Some(i) = pre.iter().position(|x| x.strip_prefix("-tag:").is_some_and(|n| n.parse::<usize>().is_ok())) {
+                    pre.drain(i..(i + 2).min(pre.len()));
+                }
                 acts = p.streams.into_iter().filter(|(s, _)| s.index != v.stream).map(|(s, act)| (s.index, act)).collect();
             } else {
                 // 上限があるときは、写さずに、決めたビットレートで
@@ -1224,7 +1374,8 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             // 音声の大きさの見込み (1 本の kbps)
             let kbps = |s: &StreamInfo| -> f64 {
                 let made = match (custom, mode) {
-                    (true, AudioMode::Keep) if lossless(&s.codec) && VIDEO_FORMATS[format].takes_audio(&s.codec) => return whole_kbps(s, false),
+                    (true, AudioMode::Keep) if VIDEO_FORMATS[format].takes_audio(&s.codec) => return kept_kbps(s),
+                    (true, AudioMode::Raw(r)) if lossless(r.split(' ').next().unwrap_or(r)) => return whole_kbps(s, false),
                     (true, AudioMode::Convert(f @ (AudioFormat::Wav | AudioFormat::Flac))) => return whole_kbps(s, f == AudioFormat::Flac),
                     (true, AudioMode::Convert(f)) => plan::usual_kbps(f, s.channels),
                     (true, _) => plan::usual_kbps(lossy, s.channels),
@@ -1255,6 +1406,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             let frame = (codec == Codec::H261).then_some((sw, sh));
             notes.extend(frame.is_some_and(|f| inside(out, f, 2) != out).then_some(Note::Bars));
             let m = Make {
+                multipass: w.multipass,
                 codec,
                 ext,
                 size: out,
@@ -1273,6 +1425,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
                 pre,
                 audio: args,
                 subtitles: look.streams.iter().zip(&kept).any(|(s, k)| *k && s.kind == StreamKind::Subtitle),
+                crop_mark: v.crop_mark,
                 audio_rate: sound_kbps * 1000.0 / 8.0,
             };
             done(m, acts, String::new(), notes)
@@ -1289,12 +1442,22 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
                 sample_rate: a.map_or(48000, |a| a.sample_rate.max(1)),
                 bit_depth: if v.deep() { BitDepth::Ten } else { BitDepth::Eight },
                 color_space: color,
+                vr: w.vr_of(v).is_vr(),
                 bit_perfect: None,
             };
+            let refused = |r: Refusal| Decision::refused(look, refusal_text(&r));
             let mut plan = match sites::plan(p, &o, &src) {
                 Ok(p) => p,
-                Err(r) => return Decision::refused(look, refusal_text(&r)),
+                Err(r) => return refused(r),
             };
+            // 5.1 などを圧縮して入れるときは、ステレオにまとめる (どのサイトでも鳴る形)。見積もりも、まとめたあとの数で
+            let stereo = src.channels > 2 && matches!(plan.audio, sites::Audio::Aac(_));
+            if stereo {
+                plan = match sites::plan(p, &o, &sites::Source { channels: 2, ..src.clone() }) {
+                    Ok(p) => p,
+                    Err(r) => return refused(r),
+                };
+            }
             plan.size = even(plan.size);
             // 投稿できる形の映像なら、そのまま
             let youtube = o.site == sites::Site::YouTube;
@@ -1314,14 +1477,20 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
                 };
                 let file_ok = matches!(look.ext.as_str(), "mp4" | "mov") || youtube && matches!(look.ext.as_str(), "webm" | "mkv");
                 let all_ok = audio.iter().all(|a| sound_ok(a));
-                if file_ok && all_ok && heard {
+                if file_ok && all_ok && heard && !retag {
                     return Decision::ready(look, tr!("そのまま投稿できます (変換は要りません)").into());
                 }
                 if matches!(v.codec.as_str(), "h264" | "hevc") {
-                    let mode = if audio.is_empty() { AudioMode::Remove } else if all_ok { AudioMode::Keep } else { AudioMode::Convert(if o.high_quality && p.audio == sites::AudioRule::PcmOrAac { AudioFormat::Wav } else { AudioFormat::Aac }) };
-                    let mut c = copy(Target::Video { format: format_of("mov"), video: true, audio: mode }, &kept);
-                    c.outputs.iter_mut().for_each(|x| x.suffix = format!("_{}", o.site.file_tag()));
-                    return Decision::copied(c, notes);
+                    // PCM にするのは、いつも PCM のサイトと、高音質を選んだとき・元が可逆のとき (圧縮した音声を PCM にしても、大きくなるだけ)
+                    let pcm = matches!(plan.audio, sites::Audio::Pcm(_)) && (p.audio == sites::AudioRule::Pcm || o.high_quality || audio.iter().any(|a| lossless(&a.codec)));
+                    let mode = if audio.is_empty() { AudioMode::Remove } else if all_ok { AudioMode::Keep } else { AudioMode::Convert(if pcm { AudioFormat::Wav } else { AudioFormat::Aac }) };
+                    // 音声の変換で大きくなる分も、上限に入れる (入らなければ、作り直す)
+                    let more: f64 = if let AudioMode::Convert(f) = mode { audio.iter().map(|s| made_kbps(f, s) - s.kbps).sum() } else { 0.0 };
+                    if look.bytes as f64 + more.max(0.0) * 125.0 * look.seconds <= p.max_bytes as f64 {
+                        let mut c = copy(Target::Video { format: format_of("mov"), video: true, audio: mode }, &kept);
+                        c.outputs.iter_mut().for_each(|x| x.suffix = format!("_{}", o.site.file_tag()));
+                        return Decision::copied(c, notes);
+                    }
                 }
             }
             if color.is_hdr() && !plan.color_out.is_hdr() {
@@ -1329,6 +1498,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
             }
             let acts = audio.iter().take(1).map(|a| (a.index, Action::Convert(plan.audio_label()))).collect();
             let m = Make {
+                multipass: w.multipass,
                 codec: Codec::Hevc,
                 ext: "mov",
                 size: plan.size,
@@ -1344,7 +1514,9 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
                 maps: std::iter::once(v.stream).chain(audio.first().map(|a| a.index)).collect(),
                 pre: vec![],
                 subtitles: false,
-                audio: vec![],
+                crop_mark: v.crop_mark,
+                // MOV の PCM には隙間を書けないので、抜けた所は無音で埋める (詰まると、そこから先がずっと早く鳴る)
+                audio: [if matches!(plan.audio, sites::Audio::Pcm(_)) && !audio.is_empty() { vec!["-af".to_string(), plan::FILL.into()] } else { vec![] }, if stereo { vec!["-ac".into(), "2".into()] } else { vec![] }].concat(),
                 audio_rate: plan.audio_bps as f64 / 8.0,
                 site: Some(plan),
             };
@@ -1368,7 +1540,7 @@ mod tests {
     /// 映像 (コーデック・大きさ・コマ) と音声のファイル
     fn file(ext: &str, codec: &str, (w, h): (u32, u32), fps: i64, audio: &[&str], seconds: f64, mb: f64) -> Look {
         let streams = std::iter::once(st(0, StreamKind::Video, codec)).chain(audio.iter().enumerate().map(|(k, a)| st(k + 1, StreamKind::Audio, a))).collect();
-        let video = Picture { stream: 0, codec: codec.into(), width: w, height: h, fps: Rational::new(fps, 1), pix_fmt: "yuv420p".into(), color: Some(ColorSpace::Bt709), ..Default::default() };
+        let video = Picture { mates: vec![], stream: 0, codec: codec.into(), width: w, height: h, fps: Rational::new(fps, 1), pix_fmt: "yuv420p".into(), color: Some(ColorSpace::Bt709), ..Default::default() };
         Look { streams, seconds, bytes: (mb * 1e6) as u64, ext: ext.into(), video: Some(video) }
     }
 
@@ -1551,6 +1723,81 @@ mod tests {
         assert!(made(&d).size == (854, 480) && args(&d).contains("-q:v 3"), "{}", args(&d));
     }
 
+    /// VR の動画のメタデータ: 元のメタデータを残し、選べば付ける・替える・外す。帯は削らない。横 8192 の録画も縮めない
+    #[test]
+    fn vr_marks() {
+        use lemonteavideo_media::letterbox::{Bars, Letterbox};
+        let clip = |vr: Vr, size: (u32, u32), ext: &str| {
+            let mut l = file(ext, "hevc", size, 60, &["aac"], 60.0, 60.0);
+            let v = l.video.as_mut().unwrap();
+            (v.vr, v.letterbox) = (vr, Some(Letterbox { bars: Bars { left: 0, right: 0, top: 138, bottom: 138 }, sample: Default::default() }));
+            l
+        };
+        let with = |vr, p| Want { vr, ..want(p) };
+        let (flat, side) = (clip(Vr::Flat, (7680, 4320), "mp4"), clip(Vr::HalfLeftRight, (7680, 4320), "mp4"));
+        // 元のまま: メタデータのない動画には何もせず、ある動画には付け直す。帯は、VR の動画では削らない
+        for p in [Purpose::Web, Purpose::Any, Purpose::Site, Purpose::Custom] {
+            let d = go(&flat, with(None, p));
+            assert!(d.vr.is_none() && d.notes.iter().any(|n| matches!(n, Note::Trimmed(_))), "{p:?} {:?}", d.notes);
+            let d = go(&side, with(None, p));
+            assert!(d.vr == Some(Vr::HalfLeftRight) || matches!(d.kind, Kind::Ready(_)), "{p:?} {:?}", d.kind);
+            assert!(!d.notes.iter().any(|n| matches!(n, Note::Trimmed(_) | Note::VrMark(_))), "{p:?} {:?}", d.notes);
+        }
+        // 選んだメタデータ: そのままでよいファイルも、映像は写して付ける
+        let d = go(&flat, with(Some(Vr::Full), Purpose::Site));
+        assert!(d.kind == Kind::Copy && d.vr == Some(Vr::Full) && d.notes == [Note::VrMark(Vr::Full)], "{:?} {:?}", d.kind, d.notes);
+        assert!(ready(&go(&side, with(Some(Vr::HalfLeftRight), Purpose::Site))));
+        let d = go(&side, with(Some(Vr::Flat), Purpose::Remux));
+        assert!(d.kind == Kind::Copy && d.vr == Some(Vr::Flat) && d.notes.contains(&Note::VrMark(Vr::Flat)));
+        assert_eq!(go(&flat, Want { container: format_of("mkv"), ..with(Some(Vr::Half), Purpose::Remux) }).vr, Some(Vr::Half));
+        // メタデータを書けない入れ物・音声だけ
+        let d = go(&side, Want { any_preset: Preset::Avi, ..with(None, Purpose::Any) });
+        assert!(d.vr.is_none() && d.notes.contains(&Note::VrLost) && Note::VrLost.warns());
+        assert!(go(&side, with(Some(Vr::Full), Purpose::Audio)).vr.is_none());
+        // 画素の縦横比の印があっても、大きさを変えない
+        let mut odd = clip(Vr::HalfLeftRight, (8192, 4096), "mkv");
+        odd.video.as_mut().unwrap().scan.sample_aspect = Some(Rational::new(8, 9));
+        assert_eq!(made(&go(&odd, with(None, Purpose::Web))).size, (8192, 4096));
+        // 8192x4096 の録画: VR なら縮めない (H.264 は 2K まで)
+        let wide = clip(Vr::HalfLeftRight, (8192, 4096), "mkv");
+        assert_eq!(made(&go(&wide, with(None, Purpose::Web))).size, (8192, 4096));
+        assert_eq!(made(&go(&wide, Want { keep: false, ..with(None, Purpose::Custom) })).size, (8192, 4096));
+        assert_eq!(made(&go(&wide, with(None, Purpose::Any))).size, (1920, 960));
+        assert_eq!(made(&go(&clip(Vr::Flat, (8192, 4096), "mkv"), with(Some(Vr::Full), Purpose::Web))).size, (8192, 4096));
+    }
+
+    /// 1035i (アナログハイビジョンの世代): そのままの素材も、黒い帯を付けて 1080i に入れた素材も、16:9 の 1920x1080 にする。
+    /// 1.85:1 の映画 (1038 本) と、比率を直さないことにしたときは、画素の形のまま
+    #[test]
+    fn hivision_becomes_16_by_9() {
+        use lemonteavideo_core::source::hivision_aspect;
+        use lemonteavideo_media::letterbox::{Bars, Letterbox};
+        let hd = |size: (u32, u32), bars: Option<(u32, u32)>| {
+            let mut l = file("mpg", "mpeg2video", size, 30, &["mp2"], 60.0, 60.0);
+            let v = l.video.as_mut().unwrap();
+            v.fps = Rational::new(30000, 1001);
+            v.scan = lemonteavideo_media::source_fx::Detection { tag: Some(lemonteavideo_core::Scan::Interlaced(Some(lemonteavideo_core::FieldOrder::Tff))), ..Default::default() };
+            v.scan.sample_aspect = hivision_aspect(size.0, size.1, true, None);
+            v.letterbox = bars.map(|(top, bottom)| Letterbox { bars: Bars { top, bottom, ..Default::default() }, sample: Default::default() });
+            l
+        };
+        let web = want(Purpose::Web);
+        let plain = go(&hd((1920, 1035), None), web);
+        assert_eq!((made(&plain).size, plain.notes.as_slice()), ((1920, 1080), &[Note::Deinterlaced, Note::Aspect(1920, 1080)][..]));
+        for bars in [(22, 23), (22, 22), (24, 20)] {
+            let l = hd((1920, 1080), Some(bars));
+            let d = go(&l, web);
+            let f = made(&d).work.fx.clone().unwrap();
+            assert!(made(&d).size == (1920, 1080) && f.contains(",crop=1920:103") && d.notes.iter().any(|n| matches!(n, Note::Trimmed(_)) && n.text().contains("16:9")), "{bars:?} {:?} {f} {:?}", made(&d).size, d.notes);
+            assert_eq!(source_size(l.video.as_ref().unwrap(), AUTO), (1920, 1080));
+        }
+        let film = go(&hd((1920, 1080), Some((21, 21))), web);
+        assert!(made(&film).size == (1916, 1036) && film.notes.iter().any(|n| n.text().contains("1.85:1")), "{:?} {:?}", made(&film).size, film.notes);
+        let l = hd((1920, 1080), Some((22, 23)));
+        let raw = decide(&l, &l.first_choice(), Fix { aspect: false, ..AUTO }, &web, AacEncoder::Ffmpeg);
+        assert!(made(&raw).size.1 < 1040, "{:?}", made(&raw).size);
+    }
+
     /// レターボックス: 削って、決まった比率に合わせる。大きさ・古い形式の帯・回して見せる映像も、削ったあとの絵で決める
     #[test]
     fn trims_the_letterbox() {
@@ -1565,7 +1812,7 @@ mod tests {
         // 映画の上下の帯。元の大きさのまま・小さくするとき
         let d = go(&scope, want(Purpose::Web));
         assert_eq!((made(&d).size, fx(&d).as_str()), ((1920, 804), "crop=1920:804:0:138"));
-        assert!(d.notes.iter().any(|n| matches!(n, Note::Trimmed(_)) && n.text().contains("2.39:1")) && !made(&d).work.on_gpu(), "{:?}", d.notes);
+        assert!(d.notes.iter().any(|n| matches!(n, Note::Trimmed(_)) && n.text().contains("2.387:1")) && !made(&d).work.on_gpu(), "{:?}", d.notes);
         assert_eq!(made(&go(&scope, Want { web_size: Size::P720, ..want(Purpose::Web) })).size, (1280, 536));
         // そのままでよいはずの映像も、帯があれば作り直す。残すことにしたら、そのまま
         let any = want(Purpose::Any);
@@ -1637,6 +1884,79 @@ mod tests {
     }
 
     /// 大きさを決める: 長いほど解像度を下げ、上限から計算したビットレートで頭打ちにする。どのカードでも、形式はそのカードのまま
+    /// 大きさを決めるときは、そのまま入れる音声も、変換して大きくなる音声も数える
+    #[test]
+    fn limit_counts_the_sound() {
+        let with = |mut l: Look, kbps: f64| {
+            l.streams.iter_mut().filter(|s| s.kind == StreamKind::Audio).for_each(|s| s.kbps = kbps);
+            l
+        };
+        let w = |p, mb| Want { purpose: p, limits: [Some(mb); 4], ..Default::default() };
+        // カスタムのはじめの値 (音声「そのまま」): 音声が大きすぎれば圧縮し直す。小さければそのまま
+        for (codec, kbps, secs, mb, copied) in [("aac", 320.0, 180.0, 10, false), ("ac3", 448.0, 7200.0, 700, false), ("aac", 0.0, 300.0, 10, false), ("aac", 128.0, 60.0, 100, true), ("aac", 60.0, 600.0, 10, true)] {
+            let d = go(&with(file("mov", "hevc", (1920, 1080), 60, &[codec], secs, 3000.0), kbps), w(Purpose::Custom, mb));
+            let (m, a) = (made(&d), d.plan.outputs[0].args.join(" "));
+            let most = m.cap.unwrap().max_bps as f64 * (secs + 2.0) / 8.0 + if copied { kbps * 125.0 } else { m.audio_rate } * secs;
+            assert!(most < mb as f64 * 1e6 && a.contains("-c:a:0 aac") != copied, "{codec} {kbps} kbps {secs} 秒 {mb} MB: {:.1} MB {a}", most / 1e6);
+        }
+        // 映像をそのまま写せても、音声の変換で上限を超えるなら作り直す
+        let opus = with(file("mkv", "h264", (1280, 720), 30, &["opus"], 180.0, 9.5), 128.0);
+        assert!(made(&go(&opus, w(Purpose::Any, 10))).cap.is_some());
+        assert_eq!(go(&opus, w(Purpose::Any, 20)).kind, Kind::Copy);
+    }
+
+    /// 縮めたときの、ごくわずかに横長の印は「比率が違う」とみなさない。はっきり違えば直す
+    #[test]
+    fn nearly_square_pixels_are_left_alone() {
+        let l = |a: Rational| {
+            let mut l = file("mp4", "h264", (854, 480), 30, &["aac"], 60.0, 20.0);
+            l.video.as_mut().unwrap().scan.sample_aspect = Some(a);
+            l
+        };
+        assert!(ready(&go(&l(Rational::new(1280, 1281)), want(Purpose::Any))) && ready(&go(&l(Rational::new(640, 639)), want(Purpose::Any))));
+        assert_eq!(made(&go(&l(Rational::new(8, 9)), want(Purpose::Any))).size, (854, 540));
+    }
+
+    /// 動画サイト向けで映像を写すときも、可逆の音声は、サイトの決まりのとおり PCM に
+    #[test]
+    fn lossless_sound_stays_lossless_for_sites() {
+        let mut w = want(Purpose::Site);
+        w.site.site = sites::Site::YouTube;
+        for a in ["flac", "alac", "pcm_s16be"] {
+            let d = go(&file("mkv", "h264", (1920, 1080), 60, &[a], 60.0, 100.0), w);
+            assert!(d.kind == Kind::Copy && d.plan.outputs[0].args.iter().any(|x| x.starts_with("pcm_")), "{a}: {:?}", d.plan.outputs);
+        }
+    }
+
+    /// 復号の部品がない音声は、写せる所には写し、変換が要る所では外す。作り直すときも、読める音声を選ぶ
+    #[test]
+    fn unreadable_sound_is_left_out() {
+        let mut l = file("mov", "hevc", (1920, 1080), 60, &["apple_apac", "aac"], 60.0, 100.0);
+        l.streams[1].unreadable = true;
+        assert_eq!(l.first_choice(), [true, false, true]);
+        let to = |ext: &str| {
+            let d = go(&l, Want { container: format_of(ext), ..want(Purpose::Remux) });
+            assert_eq!(d.kind, Kind::Copy, "{ext}");
+            d.plan.streams[1].1.clone()
+        };
+        assert!(matches!(to("mp4"), Action::Drop(_)) && matches!(to("mov"), Action::Drop(_) | Action::Copy));
+        let d = decide(&l, &[true; 3], AUTO, &want(Purpose::Any), AacEncoder::Ffmpeg);
+        assert!(!d.plan.outputs[0].args.contains(&"0:1".to_string()), "{:?}", d.plan.outputs);
+    }
+
+    /// 切り抜きの印のある入れ物: 決めた大きさのとおりに読む指定を、入力の前に付ける
+    #[test]
+    fn crop_marks_are_not_applied_twice() {
+        let mut l = file("mkv", "hevc", (1920, 1080), 60, &["aac"], 60.0, 100.0);
+        l.video.as_mut().unwrap().crop_mark = true;
+        let raw = Want { custom: Custom { video: VideoMode::Raw("libopenh264"), ..Want::default().custom }, ..want(Purpose::Custom) };
+        for w in [want(Purpose::Any), want(Purpose::Web), raw] {
+            let a = go(&l, w).plan.outputs[0].args.clone();
+            let i = a.iter().position(|x| x == "-i").unwrap();
+            assert_eq!(a[i - 2..i], ["-apply_cropping", "codec"], "{a:?}");
+        }
+    }
+
     #[test]
     fn limit() {
         let w = |p, mb| Want { purpose: p, limits: [Some(mb); 4], ..Default::default() };
@@ -1711,7 +2031,7 @@ mod tests {
         assert_eq!([Codec::H262, Codec::H264, Codec::Hevc, Codec::Vvc].map(Codec::label), ["H.262/MPEG-2", "H.264/AVC", "H.265/HEVC", "H.266/VVC"]);
         let mut groups: Vec<_> = Codec::ALL.iter().map(|c| c.group()).collect();
         groups.dedup();
-        assert!(groups == Group::ORDER);
+        assert!(groups == crate::plan::Group::ORDER);
         // H.264 は 4K まで (legacy の 2K の制限は掛けない)
         let d = go(&l, c("mp4", VideoMode::Make(Codec::H264), AudioMode::Remove));
         assert!(made(&d).size == (3840, 2160) && d.notes == [Note::Most(Codec::H264, "4K")] && !all(made(&d)).contains("0:1"));
@@ -1862,6 +2182,8 @@ mod tests {
         let m = made(&d);
         assert_eq!((m.size, (m.fps * 1000.0) as u32), ((1920, 1080), 59940));
         assert!(d.notes == [Note::Deinterlaced, Note::Aspect(1920, 1080)], "{:?}", d.notes);
+        // 選んだ大きさより小さいインターレースの素材は、元の走査線の数で呼ぶ
+        assert_eq!((Note::SmallSource(720, 480, true).text().as_str(), Note::SmallSource(1280, 720, false).text().as_str()), ("元が 480i なので、大きさは変えません", "元が 720 なので、大きさは変えません"));
         let f = m.args(&[], Decode::Cpu, None).join(" ");
         assert!(f.contains("bwdif=mode=send_field:parity=tff") && f.contains("scale=w=1920:h=1080") && f.contains("setsar=1"), "{f}");
         assert!(!m.decodes(Encoder::Nvenc).contains(&Decode::Cuda));
@@ -1913,7 +2235,7 @@ mod tests {
         // 元が選んだ値より小さい・少ない
         let small = file("mov", "hevc", (1280, 720), 30, &["aac"], 60.0, 90.0);
         let d = go(&small, Want { web_size: Size::K4, fps: [None, None, Some(Rational::integer(60)), None], ..on(Purpose::Web) });
-        assert!(made(&d).size == (1280, 720) && made(&d).fps == 30.0 && d.notes == [Note::SmallSource(1280, 720), Note::SlowSource(Rational::integer(30))], "{:?}", d.notes);
+        assert!(made(&d).size == (1280, 720) && made(&d).fps == 30.0 && d.notes == [Note::SmallSource(1280, 720, false), Note::SlowSource(Rational::integer(30))], "{:?}", d.notes);
         assert!(go(&small, on(Purpose::Web)).notes.is_empty());
         // 59.94 に 60 を選んだときは、合っているとみなす
         let mut ntsc = small.clone();
@@ -1951,5 +2273,85 @@ mod tests {
         // 音声のファイル: 用途に合う音声の形式に
         let a = Look { streams: vec![st(0, StreamKind::Audio, "flac")], seconds: 60.0, bytes: 9_000_000, ext: "flac".into(), video: None };
         assert_eq!((go(&a, want(Purpose::Any)).plan.outputs[0].ext.as_str(), go(&a, want(Purpose::Web)).plan.outputs[0].ext.as_str()), ("m4a", "opus"));
+    }
+
+    /// 自分で決めた音声のエンコーダーと引数は、音声だけのファイルでもそのまま使う (拡張子はエンコーダーの形式で決める)
+    #[test]
+    fn own_sound_settings_work_for_audio_files() {
+        let mut l = file("wav", "none", (0, 0), 1, &["pcm_s16le"], 60.0, 10.0);
+        (l.video, l.streams) = (None, vec![st(0, StreamKind::Audio, "pcm_s16le")]);
+        for (raw, args, ext) in [("libmp3lame", Some("-b:a 128k"), "mp3"), ("ac3", None, "ac3"), ("flac", Some("-compression_level 8"), "flac")] {
+            let w = Want { purpose: Purpose::Custom, custom: Custom { audio: AudioMode::Raw(raw), audio_args: args, ..Want::default().custom }, ..Default::default() };
+            let d = go(&l, w);
+            let o = &d.plan.outputs[0];
+            assert!(o.ext == ext && o.args.windows(2).any(|x| x[0] == "-c:a" && x[1] == raw), "{o:?}");
+            if let Some(a) = args {
+                assert!(o.args.join(" ").contains(a), "{o:?}");
+            }
+        }
+    }
+
+    /// ffmpeg のエンコーダーを選んだときも、画素の縦横比の直しが掛かる (知らせた大きさで書く)
+    #[test]
+    fn raw_encoders_get_square_pixels() {
+        let mut l = file("mkv", "mpeg2video", (720, 480), 30, &["ac3"], 60.0, 50.0);
+        l.video.as_mut().unwrap().scan.sample_aspect = Some(Rational::new(32, 27));
+        let w = Want { purpose: Purpose::Custom, custom: Custom { video: VideoMode::Raw("ffv1"), container: format_of("mkv"), ..Want::default().custom }, ..Default::default() };
+        let d = go(&l, w);
+        assert_eq!(d.kind, Kind::Raw("ffv1", (854, 480)));
+        let vf = d.plan.outputs[0].args.windows(2).find(|x| x[0] == "-vf").unwrap()[1].clone();
+        assert!(vf.contains("scale=w=854:h=480") && vf.ends_with("setsar=1"), "{vf}");
+    }
+
+    /// 大きさを決めても、余裕があれば VR の 8192x4096・正方形の録画は縮めない。余裕がなければ下げる
+    #[test]
+    fn roomy_limits_keep_vr_sizes() {
+        for size in [(8192, 4096), (5760, 5760)] {
+            let at = |mb: u64| within(mb * 1_000_000, 60.0, Codec::Hevc, size, Rational::integer(60), 0, 0).unwrap().size;
+            assert_eq!(at(20_000), size);
+            assert!(at(50).0 < size.0);
+        }
+        // 枠に入る大きさは、今までどおり
+        assert_eq!(within(20_000_000_000, 60.0, Codec::Hevc, (7680, 4320), Rational::integer(60), 0, 0).unwrap().size, (7680, 4320));
+    }
+
+    /// 作り直しで小さくなって、色の行列の決まりが変わる大きさになったら、行列も変える
+    #[test]
+    fn shrinking_updates_the_color_matrix() {
+        let l = file("mov", "h264", (1280, 720), 30, &[], 60.0, 500.0);
+        let w = Want { purpose: Purpose::Custom, limits: [Some(20); 4], custom: Custom { video: VideoMode::Make(Codec::Mpeg4), container: format_of("avi"), ..Want::default().custom }, ..Default::default() };
+        let mut m = made(&go(&l, w)).clone();
+        (m.size, m.work.to) = ((1280, 720), m.codec.color(m.work.from, (1280, 720)));
+        let limit = m.limit().unwrap();
+        m.shrink(limit * 3);
+        assert!(m.size.0 < 1024);
+        assert_eq!(m.work.to, m.codec.color(m.work.from, m.size));
+        assert_eq!(m.work.to, ColorSpace::Bt601);
+    }
+
+    /// 5.1 の長い動画をサイト向けにするとき、5.1 のままの PCM では収まらなければ、ステレオにまとめる (収まるなら PCM、だめなら AAC)。
+    /// 見積もりと表示もそれに合わせる
+    #[test]
+    fn long_surround_for_sites_is_stereo() {
+        let w = Want { purpose: Purpose::Site, site: sites::Options { site: sites::Site::Niconico, account: sites::Account::Free, ..Default::default() }, ..Default::default() };
+        for (hours, stereo, aac) in [(0.1, false, false), (2.0, true, false), (5.0, true, true)] {
+            let mut l = file("mkv", "mpeg4", (1280, 720), 30, &["ac3"], hours * 3600.0, 3000.0);
+            l.streams[1].channels = 6;
+            let m = made(&go(&l, w)).clone();
+            let p = m.site.clone().unwrap();
+            assert_eq!((m.audio.ends_with(&["-ac".to_string(), "2".to_string()]), matches!(p.audio, sites::Audio::Aac(_))), (stereo, aac), "{hours} 時間: {:?}", p.audio);
+            assert!(!p.audio_label().contains("960"), "{}", p.audio_label());
+            assert_eq!(m.args(&[], Decode::Cpu, None).windows(2).any(|x| x[0] == "-ac" && x[1] == "2"), stereo);
+        }
+    }
+
+    /// 鏡写しの印のある動画では、切り抜く範囲も左右を入れ替える
+    #[test]
+    fn trimming_follows_mirrored_pictures() {
+        let c = Crop { x: 10, y: 20, width: 300, height: 200 };
+        let size = (640, 360);
+        assert_eq!(turned(c, size, 0, true), Crop { x: 330, ..c });
+        assert_eq!(turned(c, size, 180, true), Crop { y: 140, ..c });
+        assert_eq!(turned(c, size, 180, false), Crop { x: 330, y: 140, ..c });
     }
 }

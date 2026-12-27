@@ -172,4 +172,4 @@ pwsh scripts/benchmark/package.ps1 -Data target/bench_data_v1                   
 - `release.yml`: 上の「リリースの流れ」
 - FFmpeg の ZIP の URL・SHA-256 は `scripts/fetch_ffmpeg.ps1` の固定値 (別の ZIP を試すときだけ、リポジトリの変数 `FFMPEG_URL`・`FFMPEG_SHA256` で変える)。
   リポジトリが Private でも取れるように、ワークフローは `GITHUB_TOKEN` を渡す。手元で Private のリポジトリから取るときは、先に `$env:GH_TOKEN = gh auth token`
-- Dependabot (`.github/dependabot.yml`): 月に 1 回。eframe・egui・wgpu・windows は 1 つにまとめる。whisper-rs・ffmpeg-next は手で上げる
+- Dependabot (`.github/dependabot.yml`): 月に 1 回。whisper-rs・ffmpeg-next と、eframe・egui・wgpu・windows は手で上げる (手直しした egui-wgpu を同じ版に写し直すため。`vendor/README.md`)

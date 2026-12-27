@@ -44,8 +44,8 @@ struct Job {
     /// 始めたときのプロジェクト（`Doc::id`。別のプロジェクトを開いたら、できたものを登録しない。素材 ID は 1 から順の番号なので、
     /// 別のプロジェクトの違う素材と重なる）
     doc_id: u64,
-    /// (素材 ID, 表示名)
-    items: Vec<(String, String)>,
+    /// (素材 ID, 表示名, 作り始めたときの元のファイル)
+    items: Vec<(String, String, String)>,
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Event>,
@@ -84,7 +84,7 @@ impl ProxyUi {
     pub fn test_job(&mut self, doc: &Doc, id: &str, made: PathBuf) -> (impl FnOnce() + use<>, Arc<AtomicBool>) {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { doc_id: doc.id, items: vec![(id.into(), "a".into())], shared: Default::default(), cancel: cancel.clone(), rx, made: 0, spare: 0, errors: Vec::new() });
+        self.job = Some(Job { doc_id: doc.id, items: vec![(id.into(), "a".into(), doc.editor.project.media(id).map(|m| m.path.clone()).unwrap_or_default())], shared: Default::default(), cancel: cancel.clone(), rx, made: 0, spare: 0, errors: Vec::new() });
         let id = id.to_string();
         let done = move || {
             tx.send(Event::Done(id, Ok((made, None, None)))).unwrap();
@@ -100,8 +100,25 @@ impl ProxyUi {
         }
     }
 
+    /// 素材 `ids` のプロキシを、あっても作り直す（同じ名前で録り直した・書き直した素材など、中身が古いとき）
+    pub fn remake(&mut self, doc: &mut Doc, ids: &[String]) -> String {
+        if self.job.is_some() {
+            return tr!("プロキシを作成中です").into();
+        }
+        // 先に外す（できるまでは、元の素材で編集する。前のファイルを読んだままにしない）
+        let cmds = ids.iter().filter(|id| doc.editor.project.media(id).is_some_and(|m| m.proxy.is_some())).map(|id| Command::SetProxy { media_id: id.clone(), proxy: None }).collect();
+        if let Err(e) = doc.apply_batch(cmds) {
+            return e;
+        }
+        self.begin(doc, Some(ids), true)
+    }
+
     /// プロキシのない動画素材（`ids` が None なら全部）のプロキシを作り始める
     pub fn start(&mut self, doc: &Doc, ids: Option<&[String]>) -> String {
+        self.begin(doc, ids, false)
+    }
+
+    fn begin(&mut self, doc: &Doc, ids: Option<&[String]>, again: bool) -> String {
         if self.job.as_ref().is_some_and(|j| j.doc_id != doc.id) {
             return tr!("前のプロジェクトのプロキシの作成を片付けています。少し待ってからもう一度作成してください").into();
         }
@@ -120,11 +137,11 @@ impl ProxyUi {
             return tr!("プロキシを作る素材がありません (動画で、元素材があり、プロキシがまだないもの)").into();
         }
         // 前の映像の処理で作ったプロキシがある素材は、規約の場所にあっても作り直す
-        let force = targets.iter().any(|t| p.media(&t.0).is_some_and(|m| m.proxy.is_some()));
+        let force = again || targets.iter().any(|t| p.media(&t.0).is_some_and(|m| m.proxy.is_some()));
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared { running: vec![None; targets.len()], ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
-        let items = targets.iter().map(|t| (t.0.clone(), t.2.clone())).collect();
+        let items = targets.iter().map(|t| (t.0.clone(), t.2.clone(), t.1.to_string_lossy().into_owned())).collect();
         let (sh, can) = (shared.clone(), cancel.clone());
         std::thread::spawn(move || {
             let ff = lemonteavideo_media::builder::find_ffmpeg();
@@ -203,10 +220,15 @@ impl ProxyUi {
                 Event::Done(id, Ok((p, source_fx, alpha))) => {
                     let spare = lemonteavideo_core::io::spare_proxy_dir().is_some_and(|d| p.starts_with(d));
                     let alpha = alpha.filter(|_| doc.editor.project.media(&id).is_some_and(|m| m.has_alpha()));
-                    let proxy = Some(ProxyRef { path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx, alpha });
-                    if let Err(e) = doc.apply(Command::SetProxy { media_id: id, proxy }) {
-                        job.errors.push(e);
+                    let proxy = ProxyRef { path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx, alpha };
+                    // ユーザーの操作ではないので、履歴に載せない。書き出し中でも登録する (書き出しは、始めたときの写しで動いている)
+                    let source = job.items.iter().find(|x| x.0 == id).map(|x| x.2.clone()).unwrap_or_default();
+                    if !doc.editor.register_proxy(&id, &source, &proxy) {
+                        if doc.editor.project.media(&id).is_some() {
+                            job.errors.push(tf!("{}: 作っている間に別のファイルになったので、使いません", media_name(&doc.editor.project, &id)));
+                        }
                     } else {
+                        doc.sync();
                         job.made += 1;
                         job.spare += spare as usize;
                     }

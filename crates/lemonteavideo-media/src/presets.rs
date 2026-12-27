@@ -357,7 +357,8 @@ pub fn backends(p: &Preset) -> Vec<Backend> {
 /// 画面に出すエンコーダーの名前（「CPU (libaom-av1) (非常に遅い)」など）
 pub fn backend_label(p: &Preset, b: Backend) -> String {
     let slow = if b == Backend::CpuAom { tr!(" (非常に遅い)") } else { "" };
-    format!("{} ({}){slow}", b.label(), encoder_name(p, b))
+    let spare = Some(codec_of(p)).filter(|c| b == Backend::Cpu && old_combo(p).is_none() && SPARE.lock().unwrap().contains(c)).and_then(spare_encoder);
+    format!("{} ({}){slow}", b.label(), spare.unwrap_or_else(|| encoder_name(p, b)))
 }
 
 /// プリセットの映像のエンコーダー (NVENC)
@@ -677,6 +678,8 @@ fn one_frame_works(ffmpeg: &std::path::Path, dev: &[String], enc: &str) -> bool 
     crate::ffmpeg_exe::avoid_kvazaar_crash(&mut cmd);
     cmd.args(dev)
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=30:d=0.2", "-frames:v", "1", "-c:v", enc, "-f", "null", "-"])
+        // 標準入力を渡さない（MCP では AI との通信のパイプなので、ffmpeg が要求の頭を読んでしまう）
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -687,7 +690,20 @@ fn one_frame_works(ffmpeg: &std::path::Path, dev: &[String], enc: &str) -> bool 
     cmd.status().is_ok_and(|s| s.success())
 }
 
-/// この PC と ffmpeg で使えるエンコーダーの種類（実際に 1 フレームだけ符号化して確かめる。数秒かかる）
+/// コーデック `codec` の、同梱の ffmpeg (LGPL 版) にも入っている CPU のエンコーダー（x264・x265 がないときの代わり。`ensure_encoder`）
+fn spare_encoder(codec: &str) -> Option<&'static str> {
+    match codec {
+        "h264" => Some("libopenh264"),
+        "hevc" => Some("libkvazaar"),
+        _ => None,
+    }
+}
+
+/// `available` で、x264・x265 の代わりに使うと分かったコーデック
+static SPARE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// この PC と ffmpeg で使えるエンコーダーの種類（実際に 1 フレームだけ符号化して確かめる。数秒かかる）。
+/// CPU は、x264・x265 がなくても、代わりのエンコーダー (`spare_encoder`) で書き出せれば使えるとみなす
 pub fn available(ffmpeg: &std::path::Path, p: &Preset) -> Vec<Backend> {
     if is_audio_only(p) {
         return backends(p);
@@ -696,7 +712,16 @@ pub fn available(ffmpeg: &std::path::Path, p: &Preset) -> Vec<Backend> {
         .into_iter()
         .filter(|b| {
             let enc = encoder_name(p, *b);
-            one_frame_works(ffmpeg, &device_args(ffmpeg, enc), enc)
+            if one_frame_works(ffmpeg, &device_args(ffmpeg, enc), enc) {
+                return true;
+            }
+            let spare = Some(codec_of(p)).filter(|_| *b == Backend::Cpu && old_combo(p).is_none()).and_then(|c| Some((c, spare_encoder(c)?)));
+            let Some((codec, _)) = spare.filter(|(_, e)| one_frame_works(ffmpeg, &[], e)) else { return false };
+            let mut v = SPARE.lock().unwrap();
+            if !v.contains(&codec) {
+                v.push(codec);
+            }
+            true
         })
         .collect()
 }
@@ -704,8 +729,9 @@ pub fn available(ffmpeg: &std::path::Path, p: &Preset) -> Vec<Backend> {
 /// 映像のエンコーダーの引数 `args`（音声などを含んでよい）で、`w` x `h` の 2 フレームを実際に符号化できるか
 /// （エンコーダーがない・その GPU がない・その大きさや 4:4:4 に対応しないなどを、書き出しの前に確かめる）
 pub fn encoder_works(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fmt: &str) -> bool {
+    // マルチパスの印は、書き出すときに 1 回目と 2 回目に分ける (ここでは 1 回で試す)
     // CoreAudio AAC だけの指定（-aac_at_mode など）は、aac_at のない ffmpeg では知らないオプションで失敗するので外す
-    let mut args = args.to_vec();
+    let mut args = crate::passes::strip(args);
     let mut i = 0;
     while i < args.len() {
         // 映像の入力側のオプション（HDR のマスタリングの情報。書き出しは映像の入力の前へ移す）も、ここでは出力側に置けないので外す
@@ -726,6 +752,8 @@ pub fn encoder_works(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, 
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=c=black:s={w}x{h}:r=30"), "-frames:v", "2", "-pix_fmt", pix_fmt])
         .args(args)
         .args(["-an", "-f", "null", "-"])
+        // 標準入力を渡さない（MCP では AI との通信のパイプなので、ffmpeg が要求の頭を読んでしまう）
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -736,13 +764,32 @@ pub fn encoder_works(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, 
     cmd.status().is_ok_and(|s| s.success())
 }
 
-/// AMF の画質の段階を 1 つ下げた引数（high_quality → quality）。high_quality は新しい段階なので、
-/// 古い ffmpeg は名前を知らず、GPU やドライバーによっては断られることがある。下げるものがなければ None
+/// GPU が対応していないかもしれない所を外した引数。外すものがなければ None
+/// - AMF: 画質の段階を 1 つ下げる（high_quality → quality）。high_quality は新しい段階なので、古い ffmpeg は名前を知らず、
+///   GPU やドライバーによっては断られることがある
+/// - NVENC の H.265: B フレームと時間方向の適応量子化を外す（GTX 10 シリーズなど、H.265 では対応していない世代は、
+///   頼むと開けない。外さないと、GPU で作れるのに CPU の遅い作り方になる）
 fn step_down(args: &[String]) -> Option<Vec<String>> {
-    let i = args.windows(2).position(|w| w[0] == "-quality" && w[1] == "high_quality")?;
     let mut a = args.to_vec();
-    a[i + 1] = "quality".into();
-    Some(a)
+    if let Some(i) = args.windows(2).position(|w| w[0] == "-quality" && w[1] == "high_quality") {
+        a[i + 1] = "quality".into();
+        return Some(a);
+    }
+    if !args.iter().any(|x| x == "hevc_nvenc") {
+        return None;
+    }
+    for (k, off) in [("-bf", "0"), ("-bf:v", "0"), ("-temporal-aq", "0"), ("-temporal_aq", "0")] {
+        for i in 0..a.len().saturating_sub(1) {
+            if a[i] == k {
+                a[i + 1] = off.into();
+            }
+        }
+    }
+    // B フレームを参照に使う指定も
+    while let Some(i) = a.windows(2).position(|w| w[0] == "-b_ref_mode" && w[1] != "disabled") {
+        a[i + 1] = "disabled".into();
+    }
+    (a != args).then_some(a)
 }
 
 /// `works` で符号化できる引数。そのままで駄目なら、画質の段階を下げて試す（`step_down`）
@@ -751,6 +798,22 @@ pub fn working_args(args: Vec<String>, works: impl Fn(&[String]) -> bool) -> Opt
         return Some(args);
     }
     step_down(&args).filter(|a| works(a))
+}
+
+/// Kvazaar に渡す前に、大きさを変えるフィルターを足した引数と、その大きさ。Kvazaar は幅と高さが 8 の倍数でないと開けないので、
+/// いちばん近い大きさにする（`up` が false なら、大きくはしない: 動画サイトの上限）。要らなければ None
+pub fn kvazaar_fit(args: &[String], w: u32, h: u32, up: bool) -> Option<(Vec<String>, (u32, u32))> {
+    if !args.iter().any(|a| a == "libkvazaar") || (w % 8 == 0 && h % 8 == 0) {
+        return None;
+    }
+    let (fw, fh) = if up { crate::proxy::kvazaar_size((w, h)) } else { ((w / 8 * 8).max(8), (h / 8 * 8).max(8)) };
+    let scale = format!("scale=w={fw}:h={fh}:flags=lanczos");
+    let mut a = args.to_vec();
+    match a.iter().position(|x| x == "-vf" || x == "-filter:v").filter(|i| i + 1 < a.len()) {
+        Some(i) => a[i + 1] = format!("{},{scale}", a[i + 1]),
+        None => drop(a.splice(0..0, ["-vf".to_string(), scale])),
+    }
+    Some((a, (fw, fh)))
 }
 
 /// 書き出しの前に、引数の映像のエンコーダーが使えるか確かめ、使えなければ同じコーデックの使えるエンコーダー
@@ -807,8 +870,10 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         }
         let mut a = v.clone();
         a.extend(rest.iter().cloned());
-        if let Some(a) = working_args(a, |a| encoder_works(ffmpeg, a, w, h, pix_fmt)) {
-            let note = tf!("映像のエンコーダー {enc} がこの PC では使えないので、{} で書き出しました", v[1]);
+        let fitted = kvazaar_fit(&a, w, h, true);
+        let name = fitted.as_ref().map_or_else(|| v[1].clone(), |(_, s)| format!("{} ({}x{})", v[1], s.0, s.1));
+        if let Some(a) = working_args(fitted.map_or(a, |f| f.0), |a| encoder_works(ffmpeg, a, w, h, pix_fmt)) {
+            let note = tf!("映像のエンコーダー {enc} がこの PC では使えないので、{} で書き出しました", name);
             return (a, Some(note));
         }
     }
@@ -833,7 +898,8 @@ pub fn keeps_depth(ffmpeg: &std::path::Path, enc: &str, pix_fmt: &str) -> bool {
         return true;
     }
     let Some(line) = encoder_formats(ffmpeg, enc) else { return true };
-    formats_have_depth(&line, lemonteavideo_core::Chroma::from_pix_fmt(pix_fmt))
+    // 色差が違っても (4:2:0 のタイムラインを ProRes の 4:2:2 で書くなど)、10 ビット以上の形式があれば、ffmpeg はそれを選ぶ
+    plain_formats(&line).into_iter().any(|f| lemonteavideo_core::BitDepth::from_pix_fmt(f) != lemonteavideo_core::BitDepth::Eight)
 }
 
 /// `-h encoder=` の「Supported pixel formats: ...」の行（分からなければ None）
@@ -853,19 +919,23 @@ fn encoder_formats(ffmpeg: &std::path::Path, enc: &str) -> Option<String> {
 /// GPU の上のフレームの形式（cuda・d3d11・qsv など）。色差・深さが分からないので数えない
 const HW_FORMATS: [&str; 9] = ["cuda", "cuarray", "d3d11", "d3d12", "dxva2_vld", "qsv", "amf", "vaapi", "vulkan"];
 
+/// 「Supported pixel formats: ...」の行の、書いた映像の色差と深さが分かる形式。RGB の形式は、YUV も受け取るエンコーダー（AMF など）では
+/// 中で 4:2:0 などにして書くだけなので数えない（RGB だけを受け取るものは、そのまま書くので数える）
+fn plain_formats(line: &str) -> Vec<&str> {
+    let all: Vec<&str> = line.split(':').nth(1).unwrap_or("").split_whitespace().filter(|f| !HW_FORMATS.contains(f)).collect();
+    let yuv: Vec<&str> = all.iter().copied().filter(|f| !crate::probe::is_rgb(f) && !f.starts_with("gray") && !f.starts_with("mono")).collect();
+    if yuv.is_empty() { all } else { yuv }
+}
+
 /// 「Supported pixel formats: ...」の行に、色差が `chroma` で 10 ビット以上の形式があるか
+#[cfg(test)]
 fn formats_have_depth(line: &str, chroma: lemonteavideo_core::Chroma) -> bool {
-    line.split(':')
-        .nth(1)
-        .unwrap_or("")
-        .split_whitespace()
-        .filter(|f| !HW_FORMATS.contains(f))
-        .any(|f| lemonteavideo_core::Chroma::from_pix_fmt(f) == chroma && lemonteavideo_core::BitDepth::from_pix_fmt(f) == lemonteavideo_core::BitDepth::Ten)
+    plain_formats(line).into_iter().any(|f| lemonteavideo_core::Chroma::from_pix_fmt(f) == chroma && lemonteavideo_core::BitDepth::from_pix_fmt(f) == lemonteavideo_core::BitDepth::Ten)
 }
 
 /// `-h encoder=` の「Supported pixel formats: ...」の行に、`want` の色差の形式があるか
 fn formats_have_chroma(line: &str, want: lemonteavideo_core::Chroma) -> bool {
-    line.split(':').nth(1).unwrap_or("").split_whitespace().filter(|f| !HW_FORMATS.contains(f)).any(|f| lemonteavideo_core::Chroma::from_pix_fmt(f) == want)
+    plain_formats(line).into_iter().any(|f| lemonteavideo_core::Chroma::from_pix_fmt(f) == want)
 }
 
 /// 引数の文字列を分ける（空白区切り。"..." と '...' で空白を含められる）
@@ -1188,4 +1258,43 @@ mod tests {
         assert!(keeps_depth(&ff, "libkvazaar", "yuv420p"));
     }
 
+    /// RGB の入力を受け取るだけのエンコーダー (AMF) を、4:4:4 を保てるとみなさない。RGB のまま書くものは保てる
+    #[test]
+    fn rgb_input_does_not_mean_full_chroma() {
+        use lemonteavideo_core::Chroma::*;
+        let amf = "    Supported pixel formats: nv12 yuv420p d3d11 dxva2_vld p010le amf bgr0 rgb0 bgra argb rgba x2bgr10le rgbaf16le";
+        assert!(formats_have_chroma(amf, Yuv420) && !formats_have_chroma(amf, Yuv422) && !formats_have_chroma(amf, Yuv444));
+        assert!(formats_have_depth(amf, Yuv420) && !formats_have_depth(amf, Yuv444));
+        let nvenc = "    Supported pixel formats: yuv420p nv12 p010le yuv444p p016le yuv444p16le bgr0 bgra rgb0 rgba x2rgb10le gbrp cuda d3d11";
+        assert!(formats_have_chroma(nvenc, Yuv444) && formats_have_depth(nvenc, Yuv444));
+        assert!(formats_have_chroma("    Supported pixel formats: rgb24 argb rgb555be pal8 gray", Yuv444));
+    }
+
+    /// NVENC の H.265 が開けないときは、古い世代の GPU にない機能を外して試す
+    #[test]
+    fn nvenc_steps_down_without_b_frames() {
+        let a = split_args("-c:v hevc_nvenc -preset p5 -bf 2 -b_ref_mode middle -temporal-aq 1 -spatial-aq 1 -cq 18 -c:a aac");
+        let used = working_args(a.clone(), |x| !x.windows(2).any(|w| w[0] == "-bf" && w[1] != "0")).unwrap();
+        assert_eq!(join_args(&used), "-c:v hevc_nvenc -preset p5 -bf 0 -b_ref_mode disabled -temporal-aq 0 -spatial-aq 1 -cq 18 -c:a aac");
+        assert_eq!(working_args(a.clone(), |_| true), Some(a));
+        assert_eq!(step_down(&split_args("-c:v h264_nvenc -bf 2")), None);
+        assert_eq!(step_down(&split_args("-c:v hevc_nvenc -cq 18")), None);
+    }
+
+    /// Kvazaar は、幅と高さが 8 の倍数でない大きさでも、近い大きさにして書ける
+    #[test]
+    fn kvazaar_writes_any_size() {
+        let a = split_args("-c:v libkvazaar -kvazaar-params preset=medium,qp=20");
+        assert_eq!(kvazaar_fit(&a, 1920, 1080, true), None);
+        assert_eq!(kvazaar_fit(&a, 1280, 720, true), None);
+        assert_eq!((kvazaar_fit(&a, 854, 480, true).unwrap().1, kvazaar_fit(&a, 720, 900, false).unwrap().1), ((856, 480), (720, 896)));
+        let b = split_args("-vf hue=s=0 -c:v libkvazaar");
+        assert_eq!(join_args(&kvazaar_fit(&b, 854, 480, true).unwrap().0), "-vf hue=s=0,scale=w=856:h=480:flags=lanczos -c:v libkvazaar");
+        let ff = crate::builder::find_ffmpeg();
+        if encoder_formats(&ff, "libkvazaar").is_none() {
+            return;
+        }
+        assert!(!encoder_works(&ff, &a, 366, 200, "yuv420p"));
+        assert!(encoder_works(&ff, &kvazaar_fit(&a, 366, 200, true).unwrap().0, 366, 200, "yuv420p"));
+    }
 }

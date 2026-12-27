@@ -9,9 +9,10 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 }
 
 /// 静止画か: 画像用のデマルチプレクサー（image2 / png_pipe / jpeg_pipe ...）で読まれたもの（`fmt_name` は、その名前）。
+/// jpeg_mpf は、縮小版や HDR 用の絵も一緒に入った JPEG（多くのデジカメとスマートフォンの写真）。
 /// AVIF・HEIF は動画と同じデマルチプレクサー（mov）で読まれるので、拡張子で静止画とする
 pub(crate) fn is_image(fmt_name: &str, path: &Path) -> bool {
-    fmt_name == "image2" || fmt_name.ends_with("_pipe") || matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("avif" | "heic" | "heif"))
+    matches!(fmt_name, "image2" | "jpeg_mpf") || fmt_name.ends_with("_pipe") || matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("avif" | "heic" | "heif"))
 }
 
 /// `probe` の、素材の処理 `fx`（映像トラックの指定・手で指定したタイルの並び）で読むもの
@@ -38,8 +39,26 @@ pub fn video_streams(path: &Path) -> Result<Vec<VideoInfo>> {
 pub struct PictureFlags {
     /// 時計回りに回して見せる角度（0・90・180・270。スマートフォンの縦撮りなど）。このアプリの動画編集は、回さずに読む
     pub turn: i32,
+    /// `turn` だけ回したあとに、左右を反転して見せる（鏡写しの印。上下の反転は、180 度回して左右を反転したもの）
+    pub mirror: bool,
     /// 明るさがフルレンジ（0〜255）
     pub full_range: bool,
+    /// 入れ物に切り抜きの印がある（MKV の PixelCrop、MP4・MOV の clap）。ffmpeg.exe は、何も指定しなければ切り抜いて読む
+    pub crop: bool,
+}
+
+/// 画素の形式 `name` が RGB か（色の一覧を持つ pal8 も）。YUV にするときは、色の行列を決めて変換する（ffmpeg.exe に任せると BT.601 になる）
+pub fn is_rgb(name: &str) -> bool {
+    // (`VideoInfo::pix_fmt` は、FFmpeg の名前と少し違うものがある: bgr0 は bgrz)
+    ["rgb", "bgr", "gbr"].iter().any(|k| name.contains(k)) || name == "pal8"
+}
+
+/// 時刻の途中が飛ぶことのある形式（MPEG-TS・PS）か。ffmpeg.exe は、この形式だけ、**その回に使うトラック**のいちばん早い時刻を 0 にする。
+/// 映像と音声を別々の回で読むと、始まりの差が消えてずれるので、使わないトラックも選んでおく
+pub fn restarts_clock(path: &Path) -> bool {
+    crate::init();
+    // SAFETY: 開いた入力の形式の表を読むだけ
+    ff::format::input(path).is_ok_and(|i| unsafe { (*(*i.as_ptr()).iformat).flags & ff::ffi::AVFMT_TS_DISCONT as i32 != 0 })
 }
 
 /// 映像 `stream` のパケット: (キーフレームか, 大きさ)。短いファイル向け（全部を読む）
@@ -68,21 +87,27 @@ pub fn picture_flags(path: &Path, stream: usize) -> Result<PictureFlags> {
         let par = st.parameters();
         let par = &*par.as_ptr();
         let list = if par.coded_side_data.is_null() { &[][..] } else { std::slice::from_raw_parts(par.coded_side_data, par.nb_coded_side_data.max(0) as usize) };
-        let turn = list.iter().find(|d| d.type_ == ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX && d.size >= 36).map_or(0.0, |d| -ffi::av_display_rotation_get(d.data.cast()));
-        let turn = if turn.is_finite() { (turn / 90.0).round() as i32 * 90 } else { 0 };
+        let turn = crate::turn::of_stream(par);
         let full = par.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG || (par.format >= 0 && {
             let name = ffi::av_get_pix_fmt_name(std::mem::transmute::<i32, ffi::AVPixelFormat>(par.format));
             !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes().starts_with(b"yuvj")
         });
-        Ok(PictureFlags { turn: turn.rem_euclid(360), full_range: full })
+        let crop = list.iter().any(|d| d.type_ == ffi::AVPacketSideDataType::AV_PKT_DATA_FRAME_CROPPING);
+        Ok(PictureFlags { turn: turn.degrees as i32, mirror: turn.mirror, full_range: full, crop })
     }
+}
+
+/// 曲のジャケットなど、カバーの画像か
+pub(crate) fn is_cover(s: &ff::format::stream::Stream) -> bool {
+    // SAFETY: Stream が有効な間だけ読む
+    unsafe { (*s.as_ptr()).disposition & ff::ffi::AV_DISPOSITION_ATTACHED_PIC as i32 != 0 }
 }
 
 /// 映像トラックか（カバーの画像・大きさの分からないものは除く）
 pub(crate) fn is_video_track(s: &ff::format::stream::Stream) -> bool {
     // SAFETY: Stream が有効な間だけ読む
-    let (pic, w) = unsafe { ((*s.as_ptr()).disposition & ff::ffi::AV_DISPOSITION_ATTACHED_PIC as i32 != 0, (*s.parameters().as_ptr()).width) };
-    s.parameters().medium() == ff::media::Type::Video && !pic && w > 0
+    let w = unsafe { (*s.parameters().as_ptr()).width };
+    s.parameters().medium() == ff::media::Type::Video && !is_cover(s) && w > 0
 }
 
 /// `probe` の、映像トラック `video_stream`（ファイルの中のストリームの番号。None・映像でなければいちばん良いもの）を使うもの
@@ -160,7 +185,10 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
     let mut audio = Vec::new();
     // すべての映像トラック（2 本以上のときだけ残す）
     let mut tracks: Vec<VideoInfo> = Vec::new();
-    let best_video = crate::video::pick_video(&ictx, video_stream.map(|v| v as u32)).map(|s| s.index());
+    // ジャケットの付いた曲は、映像なし（開く側の `pick_video` は、前の版で置いたジャケットのクリップのために、ほかに映像がなければそれも返す）
+    let best_video = crate::video::pick_video(&ictx, video_stream.map(|v| v as u32)).filter(|s| !is_cover(s)).map(|s| s.index());
+    // FFmpeg に復号の部品がなくて飛ばした音声の、エラー
+    let mut unreadable = None;
     // アルファマットのあるプロキシは、色の映像を透過付きとする
     let matte = crate::matte::file_of(&ictx, path).is_some();
     let fmt_name = ictx.format().name().to_string();
@@ -186,6 +214,12 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
                     Err(_) => continue,
                 };
                 let r = frame_rate_of(&st).unwrap_or(Rational::integer(30));
+                // 時刻の揺れが大きいと、推し量ったフレームレートが時刻の目盛り（90000/1・1000/1 など）になる。平均も分からなければ、パケットの時刻から
+                let wild = is_wild(&st);
+                let r = match rational(st.avg_frame_rate()) {
+                    None if wild => crate::tiles::rate_from_packets(path, st.index()).map_or(Rational::integer(30), |r| usual_rate(r.as_f64())),
+                    _ => r,
+                };
                 // ミリ秒の時刻のコンテナ（.mkv）の 60/1.001 は、時刻から推し量ったフレームレートが 19001/317 のように半端になる。
                 // NTSC のフレームレートのごく近く（`near_ntsc`）なら正しい分数に（2997/100 のような小数で書いたものはそのまま）
                 let r = match lemonteavideo_core::time::near_ntsc(r) {
@@ -193,10 +227,12 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
                     _ => r,
                 };
                 let avg = rational(st.avg_frame_rate());
-                let vfr = avg.map(|a| (a.as_f64() - r.as_f64()).abs() / r.as_f64() > 0.002).unwrap_or(false);
+                let vfr = wild || avg.map(|a| (a.as_f64() - r.as_f64()).abs() / r.as_f64() > 0.002).unwrap_or(false);
                 let pix_fmt = format!("{:?}", dec.format()).to_lowercase();
                 let color_space = unsafe { color_space_of(st.parameters().as_ptr()) };
                 let (scan, sample_aspect) = unsafe { scan_and_aspect(&st) };
+                let lines = matches!(scan, Some(lemonteavideo_core::Scan::Interlaced(_)));
+                let sample_aspect = lemonteavideo_core::source::hivision_aspect(dec.width(), dec.height(), lines, sample_aspect).or(sample_aspect);
                 let v = VideoInfo {
                     stream_index: st.index() as u32,
                     audio_streams: Vec::new(),
@@ -216,6 +252,9 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
                     scan,
                     sample_aspect,
                     hdr: unsafe { hdr_mastering_of(st.parameters().as_ptr()) },
+                    vr: unsafe { crate::vr::read(st.parameters().as_ptr()) }.unwrap_or_default(),
+                    // SAFETY: 開いている入力のストリーム
+                    turn: unsafe { crate::turn::of_stream(st.parameters().as_ptr()) },
                 };
                 if is_video_track(&st) {
                     tracks.push(v.clone());
@@ -225,7 +264,15 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
                 }
             }
             ff::media::Type::Audio => {
-                let dec = ctx.decoder().audio()?;
+                // FFmpeg に復号の部品がない音声（iPhone の空間オーディオ、放送の AC-4・MPEG-H など）は飛ばす。1 本あるだけで、
+                // 映像もほかの音声も使えなくならないように
+                let dec = match ctx.decoder().audio() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        unreadable = Some(e);
+                        continue;
+                    }
+                };
                 audio.push(AudioInfo {
                     stream_index: st.index() as u32,
                     codec: codec_name,
@@ -237,6 +284,23 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
             _ => {}
         }
     }
+    if let Some(e) = unreadable.filter(|_| video.is_none() && audio.is_empty()) {
+        return Err(e.into());
+    }
+    // 静止画は 1 枚だけ（MPF の JPEG の縮小版・AVIF の透過の絵を、別の映像トラックとして重ねない）
+    if is_image_format {
+        // タイルに分けた写真（iPhone の HEIC など）は、組んだ 1 枚の大きさ
+        if let Some(g) = crate::still::grid_of(&ictx) {
+            if let Some(t) = tracks.iter().find(|t| t.stream_index as usize == g.first()).cloned().or(video.take()) {
+                let (width, height) = g.size();
+                // 向きは、組むときに直してある（`still::decode_grid`）
+                video = Some(VideoInfo { width, height, still: true, turn: Default::default(), ..t });
+            }
+        } else if let Some(v) = video.as_mut().filter(|v| v.turn.is_none()) {
+            v.turn = crate::turn::of_photo(path);
+        }
+        tracks.clear();
+    }
     // MPEG-PS の時刻の飛びを詰めたら、詰めた長さ（`timemap`。FFmpeg の変換で作るプロキシと同じ長さ）
     if let Some(m) = crate::timemap::for_input(&ictx) {
         duration = Rational::new((m.duration * 90000.0).round() as i64, 90000);
@@ -245,7 +309,7 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
     if video_stream.is_none() {
         if let Some(l) = crate::tiles::layout_of_input(&ictx) {
             if let Some(t0) = tracks.iter().find(|t| t.stream_index == l.first().stream_index) {
-                video = Some(VideoInfo { width: l.width, height: l.height, ..t0.clone() });
+                video = Some(VideoInfo { width: l.width, height: l.height, turn: Default::default(), ..t0.clone() });
                 tracks.clear();
             }
         }
@@ -327,7 +391,48 @@ pub(crate) fn frame_rate_of(st: &ff::format::stream::Stream) -> Option<Rational>
             return written;
         }
     }
+    if let Some(a) = avg.filter(|_| is_wild(st)) {
+        return Some(usual_rate(a.as_f64()));
+    }
     r.or(avg)
+}
+
+/// コマの間隔が不ぞろいで、FFmpeg の推し量ったフレームレートが時刻の目盛り（90000/1・1000/1 など）になっているか
+/// （スマートフォンや画面の録画など。FFmpeg の `av_guess_frame_rate` と同じ境目）
+fn is_wild(st: &ff::format::stream::Stream) -> bool {
+    let of = |r: ff::Rational| rational(r).map(|r| r.as_f64());
+    // 1000 より多いものは、平均が 70 より多くても (120 fps の録画など) 時刻の目盛り
+    of(st.rate()).is_some_and(|r| r > 210.0 && (r >= 999.0 || of(st.avg_frame_rate()).is_none_or(|a| a < 70.0)))
+}
+
+/// コマの間隔が不ぞろいな映像の、平均のコマの数 `avg` に合う、よくあるフレームレート。近いものがなければ、コマが抜けているとみて、
+/// 30 fps か 60 fps の足りるほう（29.97 と 30 の差は、揺れのある平均では見分けられないので、整数だけにする）
+fn usual_rate(avg: f64) -> Rational {
+    let near = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 240].into_iter().find(|r| (avg / *r as f64 - 1.0).abs() < 0.005);
+    Rational::integer(near.unwrap_or(if avg <= 30.0 { 30 } else if avg <= 60.0 { 60 } else if avg <= 120.0 { 120 } else { 240 }))
+}
+
+/// 「既定」の印の付いたストリームの番号
+pub fn defaults(path: &Path) -> Vec<usize> {
+    crate::init();
+    ff::format::input(path).map_or(vec![], |i| i.streams().filter(|s| s.disposition().contains(ff::format::stream::Disposition::DEFAULT)).map(|s| s.index()).collect())
+}
+
+/// コマの間隔が不ぞろいな映像の、動いている所のコマの数: 短いほうから 1 割の間隔に足りる、よくあるフレームレート。平均で決めると、止まっている所の
+/// 多い画面の録画で、動く所のコマが抜ける。読むのは頭の 3000 コマまで
+pub fn peak_rate(path: &Path, stream: usize) -> Option<Rational> {
+    crate::init();
+    let mut ictx = ff::format::input(path).ok()?;
+    let tb = f64::from(ictx.stream(stream)?.time_base());
+    let mut at: Vec<i64> = ictx.packets().filter(|(s, _)| s.index() == stream).filter_map(|(_, p)| p.pts().or(p.dts())).take(3000).collect();
+    at.sort_unstable();
+    let mut gaps: Vec<f64> = at.windows(2).map(|w| (w[1] - w[0]) as f64 * tb).filter(|g| *g > 1e-4).collect();
+    if gaps.len() < 10 {
+        return None;
+    }
+    gaps.sort_by(|a, b| a.total_cmp(b));
+    let rate = 1.0 / gaps[gaps.len() / 10];
+    [24, 25, 30, 50, 60, 120].into_iter().find(|r| *r as f64 >= rate * 0.93).map(Rational::integer)
 }
 
 /// パケットを最後まで読んで長さを数える（入れ物に長さが書いていないとき）。各ストリームの最後のパケットの終わりの時刻
@@ -497,7 +602,7 @@ unsafe fn hdr_mastering_of(par: *const ff::ffi::AVCodecParameters) -> Option<lem
 }
 
 /// 色情報のタグから色空間を判断する（タグがなければ None）
-unsafe fn color_space_of(par: *const ff::ffi::AVCodecParameters) -> Option<lemonteavideo_core::ColorSpace> {
+pub(crate) unsafe fn color_space_of(par: *const ff::ffi::AVCodecParameters) -> Option<lemonteavideo_core::ColorSpace> {
     use lemonteavideo_core::ColorSpace;
     let (pri, trc, mat) = unsafe { ((*par).color_primaries as i32, (*par).color_trc as i32, (*par).color_space as i32) };
     // 値は FFmpeg の列挙（pixfmt.h）: primaries 1=bt709 5=bt470bg 6=smpte170m 9=bt2020 / trc 16=smpte2084 18=arib-std-b67

@@ -1,5 +1,6 @@
 # Dependabot: 月に 1 回、まとめて上げる PR を作る。
-# eframe・egui・egui_dock・wgpu・windows・windows-sys は互いの版に縛られるので 1 つにまとめる (別々だとビルドが通らない)。
+# eframe・egui・egui_dock・wgpu・windows・windows-sys は自動では上げない: 手直しした egui-wgpu (vendor/README.md) を同じ版に写し直す必要があり、
+# 自動で上げると、その手直しが外れてしまう。wgpu と windows は、egui-wgpu が使う版に縛られる (違うと型が合わず、ビルドが通らない)。
 # whisper-rs・ffmpeg-next は中の C / C++ (whisper.cpp・FFmpeg の版) と一緒に確かめるので、自動では上げない。
 version: 2
 updates:
@@ -13,23 +14,21 @@ updates:
       - dependency-name: whisper-rs-sys
       - dependency-name: ffmpeg-next
       - dependency-name: ffmpeg-sys-next
+      - dependency-name: eframe
+      - dependency-name: egui
+      - dependency-name: egui_*
+      - dependency-name: egui-*
+      - dependency-name: epaint
+      - dependency-name: wgpu
+      - dependency-name: wgpu-*
+      - dependency-name: naga
+      - dependency-name: windows
+      - dependency-name: windows-sys
+      - dependency-name: windows-*
       # 3.6 から暗号の部品が aws-lc (C とアセンブリ) に変わる。3.5 の中だけ上げる (crates/lemonteavideo-transcribe/Cargo.toml)
       - dependency-name: ureq
         versions: ['>=3.6']
     groups:
-      gui-gpu:
-        patterns:
-          - eframe
-          - egui
-          - egui_*
-          - egui-*
-          - epaint
-          - wgpu
-          - wgpu-*
-          - naga
-          - windows
-          - windows-sys
-          - windows-*
       everything-else:
         patterns:
           - '*'

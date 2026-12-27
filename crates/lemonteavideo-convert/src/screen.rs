@@ -5,6 +5,7 @@
 use crate::estimate::Estimate;
 use crate::look::{Look, Picture};
 use crate::make::{Codec, Decision, Fix, Kind, Note, Preset, Purpose, Quality, Size, VideoMode, most_size, source_size, trimmed, standard_video};
+use lemonteavideo_core::vr::Vr;
 use lemonteavideo_ui::codec_list::{Choice, KNOWN, args_row, pick};
 use crate::plan::{self, AacEncoder, Action, AudioFormat, AudioMode, Group, VIDEO_FORMATS};
 use crate::{App, Item, MEDIA_EXT, Status, exec};
@@ -14,7 +15,7 @@ use lemonteavideo_core::Rational;
 use lemonteavideo_media::cut::StreamKind;
 use lemonteavideo_media::sites::{self, AudioRule};
 use lemonteavideo_ui::icons::{self, Icon};
-use lemonteavideo_ui::labels::{fps_decimal, fps_label, fps_presets, resolution_label};
+use lemonteavideo_ui::labels::{footage_label, fps_decimal, fps_label, fps_presets, resolution_label};
 use lemonteavideo_ui::theme::Pal;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -48,10 +49,11 @@ fn about_time(secs: f64) -> String {
     sites::duration_label(((secs / step).ceil() * step).max(5.0))
 }
 
-/// 元の映像の形: 「8K ・ 60 fps」。呼び名のない大きさは画素数
+/// 元の映像の形: 「8K ・ 60 fps」「480i ・ 29.97 fps」。呼び名のない大きさは画素数
 fn picture_text(v: &Picture) -> String {
-    let (w, h) = if v.turn % 180 != 0 { (v.height, v.width) } else { (v.width, v.height) };
-    format!("{} ・ {} fps", resolution_label(w, h), fps_decimal(v.fps))
+    // インターレースは走査線の数で呼ぶので、回す前の向きのまま
+    let (w, h) = if v.turn % 180 != 0 && !v.interlaced() { (v.height, v.width) } else { (v.width, v.height) };
+    format!("{} ・ {} fps", footage_label(w, h, v.interlaced()), fps_decimal(v.fps))
 }
 
 /// 元のファイル: 「8K ・ 60 fps ・ 3 分 ・ 7.9 GB」
@@ -289,7 +291,7 @@ impl App {
                 let old = v.interlaced() || v.stretched();
                 // 見つけた帯は、削るかどうかのチェックがあるときは、そちらで分かる
                 let trims = makes && s.letterbox && boxed.is_some();
-                let what = [(v.interlaced(), tr!("インターレース")), (v.stretched(), tr!("横の比率が違う")), (boxed.is_some() && !trims, tr!("レターボックス"))];
+                let what = [(v.vr.is_vr(), v.vr.label()), (v.interlaced(), tr!("インターレース")), (v.stretched(), tr!("横の比率が違う")), (boxed.is_some() && !trims, tr!("レターボックス"))];
                 let what: Vec<&str> = what.into_iter().filter(|x| x.0).map(|x| x.1).collect();
                 if !what.is_empty() {
                     hover(ui.label(RichText::new(what.join(" ・ ")).small().weak()));
@@ -323,16 +325,25 @@ impl App {
     }
 
     /// できあがりの欄: 見込み → 進み具合 → できたファイル
-    fn result(&self, ui: &mut egui::Ui, i: usize, it: &Item, d: Option<&Decision>, prog: Option<((usize, f64), (usize, std::time::Instant))>, mixed: (bool, bool)) {
+    fn result(&self, ui: &mut egui::Ui, i: usize, it: &Item, d: Option<&Decision>, prog: Option<((usize, f64), ((usize, usize), std::time::Instant))>, mixed: (bool, bool)) {
         let pal = Pal::of(ui);
         match &it.status {
             Status::Running => {
                 let (p, since) = prog.filter(|p| p.0.0 == i).map_or((0.0, None), |p| (p.0.1, Some(p.1.1)));
+                let (redone, p) = crate::exec::round_of(p);
                 // 終わりまで進んだあとに、目次を先頭へ移す・ディスクまで書き終えるのを待つことがある
-                let text = if p > 0.9999 { tr!("仕上げ中...").to_string() } else { tf!("変換中 {:.0}%", p * 100.0) };
+                let text = match redone {
+                    _ if p > 0.9999 => tr!("仕上げ中...").to_string(),
+                    0 => tf!("変換中 {:.0}%", p * 100.0),
+                    _ => tf!("作り直し中 {:.0}%", p * 100.0),
+                };
                 let left = since.map(|s| s.elapsed().as_secs_f64()).filter(|t| p > 0.02 && p < 0.9999 && *t > 2.0).map(|t| t / p * (1.0 - p));
                 let text = left.map_or(text.clone(), |l| format!("{text} ・ {}", tf!("残り約 {}", about_time(l))));
                 ui.add(egui::ProgressBar::new(p as f32).desired_width(ui.available_width().min(420.0)).text(text));
+                if redone > 0 {
+                    // 狭い窓では棒の中に収まらないので、下で折り返す
+                    ui.add(egui::Label::new(RichText::new(tr!("大きさの上限を超えたので、ビットレートを下げて作り直しています")).small().color(pal.text_weak())).wrap());
+                }
             }
             Status::Done(outs) => {
                 let names: Vec<String> = outs.iter().map(|o| o.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).collect();
@@ -438,6 +449,12 @@ impl App {
         }
         let (sources, most) = self.sources();
         let open_preset = self.open_list == "preset";
+        // 選んでいるファイルのエンコーダーと設定で、マルチパスができるか (ファイルがなければ、選べるようにしておく)
+        let fit = self.items.get(self.selected).and_then(|it| self.decide(it)).and_then(|d| match &d.kind {
+            Kind::Make(m) => Some(exec::passes_fit(&self.ffmpeg, m)),
+            Kind::Raw(..) => d.plan.outputs.first().map(|o| lemonteavideo_media::passes::fit(&o.args)),
+            _ => None,
+        });
         let w = &mut self.now.want;
         // 横に並べた選択肢の高さ (見出しと真ん中をそろえる)
         ui.spacing_mut().interact_size.y = 26.0;
@@ -501,6 +518,23 @@ impl App {
                 limit_row(ui, l);
                 ui.end_row();
             }
+            // 動画サイト向けは GPU などのエンコーダーだけなので、出さない
+            if makes && w.purpose != Purpose::Site {
+                ui.label(tr!("マルチパス"));
+                ui.vertical(|ui| {
+                    use lemonteavideo_media::passes;
+                    match fit.and_then(passes::Fit::why_not) {
+                        Some(why) => {
+                            ui.add_enabled(false, egui::Checkbox::new(&mut false, passes::label())).on_disabled_hover_text(why);
+                            hint(ui, why);
+                        }
+                        None => {
+                            ui.checkbox(&mut w.multipass, passes::label()).on_hover_text(passes::hint());
+                        }
+                    }
+                });
+                ui.end_row();
+            }
             if makes && w.purpose != Purpose::Custom {
                 ui.label(tr!("音声"));
                 ui.horizontal(|ui| {
@@ -534,10 +568,12 @@ impl App {
                     ui.checkbox(&mut w.keep, tr!("作り直さなくてよい映像は、そのまま入れる (条件が合う場合は、速くて、画質も落ちません)"));
                 });
                 ui.end_row();
+                vr_row(ui, &mut w.vr);
+                // VR の動画では、帯を削らない (絵のない所も、向きの決まりのうち)
                 ui.label(tr!("レターボックス"));
                 ui.horizontal(|ui| {
                     choose(ui, &mut self.now.letterbox, [(true, tr!("自動で削る").to_string()), (false, tr!("残す").to_string())], 60.0);
-                    hint(ui, tr!("上下や左右に余った帯 (黒など) を見つけて削ります。決まった比率 (16:9・4:3・2.39:1 など) に近ければ、その比率に合わせます"));
+                    hint(ui, tr!("上下や左右に余った帯 (黒など) を見つけて削ります。決まった比率 (16:9・4:3・2.387:1 など) に近ければ、その比率に合わせます"));
                 });
                 ui.end_row();
                 ui.label(tr!("古い映像の直し"));
@@ -550,6 +586,10 @@ impl App {
         });
         if matches!(self.now.want.purpose, Purpose::Remux | Purpose::Audio) {
             self.format_row(ui);
+        }
+        if self.now.want.purpose == Purpose::Remux {
+            ui.add_space(6.0);
+            egui::Grid::new("remux-vr").num_columns(2).min_col_width(104.0).spacing([12.0, 6.0]).show(ui, |ui| vr_row(ui, &mut self.now.want.vr));
         }
     }
 
@@ -920,7 +960,7 @@ impl App {
                 ui.radio_value(&mut self.use_out_dir, false, tr!("元のファイルと同じフォルダ"));
                 ui.radio_value(&mut self.use_out_dir, true, tr!("次のフォルダ:"));
                 let shown = if self.out_dir.as_os_str().is_empty() { tr!("(まだ選んでいません)").to_string() } else { self.out_dir.to_string_lossy().into_owned() };
-                let missing = !self.out_dir.as_os_str().is_empty() && !self.out_dir.is_dir();
+                let missing = !self.out_dir.as_os_str().is_empty() && !self.out_dir_seen.ok(ui.ctx(), &self.out_dir);
                 let text = RichText::new(shown);
                 let text = if missing { text.color(Pal::of(ui).err()) } else if self.use_out_dir { text } else { text.weak() };
                 if ui.button(tr!("選ぶ...")).clicked() {
@@ -956,7 +996,7 @@ impl App {
                     ui.label(tr!("ファイルを調べ終わったら始めます..."));
                 }
                 if let Some(r) = self.running.as_ref().filter(|r| r.jobs.len() > 1) {
-                    let k = r.jobs.iter().position(|j| *j == r.since.0).unwrap_or(0) + 1;
+                    let k = r.jobs.iter().position(|j| *j == r.since.0.0).unwrap_or(0) + 1;
                     ui.label(tf!("{} 個のうち {k} 個目", r.jobs.len()));
                 }
             } else {
@@ -995,6 +1035,16 @@ impl App {
     }
 }
 
+/// VR の動画のメタデータを選ぶ行
+fn vr_row(ui: &mut egui::Ui, now: &mut Option<Vr>) {
+    ui.label(tr!("VR のメタデータ"));
+    ui.horizontal(|ui| {
+        lemonteavideo_ui::vr::combo(ui, "vr", now);
+        hint(ui, lemonteavideo_ui::vr::about());
+    });
+    ui.end_row();
+}
+
 /// 部品の右に出す説明。右の端までに入らなければ、改行する (横に並べた所のふつうの文字は、改行せずに切れる)
 fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap());
@@ -1029,6 +1079,7 @@ fn bands_picture(ui: &mut egui::Ui, path: &std::path::Path, v: &Picture, most: e
             3 => (y, 1.0 - x),
             _ => (x, y),
         };
+        let x = if v.mirror { 1.0 - x } else { x };
         rect.min + vec2(x * size.x, y * size.y)
     };
     let (w, h) = (v.width as f32, v.height as f32);
@@ -1306,7 +1357,7 @@ mod tests {
             seconds: 180.0,
             bytes: 7_900_000_000,
             ext: "mov".into(),
-            video: Some(Picture { codec: "hevc".into(), width: 7680, height: 4320, fps: Rational::integer(120), pix_fmt: "yuv420p".into(), ..Default::default() }),
+            video: Some(Picture { mates: vec![], codec: "hevc".into(), width: 7680, height: 4320, fps: Rational::integer(120), pix_fmt: "yuv420p".into(), ..Default::default() }),
         };
         assert_eq!(source_text(&l), format!("8K ・ 120 fps ・ {} ・ 7.9 GB", sites::duration_label(180.0)));
         let go = |p| decide(&l, &l.first_choice(), Fix::AUTO, &Want { purpose: p, ..Default::default() }, AacEncoder::Ffmpeg);

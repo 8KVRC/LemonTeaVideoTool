@@ -1,6 +1,7 @@
 //! 素材を調べる: 何をするかを決める (`make`) のに要ることの全部。ファイルを読み、少しデコードもするので、画面とは別のスレッドで。
 
 use lemonteavideo_core::{ColorSpace, Rational};
+use lemonteavideo_core::vr::Vr;
 use lemonteavideo_media::cut::{self, StreamInfo, StreamKind};
 use lemonteavideo_media::letterbox::{self, Letterbox};
 use lemonteavideo_media::source_fx::{self, Detection};
@@ -21,6 +22,8 @@ pub struct Look {
 /// 映像
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Picture {
+    /// 同じ番組の音声のストリーム（番組が何本もある TS で、別の番組の音声を付けないように。分からなければ空）
+    pub mates: Vec<usize>,
     /// ファイルの中のストリームの番号
     pub stream: usize,
     pub codec: String,
@@ -35,13 +38,19 @@ pub struct Picture {
     pub color: Option<ColorSpace>,
     /// 時計回りに回して見せる角度
     pub turn: i32,
+    /// `turn` だけ回したあとに、左右を反転して見せる
+    pub mirror: bool,
     pub full_range: bool,
+    /// 入れ物に切り抜きのメタデータがある
+    pub crop_mark: bool,
     /// インターレースか・画素の縦横比
     pub scan: Detection,
     /// 映像に焼き付いた帯 (回す前の向き)。調べるのに少しかかるので、`look` では調べず、あとで `bands` で調べて入れる
     pub letterbox: Option<Letterbox>,
     /// 帯を調べ終わったか
     pub bands_known: bool,
+    /// VR の動画のメタデータ (平らな動画なら、メタデータがないのと同じ)
+    pub vr: Vr,
     /// 大きすぎて ffmpeg.exe では作り直せない (32K・タイルに分けた録画)
     pub big: bool,
 }
@@ -58,7 +67,10 @@ impl Look {
 
     /// 映像を作り直すときに、はじめに残すもの: いちばん良い映像と、1 本目の音声 (何本も入れると、2 本目からは鳴らないソフトが多い)
     pub fn first_choice(&self) -> Vec<bool> {
-        let audio = self.audio().next().map(|a| a.0);
+        // (FFmpeg に復号の部品がない音声は、作り直した動画に入れられない)
+        let mates = self.video.as_ref().map_or(&[][..], |v| &v.mates);
+        let usable = || self.audio().filter(|a| !a.1.unreadable);
+        let audio = usable().find(|a| mates.contains(&a.1.index)).or_else(|| usable().next()).map(|a| a.0);
         self.streams.iter().enumerate().map(|(i, s)| audio == Some(i) || self.video.as_ref().is_some_and(|v| v.stream == s.index)).collect()
     }
 }
@@ -69,9 +81,14 @@ impl Picture {
         self.scan.interlaced()
     }
 
-    /// 画素が正方形でない
+    /// 画素が正方形でない。割り切れない大きさに縮めたときの、わずかなずれ (854x480 の 1280:1281 など) は数えない
     pub fn stretched(&self) -> bool {
-        self.scan.sample_aspect.is_some_and(|a| a != Rational::ONE)
+        self.scan.sample_aspect.is_some_and(|a| (a.as_f64() - 1.0).abs() > 0.005)
+    }
+
+    /// 画素が RGB か
+    pub fn rgb(&self) -> bool {
+        lemonteavideo_media::probe::is_rgb(&self.pix_fmt)
     }
 
     /// 8 ビットの 4:2:0 か (いちばん広く再生できる)
@@ -118,21 +135,28 @@ pub fn look(path: &Path) -> Result<Look, String> {
         let flags = lemonteavideo_media::probe::picture_flags(path, stream).unwrap_or_default();
         // 映像を何枚かに分けて入れた 16K・32K の録画も、ffmpeg.exe では 1 枚につなげない
         let big = lemonteavideo_media::remux::big_video(path).is_some() || lemonteavideo_media::tiles::layout(path).is_some();
+        let vr = lemonteavideo_media::vr::of(path, &[stream]).unwrap_or_default();
         let scan = if big { None } else { source_fx::detect_stream(path, Some(v.stream_index), 60, false).ok() };
         Picture {
             stream,
             codec: v.codec.clone(),
             width: v.width,
             height: v.height,
-            fps: v.frame_rate,
+            // 間隔が不ぞろいなら、動いている所に足りる数
+            fps: Some(v.frame_rate).filter(|_| v.vfr_suspected).and_then(|r| lemonteavideo_media::probe::peak_rate(path, stream).filter(|p| *p > r)).unwrap_or(v.frame_rate),
+            mates: v.audio_streams.iter().map(|i| *i as usize).collect(),
             uneven: v.vfr_suspected,
             pix_fmt: v.pix_fmt.clone(),
             color: v.color_space,
             turn: flags.turn,
+            mirror: flags.mirror,
             full_range: flags.full_range,
+            crop_mark: flags.crop,
             scan: scan.unwrap_or_default(),
             letterbox: None,
-            bands_known: big,
+            // VR の動画の、絵のない所 (180 度の外など) を帯とみなして削ると、向きの決まりが崩れる
+            bands_known: big || vr.is_vr(),
+            vr,
             big,
         }
     });

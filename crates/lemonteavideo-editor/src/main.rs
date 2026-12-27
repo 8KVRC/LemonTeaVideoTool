@@ -53,6 +53,7 @@ mod proxy_ui;
 mod source_ui;
 mod speed_ui;
 mod stabilize_ui;
+mod vr_ui;
 mod session_end;
 mod shortcuts;
 mod state;
@@ -60,10 +61,12 @@ mod timeline_ui;
 mod transcript_ui;
 mod meter_ui;
 mod transform_ui;
+mod turn_ui;
 mod grade_ui;
 mod scopes_ui;
 mod plugin_trust_ui;
 mod plugin_ui;
+mod vr_space;
 mod thumbs;
 mod waves;
 
@@ -116,6 +119,14 @@ struct AutoTest {
     proxy_menu: bool,
     /// プレビュー上の位置・サイズの枠の確認（`--autotest-transform`）
     transform: bool,
+    /// VR のタイムラインを見回す操作の確認（`--autotest-look`。右上で切り替え、ドラッグ・ホイール・ダブルクリック）
+    look: bool,
+    /// 素材のフォルダの並べ替えの確認（`--autotest-folders`。運んでいる途中と、置いたあとを撮る）
+    folders: bool,
+    /// VR の切り出しの確認（`--autotest-vr`。見回した向きで切り出し、ドラッグで直し、1 本の録画をマルチカメラにして切り替える）
+    vr: bool,
+    /// VR のタイムラインの空間に、普通の動画と文字を浮かべる（`--autotest-vr-space [普通の動画]`。最初の素材を 180 度 立体の VR と決める）
+    vr_space: Option<Option<PathBuf>>,
     /// 素材の解像度が基準の拡大と、タイムラインの解像度を変えたときの配置の自動調整の確認（`--autotest-scale`）。
     /// `--at` の位置の一番上の映像のクリップを選び、そのまま・縦長 (1080x1920) に変えて合わせる・合わせない の 3 枚を撮る
     /// （出力のファイル名の後ろに _1 〜 _3。_4 は合わせたあとに OFF で変えるときの設定の画面）
@@ -501,6 +512,13 @@ struct App {
     /// GPU で合成したプレビューを貼る画面の画像の番号（一度登録して使い回す）と、いま貼っている画像
     /// （持っている間は合成に使い回されない）。CPU で合成したフレームのときは画像は None
     monitor_gpu: Option<egui::TextureId>,
+    /// VR のタイムラインを、プレビューで見回す表示 (表示だけ)
+    look: lemonteavideo_ui::look::Look,
+    /// 見回している向きで切り出す確認・VR の録画からマルチカメラを作る画面
+    vr_cut: Option<vr_ui::Cut>,
+    /// プレビューの映像の場所 (自己テストのマウスの操作用)
+    preview_place: Option<egui::Rect>,
+    vr_cameras: Option<vr_ui::Cameras>,
     /// 環境設定でデコードの経路を確かめ始めたか
     decode_probing: bool,
     monitor_gpu_img: Option<Arc<lemonteavideo_render::gpu::OutImage>>,
@@ -527,7 +545,7 @@ struct App {
     debug_view: Option<(u32, u32, bool)>,
     /// プレビューの読み込み方の判定 ((表示の版, プロキシ ON) → (映像の素材すべてをプロキシで読むか, 元素材が見つからずプロキシで代わりに読む素材の数))。
     /// ファイルの有無の確認を毎フレーム繰り返さないよう、版が変わったときだけ作り直す
-    proxy_state: Option<((u64, bool), (bool, usize))>,
+    proxy_state: Option<((u64, bool, u64), (bool, usize))>,
     /// 表示中のプレビューのフレームにプロキシで読んだ素材が含まれるか (「プロキシ」の印)
     shown_proxy: bool,
     prefs: prefs::Prefs,
@@ -595,6 +613,8 @@ struct App {
     seq_settings_orig: Option<(String, lemonteavideo_core::SequenceSettings, String)>,
     /// タイムライン設定の画面の「解像度を変えたら配置を合わせる」。開いたときに環境設定から作り、閉じたら捨てる
     seq_adjust: Option<SeqAdjust>,
+    /// タイムライン設定で VR を選んだとき、種類の分からない同じ大きさの動画は VR にしない（窓のチェックを外した）
+    seq_vr_only: bool,
     /// タイムライン設定の画面のフレームレートの直接入力（入力中の文字, 読めなかった理由）。None は一覧から選ぶ
     seq_fps_input: Option<(String, Option<String>)>,
     /// タイムライン設定の画面で開いている分類
@@ -626,6 +646,8 @@ struct App {
     converting: Option<Converting>,
     /// プロジェクトを開く途中で、素材の中間ファイルを作り直しているもの (別のスレッド。`restoring_dialog`)
     restoring: Option<Restoring>,
+    /// 裏で読んでいる、素材の VR のメタデータ（`read_vr_marks`）
+    vr_marks: Option<VrMarks>,
     /// 素材の読み込みのプラグインで読むファイルの「読み込み方を選ぶ」画面 (ファイルごとの値・曲。`import_ask_dialog`)
     import_ask: Option<ImportAsk>,
     /// AI (MCP サーバー) からの操作の待ち受け（`ai_link`）
@@ -740,6 +762,27 @@ struct ConvertState {
     result: Option<Result<Vec<PathBuf>, String>>,
     /// 変換できなかった曲 (ほかの曲は読み込む)
     errors: Vec<String>,
+}
+
+type VrMarks = (u64, std::sync::mpsc::Receiver<(String, String, lemonteavideo_core::vr::Vr)>);
+
+/// 1.0.1 までに保存したプロジェクトの動画の、ファイルに付いている VR のメタデータを裏で読む（その版までは書いていない）
+fn read_vr_marks(d: &Doc) -> Option<VrMarks> {
+    let list = lemonteavideo_media::vr::unread(&d.editor.project);
+    if list.is_empty() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (id, path, stream) in list {
+            if let Some(vr) = lemonteavideo_media::vr::of(Path::new(&path), &[stream]).filter(|v| v.is_vr()) {
+                if tx.send((id, path, vr)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Some((d.id, rx))
 }
 
 /// 開くプロジェクト (読み込んだあと、素材の中間ファイルを作り直してから開く)
@@ -955,6 +998,10 @@ fn main() -> eframe::Result<()> {
         proxy: args.iter().any(|a| a == "--autotest-proxy" || a == "--autotest-proxy-menu"),
         proxy_menu: args.iter().any(|a| a == "--autotest-proxy-menu"),
         transform: args.iter().any(|a| a == "--autotest-transform"),
+        look: args.iter().any(|a| a == "--autotest-look"),
+        folders: args.iter().any(|a| a == "--autotest-folders"),
+        vr: args.iter().any(|a| a == "--autotest-vr"),
+        vr_space: args.iter().position(|a| a == "--autotest-vr-space").map(|i| args.get(i + 1).filter(|a| !a.starts_with("--")).map(PathBuf::from)),
         scale: args.iter().any(|a| a == "--autotest-scale"),
         bitperfect: args.iter().any(|a| a == "--autotest-bitperfect"),
         seq_dialog: args.iter().any(|a| a == "--autotest-seq-settings"),
@@ -1153,6 +1200,10 @@ fn main() -> eframe::Result<()> {
             app.export_was_open = app.export.open;
             // `--show-prefs-reset`: 環境設定の「初期化...」を押した確認の状態で始める (表示の確認用。--show-prefs と一緒に)
             app.prefs_reset_ask = std::env::args().any(|a| a == "--show-prefs-reset");
+            // `--look 右,上,画角[,left|right|both]`: プレビューを見回す表示にする (VR のタイムラインだけ。表示の確認用)
+            if let Some(l) = std::env::args().skip_while(|a| a != "--look").nth(1) {
+                app.look = lemonteavideo_ui::look::Look::from_arg(&l);
+            }
             // `--seq-cat audio`: タイムライン設定の画面で開く分類 (video / audio / color / extended。表示の確認用)
             if let Some(c) = std::env::args().skip_while(|a| a != "--seq-cat").nth(1) {
                 app.seq_cat = match c.as_str() {
@@ -1272,6 +1323,19 @@ fn save_png(out: &Path, img: &egui::ColorImage) {
 
 
 impl App {
+    /// 新しい版の確かめの結果 (はじめて呼んだときに 1 度だけ始める。環境設定でオフ・つながらない・まだ届いていないなら None)
+    fn update_status(&mut self, ctx: &egui::Context) -> Option<update_check::Status> {
+        if self.update.is_none() {
+            // 自己テストでは問い合わせない (環境変数 LTV_UPDATE_TEST に版があれば、それが最新とみなして出す)
+            let test = self.autotest.is_some();
+            self.update = Some(match std::env::var("LTV_UPDATE_TEST") {
+                Ok(v) if test => Some(update_check::Checker::fixed(&v)),
+                _ => (self.prefs.update_check && !test).then(|| update_check::Checker::start(ctx)),
+            });
+        }
+        self.update.as_ref()?.as_ref()?.get()
+    }
+
     /// 環境設定: 映像のデコードの経路。開いたときに、各経路で試験用の動画をデコードできるかを裏で確かめ、使えない経路は選べなくする
     fn decode_path_prefs(&mut self, ui: &mut egui::Ui) {
         use lemonteavideo_media::hw::{self, DecodePath};
@@ -1437,6 +1501,9 @@ impl App {
             Opening::Autosave(file, source, r) => {
                 let mut d = Doc::loaded(p, source.clone(), r, notes);
                 d.editor.dirty = true;
+                if source.as_deref().is_some_and(|s| autosave::is_older_than(&file, s)) {
+                    d.restored_from(std::fs::metadata(&file).and_then(|m| m.modified()).ok());
+                }
                 self.message = match &source {
                     Some(s) => tf!("自動保存から復元しました。保存すると {} に書きます", s.display()),
                     None => tr!("自動保存から復元しました (まだ保存していないプロジェクトです)").into(),
@@ -1597,12 +1664,30 @@ impl App {
         }
     }
 
+    /// 裏で読んだ VR のメタデータ（`read_vr_marks`）を素材に入れる
+    fn take_vr_marks(&mut self) {
+        let Some((id, rx)) = &self.vr_marks else { return };
+        loop {
+            match rx.try_recv() {
+                Ok((media, path, vr)) => {
+                    if let Some(d) = self.doc.as_mut().filter(|d| d.id == *id) {
+                        d.editor.register_vr(&media, &path, vr);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.vr_marks = None;
+    }
+
     fn show_opened(&mut self, path: &Path, d: Doc) {
         {
             {
                 lemonteavideo_media::crash::set_context(tr!("プロジェクト"), path.display().to_string());
-                let po = lemonteavideo_render::proxy_only_count(&d.editor.project, |p| file_check::exists(p));
-                let missing = lemonteavideo_core::io::missing_media(&d.editor.project).len() - po;
+                // どちらもその場で調べて数える (`file_check` は少し前の答えを返すことがあり、つないだばかりのドライブで数が合わない)
+                let po = lemonteavideo_render::proxy_only_count(&d.editor.project, |p| Path::new(p).exists());
+                let missing = lemonteavideo_core::io::missing_media(&d.editor.project).len().saturating_sub(po);
                 let mut note = String::new();
                 if po > 0 {
                     note += &tf!(" / 元素材がない {po} 個はプロキシで編集します (書き出しは元素材のある PC で)");
@@ -1622,6 +1707,7 @@ impl App {
                     note += tr!(" / 協力者の AI が作ったプラグインが入っています (確認の画面)");
                 }
                 self.message = tf!("開きました: {}{}{note}", path.display(), if d.audio.is_none() { tr!(" (音声デバイスなし)") } else { "" });
+                self.vr_marks = read_vr_marks(&d);
                 self.set_doc(d);
                 self.launcher = false;
                 if self.autotest.is_none() {
@@ -1935,6 +2021,7 @@ impl App {
                 let Some(doc) = self.doc.as_mut() else { return };
                 let n = doc.editor.project.sequences.iter().filter(|s| s.kind == lemonteavideo_core::SequenceKind::Multicam).count() + 1;
                 let name = tf!("マルチカメラ {n}");
+                let mark = doc.editor.undo_mark();
                 let cmd = lemonteavideo_core::command::Command::CreateMulticam { name: name.clone(), angles: plan.angles.clone(), settings: Some(plan.settings.clone()) };
                 match doc.apply(cmd) {
                     Ok(o) => {
@@ -1949,6 +2036,8 @@ impl App {
                             match doc.place(lemonteavideo_core::ClipSource::Sequence { timeline_id: mc, angle_id: first, audio_mode: lemonteavideo_core::MulticamAudioMode::Mixed }) {
                                 Ok(()) => {
                                     placed = true;
+                                    // 作るのと置くのを、1 回の「元に戻す」で
+                                    doc.editor.join_undo(mark);
                                     text += tr!("。タイムラインに置きました");
                                     doc.zoom_to_fit(1200.0);
                                 }
@@ -2512,6 +2601,7 @@ impl App {
                 }
                 match act {
                     media_ui::MediaAction::MakeProxies(ids) => *msg = Some(self.proxies.start(doc, ids.as_deref())),
+                    media_ui::MediaAction::RemakeProxies(ids) => *msg = Some(self.proxies.remake(doc, &ids)),
                     media_ui::MediaAction::SourceFx(id) => {
                         if let Err(e) = self.source.open_for(ui.ctx(), doc, &id) {
                             *msg = Some(e);
@@ -2529,11 +2619,14 @@ impl App {
                     }
                     media_ui::MediaAction::FindInFolder(ids) => self.relink.pick_folder(ui.ctx(), doc, &ids),
                     media_ui::MediaAction::MakeMulticam(ids) => *make_multicam = Some(ids),
+                    media_ui::MediaAction::VrCameras(id) => self.vr_cameras = vr_ui::Cameras::new(doc, &id),
+                    media_ui::MediaAction::SetVr(ids, vr) => *msg = Some(vr_space::set_kind(doc, &ids, vr).unwrap_or_else(|e| e)),
+                    media_ui::MediaAction::Turn(ids, act) => *msg = Some(turn_ui::apply(doc, &ids, act).unwrap_or_else(|e| e)),
                     media_ui::MediaAction::MakeGroup(ids) => {
                         // タイムラインの設定は最初の映像素材に合わせる
                         let p = &doc.editor.project;
                         let mattes = lemonteavideo_core::command::matte_pairs(p, &ids);
-                        let settings = ids.iter().filter(|id| !mattes.iter().any(|(_, m)| m == *id)).find_map(|id| p.media(id)?.video_out().filter(|v| !v.still).as_ref().map(lemonteavideo_media::builder::settings_for));
+                        let settings = ids.iter().filter(|id| !mattes.iter().any(|(_, m)| m == *id)).find_map(|id| p.media(id).filter(|m| m.video_out().is_some_and(|v| !v.still)).and_then(lemonteavideo_media::builder::settings_for_media));
                         let n = p.sequences.iter().filter(|s| s.kind == lemonteavideo_core::SequenceKind::Group).count() + 1;
                         let name = tf!("グループ {n}");
                         *msg = Some(match doc.apply(lemonteavideo_core::command::Command::CreateGroup { name: name.clone(), media_ids: ids, settings }) {
@@ -2671,6 +2764,7 @@ impl App {
                     }
                 }
                 egui::CentralPanel::default().show(ui, |ui| self.panel_ui(ui, panel, msg, make_multicam, mc_separate));
+                dialog_win::note_release(&vctx);
                 // 自己テスト: 別窓も `<出力>_float_<パネル>.png` に撮る
                 if let Some(at) = &self.autotest {
                     let n = self.float_frames.entry(panel).or_insert(0);
@@ -2723,7 +2817,10 @@ impl App {
         let s = doc.seq().settings.clone();
         let aspect = s.width as f32 / s.height.max(1) as f32;
         let w = area.width().min(area.height() * aspect);
-        let pic = egui::Rect::from_center_size(area.center(), egui::vec2(w, w / aspect));
+        // 見回す表示は、タイムラインの縦横比によらず、空いている所いっぱいに描く
+        let look = self.look.active(s.vr);
+        let pic = if look { area } else { egui::Rect::from_center_size(area.center(), egui::vec2(w, w / aspect)) };
+        self.preview_place = Some(pic);
         let painter = ui.painter().clone();
         // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
         painter.rect_filled(area, 0.0, Pal::of(ui).gray(12));
@@ -2735,7 +2832,7 @@ impl App {
         // 元素材が見つからずプロキシで代わりに読む素材 (プロキシだけを受け取った PC) は、OFF でもプロキシとして数える
         let media = &doc.editor.project.media;
         let has_proxy = media.iter().any(|m| m.proxy.is_some());
-        let pkey = (doc.revision(), doc.use_proxy);
+        let pkey = (doc.revision(), doc.use_proxy, file_check::changes());
         let (proxy_view, proxy_only) = match self.proxy_state {
             Some((k, v)) if k == pkey => v,
             _ => {
@@ -2749,8 +2846,11 @@ impl App {
         };
         let ppp = ui.ctx().pixels_per_point();
         let cap = if proxy_view { 1280.0 } else { s.width as f32 };
-        let want = (pic.width() * ppp).min(cap).max(160.0);
-        let want = if proxy_view { want } else { ((want / 128.0).ceil() * 128.0).min(cap) };
+        // 見回す表示では絵の一部を広げて見るので、その分だけ大きく合成する
+        // (16K・32K のタイムラインでも、1 枚の合成が重くなりすぎない 8K まで)
+        let (need, unit) = if look { (self.look.need_width(s.vr, pic.size() * ppp).min(8192.0), 512.0) } else { (pic.width() * ppp, 128.0) };
+        let want = need.min(cap).max(160.0);
+        let want = if proxy_view { want } else { ((want / unit).ceil() * unit).min(cap) };
         let rw = (want as u32) & !1;
         let rh = ((rw as f32 / aspect) as u32).max(2) & !1;
         if std::env::var_os("LEMONTEAVIDEO_DEBUG_VIEW").is_some() && self.debug_view != Some((rw, rh, proxy_view)) {
@@ -2818,7 +2918,10 @@ impl App {
             painter.rect_filled(pic, 0.0, Color32::BLACK);
         }
         let shown_tex = if self.monitor_gpu_img.is_some() { self.monitor_gpu } else { self.monitor.as_ref().map(|t| t.id()) };
-        if let Some(id) = shown_tex {
+        if look {
+            let size = self.shown.map_or([rw as usize, rh as usize], |(_, _, w, h, _)| [w as usize, h as usize]);
+            self.look.show(ui, pic, s.vr, shown_tex.map(|id| (id, size)));
+        } else if let Some(id) = shown_tex {
             painter.image(id, pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         if let Some(e) = doc.preview.error() {
@@ -2841,9 +2944,19 @@ impl App {
         }
         // 選択中のクリップの位置・サイズ（ドラッグで調整）
         let mut tmsg = None;
-        self.transform.overlay(ui, pic, doc, &mut tmsg);
-        // カラー: 分割表示の境・ワイプ・ウィンドウの形
-        self.grade.overlay(ui, pic, doc, grading);
+        // 見回している向き（インスペクターの「見ている向きに置く」）
+        vr_space::note_look(ui.ctx(), look.then_some((self.look.yaw, self.look.pitch)));
+        // VR のタイムラインの空間に置いた平らな絵は、見回していても動かせる
+        let floating = vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
+        // (ほかはどちらも平らな絵の上の位置で動かすので、見回している間は出さない)
+        if !look {
+            // VR から切り出したクリップを選んでいれば、ドラッグは向きを変える
+            if !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
+                self.transform.overlay(ui, pic, doc, &mut tmsg);
+            }
+            // カラー: 分割表示の境・ワイプ・ウィンドウの形
+            self.grade.overlay(ui, pic, doc, grading);
+        }
         if let Some(m) = tmsg {
             self.message = m;
         }
@@ -2855,6 +2968,9 @@ impl App {
             let at = egui::pos2(pic.center().x - galley.size().x / 2.0, pic.bottom() - galley.size().y - pic.height() * 0.13);
             painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(5.0), 4.0, Color32::from_black_alpha(150));
             painter.galley(at, galley, Color32::WHITE);
+        }
+        if s.vr.is_vr() && self.look.choice(ui, area, s.vr, Some(tr!("この向きで普通の画面に切り出す..."))) {
+            self.vr_cut = Some(vr_ui::Cut::new(doc, &self.look));
         }
         // 操作バー
         let bar = egui::Rect::from_min_max(egui::pos2(avail.left(), avail.bottom() - ctrl_h), avail.max);
@@ -2988,6 +3104,7 @@ impl App {
         self.pending_match = None;
         self.import_ask = None;
         // 前のプロジェクトの写し・ID を持っている画面
+        (self.vr_cut, self.vr_cameras) = (None, None);
         self.package.leave_project();
         self.relink.leave_project();
         self.export.leave_project();
@@ -3143,7 +3260,8 @@ impl App {
 
     /// 自動保存（自己テストではしない）
     fn autosave_tick(&mut self) {
-        if self.autotest.is_some() {
+        // 終了が決まったあとは書かない (「保存せずに終了」で消した自動保存を、閉じるまでの間にもう一度書かないように)
+        if self.autotest.is_some() || self.allow_close || self.closing.is_some() {
             return;
         }
         if let Some(d) = &self.doc {
@@ -3608,6 +3726,379 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        if at.folders {
+            use lemonteavideo_core::command::Command as C;
+            let m = egui::Modifiers::NONE;
+            let shown = at.done.load(std::sync::atomic::Ordering::Acquire);
+            let shot = |at: &AutoTest, ctx: &egui::Context, out: PathBuf| {
+                let done = at.done.clone();
+                done.store(false, std::sync::atomic::Ordering::Release);
+                ctx.request_screenshot(move |img| {
+                    save_png(&out, &img);
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+            };
+            let names = |doc: &Doc| doc.editor.project.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+            match at.stage {
+                0 if el > 1.0 => {
+                    let ids: Vec<String> = doc.editor.project.media.iter().map(|m| m.id.clone()).collect();
+                    for (i, n) in ["ライブ", "インタビュー", "BGM"].iter().enumerate() {
+                        let f = doc.apply(C::AddFolder { name: n.to_string(), parent: None }).unwrap().created[0].clone();
+                        let _ = doc.apply(C::MoveToFolder { media_ids: ids.iter().skip(i).step_by(4).cloned().collect(), folder_ids: vec![], folder: Some(f) });
+                    }
+                    self.layout.pending_focus = Some(layout::Panel::Project);
+                    at.start = Some(Instant::now());
+                    at.stage = 1;
+                }
+                1 if el > 1.0 => {
+                    println!("autotest: [フォルダ] 始め {:?}", names(doc));
+                    // 最後のフォルダを、最初のフォルダの上の端へ (離さない)
+                    if let (Some(a), Some(b)) = (self.media.folder_rects.first(), self.media.folder_rects.last()) {
+                        let (from, to) = (b.1.left_center() + egui::vec2(60.0, 0.0), a.1.left_top() + egui::vec2(80.0, 3.0));
+                        let mut s = vec![(0.1, vec![ev_move(from)], m), (0.2, vec![ev_button(from, true, m)], m)];
+                        s.extend((1..=10).map(|i| (0.2 + i as f64 * 0.04, vec![ev_move(from + (to - from) * (i as f32 / 10.0))], m)));
+                        at.play(s);
+                    }
+                    at.stage = 2;
+                }
+                2 if at.script_done(0.3) => {
+                    shot(at, ctx, at.out.with_file_name(format!("{}_drag.png", at.out.file_stem().unwrap_or_default().to_string_lossy())));
+                    at.stage = 3;
+                }
+                3 if shown => {
+                    let to = self.media.folder_rects.first().map_or(egui::Pos2::ZERO, |r| r.1.left_top() + egui::vec2(80.0, 3.0));
+                    at.play(vec![(0.0, vec![ev_button(to, false, m)], m)]);
+                    at.stage = 4;
+                }
+                4 if at.script_done(0.4) => {
+                    println!("autotest: [フォルダ] 最後のものを先頭へ {:?}", names(doc));
+                    shot(at, ctx, at.out.clone());
+                    at.stage = 5;
+                }
+                5 if shown => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 6;
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        // VR のタイムラインに、普通の動画 (`--autotest-vr-space 動画`) と文字を浮かべる: メタデータのない録画を VR と決める → 置く → 見回しながらドラッグ
+        if let Some(flat) = at.vr_space.clone() {
+            use crate::state::MatchChoice;
+            use lemonteavideo_core::command::Command;
+            use lemonteavideo_core::ClipSource;
+            use lemonteavideo_core::vr::Vr;
+            let m = egui::Modifiers::NONE;
+            let shot = |at: &AutoTest, ctx: &egui::Context, tail: &str| {
+                let (out, done) = (if tail.is_empty() { at.out.clone() } else { at.out.with_file_name(format!("{}_{tail}.png", at.out.file_stem().unwrap_or_default().to_string_lossy())) }, at.done.clone());
+                done.store(false, std::sync::atomic::Ordering::Release);
+                ctx.request_screenshot(move |img| {
+                    save_png(&out, &img);
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+            };
+            let shown = at.done.load(std::sync::atomic::Ordering::Acquire);
+            let floating = |doc: &Doc| doc.seq().tracks.iter().flat_map(|t| &t.clips).find(|c| doc.selected.contains(&c.id)).cloned();
+            match at.stage {
+                0 if el > 1.5 => {
+                    doc.set_playing(false);
+                    let Some(first) = doc.editor.project.media.first().map(|m| m.id.clone()) else { return };
+                    println!("autotest: [VR の空間] 種類を決める → {:?}、タイムライン {:?}", vr_space::set_kind(doc, std::slice::from_ref(&first), Some(Vr::HalfLeftRight)), doc.seq().settings.vr);
+                    let sid = doc.seq_id.clone();
+                    let len = lemonteavideo_core::Rational::integer(8);
+                    let put = |doc: &mut Doc, name: &str, source: ClipSource| {
+                        let t = doc.apply(Command::AddTrack { timeline_id: sid.clone(), kind: lemonteavideo_core::TrackKind::Video, name: name.into() }).ok()?.created[0].clone();
+                        Some(doc.apply(Command::AddClip { timeline_id: sid.clone(), track_id: t, source, start: lemonteavideo_core::Rational::ZERO, source_in: lemonteavideo_core::Rational::ZERO, duration: len, link: None }).ok()?.created[0].clone())
+                    };
+                    if doc.seq().tracks.iter().all(|t| t.clips.is_empty()) {
+                        put(doc, "VR", ClipSource::Media { media_id: first, stream_index: None });
+                    }
+                    if let Some(p) = &flat {
+                        let r = lemonteavideo_media::probe::probe(p).map_err(|e| e.to_string()).and_then(|i| doc.import_probed(vec![(p.clone(), i)], MatchChoice::Keep));
+                        println!("autotest: [VR の空間] 普通の動画 {r:?}");
+                        if let Ok([id, ..]) = r.as_deref() {
+                            let c = put(doc, "普通の動画", ClipSource::Media { media_id: id.clone(), stream_index: None });
+                            doc.selected = c.into_iter().collect();
+                        }
+                    }
+                    let h = doc.seq().settings.height as f64;
+                    let style = lemonteavideo_core::TextStyle { size: h * 0.09, y: h * 0.4, outline_width: h * 0.006, ..Default::default() };
+                    put(doc, "文字", ClipSource::Text { text: "VR に文字".into(), style });
+                    doc.seek(at.at);
+                    self.look = lemonteavideo_ui::look::Look::from_arg("10,-3,90");
+                    at.start = Some(Instant::now());
+                    at.stage = 1;
+                }
+                // 初めて使う PC では、GPU で縮める準備に時間がかかる。絵が出るまで待つ (長くて 15 秒)
+                1 if el > 3.0 && (el > 15.0 || doc.preview.latest().is_some_and(|f| f.revision == doc.revision())) => {
+                    shot(at, ctx, "look");
+                    at.stage = 2;
+                }
+                2 if shown => {
+                    // 見回しながら、枠の中をつかんで右上へ
+                    if let Some(p) = floating(doc).and_then(|c| vr_space::center_in_preview(doc, self.preview_place?, Some(&self.look), &c)) {
+                        let d = egui::vec2(150.0, -70.0);
+                        let mut s = vec![(0.1, vec![ev_move(p)], m), (0.4, vec![ev_button(p, true, m)], m)];
+                        s.extend((1..=8).map(|i| (0.4 + i as f64 * 0.04, vec![ev_move(p + d * (i as f32 / 8.0))], m)));
+                        s.push((0.9, vec![ev_button(p + d, false, m)], m));
+                        at.play(s);
+                    }
+                    at.start = Some(Instant::now());
+                    at.stage = 3;
+                }
+                3 if at.script_done(2.0) => {
+                    println!("autotest: [VR の空間] 右へ 150・上へ 70 ドラッグ → {:?}、見回す向き {} {}、プレビュー {} {:.1} ms, エラー {:?}, GPU の失敗 {:?}", floating(doc).map(|c| c.vr), self.look.yaw, self.look.pitch, if doc.preview.used_gpu() { "GPU" } else { "CPU" }, doc.preview.last_ms(), doc.preview.error(), doc.preview.gpu_error());
+                    shot(at, ctx, "moved");
+                    at.stage = 4;
+                }
+                4 if shown => {
+                    self.look.on = false;
+                    at.start = Some(Instant::now());
+                    at.stage = 5;
+                }
+                5 if el > 2.0 => {
+                    shot(at, ctx, "");
+                    at.stage = 6;
+                }
+                6 if shown => {
+                    // 素材の右クリックの「VR の種類」を開いて撮る
+                    if let Some(r) = self.media.last_rects.iter().find(|(id, _)| doc.editor.project.media(id).is_some()).map(|r| r.1) {
+                        at.play(right_click_at(0.0, r.center()));
+                    }
+                    at.start = Some(Instant::now());
+                    at.stage = 7;
+                }
+                7 if at.script_done(0.5) => {
+                    match vr_space::menu_rect(ctx) {
+                        Some(r) => at.play(click_at(0.0, r.center(), m)),
+                        None => println!("autotest: [VR の空間] 右クリックのメニューに「VR の種類」がない"),
+                    }
+                    at.start = Some(Instant::now());
+                    at.stage = 8;
+                }
+                8 if at.script_done(0.6) => {
+                    shot(at, ctx, "menu");
+                    at.stage = 9;
+                }
+                // VR の映像のクリップを縮めて選ぶ: 枠は両目に出る。右目の側をつかんで動かす
+                9 if shown => {
+                    egui::Popup::close_all(ctx);
+                    if let Some(id) = doc.seq().tracks.first().and_then(|t| t.clips.first()).map(|c| c.id.clone()) {
+                        let tf = lemonteavideo_core::Transform { x: 0.0, y: 0.0, scale: 0.6, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 };
+                        let _ = doc.apply(Command::SetClipTransform { timeline_id: doc.seq_id.clone(), clip_id: id.clone(), transform: Some(tf) });
+                        doc.selected = vec![id];
+                    }
+                    at.start = Some(Instant::now());
+                    at.stage = 10;
+                }
+                10 if el > 1.5 => {
+                    if let Some(r) = self.preview_place {
+                        let (p, d) = (egui::pos2(r.left() + r.width() * 0.75, r.center().y + 20.0), egui::vec2(60.0, 40.0));
+                        let mut s = vec![(0.1, vec![ev_move(p)], m), (0.4, vec![ev_button(p, true, m)], m)];
+                        s.extend((1..=8).map(|i| (0.4 + i as f64 * 0.04, vec![ev_move(p + d * (i as f32 / 8.0))], m)));
+                        s.push((0.9, vec![ev_button(p + d, false, m)], m));
+                        at.play(s);
+                    }
+                    at.start = Some(Instant::now());
+                    at.stage = 11;
+                }
+                11 if at.script_done(1.5) => {
+                    println!("autotest: [VR の空間] 右目の側をつかんで右へ 60・下へ 40 → {:?}", floating(doc).and_then(|c| c.transform));
+                    shot(at, ctx, "eyes");
+                    at.stage = 12;
+                }
+                // 動きを見せるトランジションを選ぶ: 欄に、見える範囲の説明と瞳孔間距離が出る
+                12 if shown => {
+                    if let Some(clip) = doc.selected.first().cloned() {
+                        let (s, second) = (state::TrSel { clip, audio: false, head: true }, lemonteavideo_core::Rational::integer(1));
+                        let r = doc.set_transition(&s, Some(lemonteavideo_core::Transition { kind: lemonteavideo_core::TransitionKind::Hearts, duration: second }), None);
+                        println!("autotest: [VR の空間] ハートのトランジションを付けて選ぶ → {r:?}");
+                        doc.selected.clear();
+                        doc.selected_transitions = vec![s];
+                    }
+                    at.start = Some(Instant::now());
+                    at.stage = 13;
+                }
+                13 if el > 1.5 => {
+                    shot(at, ctx, "transition");
+                    at.stage = 14;
+                }
+                14 if shown => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 15;
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if at.vr {
+            let m = egui::Modifiers::NONE;
+            // 押したまま `d` だけ動かして離す台本
+            let drag = |t: f64, p: egui::Pos2, d: egui::Vec2| {
+                let mut s = vec![(t, vec![ev_move(p)], m), (t + 0.1, vec![ev_button(p, true, m)], m)];
+                s.extend((1..=8).map(|i| (t + 0.1 + i as f64 * 0.04, vec![ev_move(p + d * (i as f32 / 8.0))], m)));
+                s.push((t + 0.6, vec![ev_button(p + d, false, m)], m));
+                s
+            };
+            let shot = |at: &AutoTest, ctx: &egui::Context, tail: &str| {
+                let (out, done) = (if tail.is_empty() { at.out.clone() } else { at.out.with_file_name(format!("{}_{tail}.png", at.out.file_stem().unwrap_or_default().to_string_lossy())) }, at.done.clone());
+                done.store(false, std::sync::atomic::Ordering::Release);
+                ctx.request_screenshot(move |img| {
+                    save_png(&out, &img);
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+            };
+            let shown = at.done.load(std::sync::atomic::Ordering::Acquire);
+            let say = |doc: &Doc, what: &str| {
+                let s = &doc.seq().settings;
+                let c = doc.seq().tracks.iter().flat_map(|t| &t.clips).find_map(|c| c.vr_at(0.0));
+                println!("autotest: [VR] {what}: {}x{} {:?}, クリップ {:?}, プレビュー {} {:.1} ms, エラー {:?}, GPU の失敗 {:?}", s.width, s.height, s.vr, c.map(|v| (v.kind, v.yaw, v.pitch, v.fov)), if doc.preview.used_gpu() { "GPU" } else { "CPU" }, doc.preview.last_ms(), doc.preview.error(), doc.preview.gpu_error());
+            };
+            match at.stage {
+                0 if el > 1.5 => {
+                    doc.set_playing(false);
+                    doc.seek(at.at);
+                    self.look = lemonteavideo_ui::look::Look::from_arg("25,-5,80");
+                    self.vr_cut = Some(vr_ui::Cut::new(doc, &self.look));
+                    at.start = Some(Instant::now());
+                    at.stage = 1;
+                }
+                1 if el > 1.5 => {
+                    shot(at, ctx, "cut");
+                    at.stage = 2;
+                }
+                2 if shown => {
+                    let r = self.vr_cut.take().map(|c| c.apply(doc));
+                    println!("autotest: [VR] 切り出し {r:?}");
+                    at.start = Some(Instant::now());
+                    at.stage = 3;
+                }
+                3 if el > 2.5 => {
+                    say(doc, "切り出したあと");
+                    let mut s = drag(0.1, self.preview_place.map_or(egui::Pos2::ZERO, |r| r.center()), egui::vec2(-80.0, 30.0));
+                    s.push((1.0, ev_wheel(2.0, m), m));
+                    at.play(s);
+                    at.stage = 4;
+                }
+                4 if at.script_done(1.5) => {
+                    say(doc, "プレビューを左へ 80・下へ 30 ドラッグ、ホイールを前へ 2");
+                    shot(at, ctx, "one");
+                    at.stage = 5;
+                }
+                5 if shown => {
+                    let id = doc.editor.project.media.first().map(|m| m.id.clone()).unwrap_or_default();
+                    self.vr_cameras = vr_ui::Cameras::new(doc, &id);
+                    at.start = Some(Instant::now());
+                    at.stage = 6;
+                }
+                6 if el > 0.5 => {
+                    shot(at, ctx, "cameras");
+                    at.stage = 7;
+                }
+                7 if shown => {
+                    println!("autotest: [VR] マルチカメラ {:?}", self.vr_cameras.take().map(|c| c.make(doc)));
+                    at.start = Some(Instant::now());
+                    at.stage = 8;
+                }
+                8 if el > 3.0 => {
+                    doc.seek(at.at);
+                    let t = self.multicam.tile_places.clone();
+                    println!("autotest: [VR] タイル {} 枚、{}", t.len(), self.multicam.tile_summary());
+                    // 2 枚目を回し、3 枚目に切り替える
+                    if let (Some(a), Some(b)) = (t.get(1), t.get(2)) {
+                        let mut s = drag(0.3, a.center(), egui::vec2(40.0, 0.0));
+                        s.extend(click_at(1.3, b.center(), m));
+                        at.play(s);
+                    }
+                    at.stage = 9;
+                }
+                9 if at.script_done(1.5) => {
+                    let views: Vec<_> = doc.editor.project.sequences.iter().filter(|s| s.kind == lemonteavideo_core::SequenceKind::Multicam).flat_map(|s| &s.tracks).flat_map(|t| &t.clips).filter_map(|c| c.vr.map(|v| (v.yaw, v.pitch, v.fov))).collect();
+                    let angle = doc.multicam_clip_at(doc.position()).map(|(_, c)| c.source);
+                    println!("autotest: [VR] 2 枚目を右へ 40 ドラッグ、3 枚目をクリック: {views:?}、今のアングル {angle:?}");
+                    say(doc, "マルチカメラ");
+                    shot(at, ctx, "");
+                    at.stage = 10;
+                }
+                10 if shown => {
+                    doc.seek(0.0);
+                    doc.set_playing(true);
+                    (self.preview_updates, self.multicam.tile_updates) = (0, 0);
+                    at.start = Some(Instant::now());
+                    at.stage = 11;
+                }
+                11 if el > at.play => {
+                    println!("autotest: [VR] 再生 {el:.1} 秒: プレビュー {:.1} fps、タイル {:.1} fps (デコードしているタイルの分)", self.preview_updates as f64 / el, self.multicam.tile_updates as f64 / el);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 12;
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if at.look {
+            let m = egui::Modifiers::NONE;
+            let say = |l: &lemonteavideo_ui::look::Look, what: &str| println!("autotest: [見回し] {what}: {} {:?} 右 {:.1} 上 {:.1} 画角 {:.1}", if l.on { "見回す" } else { "平面" }, l.eye, l.yaw, l.pitch, l.fov);
+            let [view, button] = self.look.places;
+            match at.stage {
+                0 if el > 1.5 => {
+                    doc.set_playing(false);
+                    doc.seek(at.at);
+                    say(&self.look, "始め");
+                    // 切り替えを開いて、上から 2 つ目を選ぶ
+                    let mut s = click_at(0.1, button.center(), m);
+                    s.extend(click_at(0.6, button.left_bottom() + egui::vec2(30.0, 42.0), m));
+                    at.play(s);
+                    at.stage = 1;
+                }
+                1 if at.script_done(0.6) => {
+                    say(&self.look, "選んだあと");
+                    let c = view.center();
+                    let mut s = vec![(0.1, vec![ev_move(c)], m), (0.2, vec![ev_button(c, true, m)], m)];
+                    s.extend((1..=10).map(|i| (0.2 + i as f64 * 0.04, vec![ev_move(c + egui::vec2(-12.0, 4.0) * i as f32)], m)));
+                    s.push((0.8, vec![ev_button(c + egui::vec2(-120.0, 40.0), false, m)], m));
+                    at.play(s);
+                    at.stage = 2;
+                }
+                2 if at.script_done(0.3) => {
+                    say(&self.look, "左へ 120・下へ 40 ドラッグ");
+                    at.play(vec![(0.1, ev_wheel(3.0, m), m)]);
+                    at.stage = 3;
+                }
+                3 if at.script_done(1.2) => {
+                    say(&self.look, "ホイールを前へ 3");
+                    println!("autotest: [見回し] プレビューの大きさ {:?}, クリップ {:?}", self.shown.map(|k| (k.2, k.3)), doc.selected);
+                    let (out, done) = (at.out.clone(), at.done.clone());
+                    ctx.request_screenshot(move |img| {
+                        save_png(&out, &img);
+                        done.store(true, std::sync::atomic::Ordering::Release);
+                    });
+                    at.stage = 4;
+                }
+                4 if at.done.load(std::sync::atomic::Ordering::Acquire) => {
+                    let mut s = click_at(0.1, view.center(), m);
+                    s.extend(click_at(0.3, view.center(), m));
+                    at.play(s);
+                    at.stage = 5;
+                }
+                5 if at.script_done(0.4) => {
+                    say(&self.look, "ダブルクリック");
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 6;
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
             return;
         }
         if let Some(src) = at.source.clone() {
@@ -6226,6 +6717,8 @@ impl App {
                 3 if el > 2.5 => {
                     let out = at.out.clone();
                     ctx.request_screenshot(move |img| save_png(&out, &img));
+                    // クリックする見出しが見える所まで送っておく (画面が小さいと下に隠れる)
+                    self.fx.reveal = Some(tr!("質感"));
                     at.stage = 4;
                     at.start = Some(Instant::now());
                 }
@@ -6281,6 +6774,7 @@ impl App {
                 9 if el > 0.8 => {
                     // 探す言葉を消すと、絞る前の開閉 (質感だけ開いている) に戻る
                     self.fx.search.clear();
+                    self.fx.reveal = Some(tr!("飾り (流れ星・猫・ハートなど)"));
                     at.stage = 10;
                     at.start = Some(Instant::now());
                 }
@@ -6288,8 +6782,38 @@ impl App {
                     let has = |k| self.fx.rows.iter().any(|r| r.0 == fx_ui::Fx::Video(k));
                     use lemonteavideo_core::effects::EffectKind as K;
                     println!("autotest: [一覧] 探す言葉を消した → 質感のノイズ {} (期待 true)・ブラーのぼかし {} (期待 false)", has(K::Noise), has(K::Blur));
-                    at.done.store(true, std::sync::atomic::Ordering::Release);
+                    // 飾りのあるトランジション: 一覧の「飾り」を開く (ビデオトランジションの中。最初は閉じている)
+                    let decor = tr!("飾り (流れ星・猫・ハートなど)");
+                    match self.fx.headers.iter().find(|h| h.0 == decor) {
+                        Some(h) => at.play(click_at(0.1, h.1.left_center() + egui::vec2(6.0, 0.0), Modifiers::NONE)),
+                        None => println!("autotest: [一覧] 分類「{decor}」が見えません"),
+                    }
                     at.stage = 11;
+                }
+                11 if at.script_done(0.3) => {
+                    println!("autotest: [一覧] 飾りを開いた → 猫 {} (期待 true)", self.fx.rows.iter().any(|r| r.0 == fx_ui::Fx::Transition(TransitionKind::Cat)));
+                    at.stage = 12;
+                }
+                // 切れ目のガラスを順に置き換え (長さは 2 秒のまま)、途中を 1 枚ずつ撮る
+                s if s >= 12 && s % 2 == 0 && el > 0.5 => {
+                    let i = (s as usize - 12) / 2;
+                    let cut = doc.transitions().into_iter().find(|p| !p.sel.audio && p.sel.head && p.prev.is_some());
+                    let (Some(k), Some(cut)) = (TransitionKind::DECOR.into_iter().chain(TransitionKind::STAGE).chain(TransitionKind::FRUIT).nth(i), cut) else {
+                        at.done.store(true, std::sync::atomic::Ordering::Release);
+                        at.stage = 99;
+                        return;
+                    };
+                    let r = doc.place_transition(&cut.sel.clip, false, true, Some(k));
+                    println!("autotest: [飾り] {k:?} → {r:?} {:?} プレビュー {} {:.1} ms, エラー {:?}, GPU の失敗 {:?}", doc.transition_of(&cut.sel), if doc.preview.used_gpu() { "GPU" } else { "CPU" }, doc.preview.last_ms(), doc.preview.error(), doc.preview.gpu_error());
+                    // 形がはっきり見える所
+                    doc.seek(cut.anchor + if matches!(k, TransitionKind::Cat | TransitionKind::ShootingStar) { -0.2 } else { 0.1 });
+                    at.stage += 1;
+                    at.start = Some(Instant::now());
+                }
+                s if s >= 13 && s % 2 == 1 && el > 1.5 => {
+                    shot(at, &format!("decor_{}", (s - 13) / 2 + 1));
+                    at.stage += 1;
+                    at.start = Some(Instant::now());
                 }
                 _ => {}
             }
@@ -9676,6 +10200,7 @@ impl App {
         if !auto.is_empty() {
             let mut done = Vec::new();
             let mut errs = Vec::new();
+            let mark = doc.editor.undo_mark();
             for (id, fx, timeline) in auto {
                 // タイムライン設定を合わせるのは 1 つ目だけ (確認画面で同じ形の素材をまとめたときと同じ)
                 match source_ui::apply(doc, &id, fx, timeline && done.is_empty()) {
@@ -9683,6 +10208,7 @@ impl App {
                     Err(e) => errs.push(e),
                 }
             }
+            doc.editor.join_undo(mark);
             lemonteavideo_media::source_fx::sync_project(&doc.editor.project);
             self.message = match (done.first(), errs.first()) {
                 (_, Some(e)) => e.clone(),
@@ -9698,9 +10224,11 @@ impl App {
             Some(source_ui::Answer::Apply(ids, fx, timeline)) => {
                 // 1 つ目 (画面の素材) でタイムライン設定を合わせ、同じ形の残りには同じ設定だけを
                 let mut res = Vec::new();
+                let mark = doc.editor.undo_mark();
                 for (i, id) in ids.iter().enumerate() {
                     res.push(source_ui::apply(doc, id, fx.clone(), timeline && i == 0));
                 }
+                doc.editor.join_undo(mark);
                 let errs: Vec<String> = res.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
                 self.message = match (res.first(), errs.first()) {
                     (_, Some(e)) => e.clone(),
@@ -9727,11 +10255,16 @@ impl App {
         }
         // 変換で先に選んでいれば、聞き直さない
         let before = if forced { None } else { self.prefs.take_convert_experience() };
+        let asked = before.is_none();
         let chosen = before.or_else(|| lemonteavideo_ui::experience::dialog(ctx));
         let Some(e) = chosen else { return };
         self.experience_shown = true;
         if forced && self.autotest.is_some() {
             return;
+        }
+        // 日本語の画面なら、初心者は「やさしい日本語」に (変換で先に選んだときは、そのときに替えてある)
+        if asked {
+            lemonteavideo_ui::lang::follow_experience(ctx, e);
         }
         self.prefs.apply_experience(e);
         if e == prefs::Experience::Veteran {
@@ -10122,7 +10655,7 @@ impl App {
                         ui.label(RichText::new(tr!("透明な所とクリップのない所の見え方です (プレビューだけ。書き出しでは黒になります)")).small().weak());
                         ui.add_space(8.0);
                         ui.checkbox(&mut self.prefs.update_check, tr!("起動時に新しい版を確かめる"));
-                        ui.label(RichText::new(tr!("起動したときに入手先のページへ最新の版を問い合わせ、画面の下の行の右端に結果を出します (6 時間に 1 回まで。つながらないときは何も出しません)。送るのはこのアプリの版だけです")).small().weak());
+                        ui.label(RichText::new(tr!("起動したときに入手先のページへ最新の版を問い合わせ、起動時の選択画面と、編集の画面の下の行の右端に結果を出します (6 時間に 1 回まで。つながらないときは何も出しません)。送るのはこのアプリの版だけです")).small().weak());
                         ui.add_space(8.0);
                         ui.add_enabled(self.gpu.is_some(), egui::Checkbox::new(&mut self.prefs.gpu_compose, tr!("プレビューと書き出しを GPU で合成する")));
                         let state = match (&self.gpu, self.doc.as_ref().and_then(|d| d.preview.gpu_error())) {
@@ -10186,10 +10719,10 @@ impl App {
                     3 => {
                         ui.label(RichText::new(tr!("新しいタイムラインの初期値")).small().weak());
                         ui.checkbox(&mut self.prefs.new_color_extended, tr!("新しいタイムラインの色拡張を ON にする")).on_hover_text(
-                            tr!("新しいプロジェクトの最初のタイムラインと、「新しいタイムライン」で作るタイムラインの色拡張 (色補正・32-bit float での処理) をオンにします。作ったあとはタイムライン設定で変えられます"),
+                            tr!("新しいプロジェクトの最初のタイムラインと、「プロジェクト」パネルの「+ 新規」で作るタイムラインの色拡張 (色補正・32-bit float での処理) をオンにします。作ったあとはタイムライン設定で変えられます"),
                         );
                         ui.checkbox(&mut self.prefs.new_edit_extended, tr!("新しいタイムラインの編集拡張を ON にする")).on_hover_text(
-                            tr!("新しいプロジェクトの最初のタイムラインと、「新しいタイムライン」で作るタイムラインの編集拡張 (クリップを展開して値にキーフレームを打つ) をオンにします。作ったあとはタイムライン設定で変えられます"),
+                            tr!("新しいプロジェクトの最初のタイムラインと、「プロジェクト」パネルの「+ 新規」で作るタイムラインの編集拡張 (クリップを展開して値にキーフレームを打つ) をオンにします。作ったあとはタイムライン設定で変えられます"),
                         );
                         ui.separator();
                         ui.label(RichText::new(tr!("新しく開いたプロジェクトの初期値")).small().weak());
@@ -10269,7 +10802,7 @@ AI の編集は画面にすぐ反映され、Ctrl+Z で取り消せます。保�
                         ui.label(RichText::new(tr!("高解像度の動画 (ベータ)")).strong());
                         let (mut k16, mut k32) = (self.prefs.load_16k, self.prefs.load_32k);
                         let r16 = ui.checkbox(&mut k16, tr!("16K動画読み込み(ベータ)")).on_hover_text(
-                            tr!("オフ (既定): 長辺が 8192 を超えて 16384 までの動画と、その解像度の動画・タイムラインがあるプロジェクトを読み込みません
+                            tr!("オフ (既定): 長辺が 8192 を超えて 16384 までの動画 (10K・12K・16K) と、その解像度の動画・タイムラインがあるプロジェクトを読み込みません
 オン: 読み込みます。タイムライン設定で 16K を選べます
 オフにすると、32K もオフになります"),
                         );
@@ -10638,6 +11171,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
         }
         let mut seq_name = self.seq_name.take().unwrap_or_else(|| doc.seq().name.clone());
         let (pref_on, pref_mode) = (self.prefs.layout_adjust, self.prefs.layout_adjust_mode);
+        let mut vr_media = !self.seq_vr_only;
         let mut adj = self.seq_adjust.unwrap_or(SeqAdjust { on: pref_on, mode: pref_mode, auto: false, manual: false });
         let from = (doc.seq().settings.width, doc.seq().settings.height);
         // 読み込みをオフにしている 16K・32K には変えられない (変えると、保存したあと開けなくなる)。今の解像度のままなら止めない
@@ -10871,6 +11405,28 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                         .on_disabled_hover_text(tr!("ドロップフレームは 29.97 (30/1.001)・59.94 (60/1.001) のフレームレートだけで定義されています"));
                 }
                 ui.end_row();
+                ui.label("VR");
+                ui.vertical(|ui| {
+                    // 長い説明で窓が横に広がらないように、折り返す
+                    ui.set_max_width(480.0);
+                    egui::ComboBox::from_id_salt("timeline-vr").width(180.0).selected_text(s.vr.label()).show_ui(ui, |ui| {
+                        for v in lemonteavideo_core::vr::Vr::ALL {
+                            ui.selectable_value(&mut s.vr, v, v.label());
+                        }
+                    });
+                    if s.vr.eyes() != lemonteavideo_core::vr::Eyes::One {
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("瞳孔間距離")).on_hover_text(vr_space::ipd_tip());
+                            vr_space::ipd_value(ui, &mut s.vr_ipd);
+                        });
+                    }
+                    let n = if s.vr.is_vr() { vr_space::undecided(&doc.editor.project, doc.seq(), &s).len() } else { 0 };
+                    if n > 0 {
+                        ui.checkbox(&mut vr_media, tf!("種類の分からない、同じ大きさの動画 {n} 本も、同じ VR の動画にする")).on_hover_text(tr!("録画ソフトで録ったままの動画には、VR のメタデータがありません。VR の録画ならオンのままに、普通の動画ならオフにしてください (あとから、素材の右クリックの「VR の種類」でも変えられます)"));
+                    }
+                    ui.label(RichText::new(tr!("VR の映像は全体に貼り、文字・画像・普通の動画は、空間に浮かぶ画面として置きます。書き出した動画には、サイトや再生ソフトが VR の動画と見分けるためのメタデータを付けます。プレビューは、右上で見回す表示に切り替えられます")).small().weak());
+                });
+                ui.end_row();
                 }
                 if cat == SeqCat::Audio {
                 ui.label(tr!("サンプリングレート"));
@@ -11041,27 +11597,27 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
             }
             ui.add_space(8.0);
             // 素材に合わせる
-            let videos: Vec<(String, lemonteavideo_core::VideoInfo)> = doc
+            let videos: Vec<(String, lemonteavideo_core::VideoInfo, lemonteavideo_core::vr::Vr)> = doc
                 .editor
                 .project
                 .media
                 .iter()
-                .filter_map(|m| m.info.as_ref().and_then(|i| i.video.clone()).filter(|v| !v.still).map(|v| (state::media_name(&doc.editor.project, &m.id), v)))
+                .filter_map(|m| m.video_out().filter(|v| !v.still).map(|v| (state::media_name(&doc.editor.project, &m.id), v, m.vr_kind())))
                 .collect();
             if !videos.is_empty() {
                 ui.menu_button(tr!("素材に合わせる"), |ui| {
-                    for (name, v) in &videos {
+                    for (name, v, vr) in &videos {
                         let label = format!(
                             "{name}  ({} {} {} {} {})",
                             labels::resolution_label(v.width, v.height),
                             labels::fps_label(v.frame_rate),
                             lemonteavideo_core::Chroma::from_pix_fmt(&v.pix_fmt).label(),
                             lemonteavideo_core::BitDepth::from_pix_fmt(&v.pix_fmt).label(),
-                            v.color_space.unwrap_or_default().label()
+                            lemonteavideo_media::builder::settings_for(v).color_space.label()
                         );
                         if ui.button(label).clicked() {
                             // 素材から決まる項目 (解像度・フレームレート・色空間・色差・深度) だけを合わせる
-                            s = s.with_source(&lemonteavideo_media::builder::settings_for(v));
+                            s = s.with_source(&lemonteavideo_core::SequenceSettings { vr: *vr, ..lemonteavideo_media::builder::settings_for(v) });
                             adj.manual = false;
                             ui.close();
                         }
@@ -11080,6 +11636,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
             });
         });
         self.seq_cat = cat;
+        self.seq_vr_only = !vr_media;
         adj.refresh(from, (s.width, s.height), pref_on, pref_mode);
         if apply {
             let sid = doc.seq_id.clone();
@@ -11102,6 +11659,10 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
             let name = seq_name.trim().to_string();
             if !name.is_empty() && name != orig_name && name != doc.seq().name {
                 cmds.push(lemonteavideo_core::command::Command::RenameTimeline { timeline_id: sid, name });
+            }
+            // 種類の分からない、同じ大きさの動画も、同じ VR の動画に（窓のチェック）
+            if s.vr.is_vr() && vr_media {
+                cmds.extend(vr_space::undecided(&doc.editor.project, doc.seq(), &s).into_iter().map(|media_id| lemonteavideo_core::command::Command::SetMediaVr { media_id, vr: Some(s.vr) }));
             }
             match doc.apply_batch(cmds) {
                 Ok(r) if r.is_empty() => {
@@ -11397,6 +11958,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.guard_close(ctx);
         self.poll_ai(ctx);
+        // 素材の映像の処理（向き・クロップなど）は、サムネイルなどを読み始める前に登録する（開いてすぐの 1 つ目が、処理なしの絵で残らないように）
+        if let Some(d) = self.doc.as_ref() {
+            lemonteavideo_media::source_fx::sync_project(&d.editor.project);
+        }
         self.autosave_tick();
         if let Some(d) = self.doc.as_mut() {
             self.transcript.poll(d);
@@ -11473,7 +12038,8 @@ impl eframe::App for App {
                 }
             }
             let autosaves = self.autosaves.clone().unwrap_or_default();
-            match launcher::show(root, &self.prefs.recent, &autosaves, &self.message) {
+            let update = self.update_status(ctx);
+            match launcher::show(root, &self.prefs.recent, &autosaves, &self.message, update.as_ref()) {
                 launcher::Action::Restore(i) => {
                     if let Some(e) = autosaves.get(i) {
                         self.restore(e);
@@ -11580,6 +12146,7 @@ impl eframe::App for App {
             self.media.active = false;
         }
         self.poll_building(ctx);
+        self.take_vr_marks();
         // プロジェクトが変わったら（素材・プロキシの登録が変わりうる）、ファイルの有無を確かめ直す
         let pk = self.doc.as_ref().map(|d| Arc::as_ptr(&d.arc) as usize).unwrap_or(0);
         if pk != self.last_project {
@@ -11612,10 +12179,7 @@ impl eframe::App for App {
         let mut msg: Option<String> = None;
 
         egui::Panel::top("menu").show(root, |ui| self.menu(ui));
-        if self.update.is_none() {
-            self.update = Some((self.prefs.update_check && self.autotest.is_none()).then(update_check::Checker::start));
-        }
-        let update = self.update.as_ref().and_then(|u| u.as_ref()).and_then(|u| u.get());
+        let update = self.update_status(ctx);
         egui::Panel::bottom("status").show(root, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&self.message).small());
@@ -11627,14 +12191,8 @@ impl eframe::App for App {
                 if ai || update.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // 新しい版の確かめの結果 (右端。つながらなければ何も出さない)
-                        match &update {
-                            Some(update_check::Status::Newer(v, url)) => {
-                                ui.hyperlink_to(RichText::new(tf!("新しい版 {v} があります")).small(), url).on_hover_text(tf!("今の版は {}。押すと入手先のページを開きます", lemonteavideo_core::APP_VERSION));
-                            }
-                            Some(update_check::Status::Latest) => {
-                                ui.label(RichText::new(tf!("最新の版です ({})", lemonteavideo_core::APP_VERSION)).small().weak());
-                            }
-                            None => {}
+                        if let Some(s) = &update {
+                            update_check::show(ui, s, egui::TextStyle::Small.resolve(ui.style()).size);
                         }
                         if ai {
                             if update.is_some() {
@@ -11814,6 +12372,14 @@ impl eframe::App for App {
         self.restoring_dialog(ctx);
         self.proxy_notice_dialog(ctx);
         self.match_confirm_dialog(ctx);
+        if let Some(d) = self.doc.as_mut() {
+            if self.vr_cut.as_mut().is_some_and(|c| c.ui(ctx, d, &mut self.message)) {
+                self.vr_cut = None;
+            }
+            if self.vr_cameras.as_mut().is_some_and(|c| c.ui(ctx, d, &mut self.message)) {
+                self.vr_cameras = None;
+            }
+        }
         self.source_dialog(ctx);
         self.auto_proxy_step();
         // プラグイン: 起動のあと一度だけ変わったファイルを探す（自己テストでは探さない）
@@ -11834,7 +12400,8 @@ impl eframe::App for App {
         }
         self.seq_settings_window(ctx, &mut msg);
         // 値の欄のドラッグ・入力が終わったら、次の操作は別の Undo にする (同じクリップの違う値・オン / オフが 1 つにまとまらないように)
-        if ctx.input(|i| i.pointer.any_released() || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
+        let released = dialog_win::take_released();
+        if released || ctx.input(|i| i.pointer.any_released() || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
             if let Some(d) = self.doc.as_mut() {
                 d.editor.end_merge();
             }
@@ -11944,6 +12511,8 @@ fn seq_changes(a: &lemonteavideo_core::SequenceSettings, b: &lemonteavideo_core:
     add(SeqCat::Video, tr!("解像度"), labels::resolution_detail(a.width, a.height), labels::resolution_detail(b.width, b.height));
     add(SeqCat::Video, tr!("フレームレート"), labels::fps_label(a.frame_rate), labels::fps_label(b.frame_rate));
     add(SeqCat::Video, tr!("タイムコード"), tc(a), tc(b));
+    add(SeqCat::Video, "VR", a.vr.label().to_string(), b.vr.label().to_string());
+    add(SeqCat::Video, tr!("瞳孔間距離"), format!("{} mm", a.vr_ipd), format!("{} mm", b.vr_ipd));
     add(SeqCat::Audio, tr!("サンプリングレート"), format!("{} Hz", a.sample_rate), format!("{} Hz", b.sample_rate));
     add(SeqCat::Audio, tr!("音声の内部処理"), a.audio_processing.label().to_string(), b.audio_processing.label().to_string());
     let file = |s: &lemonteavideo_core::SequenceSettings| s.audio_priority.as_deref().map(|m| state::media_name(p, m)).unwrap_or_else(|| tr!("自動").into());

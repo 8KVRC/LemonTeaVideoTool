@@ -226,7 +226,15 @@ pub fn with_gpu_tiles<R>(n: Option<usize>, f: impl FnOnce() -> R) -> R {
 
 /// 映像トラックを選ぶ: `want`（ファイルの中のストリームの番号）が映像ならそれ、ほかはいちばん良いもの
 pub fn pick_video(ictx: &ff::format::context::Input, want: Option<u32>) -> Option<ff::format::stream::Stream<'_>> {
-    want.and_then(|i| ictx.stream(i as usize)).filter(crate::probe::is_video_track).or_else(|| ictx.streams().best(ff::media::Type::Video))
+    want.and_then(|i| ictx.stream(i as usize)).filter(crate::probe::is_video_track).or_else(|| {
+        // 縮小版の入った JPEG は、1 枚目が写真
+        if ictx.format().name() == "jpeg_mpf" {
+            return ictx.streams().find(crate::probe::is_video_track);
+        }
+        let best = ictx.streams().best(ff::media::Type::Video)?;
+        // カバーの画像より、映像トラックを先に
+        if crate::probe::is_cover(&best) { ictx.streams().find(crate::probe::is_video_track).or(Some(best)) } else { Some(best) }
+    })
 }
 
 /// シークが目標の後ろに着いたとき、手前に広げてやり直す上限（秒。1, 2, 4, 8, 16 秒手前）
@@ -296,12 +304,34 @@ pub struct VideoDecoder {
     tmap: Option<std::sync::Arc<crate::timemap::TimeMap>>,
     frame_dur: f64,
     eof_sent: bool,
+    /// 続けて読んでいるとき、GPU からコマを取り出している間に、次のパケットを先にデコーダーへ送るか（`overlap`）と、
+    /// シークのあともう 1 枚返したか
+    overlap: bool,
+    running: bool,
+    /// 重ねて読んだ枚数（確認用）
+    pub overlapped: u64,
+    /// 先に送ったときの失敗（次のコマを読むときに返す）と、デコーダーがまだ受け取れなかったパケット
+    fed_error: Option<MediaError>,
+    unsent: Option<ff::Packet>,
     frame: ff::frame::Video,
+    /// シークの目標より前に始まるので飛ばしたコマの、最後のものと、その時刻。次のコマが目標より後ろなら、目標の時刻に見えているのは
+    /// こちら（画面の録画・スライドのように、1 枚が長く続くところ）
+    held: Option<(ff::frame::Video, f64)>,
+    /// `held` を先に返したので、その次に返すコマ
+    after: Option<(ff::frame::Video, f64)>,
+    /// 最後にデコードしたコマの時刻（時刻の付いていないコマは、この次とする）と、フィルタに入れたコマの時刻（元の単位）
+    seen_t: Option<f64>,
+    raw_pts: Option<i64>,
+    /// タイルに分けた写真（iPhone の HEIC など）を 1 枚に組んだものと、もう返したか
+    grid: Option<ff::frame::Video>,
+    grid_done: bool,
     rgba: ff::frame::Video,
     matrix: Matrix,
     /// YUV の静止画の行列（`Matrix::of_photo`）。動画の色はタイムラインの色空間のものとみなすが、写真をそうすると色が変わるので、
     /// `set_matrix` でも変えない
     photo: Option<Matrix>,
+    /// ファイルの色の印のとおりの行列（印がなければ、大きさから決めたもの。`use_own_matrix`）
+    own: Matrix,
     fmt: OutFormat,
     /// 縮小を速さ優先（バイキュービック）にする。表示用（RGBA と GPU 合成用の YUV）
     fast_scale: bool,
@@ -342,7 +372,9 @@ pub struct VideoDecoder {
     lease: Option<crate::vram::Lease>,
     /// CUDA のフレームのまま返す（`gpu_share`。共有の経路で開いたタイルのデコーダー）
     gpu_out: bool,
-    /// 出す大きさの元（処理したあとの大きさ。画素の縦横比を正方形にしたもの）
+    /// 渡すときに直す絵の向き（`out_w` x `out_h` は、直す前の大きさ）
+    turn: lemonteavideo_core::source::Turn,
+    /// 出す大きさの元（処理したあとの大きさ。画素の縦横比を正方形にし、向きを直したもの）
     pub width: u32,
     pub height: u32,
     /// 出すフレームレート（処理したあと）
@@ -365,8 +397,9 @@ pub fn fit_ex(w: u32, h: u32, max_w: u32, max_h: u32, upscale: bool) -> (u32, u3
         return (w, h);
     }
     let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
-    // 偶数に丸める
-    let size = |s: f64| (((w as f64 * s) as u32 / 2 * 2).max(2), ((h as f64 * s) as u32 / 2 * 2).max(2));
+    // 偶数に丸める。枠との差が 2 画素に満たなければ枠いっぱいに (852x480 に収めた 16:9 は高さ 479.25 で、478 にすると下に黒い線が残る)
+    let even = |v: f64, most: u32| if most as f64 - v < 2.0 { (most / 2 * 2).max(2) } else { (v as u32 / 2 * 2).max(2) };
+    let size = |s: f64| (even(w as f64 * s, max_w), even(h as f64 * s, max_h));
     let (mut s, mut o) = (s, size(s));
     // 拡大した大きさが FFmpeg の 1 枚の上限を超えるとき（32K のタイムラインの小さい素材）は、収まる大きさまでの拡大にする
     // （残りは合成が拡大する）
@@ -461,9 +494,12 @@ impl VideoDecoder {
             OutFormat::Yuv422p
         } else {
             OutFormat::Yuv420p
-        }
-        .with_depth(deep && src_deep);
+        };
         let kinds = if try_hw { crate::hw::kinds_to_try() } else { Vec::new() };
+        // NVIDIA で読む 10 ビットの 4:2:0 は、8 ビットのタイムラインでも 10 ビットのまま合成に渡す（GPU の上で 8 ビットにすると
+        // 端数を捨てるだけなので、少し暗く、緑に寄る。合成のあとで丸める）
+        let keep = fmt == OutFormat::Yuv420p && kinds.first() == Some(&crate::hw::HwKind::Cuda);
+        let fmt = fmt.with_depth(src_deep && (deep || keep));
         let share = sink.filter(|_| matches!(fmt, OutFormat::Yuv420p | OutFormat::Yuv420p10)).and_then(crate::gpu_share::Share::new);
         let prev = SHARE.with(|s| s.replace(share));
         let r = Self::open_inner(path, max_w, max_h, fmt, upscale, &kinds, fx.as_ref());
@@ -550,7 +586,8 @@ impl VideoDecoder {
             d.has_alpha = true;
             if fmt.is_rgba() {
                 let fx = lemonteavideo_core::SourceFx::default();
-                let mut m = Self::open_single(&matte, d.out_w, d.out_h, OutFormat::Yuv420p, Fit::Exact, kinds, Some(&fx), None)?;
+                let (w, h) = d.out_size();
+                let mut m = Self::open_single(&matte, w, h, OutFormat::Yuv420p, Fit::Exact, kinds, Some(&fx), None)?;
                 m.fast_scale = true;
                 d.matte = Some(crate::matte::Matte::new(m));
             }
@@ -594,8 +631,15 @@ impl VideoDecoder {
             Some((x, _)) => (x.rect.width, x.rect.height),
             None => unsafe { ((*params.as_ptr()).width as u32, (*params.as_ptr()).height as u32) },
         };
+        // タイルに分けた写真（iPhone の HEIC など）は、1 枚に組んでから渡す
+        let grid = crate::still::grid_of(&ictx).filter(|_| crate::probe::is_image(ictx.format().name(), path));
+        let (w, h) = grid.as_ref().map_or((w, h), |g| g.size());
+        let grid = grid.map(|g| crate::still::decode_grid(&mut crate::open_input(path)?, &g)).transpose()?;
         // 素材の映像の処理: 出す大きさ（画素の縦横比を正方形に）・フレームレートと、解除・クロップのフィルタ
         let fx = fx.filter(|f| !f.is_identity()).cloned();
+        let turn = fx.as_ref().map(|f| f.turn).unwrap_or_default();
+        // 4:2:2 の絵は、横に倒すと渡せる形式がない（色差が縦だけ半分になる）ので、4:4:4 で読む
+        let fmt = if turn.sideways() && fmt.chroma_div() == (2, 1) { OutFormat::Yuv444p.with_depth(fmt.is_deep()) } else { fmt };
         let rate_raw = ff::Rational::new(real.num() as i32, real.den() as i32);
         let shape = lemonteavideo_core::source::StreamShape {
             width: w,
@@ -632,20 +676,23 @@ impl VideoDecoder {
         };
         // フィルタを掛けるときは CPU でデコードする（フィルタは CPU のフレームに掛ける）。QTGMC で読むときは
         // このデコーダーを使わないので、GPU のデコーダーも付けない（付けると vspipe の失敗が GPU の失敗とされていた）
-        let kinds = if chain.is_some() || vs.is_some() { &[][..] } else { kinds };
+        let kinds = if chain.is_some() || vs.is_some() || grid.is_some() { &[][..] } else { kinds };
         let (out_w, out_h) = match fit {
             Fit::Inside(up) => fit_ex(w, h, max_w, max_h, up),
             Fit::Exact => (max_w, max_h),
         };
+        // 絵の向き: 元の向きのまま読んで縮め、渡すときに回す（`turn`）
+        let (out_w, out_h) = turn.size((out_w, out_h));
         // 透過付きの映像（ProRes 4444 / VP9 アルファなど）を RGBA で読むときは、アルファを保てない
         // ハードウェアデコードを使わない
-        let has_alpha = unsafe {
-            let pf = ff::format::Pixel::from(std::mem::transmute::<i32, ff::ffi::AVPixelFormat>((*params.as_ptr()).format));
-            pf.descriptor().is_some_and(|d| d.nb_components() == 4 || d.nb_components() == 2)
-        };
+        // （32K の HEVC は、FFmpeg が絵の形を読めないので、SPS から調べたもの）
+        let pixel = stream_pixel(&ictx, &st);
+        // SAFETY: codecpar の色の印を読むだけ
+        let own = Matrix::of(unsafe { crate::probe::color_space_of(params.as_ptr()).unwrap_or_else(|| crate::codecs::untagged((*params.as_ptr()).width.max(0) as u32, (*params.as_ptr()).height.max(0) as u32)) });
+        let has_alpha = pixel.descriptor().is_some_and(|d| d.nb_components() == 4 || d.nb_components() == 2);
         // 素材の形式: 4:4:4（I444 など。CUDA なら GPU 上でも 4:4:4 のまま扱う）・4:2:0 の 8〜10 ビット（D3D12VA・Vulkan で扱える）
         let src = unsafe {
-            let d = ff::ffi::av_pix_fmt_desc_get(std::mem::transmute::<i32, ff::ffi::AVPixelFormat>((*params.as_ptr()).format));
+            let d = ff::ffi::av_pix_fmt_desc_get(pixel.into());
             if d.is_null() {
                 crate::hw::SrcInfo { yuv444: false, yuv420: false }
             } else {
@@ -657,7 +704,7 @@ impl VideoDecoder {
         // SAFETY: codecpar のコーデックと形式を読むだけ
         let stream_kind = unsafe {
             let p = &*params.as_ptr();
-            crate::hw::StreamKind { codec: p.codec_id as i32, format: p.format, large: w > 4096 || h > 4096 }
+            crate::hw::StreamKind { codec: p.codec_id as i32, format: ff::ffi::AVPixelFormat::from(pixel) as i32, large: w > 4096 || h > 4096 }
         };
         let mut ctx = ff::codec::context::Context::from_parameters(params)?;
         if let Some((x, _)) = &extract {
@@ -684,7 +731,16 @@ impl VideoDecoder {
         let hw = if has_alpha && fmt.is_rgba() {
             None
         } else {
-            kinds.iter().filter(|&&k| !crate::hw::is_unsupported(k, stream_kind)).find_map(|&k| crate::hw::HwPipe::attach(k, &mut ctx, out_w, out_h, fmt, src))
+            let mut got = None;
+            for &k in kinds.iter().filter(|&&k| !crate::hw::is_unsupported(k, stream_kind)) {
+                match crate::hw::HwPipe::attach(k, &mut ctx, out_w, out_h, fmt, src) {
+                    Ok(h) => got = Some(h),
+                    Err(crate::hw::NoHw::Unfit) => continue,
+                    Err(crate::hw::NoHw::Full) => eprintln!("GPU のメモリーが足りないので、CPU で読みます ({})", path.display()),
+                }
+                break;
+            }
+            got
         };
         if std::env::var_os("LEMONTEAVIDEO_DEBUG_DECODE").is_some() {
             eprintln!("デコード: {} {}x{} → {out_w}x{out_h} {fmt:?} (開いている GPU のデコーダー {} 個)", hw.as_ref().map(|h| h.kind().label()).unwrap_or("CPU"), w, h, crate::hw::live_count());
@@ -695,7 +751,7 @@ impl VideoDecoder {
         }
         // CPU デコードのフレームスレッドは開いたときに作られる。呼び出し元のスレッドと同じコアの集合に載せる（`cpu`。載せ分けをするときだけ）
         let dec = if hw.is_none() { crate::cpu::with_new_threads_placed(|| ctx.decoder().video())? } else { ctx.decoder().open_as(hw.as_ref().map(|h| h.codec()))?.video()? };
-        let (w, h) = if fx.is_some() { (w, h) } else { (dec.width(), dec.height()) };
+        let (w, h) = if fx.is_some() || grid.is_some() { (w, h) } else { (dec.width(), dec.height()) };
         // SAFETY: 開いているストリームの codecpar を読むだけ
         let stream_full = ictx.stream(idx).is_some_and(|s| unsafe { (*s.parameters().as_ptr()).color_range == ff::ffi::AVColorRange::AVCOL_RANGE_JPEG });
         // YUV の静止画（JPEG・WebP など。PNG など RGB のものは行列を使わない）
@@ -727,10 +783,22 @@ impl VideoDecoder {
             tmap,
             frame_dur: 1.0 / fps,
             eof_sent: false,
+            overlap: overlap_enabled(),
+            running: false,
+            overlapped: 0,
+            fed_error: None,
+            unsent: None,
             frame: ff::frame::Video::empty(),
+            held: None,
+            after: None,
+            seen_t: None,
+            raw_pts: None,
+            grid,
+            grid_done: false,
             rgba: ff::frame::Video::empty(),
             matrix: photo.unwrap_or_default(),
             photo,
+            own,
             fmt,
             fast_scale: fmt.is_rgba(),
             reopen: (path.to_path_buf(), max_w, max_h, fit),
@@ -756,6 +824,7 @@ impl VideoDecoder {
             width: w,
             height: h,
             fps,
+            turn,
         })
     }
 
@@ -958,6 +1027,10 @@ impl VideoDecoder {
 
     /// RGBA で読むときの変換行列を指定する（最初のフレームを読む前に呼ぶ。既定は BT.709）
     /// 静止画では、絵の行列のまま（`photo`）
+    pub fn use_own_matrix(&mut self) {
+        self.set_matrix(self.own);
+    }
+
     pub fn set_matrix(&mut self, m: Matrix) {
         let m = self.photo.unwrap_or(m);
         if let Some(t) = self.tiles.as_mut() {
@@ -973,7 +1046,7 @@ impl VideoDecoder {
     }
 
     pub fn output_size(&self) -> (u32, u32) {
-        (self.out_w, self.out_h)
+        self.turn.size((self.out_w, self.out_h))
     }
 
     /// `secs` に移動する。次の `next_frame` は `secs` を含むフレームから返す。
@@ -984,7 +1057,7 @@ impl VideoDecoder {
 
     /// 出力の大きさ
     pub fn out_size(&self) -> (u32, u32) {
-        (self.out_w, self.out_h)
+        self.output_size()
     }
 
     pub fn seek(&mut self, secs: f64) -> Result<()> {
@@ -1015,6 +1088,15 @@ impl VideoDecoder {
         Ok(())
     }
 
+    /// `secs` の手前のキーフレームへ飛び、そのコマから返す（`secs` までデコードしない）。再生に追いつけないときに
+    pub fn seek_near(&mut self, secs: f64) -> Result<()> {
+        self.seek(secs)?;
+        if self.tiles.is_none() && self.vs.is_none() {
+            (self.skip_until, self.seek_req) = (None, None);
+        }
+        Ok(())
+    }
+
     /// 目標 `secs` の `back` 秒手前にシークする（手前が素材の頭より前なら頭から）
     fn seek_at(&mut self, secs: f64, back: f64) -> Result<()> {
         if let Some(vs) = self.vs.as_mut() {
@@ -1029,6 +1111,9 @@ impl VideoDecoder {
         self.seek_back = back;
         self.dec.flush();
         self.eof_sent = false;
+        (self.held, self.after, self.seen_t, self.raw_pts) = (None, None, None, None);
+        (self.running, self.fed_error, self.unsent) = (false, None, None);
+        self.grid_done = false;
         // フィルタの中に残ったフレームを捨てる（次のフレームで作り直す）
         self.pipe = None;
         self.place_threads |= self.chain.is_some();
@@ -1085,8 +1170,9 @@ impl VideoDecoder {
                 *self = d;
                 self.next_frame_inner()
             }
-            // QTGMC（vspipe）の失敗は GPU の失敗ではない（GPU の経路を止めない）
-            Err(e) if self.hw.is_some() && self.vs.is_none() => {
+            // QTGMC（vspipe）の失敗は GPU の失敗ではない（GPU の経路を止めない）。ファイルを読めなくなったとき（外付けのドライブ・
+            // ネットワークが切れたなど）も同じ: 開き直しても読めず、GPU の失敗と数えると、ほかの素材まで CPU で読むようになる
+            Err(e) if self.hw.is_some() && self.vs.is_none() && crate::read_error(&self.ictx).is_none() => {
                 let k = self.hw_kind().unwrap();
                 let kind = k.label();
                 // AV1 の GPU 用のデコーダー（FFmpeg の av1）はソフトウェアに切り替えられず、GPU が対応していないと最初からエラーになる
@@ -1105,7 +1191,8 @@ impl VideoDecoder {
                 }
                 let (path, w, h, fit) = self.reopen.clone();
                 let mut d = self.reopen_with(&path, w, h, fit, &next, Some(self.fx.as_ref().unwrap_or(&lemonteavideo_core::SourceFx::default())))?;
-                d.matrix = self.matrix;
+                // 次の GPU の経路にも (RGB にする行列は、GPU の処理の側が持つ)
+                d.set_matrix(self.matrix);
                 d.fast_scale = self.fast_scale;
                 d.hw_frames = self.hw_frames;
                 // 続き（最後に返したフレームの次）から
@@ -1117,6 +1204,21 @@ impl VideoDecoder {
             }
             r => r,
         }
+    }
+
+    /// デコードしたフレームを `frame`（`raw` なら、フィルタに入れる前の `raw`）に取り出す。まだなければ false
+    fn receive(&mut self, raw: bool) -> bool {
+        if let Some(g) = &self.grid {
+            // 組んだ写真 1 枚だけ（タイルのパケットは読まない）
+            self.eof_sent = true;
+            if std::mem::replace(&mut self.grid_done, true) {
+                return false;
+            }
+            let f = g.clone();
+            if raw { self.raw = f } else { self.frame = f }
+            return true;
+        }
+        self.dec.receive_frame(if raw { &mut self.raw } else { &mut self.frame }).is_ok()
     }
 
     /// フィルタを通したフレームを 1 つ `frame` に取り出す（時刻の単位を返す）。足りなければデコードして入れる。
@@ -1131,12 +1233,14 @@ impl VideoDecoder {
             if self.pipe_done {
                 return Ok(None);
             }
-            if self.dec.receive_frame(&mut self.raw).is_ok() {
+            if self.receive(true) {
                 if self.pipe.is_none() {
                     let chain = self.chain.clone().unwrap_or_default();
                     self.pipe = Some(crate::source_fx::FilterPipe::new(self.raw.width(), self.raw.height(), self.raw.format(), self.tb_raw, self.rate_raw, &self.raw, &chain)?);
                 }
-                let pts = self.raw.timestamp().or(self.raw.pts());
+                // 時刻の付いていないコマ（B フレームのある AVI の最後のコマなど）は、前のコマの次
+                let pts = self.raw.timestamp().or(self.raw.pts()).or_else(|| self.raw_pts.map(|p| p + (self.frame_dur / self.tb).round().max(1.0) as i64));
+                self.raw_pts = pts;
                 self.raw.set_pts(pts);
                 self.pipe.as_mut().unwrap().push(&self.raw)?;
                 continue;
@@ -1156,86 +1260,159 @@ impl VideoDecoder {
         if self.vs.is_some() {
             return self.next_frame_vs();
         }
+        if let Some((f, t)) = self.after.take() {
+            self.frame = f;
+            return self.give(t);
+        }
         loop {
             let got = if self.chain.is_some() {
-                self.pull_filtered()?.map(|tb| (tb, self.frame.pts().or(self.frame.timestamp()).unwrap_or(0)))
-            } else if self.dec.receive_frame(&mut self.frame).is_ok() {
-                Some((self.tb, self.frame.timestamp().or(self.frame.pts()).unwrap_or(0)))
+                self.pull_filtered()?.map(|tb| (tb, self.frame.pts().or(self.frame.timestamp())))
+            } else if self.receive(false) {
+                Some((self.tb, self.frame.timestamp().or(self.frame.pts())))
             } else {
                 None
             };
             if let Some((tb, pts)) = got {
-                let t = pts as f64 * tb - self.start_offset;
+                let t = match (pts, self.seen_t) {
+                    (Some(p), _) => p as f64 * tb - self.start_offset,
+                    // 時刻の付いていないコマ（B フレームのある AVI の最後のコマなど）は、前のコマの次
+                    (None, Some(t)) => t + self.frame_dur,
+                    (None, None) => self.skip_until.unwrap_or(0.0),
+                };
+                self.seen_t = Some(t);
                 // シークの後の最初のフレームが目標より後ろ: MPEG-PS・TS は時刻でのシークが目標の手前のキーフレームに着くとは限らず
                 // （索引がなく、着いた所から次のキーフレームまでデコードできない）、長い GOP では数秒後ろになる。
                 // そのままだと止めた位置の絵が出ない（プレビューは目標より後ろのフレームを出さない）ので、手前に広げてシークし直す
                 if let Some(target) = self.seek_req.take() {
-                    if t > target + self.frame_dur * crate::cursor::FRAME_EPS && !self.seek_from_start && self.seek_back < MAX_SEEK_BACK {
-                        let back = if self.seek_back <= 0.0 { 1.0 } else { self.seek_back * 2.0 };
-                        self.seek_at(target, back)?;
+                    if t > target + crate::cursor::eps(self.frame_dur) && self.seek_wider(target)? {
                         continue;
                     }
                 }
                 if let Some(s) = self.skip_until {
-                    if t + self.frame_dur * (1.0 - crate::cursor::FRAME_EPS) < s {
+                    if t + self.frame_dur - crate::cursor::eps(self.frame_dur) < s {
+                        // 入れ物は使い回す（前に取っておいたものは捨てる）
+                        let spare = self.held.take().map_or_else(ff::frame::Video::empty, |h| h.0);
+                        self.held = Some((std::mem::replace(&mut self.frame, spare), t));
                         continue;
                     }
                     self.skip_until = None;
-                }
-                let f = match self.convert(t) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        // CPU で開き直したら、このフレームから読み直す（シークの直後でも前の位置に戻らないように）
-                        self.skip_until = Some(t.max(0.0));
-                        return Err(e);
+                    if let Some((f, before)) = self.held.take().filter(|_| t > s + crate::cursor::eps(self.frame_dur)) {
+                        self.after = Some((std::mem::replace(&mut self.frame, f), t));
+                        return self.give(before);
                     }
-                };
-                self.last_t = Some(t);
-                return Ok(Some(f));
+                }
+                return self.give(t);
             }
             if self.eof_sent {
+                // 1 コマも出ないまま終わりまで来た（索引のない TS・PS で、最後のキーフレームより後ろに着いた）: 手前からやり直す
+                if let Some(target) = self.seek_req.take() {
+                    if self.seek_wider(target)? {
+                        continue;
+                    }
+                }
+                self.skip_until = None;
+                // 目標より後ろにコマがない: 最後のコマ
+                if let Some((f, t)) = self.held.take() {
+                    self.frame = f;
+                    return self.give(t);
+                }
                 return Ok(None);
             }
-            // パケットを1つ供給
-            let mut fed = false;
-            for (s, mut packet) in self.ictx.packets() {
-                if s.index() == self.idx {
-                    if let Some(m) = &self.tmap {
-                        m.adjust(&mut packet, self.tb_raw, self.start_offset);
-                    }
-                    // 1 本の HEVC の中のタイル: タイルの分だけのパケットにする
-                    // 切り出せないパケット（壊れたもの）は、壊れたパケットと同じく捨てて続ける（GPU の失敗とはしない）
-                    if let Some((x, k)) = self.extract.as_mut() {
-                        if let Err(e) = x.packet(packet.data().unwrap_or(&[]), &mut self.xbuf) {
-                            if !std::mem::replace(&mut self.extract_warned, true) {
-                                eprintln!("タイル {k} の切り出しに失敗したパケットを捨てます ({}): {e}", self.reopen.0.display());
-                            }
-                            continue;
-                        }
-                        let mut p = ff::Packet::copy(&self.xbuf);
-                        p.set_pts(packet.pts());
-                        p.set_dts(packet.dts());
-                        p.set_duration(packet.duration());
-                        p.set_flags(packet.flags());
-                        packet = p;
-                    }
-                    // 壊れたパケット（放送の録画の頭・受信の乱れ）は捨てて続ける
-                    match self.dec.send_packet(&packet) {
-                        Ok(()) | Err(ff::Error::InvalidData) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                    fed = true;
-                    break;
-                }
+            if let Some(e) = self.fed_error.take() {
+                return Err(e);
             }
-            if !fed {
-                if let Some(e) = crate::read_error(&self.ictx) {
-                    return Err(e);
-                }
-                self.dec.send_eof()?;
-                self.eof_sent = true;
+            self.split().0.feed()?;
+        }
+    }
+
+    /// デコーダーへ送る側と、GPU のコマを取り出す側（とそのコマ・時刻の単位・書く先）に分ける（同時に動かせる）
+    fn split(&mut self) -> (Feed<'_>, Option<&mut crate::hw::HwPipe>, &ff::frame::Video, ff::Rational, &mut ff::frame::Video) {
+        let feed = Feed {
+            ictx: &mut self.ictx,
+            dec: &mut self.dec,
+            idx: self.idx,
+            tmap: self.tmap.as_deref(),
+            tb: self.tb_raw,
+            start: self.start_offset,
+            extract: self.extract.as_mut(),
+            xbuf: &mut self.xbuf,
+            warned: &mut self.extract_warned,
+            path: &self.reopen.0,
+            eof_sent: &mut self.eof_sent,
+            unsent: &mut self.unsent,
+        };
+        (feed, self.hw.as_mut(), &self.frame, self.tb_raw, &mut self.rgba)
+    }
+
+    /// GPU の上のコマ `self.frame` を、縮めて取り出したもの（渡す形の中身）
+    /// 続けて読んでいるときは、その間に次のコマのデコードを始める: 1 枚ずつ交互にすると、取り出している間デコーダーが休む
+    /// （8K の 8 ビットを 4K で読むとき、138 → 158 fps。RTX 5090）。シークの直後の 1 枚は、早く出したいので今までどおり
+    fn fetch(&mut self) -> Result<Vec<u8>> {
+        let (big, in_reach) = (self.out_w as u64 * self.out_h as u64 >= 1280 * 720, !crate::hw::is_lean(self.frame.width(), self.frame.height()));
+        let both = self.overlap && self.running && big && in_reach && !self.eof_sent && self.fed_error.is_none() && self.hw.as_ref().is_some_and(|h| h.is_ready());
+        let (fmt, w, h, turn) = (self.fmt, self.out_w, self.out_h, self.turn);
+        let (mut feed, hw, frame, tb, out) = self.split();
+        let hw = hw.ok_or_else(|| MediaError::Other("hw".into()))?;
+        let mut work = move || {
+            if let Some(data) = hw.take_pinned(frame, tb)? {
+                return Ok(crate::turn::apply(data, fmt, w, h, turn));
+            }
+            hw.process(frame, tb, out)?;
+            Ok(crate::turn::apply(copy_planes(out, fmt, w, h), fmt, w, h, turn))
+        };
+        if !both {
+            return work();
+        }
+        let (got, fed) = std::thread::scope(|s| {
+            let job = s.spawn(work);
+            let fed = feed.feed();
+            (job.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), fed)
+        });
+        self.fed_error = fed.err();
+        self.overlapped += 1;
+        got
+    }
+
+    /// シークが目標 `target` より後ろに着いたとき、もっと手前からやり直す（まだ広げられるときだけ。やり直したら true）
+    fn seek_wider(&mut self, target: f64) -> Result<bool> {
+        if self.seek_from_start || self.seek_back >= MAX_SEEK_BACK {
+            return Ok(false);
+        }
+        let back = if self.seek_back <= 0.0 { 1.0 } else { self.seek_back * 2.0 };
+        self.seek_at(target, back)?;
+        Ok(true)
+    }
+
+    /// デコードしたコマ `self.frame`（時刻 `t`）を、渡す形にして返す
+    fn give(&mut self, t: f64) -> Result<Option<RgbaFrame>> {
+        match self.convert(t) {
+            Ok(f) => {
+                self.last_t = Some(t);
+                self.running = true;
+                Ok(Some(f))
+            }
+            Err(e) => {
+                // CPU で開き直したら、このフレームから読み直す（シークの直後でも前の位置に戻らないように）
+                self.skip_until = Some(t.max(0.0));
+                Err(e)
             }
         }
+    }
+
+    /// 映像の終わりの時刻（入れ物に長さが書いてあれば）。最後の 1 枚が長く続く動画（スライド・画面の録画・GIF）の、絵の終わり
+    pub(crate) fn picture_end(&self) -> Option<f64> {
+        if self.tmap.is_some() || self.vs.is_some() {
+            return None;
+        }
+        let st = self.ictx.stream(self.idx)?;
+        // SAFETY: 開いている入力のストリームの項目を読むだけ
+        let (start, len) = unsafe { ((*st.as_ptr()).start_time, (*st.as_ptr()).duration) };
+        if len > 0 {
+            return Some((start.max(0) + len) as f64 * self.tb - self.start_offset);
+        }
+        // ストリームの長さがなければ、映像だけのファイルに限って、全体の長さ
+        let alone = self.ictx.streams().all(|s| s.parameters().medium() == ff::media::Type::Video);
+        (alone && self.ictx.duration() > 0).then(|| self.ictx.duration() as f64 / ff::ffi::AV_TIME_BASE as f64)
     }
 
     /// QTGMC（vspipe の y4m）から次のフレーム
@@ -1249,7 +1426,7 @@ impl VideoDecoder {
                 self.frame.set_color_range(ff::color::Range::JPEG);
             }
             if let Some(s) = self.skip_until {
-                if t + self.frame_dur * (1.0 - crate::cursor::FRAME_EPS) < s {
+                if t + self.frame_dur - crate::cursor::eps(self.frame_dur) < s {
                     continue;
                 }
                 self.skip_until = None;
@@ -1277,9 +1454,9 @@ impl VideoDecoder {
                     // CUDA のフレームのまま扱えない形式（4:4:4 など）: この素材は今までの経路で
                     self.gpu_out = false;
                 }
-                hw.process(&self.frame, self.tb_raw, &mut self.rgba)?;
+                let data = self.fetch()?;
                 self.hw_frames += 1;
-                return Ok(self.copy_out(t));
+                return Ok(self.framed(t, data));
             }
             // 経路は付けられたが、FFmpeg が GPU での準備に失敗してソフトウェアでデコードしている
             // （その GPU で Vulkan のビデオデコードが使えないときなど）。GPU 向けの設定（スレッド 1 本）のままだと
@@ -1297,7 +1474,7 @@ impl VideoDecoder {
         // (GPU の合成・書き出しの高速経路は、YUV をリミテッドとして扱う) で、どちらでも同じ明るさになる (A101)
         // RGB の素材を YUV で出すときは、合成器が RGB に戻すのと同じ行列（タイムラインの色空間）のリミテッドにする
         // （swscale の既定は BT.601 で、色相がずれる）
-        let rgb_to_yuv = is_rgb(f.format()) && !self.fmt.is_rgba();
+        let rgb_to_yuv = (is_rgb(f.format()) || f.format() == ff::format::Pixel::PAL8) && !self.fmt.is_rgba();
         let full = is_full_range(f) && !rgb_to_yuv;
         let need_new = self.scaler.as_ref().is_none_or(|s| s.src != (f.format(), f.width(), f.height()) || s.full != full);
         if need_new {
@@ -1305,32 +1482,123 @@ impl VideoDecoder {
             let flags = if self.fast_scale { ff::software::scaling::Flags::BICUBIC } else { ff::software::scaling::Flags::LANCZOS };
             // RGB への変換はタイムラインの色空間の行列に合わせる（swscale の既定は BT.601 で、合成結果を YUV に戻したときに色がずれる）
             let matrix = (self.fmt.is_rgba() || rgb_to_yuv).then_some(self.matrix);
-            self.scaler = Some(Sws::new((f.format(), f.width(), f.height()), (self.fmt.pixel(), self.out_w, self.out_h), flags, full, matrix)?);
+            // 写真（WebP・AVIF など）の色差は、印がなければ JPEG と同じ「真ん中」
+            // SAFETY: フレームの項目を読むだけ
+            let center = self.photo.is_some() && unsafe { (*f.as_ptr()).chroma_location } != ff::ffi::AVChromaLocation::AVCHROMA_LOC_LEFT;
+            self.scaler = Some(Sws::new_at((f.format(), f.width(), f.height()), (self.fmt.pixel(), self.out_w, self.out_h), flags, full, matrix, center)?);
         }
         self.scaler.as_mut().unwrap().run(f, &mut self.rgba)?;
         Ok(())
     }
 
     fn copy_out(&self, t: f64) -> RgbaFrame {
-        let (w, h) = (self.out_w as usize, self.out_h as usize);
-        // (plane, 行バイト数, 行数)
-        let b = self.fmt.sample_bytes();
-        let planes: Vec<(usize, usize, usize)> = if self.fmt.is_rgba() {
-            vec![(0, w * 4 * b, h)]
-        } else {
-            let (dx, dy) = self.fmt.chroma_div();
-            vec![(0, w * b, h), (1, w / dx * b, h / dy), (2, w / dx * b, h / dy)]
-        };
-        let total: usize = planes.iter().map(|p| p.1 * p.2).sum();
-        let mut data = Vec::with_capacity(total);
-        for (pi, row, rows) in planes {
-            let stride = self.rgba.stride(pi);
-            let src = self.rgba.data(pi);
-            for y in 0..rows {
-                data.extend_from_slice(&src[y * stride..y * stride + row]);
-            }
+        let (fmt, w, h) = (self.fmt, self.out_w, self.out_h);
+        self.framed(t, crate::turn::apply(copy_planes(&self.rgba, fmt, w, h), fmt, w, h, self.turn))
+    }
+
+    /// 渡す形（`data` は、向きを直したもの）
+    fn framed(&self, t: f64, data: Vec<u8>) -> RgbaFrame {
+        let (width, height) = self.output_size();
+        RgbaFrame { pts_secs: t, width, height, format: self.fmt, data, gpu: None }
+    }
+}
+
+/// フレームの面を、すき間なく並べたもの（`RgbaFrame::data` の形）
+pub(crate) fn copy_planes(f: &ff::frame::Video, fmt: OutFormat, w: u32, h: u32) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    // (plane, 行バイト数, 行数)
+    let b = fmt.sample_bytes();
+    let planes: Vec<(usize, usize, usize)> = if fmt.is_rgba() {
+        vec![(0, w * 4 * b, h)]
+    } else {
+        let (dx, dy) = fmt.chroma_div();
+        vec![(0, w * b, h), (1, w / dx * b, h / dy), (2, w / dx * b, h / dy)]
+    };
+    let total: usize = planes.iter().map(|p| p.1 * p.2).sum();
+    let mut data = Vec::with_capacity(total);
+    for (pi, row, rows) in planes {
+        let stride = f.stride(pi);
+        let src = f.data(pi);
+        for y in 0..rows {
+            data.extend_from_slice(&src[y * stride..y * stride + row]);
         }
-        RgbaFrame { pts_secs: t, width: self.out_w, height: self.out_h, format: self.fmt, data, gpu: None }
+    }
+    data
+}
+
+/// `LEMONTEAVIDEO_DECODE_OVERLAP=0` なら、GPU からの取り出しと次のデコードを重ねない（比べるとき）
+fn overlap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEMONTEAVIDEO_DECODE_OVERLAP").map_or(true, |v| v != "0"))
+}
+
+/// ファイルから読んでデコーダーへ送るのに要るもの（`VideoDecoder::split`）
+struct Feed<'a> {
+    ictx: &'a mut ff::format::context::Input,
+    dec: &'a mut ff::decoder::Video,
+    idx: usize,
+    tmap: Option<&'a crate::timemap::TimeMap>,
+    tb: ff::Rational,
+    start: f64,
+    extract: Option<&'a mut (Box<crate::hevc_tiles::TileExtract>, usize)>,
+    xbuf: &'a mut Vec<u8>,
+    warned: &'a mut bool,
+    path: &'a Path,
+    eof_sent: &'a mut bool,
+    unsent: &'a mut Option<ff::Packet>,
+}
+
+impl Feed<'_> {
+    /// 次のパケットを読む。もうなければ None
+    fn read(&mut self) -> Option<ff::Packet> {
+        for (s, mut packet) in self.ictx.packets() {
+            if s.index() != self.idx {
+                continue;
+            }
+            if let Some(m) = self.tmap {
+                m.adjust(&mut packet, self.tb, self.start);
+            }
+            // 1 本の HEVC の中のタイル: タイルの分だけのパケットにする
+            // 切り出せないパケット（壊れたもの）は、壊れたパケットと同じく捨てて続ける（GPU の失敗とはしない）
+            if let Some((x, k)) = self.extract.as_deref_mut() {
+                if let Err(e) = x.packet(packet.data().unwrap_or(&[]), self.xbuf) {
+                    if !std::mem::replace(self.warned, true) {
+                        eprintln!("タイル {k} の切り出しに失敗したパケットを捨てます ({}): {e}", self.path.display());
+                    }
+                    continue;
+                }
+                let mut p = ff::Packet::copy(self.xbuf);
+                p.set_pts(packet.pts());
+                p.set_dts(packet.dts());
+                p.set_duration(packet.duration());
+                p.set_flags(packet.flags());
+                packet = p;
+            }
+            return Some(packet);
+        }
+        None
+    }
+
+    /// パケットを 1 つデコーダーへ送る。もうなければ、終わりの印を送る
+    fn feed(&mut self) -> Result<()> {
+        let Some(packet) = self.unsent.take().or_else(|| self.read()) else {
+            if let Some(e) = crate::read_error(self.ictx) {
+                return Err(e);
+            }
+            self.dec.send_eof()?;
+            *self.eof_sent = true;
+            return Ok(());
+        };
+        match self.dec.send_packet(&packet) {
+            // 壊れたパケット（放送の録画の頭・受信の乱れ）は捨てて続ける
+            Ok(()) | Err(ff::Error::InvalidData) => Ok(()),
+            // 先に送ったとき: 前のパケットから出るコマがまだ残っている。それを取り出してから送り直す
+            Err(ff::Error::Other { errno }) if errno == ff::ffi::EAGAIN => {
+                *self.unsent = Some(packet);
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -1457,7 +1725,12 @@ unsafe impl Send for Sws {}
 impl Sws {
     /// `full`: 入力がフルレンジ。出力は RGB か、リミテッドの YUV（8 ビットか 10 ビットで Y・U・V が別の面）。`matrix`: RGB に出すとき・RGB から YUV にするときの行列（None なら swscale の既定）
     pub(crate) fn new(src: (ff::format::Pixel, u32, u32), dst: (ff::format::Pixel, u32, u32), flags: ff::software::scaling::Flags, full: bool, matrix: Option<Matrix>) -> Result<Sws> {
-        let mut s = Self::plain(src, dst, flags, full, matrix)?;
+        Self::new_at(src, dst, flags, full, matrix, false)
+    }
+
+    /// `new` の、色差の位置も決めるもの。`center`: 写真と同じ「真ん中」（false なら、動画の「左の画素」）
+    pub(crate) fn new_at(src: (ff::format::Pixel, u32, u32), dst: (ff::format::Pixel, u32, u32), flags: ff::software::scaling::Flags, full: bool, matrix: Option<Matrix>, center: bool) -> Result<Sws> {
+        let mut s = Self::plain_at(src, dst, flags, full, matrix, center)?;
         if matches!(dst.0, ff::format::Pixel::RGBA64LE | ff::format::Pixel::GBRAPF32LE) {
             s.gains = crate::exact_rgb::gains(src.0, dst.0, full, matrix, (src.1, src.2) != (dst.1, dst.2));
         }
@@ -1466,6 +1739,10 @@ impl Sws {
 
     /// `new` の、掛ける数（`gains`）を決める前のもの
     pub(crate) fn plain(src: (ff::format::Pixel, u32, u32), dst: (ff::format::Pixel, u32, u32), flags: ff::software::scaling::Flags, full: bool, matrix: Option<Matrix>) -> Result<Sws> {
+        Self::plain_at(src, dst, flags, full, matrix, false)
+    }
+
+    fn plain_at(src: (ff::format::Pixel, u32, u32), dst: (ff::format::Pixel, u32, u32), flags: ff::software::scaling::Flags, full: bool, matrix: Option<Matrix>, center: bool) -> Result<Sws> {
         // SAFETY: 作った文脈はこの構造体が単独で持ち、落とすときに解放する
         unsafe {
             let ptr = ff::ffi::sws_alloc_context();
@@ -1482,7 +1759,7 @@ impl Sws {
             let flags = if limit.is_some() { flags | ff::software::scaling::Flags::ACCURATE_RND } else { flags };
             let flags = if exact { flags | crate::exact_rgb::FLAGS } else { flags };
             (*ptr).threads = threads as i32;
-            if exact && !matches!(src.0, ff::format::Pixel::YUVJ420P | ff::format::Pixel::YUVJ422P) {
+            if exact && !center && !matches!(src.0, ff::format::Pixel::YUVJ420P | ff::format::Pixel::YUVJ422P) {
                 // 色差の位置は、動画の規格の「左の画素、2 行の間」（GPU の合成と同じ）。swscale の既定は、JPEG と同じ「真ん中」
                 let (sw, sh) = src.0.descriptor().map_or((0, 0), |d| (d.log2_chroma_w(), d.log2_chroma_h()));
                 if sw == 1 {
@@ -1681,6 +1958,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GPU からの取り出しと次のデコードを重ねて読んでも、1 枚ずつ交互に読むのと同じ絵・同じ時刻で、同じ所で終わる
+    /// （B フレーム・まとめて何枚も出てくる並び・10 ビット・フルレンジ、頭からと途中へのシークのあと）
+    #[test]
+    fn overlapped_reading_gives_the_same_frames() {
+        let Some(ff) = ffmpeg_exe() else { return };
+        crate::init();
+        let dir = std::env::temp_dir().join(format!("ltv_overlap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list: [(&str, &str, &str, &[&str]); 4] = [
+            ("h264_b.mp4", "tv", "yuv420p", &["h264_nvenc", "-bf", "3", "-g", "20", "-qp", "24"]),
+            ("hevc10_b.mkv", "tv", "p010le", &["hevc_nvenc", "-bf", "3", "-g", "24", "-qp", "24"]),
+            ("hevc8_pc.mp4", "pc", "yuv420p", &["hevc_nvenc", "-bf", "0", "-qp", "24"]),
+            ("vp9.webm", "tv", "yuv420p", &["libvpx-vp9", "-cpu-used", "8", "-deadline", "realtime", "-row-mt", "1", "-auto-alt-ref", "1", "-lag-in-frames", "12", "-b:v", "4M"]),
+        ];
+        let mut checked = 0;
+        for (name, range, px, enc) in list {
+            let p = dir.join(name);
+            let ok = std::process::Command::new(&ff)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=1"])
+                .args(["-vf", &format!("scale=out_range={range},format={px}"), "-color_range", range, "-c:v"])
+                .args(enc)
+                .arg(&p)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                continue; // このエンコーダーのない PC
+            }
+            for kind in [crate::hw::HwKind::Cuda, crate::hw::HwKind::D3d12, crate::hw::HwKind::Vulkan] {
+                let open = |overlap: bool| {
+                    let mut d = VideoDecoder::open_inner(&p, 1280, 720, OutFormat::Yuv420p, false, &[kind], None).unwrap();
+                    d.overlap = overlap;
+                    d
+                };
+                if open(false).hw_kind() != Some(kind) {
+                    continue;
+                }
+                for from in [None, Some(0.5)] {
+                    let (mut a, mut b) = (open(false), open(true));
+                    if let Some(t) = from {
+                        a.seek(t).unwrap();
+                        b.seek(t).unwrap();
+                    }
+                    let mut n = 0;
+                    loop {
+                        let (x, y) = (a.next_frame().unwrap(), b.next_frame().unwrap());
+                        assert_eq!(x.as_ref().map(|f| f.pts_secs), y.as_ref().map(|f| f.pts_secs), "{name} {kind:?} {from:?} {n} 枚目");
+                        let (Some(x), Some(y)) = (x, y) else { break };
+                        assert!(x.data == y.data, "{name} {kind:?} {from:?}: {n} 枚目の絵が違う");
+                        n += 1;
+                    }
+                    assert_eq!(n, if from.is_none() { 30 } else { 15 }, "{name} {kind:?} {from:?}");
+                    if a.hw_kind() == Some(kind) && b.hw_kind() == Some(kind) {
+                        assert_eq!(a.overlapped, 0);
+                        assert!(b.overlapped as usize >= n - 6, "{name} {kind:?} {from:?}: 重ねたのは {} / {n}", b.overlapped);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("重ねて読んだ組み合わせ {checked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 10 ビット・AV1 などのフルレンジ（形式には出ず、フレームの印だけ）も、GPU のどの経路・CPU・フィルターを通す経路でも、
     /// RGB で読んでも YUV（リミテッド）で読んでも、元と同じ明るさ・色になる。リミテッドの素材は今までどおり
     #[test]
@@ -1776,6 +2116,9 @@ mod tests {
             assert!((a as f64 / b as f64 / (w as f64 / h as f64) - 1.0).abs() < 1e-2, "{w}x{h} → {a}x{b}");
         }
         assert_eq!(fit_ex(1920, 1080, 16384, 8192, true), (14562, 8192));
+        // 枠との差が 2 画素に満たなければ、枠いっぱいに (端に黒い線を残さない)
+        assert_eq!([(7680, 4320, 852, 480), (7680, 4320, 426, 240), (1080, 1920, 480, 852), (7680, 4320, 1280, 720)].map(|(w, h, a, b)| fit_ex(w, h, a, b, false)), [(852, 480), (426, 240), (480, 852), (1280, 720)]);
+        assert_eq!(fit_ex(3440, 1440, 1720, 1080, false), (1720, 720));
     }
 
     #[test]

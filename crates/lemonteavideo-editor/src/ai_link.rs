@@ -11,6 +11,7 @@ use eframe::egui;
 use lemonteavideo_core::Rational;
 use lemonteavideo_mcp::ops;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -76,10 +77,14 @@ impl App {
             None => tr!("まだ保存していない新しいプロジェクト").into(),
         };
         let err = |e: anyhow::Error| format!("{e:#}");
+        // 写しを取ってから時間のかかった操作 (文字起こし): その間に別のプロジェクトに替わっていたら、当てない
+        if a.get("doc").and_then(Value::as_u64).is_some_and(|id| id != doc.id) {
+            return Err(tr!("作業の途中で、動画編集の画面が別のプロジェクトに替わったので、登録していません").into());
+        }
         let r = match tool {
             "snapshot" => {
                 let project = serde_json::to_string(&doc.editor.project).map_err(|e| e.to_string())?;
-                return Ok(json!({"project": project, "seq_id": doc.seq_id, "time": doc.position()}));
+                return Ok(json!({"project": project, "doc": doc.id, "seq_id": doc.seq_id, "time": doc.position()}));
             }
             "editor_state" => state_text(doc, &location),
             "seek" => {
@@ -116,7 +121,7 @@ impl App {
                 if let Some(x) = ids.iter().find(|x| !have.contains(&x.as_str())) {
                     return Err(tf!("クリップ {x} は編集中のタイムライン {} にありません", doc.seq_id));
                 }
-                doc.selected = ids;
+                doc.select_clips(ids);
                 tf!("{} 個のクリップを選択しました", doc.selected.len())
             }
             "save_project" => {
@@ -135,7 +140,7 @@ impl App {
             }
             _ => {
                 let bp_before = doc.bp_before();
-                let media_before: std::collections::HashSet<String> = doc.editor.project.media.iter().map(|m| m.id.clone()).collect();
+                let media_before: HashMap<String, Option<lemonteavideo_core::Fingerprint>> = doc.editor.project.media.iter().map(|m| (m.id.clone(), m.fingerprint.clone())).collect();
                 // 編集は画面の操作と同じ道を通す (書き出し中のタイムラインを変えない・ビットパーフェクトの制限)
                 doc.lock_notice = None;
                 let mut t = match tool {
@@ -194,9 +199,11 @@ fn ai_edit(doc: &mut Doc, a: &Value) -> anyhow::Result<String> {
     ops::edit_result(&doc.editor.project, &cmds, r)
 }
 
-/// `before` になかった素材
-fn added_media(before: &std::collections::HashSet<String>, p: &lemonteavideo_core::Project) -> Vec<String> {
-    p.media.iter().filter(|m| !before.contains(&m.id)).map(|m| m.id.clone()).collect()
+/// `before`（素材の ID → 指紋）になかった素材と、中身の違うファイルに替わった素材（画面で替えたときと同じく、映像の確認と
+/// プロキシの自動作成をする）
+fn added_media(before: &HashMap<String, Option<lemonteavideo_core::Fingerprint>>, p: &lemonteavideo_core::Project) -> Vec<String> {
+    let new = |m: &lemonteavideo_core::Media| before.get(&m.id).is_none_or(|f| m.fingerprint.is_some() && *f != m.fingerprint);
+    p.media.iter().filter(|m| new(m)).map(|m| m.id.clone()).collect()
 }
 
 /// 画面の今の状態
@@ -258,7 +265,7 @@ mod tests {
         let info = crate::state::roll_tests::info(20);
         let ids = d.import_probed(vec![(PathBuf::from("C:/ltv_test/a.mp4"), info)], crate::state::MatchChoice::Keep).unwrap();
         d.place_at(ClipSource::Media { media_id: ids[0].clone(), stream_index: None }, Rational::ZERO, None).unwrap();
-        d.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![lemonteavideo_core::command::NewAngle { media_id: ids[0].clone(), name: None, offset: Rational::ZERO }], settings: None }).unwrap();
+        d.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![lemonteavideo_core::command::NewAngle { media_id: ids[0].clone(), name: None, offset: Rational::ZERO, vr: None }], settings: None }).unwrap();
         let mut p = d.editor.project.clone();
         p.sequences.retain(|s| s.kind == SequenceKind::Multicam);
         assert_eq!(p.sequences.len(), 1);

@@ -10,7 +10,7 @@
 use crate::prefs::Prefs;
 use eframe::egui::{self, RichText};
 use lemonteavideo_core::TransitionKind;
-use lemonteavideo_core::effects::{EffectKind, KINDS};
+use lemonteavideo_core::effects::{EffectKind, KINDS, TEXT_SHOWS};
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::Pal;
 
@@ -24,6 +24,8 @@ pub enum Fx {
     Color,
     /// クロマキー（映像。指定の色を透明にする。色は変えないので色拡張がオフでも使える）
     ChromaKey,
+    /// VR の映像（180 度・360 度）を普通の画面に切り出す
+    Vr,
     /// ラウドネスを揃える（音声）
     Loudness,
     /// インターレース解除（エフェクトとしては付けない。クリップへドロップすると、その素材の映像の設定の画面を開く。
@@ -31,6 +33,8 @@ pub enum Fx {
     Deinterlace,
     /// 映像のエフェクト（ブラー・グロー・ノイズ・マスク・文字のアニメーションなど。`lemonteavideo_core::effects`）
     Video(EffectKind),
+    /// 文字の出し方・消し方（星くず・ネオンなど。`TEXT_SHOWS` の番号）。文字のクリップの登場と退場の両方に 1 回で付く
+    TextShow(usize),
 }
 
 impl Fx {
@@ -38,7 +42,7 @@ impl Fx {
     pub fn is_video(self) -> bool {
         match self {
             Fx::Transition(k) => k.is_video(),
-            Fx::Stabilize | Fx::Color | Fx::ChromaKey | Fx::Deinterlace | Fx::Video(_) => true,
+            Fx::Stabilize | Fx::Color | Fx::ChromaKey | Fx::Vr | Fx::Deinterlace | Fx::Video(_) | Fx::TextShow(_) => true,
             Fx::Loudness => false,
         }
     }
@@ -52,7 +56,7 @@ impl Fx {
             // ノイズ・走査線・ブラーなど質感・形を変えるものは色拡張がオフでも使える
             Fx::Video(k) => k.changes_color(),
             // クロマキーは透明にするだけ（スピル除去は色拡張がオンのときだけインスペクターに出す）
-            Fx::Stabilize | Fx::ChromaKey | Fx::Loudness | Fx::Deinterlace => false,
+            Fx::Stabilize | Fx::ChromaKey | Fx::Vr | Fx::Loudness | Fx::Deinterlace | Fx::TextShow(_) => false,
         }
     }
 
@@ -62,9 +66,11 @@ impl Fx {
             Fx::Stabilize => tr!("手ブレ補正"),
             Fx::Color => tr!("色補正 (基本補正)"),
             Fx::ChromaKey => tr!("クロマキー"),
+            Fx::Vr => tr!("VR の切り出し"),
             Fx::Loudness => tr!("ラウドネスを揃える"),
             Fx::Deinterlace => tr!("インターレース解除"),
             Fx::Video(k) => k.label(),
+            Fx::TextShow(i) => TEXT_SHOWS.get(i).map_or("", |s| lemonteavideo_i18n::tr(s.label)),
         }
     }
 
@@ -75,9 +81,11 @@ impl Fx {
             Fx::Stabilize => "effect:stabilize".into(),
             Fx::Color => "effect:color".into(),
             Fx::ChromaKey => "effect:chroma_key".into(),
+            Fx::Vr => "effect:vr".into(),
             Fx::Loudness => "effect:loudness".into(),
             Fx::Deinterlace => "source:deinterlace".into(),
             Fx::Video(k) => format!("video:{}", k.key()),
+            Fx::TextShow(i) => format!("text_show:{}", TEXT_SHOWS.get(i).map_or("", |s| s.id)),
         }
     }
 
@@ -92,16 +100,26 @@ impl Fx {
             Fx::Transition(TransitionKind::GlassShatter) => tr!("ガラス 割れる 破片 粉砕 アニメーション glass shatter break"),
             Fx::Transition(TransitionKind::ConstantPower) => tr!("クロスフェード フェード 音 crossfade fade"),
             Fx::Transition(TransitionKind::ConstantGain) => tr!("クロスフェード フェード 直線 音 crossfade fade linear"),
+            Fx::Transition(k) => decor_words(k),
             Fx::Stabilize => tr!("スタビライザー 揺れ ブレ 補正 stabilize"),
             Fx::Color => tr!("カラー コレクション グレーディング 露出 明るさ コントラスト 彩度 色温度 ホワイトバランス 色かぶり color correction grading exposure"),
             Fx::ChromaKey => tr!("キー 合成 グリーンバック ブルーバック 緑 青 背景 透明 抜く スピル chroma key green screen"),
+            Fx::Vr => tr!("VR 180 360 度 全天球 正距円筒 リフレーム 向き 画角 reframe equirectangular"),
             Fx::Loudness => tr!("音量 ラウドネス LUFS 揃える 正規化 loudness normalize"),
             Fx::Deinterlace => tr!("インターレース 解除 横じま くし フィールド TFF BFF IVTC Bob 縦横比 比率 クロップ deinterlace interlace field"),
             Fx::Video(k) => video_words(k),
+            Fx::TextShow(i) => show_words(i),
         }
     }
 
-    fn hint(self) -> &'static str {
+    /// 名前にポインターを乗せたときの説明
+    fn hint(self) -> String {
+        // 飾りのあるもの・文字の出し方は、どう動くかを先に
+        match self {
+            Fx::Transition(k) if k.is_decor() || k.is_stage() => return format!("{}\n{}", decor_hint(k), tr!("クリップの切れ目か端へドラッグして置きます (端ではフェードイン・フェードアウト)")),
+            Fx::TextShow(i) => return format!("{}\n{}", show_hint(i), tr!("文字のクリップへドラッグすると、登場と退場の両方に付きます。種類・長さ・色は、インスペクターの「エフェクト」で変えられます")),
+            _ => {}
+        }
         match self {
             Fx::Transition(TransitionKind::GlassShatter) => tr!("殴られたようにガラスが割れ、破片が前の映像ごと落ちて、後ろから次の映像が現れます\nクリップの端 (前後にクリップがない所) では、黒い画面が割れて現れる / 映像が割れて消える"),
             Fx::Transition(k) if k.is_video() => tr!("クリップの切れ目か端へドラッグして置きます (端ではフェードイン・フェードアウト)"),
@@ -109,11 +127,13 @@ impl Fx {
             Fx::Stabilize => tr!("映像のクリップへドラッグして付けます。最初に動きの解析が必要です"),
             Fx::Color => tr!("映像のクリップへドラッグして付けます (露出・コントラスト・彩度・色温度・色かぶり)。タイムライン設定の「色拡張」がオンのときだけ使えます"),
             Fx::ChromaKey => tr!("映像のクリップへドラッグして付けます。緑・青・任意の色を透明にして、下のトラックの映像と重ねます (許容の幅・境界のぼかし。スピル除去は「色拡張」がオンのとき)"),
+            Fx::Vr => tr!("VR の映像 (180 度・360 度) のクリップへドラッグすると、普通のカメラで撮ったような画面に切り出します。プレビューのドラッグで向き、ホイールで画角を変えられます"),
             Fx::Loudness => tr!("音声のクリップへドラッグして付けます (目標 -14 LUFS。インスペクターで変えられます)"),
             Fx::Deinterlace => tr!("動画の素材のクリップへドラッグすると、その素材の映像の設定 (インターレース解除・フィールドの順・比率・クロップ) を開きます\nエフェクトとしては付かず、その素材を使うすべてのクリップに効きます (フレームレートが変わることがあります)\n文字・画像・グループのクリップには使えません"),
             Fx::Video(k) if k.is_text() => tr!("文字のクリップへドラッグして付けます。インスペクターの「エフェクト」で調整し、値にキーフレームを打てます"),
-            Fx::Video(_) => tr!("映像のクリップへドラッグして付けます。インスペクターの「エフェクト」で調整し、値にキーフレームを打てます (上から順に掛けます)"),
+            Fx::Video(_) | Fx::TextShow(_) => tr!("映像のクリップへドラッグして付けます。インスペクターの「エフェクト」で調整し、値にキーフレームを打てます (上から順に掛けます)"),
         }
+        .into()
     }
 }
 
@@ -167,19 +187,159 @@ impl<T> Group<T> {
 /// ビデオエフェクトの中に開く分類 (`lemonteavideo_core::effects::KINDS` の group。文字は別の見出し)
 const VIDEO_SUBS: [&str; 4] = [nt!("色・調子"), nt!("質感"), nt!("ブラー・光"), nt!("ゆがみ・形")];
 
+/// 文字の出し方・消し方のうち、果物と野菜が始まる番号（`TEXT_SHOWS`）
+pub const FRUIT_SHOWS: usize = TEXT_SHOWS.len() - 8;
+
 /// 見出しと中身（色拡張に関わらずすべて）
 fn all_groups() -> Vec<Group<Fx>> {
     vec![
-        Group::plain(tr!("ビデオトランジション"), TransitionKind::VIDEO.iter().map(|(k, _)| Fx::Transition(*k)).collect()),
+        // 飾りのあるもの (流れ星・猫など) は数が多いので、中に開く分類にまとめる
+        Group { name: tr!("ビデオトランジション"), items: TransitionKind::VIDEO.iter().filter(|(k, _)| !k.is_decor() && !k.is_stage()).map(|(k, _)| Fx::Transition(*k)).collect(), subs: vec![(tr!("飾り (流れ星・猫・ハートなど)"), TransitionKind::DECOR.map(Fx::Transition).to_vec()), (tr!("果物と野菜"), TransitionKind::FRUIT.map(Fx::Transition).to_vec()), (tr!("しかけ (カーテン・パズルなど)"), TransitionKind::STAGE.map(Fx::Transition).to_vec())] },
         Group::plain(tr!("オーディオトランジション"), TransitionKind::AUDIO.iter().map(|(k, _)| Fx::Transition(*k)).collect()),
-        Group { name: tr!("ビデオエフェクト"), items: vec![Fx::Stabilize, Fx::ChromaKey, Fx::Color, Fx::Deinterlace], subs: VIDEO_SUBS.iter().map(|g| (lemonteavideo_i18n::tr(g), video_group(g))).collect() },
-        Group::plain(tr!("文字のエフェクト"), video_group(nt!("文字"))),
+        Group { name: tr!("ビデオエフェクト"), items: vec![Fx::Stabilize, Fx::ChromaKey, Fx::Color, Fx::Vr, Fx::Deinterlace], subs: VIDEO_SUBS.iter().map(|g| (lemonteavideo_i18n::tr(g), video_group(g))).collect() },
+        // 文字の出し方・消し方は、種類ごとに 1 つずつ並べる (置くと登場と退場に付く)
+        Group { name: tr!("文字のエフェクト"), items: video_group(nt!("文字")).into_iter().filter(|f| *f != Fx::Video(EffectKind::TextShow)).collect(), subs: vec![(tr!("出し方・消し方 (タイトル・曲名に)"), (0..FRUIT_SHOWS).map(Fx::TextShow).collect()), (tr!("出し方・消し方 (果物と野菜)"), (FRUIT_SHOWS..TEXT_SHOWS.len()).map(Fx::TextShow).collect())] },
         Group::plain(tr!("オーディオエフェクト"), vec![Fx::Loudness]),
     ]
 }
 
 fn video_group(g: &str) -> Vec<Fx> {
     KINDS.iter().filter(|k| k.group == g).map(|k| Fx::Video(k.kind)).collect()
+}
+
+/// 飾りのあるトランジションを探すときの言葉 (どれにも当てはまる言葉は `matches`)
+fn decor_words(k: TransitionKind) -> &'static str {
+    match k {
+        TransitionKind::ShootingStar => tr!("流星 星 夜空 光 尾 shooting star meteor"),
+        TransitionKind::Cat => tr!("ねこ ネコ 動物 顔 cat kitty"),
+        TransitionKind::Hearts => tr!("はーと 恋 ピンク heart love"),
+        TransitionKind::PawPrints => tr!("猫 ねこ 犬 足あと 足跡 paw footprint"),
+        TransitionKind::Sakura => tr!("さくら 花びら 春 和風 cherry blossom petal"),
+        TransitionKind::Glitter => tr!("キラキラ 光 輝き グリッター glitter sparkle"),
+        TransitionKind::Bubbles => tr!("泡 しゃぼん玉 虹色 bubble"),
+        TransitionKind::Fireworks => tr!("夏 祭り 夜空 光 firework"),
+        TransitionKind::Ribbons => tr!("帯 お祝い 贈り物 ribbon"),
+        TransitionKind::SnowCrystals => tr!("冬 雪 氷 snowflake crystal winter"),
+        TransitionKind::MusicNotes => tr!("音楽 曲 リズム 棒 music note equalizer"),
+        TransitionKind::Rainbow => tr!("虹 レインボー 七色 カラフル rainbow"),
+        TransitionKind::Penlights => tr!("ライブ 客席 応援 コンサート 会場 光 penlight lightstick concert"),
+        TransitionKind::Kaleidoscope => tr!("まんげきょう 鏡 模様 幾何学 カラフル kaleidoscope mirror pattern"),
+        TransitionKind::MagicCircle => tr!("まほうじん 魔法 呪文 円 光 ファンタジー magic circle spell"),
+        TransitionKind::Watercolor => tr!("絵の具 にじむ 紙 絵画 watercolor paint wash"),
+        TransitionKind::PageTurn => tr!("本 絵本 紙 めくる 丸まる page turn curl book"),
+        TransitionKind::Curtain => tr!("幕 舞台 劇場 開演 布 curtain stage theater"),
+        TransitionKind::Zipper => tr!("チャック ジッパー 開ける 布 金具 zipper zip"),
+        TransitionKind::Puzzle => tr!("ジグソー ピース ばらばら 崩れる jigsaw puzzle piece"),
+        TransitionKind::Lemon => tr!("れもん 檸檬 果物 くだもの フルーツ 黄色 輪切り lemon fruit citrus"),
+        TransitionKind::Orange => tr!("おれんじ みかん 蜜柑 果物 くだもの フルーツ 輪切り 転がる orange fruit citrus"),
+        TransitionKind::Apple => tr!("リンゴ 林檎 果物 くだもの フルーツ 赤 かじる apple fruit bite"),
+        TransitionKind::Grapes => tr!("ブドウ 葡萄 マスカット 果物 くだもの フルーツ 紫 粒 grape fruit"),
+        TransitionKind::Pineapple => tr!("ぱいなっぷる パイン 果物 くだもの フルーツ 南国 夏 pineapple fruit tropical"),
+        TransitionKind::Peach => tr!("もも モモ ピーチ 果物 くだもの フルーツ 昔話 川 割れる peach fruit"),
+        TransitionKind::Cherries => tr!("サクランボ チェリー 果物 くだもの フルーツ 赤 揺れる cherry fruit"),
+        TransitionKind::Carrot => tr!("ニンジン 人参 野菜 やさい うさぎ carrot vegetable"),
+        _ => "",
+    }
+}
+
+/// 飾りのあるトランジションの動きの説明
+fn decor_hint(k: TransitionKind) -> &'static str {
+    match k {
+        TransitionKind::ShootingStar => tr!("星が光の尾を引いて横切り、通った跡が開いて次の映像になります"),
+        TransitionKind::Cat => tr!("猫の顔がまばたきをして、顔の形の窓から次の映像が広がります"),
+        TransitionKind::Hearts => tr!("ハートが鼓動しながら大きくなり、その中から次の映像になります"),
+        TransitionKind::PawPrints => tr!("肉球の足あとがぺたぺたと付き、つながって次の映像になります"),
+        TransitionKind::Sakura => tr!("桜の花びらの群れが風に乗って横切り、通った所から次の映像になります"),
+        TransitionKind::Glitter => tr!("たくさんの光がまたたき、そのまわりから次の映像がにじみ出ます"),
+        TransitionKind::Bubbles => tr!("次の映像の入ったシャボン玉が上り、大きな玉が画面を包んではじけます"),
+        TransitionKind::Fireworks => tr!("花火が開いた所から次の映像が見え、火の粉が残ります"),
+        TransitionKind::Ribbons => tr!("波打つリボンが画面を横切り、その後ろから次の映像になります"),
+        TransitionKind::SnowCrystals => tr!("雪の結晶が咲くように広がり、その形の窓から次の映像になります"),
+        TransitionKind::MusicNotes => tr!("リズムを刻む光の棒がせり上がり、音符が舞って次の映像になります"),
+        TransitionKind::Rainbow => tr!("雲の間に虹がかかり、虹の内側から次の映像になります"),
+        TransitionKind::Penlights => tr!("客席のペンライトの波が下からせり上がり、次の映像になります"),
+        TransitionKind::Kaleidoscope => tr!("虹色の輪が広がって映像が万華鏡の模様になり、回りながら次の映像に変わります"),
+        TransitionKind::MagicCircle => tr!("光の線が魔法陣を描き、その中に次の映像が現れて、画面いっぱいに広がります"),
+        TransitionKind::Watercolor => tr!("水のしずくが落ちた所から絵の具がにじみ、水彩画のように次の映像が広がります"),
+        TransitionKind::PageTurn => tr!("前の映像が紙のページのように丸まってめくれ、下から次の映像が現れます"),
+        TransitionKind::Curtain => tr!("前の映像がひだのある幕になって左右に開き、奥から次の映像が現れます"),
+        TransitionKind::Zipper => tr!("金具が下りてファスナーが開き、前の映像が左右に分かれて次の映像が現れます"),
+        TransitionKind::Puzzle => tr!("前の映像がジグソーパズルになり、ピースが外れて落ちて、次の映像が現れます"),
+        TransitionKind::Lemon => tr!("輪切りのレモンが回り、房が 1 つずつ次の映像になって、大きく広がります"),
+        TransitionKind::Orange => tr!("輪切りのオレンジがころころ転がって横切り、通った跡が次の映像になります"),
+        TransitionKind::Apple => tr!("しゃくしゃくとかじられて、かじった跡から次の映像が見えてきます"),
+        TransitionKind::Grapes => tr!("ぶどうの粒がぽんぽんと実り、粒の中が次の映像になってつながります"),
+        TransitionKind::Pineapple => tr!("パイナップルの皮の模様が画面に広がり、ひし形が 1 つずつ開いて次の映像になります"),
+        TransitionKind::Peach => tr!("大きな桃が川を流れてきて、ぱかっと割れると、光の中から次の映像が広がります"),
+        TransitionKind::Cherries => tr!("茎でつながった 2 つの実が揺れながら下りてきて、実の中から次の映像が広がります"),
+        TransitionKind::Carrot => tr!("にんじんが左右から飛び交い、通った跡が次の映像になります"),
+        _ => "",
+    }
+}
+
+/// 文字の出し方・消し方を探すときの言葉 (どれにも当てはまる言葉は `matches`)
+fn show_words(i: usize) -> &'static str {
+    match TEXT_SHOWS.get(i).map_or("", |s| s.id) {
+        "stardust" => tr!("星 スター 粒 star dust"),
+        "shooting_star" => tr!("流星 星 光 shooting star"),
+        "trace" => tr!("なぞる 輪郭 線 書く 描く outline trace draw"),
+        "jelly" => tr!("弾む 跳ねる 落ちる ゼリー bounce jelly drop"),
+        "petals" => tr!("桜 さくら 花 春 petal sakura"),
+        "ink" => tr!("水彩 絵の具 にじむ 色 watercolor ink bleed"),
+        "glint" => tr!("光 キラキラ 輝き 帯 glint shine sparkle"),
+        "neon" => tr!("光 看板 管 夜 点灯 neon sign"),
+        "water" => tr!("波 ゆらゆら 水中 波紋 water ripple"),
+        "bubbles" => tr!("泡 しゃぼん玉 bubble"),
+        "notes" => tr!("音楽 曲 ハート 星 跳ねる music note"),
+        "line" => tr!("ライン せり上がる シンプル line rise"),
+        "glitch" => tr!("ノイズ 乱れ バグ デジタル 色ずれ glitch noise digital"),
+        "origami" => tr!("おりがみ 紙 折る たたむ 開く 和風 origami paper fold"),
+        "walking_cat" => tr!("ねこ ネコ 動物 散歩 歩く walking cat kitty"),
+        "handwriting" => tr!("書く 書き順 ペン 筆 習字 handwriting write pen"),
+        "typewriter" => tr!("打つ 打ち込む カーソル キーボード typewriter type cursor"),
+        // 果物と野菜は、トランジションと同じ言葉
+        "lemon" => decor_words(TransitionKind::Lemon),
+        "orange" => decor_words(TransitionKind::Orange),
+        "apple" => decor_words(TransitionKind::Apple),
+        "grapes" => decor_words(TransitionKind::Grapes),
+        "pineapple" => decor_words(TransitionKind::Pineapple),
+        "peach" => decor_words(TransitionKind::Peach),
+        "cherries" => decor_words(TransitionKind::Cherries),
+        "carrot" => decor_words(TransitionKind::Carrot),
+        _ => "",
+    }
+}
+
+/// 文字の出し方・消し方の動きの説明
+pub fn show_hint(i: usize) -> &'static str {
+    match TEXT_SHOWS.get(i).map_or("", |s| s.id) {
+        "stardust" => tr!("星くずが渦を巻いて集まり、字になります。消えるときは、星くずになって舞い上がります"),
+        "shooting_star" => tr!("流れ星が文字の上を横切り、通った所に字が現れます。消えるときも、流れ星が連れていきます"),
+        "trace" => tr!("光の点が字の輪郭をなぞり、線の中に色が満ちて字になります"),
+        "jelly" => tr!("1 文字ずつ落ちてきて、ゼリーのようにぷるんと弾みます"),
+        "petals" => tr!("風に乗った花びらが集まって字になり、花びらになって散ります"),
+        "ink" => tr!("水彩のように色がにじんで広がり、くっきりした字になります"),
+        "glint" => tr!("光の帯が斜めに通り、通った所から字が現れて、きらっと光ります"),
+        "neon" => tr!("ネオン管がちかちかとともり、光が落ち着いて字になります"),
+        "water" => tr!("水の中から、ゆらゆらと浮かび上がります"),
+        "bubbles" => tr!("字の入ったシャボン玉が上ってきて、はじけて字になります"),
+        "notes" => tr!("音符・星・ハートがぴょんと跳ねてきて、字に変わります"),
+        "line" => tr!("光る線が左右に伸び、線の中から字がせり上がります"),
+        "glitch" => tr!("色の付いた四角いノイズが走り、ずれて乱れた字が組み上がります"),
+        "origami" => tr!("たたんだ折り紙がぱたぱたと開いて、字の書かれた紙になります。登場と退場の両方に付けると、間も紙に乗ったままです (どちらか片方だけなら、紙は消えて字だけになります)"),
+        "walking_cat" => tr!("猫が文字の上を歩き、足もとに字が出てきます。消えるときは、猫が通ったあとの字がころんと落ちます"),
+        "handwriting" => tr!("光るペン先が、1 画ずつ字を書いていきます。ひらがな・カタカナ・英数字は書き順のとおりに、漢字などは上から・左からの順に書きます"),
+        "typewriter" => tr!("カーソルのうしろに 1 文字ずつ打ち込まれ、消えるときは後ろから 1 文字ずつ消えます"),
+        "lemon" => tr!("字の上のレモンがぎゅっと絞られ、しずくが落ちて字になります。消えるときは、字がしずくになって落ちます"),
+        "orange" => tr!("輪切りのオレンジが字の前を転がり、通ったあとに字が現れます。消えるときは、もう一度転がって字を連れていきます"),
+        "apple" => tr!("りんごが 1 つずつ落ちてきて弾み、字に変わります。消えるときは、しゃくしゃくとかじられてなくなります"),
+        "grapes" => tr!("ぶどうの粒が字の形に実って、字になります。消えるときは、粒になってころころ落ちます"),
+        "pineapple" => tr!("パイナップルの皮の模様の字が、葉っぱを生やして跳び出し、ふつうの字になります。消えるときも、模様に戻ってひし形ずつ消えます"),
+        "peach" => tr!("桃がぱかっと割れて、中から字が出てきます。消えるときは、字が桃に包まれて、しぼんでいきます"),
+        "cherries" => tr!("2 文字ずつ茎でつながり、さくらんぼのように揺れながら下りてきます。消えるときは、揺れながら上がっていきます"),
+        "carrot" => tr!("土から葉っぱが出て、字がにんじんのようにすぽっと抜けます。消えるときは、土の中へもぐっていきます"),
+        _ => "",
+    }
 }
 
 /// 映像のエフェクトを探すときの言葉
@@ -215,6 +375,8 @@ fn video_words(k: EffectKind) -> &'static str {
         EffectKind::TextGradient => tr!("文字 グラデーション 2 色 塗り 縁取り 歌詞 text gradient"),
         EffectKind::TextBorder => tr!("文字 縁取り 2 重 二重 外側 フチ 歌詞 テロップ text border double outline"),
         EffectKind::TextBackdrop => tr!("文字 抜き文字 ノックアウト くり抜き 映像で塗る ステンシル シルエット 下の明るさ 読みやすく 白黒 反転 歌詞 knockout stencil silhouette contrast"),
+        // 一覧には種類ごとに並ぶ (`Fx::TextShow`)
+        EffectKind::TextShow => tr!("文字 タイトル 曲名 登場 退場 フェード 可愛い かわいい title text in out fade cute"),
     }
 }
 
@@ -244,7 +406,14 @@ fn header(name: &'static str, sub: bool, filter: Option<&str>) -> egui::Collapsi
 
 /// 探す言葉に当てはまるか（空白で区切った言葉がすべて、名前か関連する言葉に含まれる。大文字・小文字は区別しない）
 pub fn matches(fx: Fx, query: &str) -> bool {
-    let hay = format!("{} {}", fx.label(), fx.words()).to_lowercase();
+    let common = match fx {
+        Fx::Transition(k) if k.is_decor() => tr!("飾り 可愛い かわいい 綺麗 きれい cute pretty decorative"),
+        Fx::Transition(k) if k.is_stage() => tr!("しかけ 可愛い かわいい 楽しい 面白い cute fun playful"),
+        Fx::TextShow(_) => video_words(EffectKind::TextShow),
+        _ => "",
+    };
+    // やさしい日本語の画面では、ふつうの名前でも探せる
+    let hay = format!("{} {} {} {common}", fx.label(), lemonteavideo_i18n::original(fx.label()), fx.words()).to_lowercase();
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }
 
@@ -257,6 +426,8 @@ pub struct FxUi {
     pub rows: Vec<(Fx, egui::Rect)>,
     /// 前のフレームで描いた見出し・分類の位置 (自己テストで開閉をクリックする所)
     pub headers: Vec<(&'static str, egui::Rect)>,
+    /// 次のフレームで見える所まで送る見出し・分類 (自己テスト)
+    pub(crate) reveal: Option<&'static str>,
 }
 
 impl FxUi {
@@ -265,6 +436,7 @@ impl FxUi {
     pub fn ui(&mut self, ui: &mut egui::Ui, prefs: &mut Prefs, color_ext: bool, open_settings: &mut bool) -> bool {
         let pal = Pal::of(ui);
         let mut changed = false;
+        let reveal = self.reveal.take();
         ui.horizontal(|ui| {
             // 右端から並べ、残りの幅を探す欄にする (言葉の長さが言語で変わっても、パネルの外に出ないように)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -302,6 +474,9 @@ impl FxUi {
                             }
                         });
                         heads.push((name, r.header_response.rect));
+                        if reveal == Some(name) {
+                            r.header_response.scroll_to_me(Some(egui::Align::Center));
+                        }
                     }
                 });
                 heads.push((g.name, r.header_response.rect));
@@ -409,10 +584,30 @@ mod tests {
         assert!(!matches(Fx::Transition(TransitionKind::WipeLeft), "ワイプ 右"));
         assert!(matches(Fx::Loudness, ""));
         assert_eq!(Fx::Transition(TransitionKind::GlassShatter).key(), "transition:glass_shatter");
-        // どの項目も名前が付いている
-        for g in all_groups() {
-            assert!(g.all().all(|f| !f.label().is_empty()));
+        // どの項目も名前が付いていて、お気に入りの名前は重ならない
+        let all: Vec<Fx> = all_groups().into_iter().flat_map(Group::all).collect();
+        assert!(all.iter().all(|f| !f.label().is_empty() && !f.hint().is_empty()));
+        assert!(all.iter().enumerate().all(|(i, f)| all[..i].iter().all(|g| g.key() != f.key())));
+    }
+
+    /// 飾りのあるトランジションと文字の出し方・消し方: どれも探す言葉と動きの説明があり、「可愛い」「タイトル」で見つかる
+    #[test]
+    fn decor_and_text_shows() {
+        for k in TransitionKind::DECOR.into_iter().chain(TransitionKind::STAGE).chain(TransitionKind::FRUIT) {
+            let f = Fx::Transition(k);
+            assert!(!decor_words(k).is_empty() && !decor_hint(k).is_empty() && f.hint().starts_with(decor_hint(k)), "{k:?}");
+            assert!(f.is_video() && !f.changes_color() && matches(f, "可愛い") && matches(f, "cute"), "{k:?}");
         }
+        for (i, s) in TEXT_SHOWS.iter().enumerate() {
+            let f = Fx::TextShow(i);
+            assert!(!show_words(i).is_empty() && !show_hint(i).is_empty() && f.hint().starts_with(show_hint(i)), "{}", s.id);
+            assert!(f.is_video() && !f.changes_color() && matches(f, "タイトル") && matches(f, "fade"), "{}", s.id);
+            assert_eq!(f.key(), format!("text_show:{}", s.id));
+        }
+        // 「流れ星」はトランジションと文字の両方にある
+        let hit: Vec<Fx> = flat(false).into_iter().map(|(f, _)| f).filter(|f| matches(*f, "流れ星")).collect();
+        assert_eq!(hit, [Fx::Transition(TransitionKind::ShootingStar), Fx::TextShow(1)]);
+        assert!(!matches(Fx::Transition(TransitionKind::WipeLeft), "可愛い"));
     }
 
     /// 映像のエフェクトはどれも 1 回ずつ並ぶ。文字以外の分類はビデオエフェクトの中に開く
@@ -420,15 +615,27 @@ mod tests {
     fn nested_groups() {
         let all: Vec<Fx> = all_groups().into_iter().flat_map(Group::all).collect();
         for k in KINDS {
-            assert_eq!(all.iter().filter(|f| **f == Fx::Video(k.kind)).count(), 1, "{}", k.kind.label());
+            // 文字の出し方・消し方は、種類ごとに並ぶ
+            let want = (k.kind != EffectKind::TextShow) as usize;
+            assert_eq!(all.iter().filter(|f| **f == Fx::Video(k.kind)).count(), want, "{}", k.kind.label());
             assert!(k.group == "文字" || VIDEO_SUBS.contains(&k.group), "{}", k.group);
         }
         let top: Vec<&str> = all_groups().iter().map(|g| g.name).collect();
         assert_eq!(top, ["ビデオトランジション", "オーディオトランジション", "ビデオエフェクト", "文字のエフェクト", "オーディオエフェクト"]);
         let video = all_groups().into_iter().find(|g| g.name == "ビデオエフェクト").unwrap();
-        assert_eq!(video.items, [Fx::Stabilize, Fx::ChromaKey, Fx::Color, Fx::Deinterlace]);
+        assert_eq!(video.items, [Fx::Stabilize, Fx::ChromaKey, Fx::Color, Fx::Vr, Fx::Deinterlace]);
         assert_eq!(video.subs.iter().map(|(n, _)| *n).collect::<Vec<_>>(), VIDEO_SUBS);
-        assert!(all_groups().iter().filter(|g| g.name != "ビデオエフェクト").all(|g| g.subs.is_empty()));
+        // 飾りのあるトランジションと文字の出し方・消し方は、それぞれの見出しの中に開く。トランジションはどれも 1 回ずつ
+        let subs = |name: &str| all_groups().into_iter().find(|g| g.name == name).unwrap().subs;
+        assert_eq!(subs("ビデオトランジション")[0].1, TransitionKind::DECOR.map(Fx::Transition));
+        assert_eq!(subs("ビデオトランジション")[1].1, TransitionKind::FRUIT.map(Fx::Transition));
+        assert_eq!(subs("ビデオトランジション")[2].1, TransitionKind::STAGE.map(Fx::Transition));
+        assert_eq!(subs("文字のエフェクト").iter().map(|g| g.1.len()).sum::<usize>(), TEXT_SHOWS.len());
+        // 果物と野菜は、トランジションと文字で同じ名前・同じ並び
+        let names = |i: usize, group: &str| subs(group)[i].1.iter().map(|f| f.label()).collect::<Vec<_>>();
+        assert_eq!(names(1, "文字のエフェクト"), names(1, "ビデオトランジション"));
+        assert!(TransitionKind::VIDEO.iter().all(|(k, _)| all.iter().filter(|f| **f == Fx::Transition(*k)).count() == 1));
+        assert!(all_groups().iter().filter(|g| g.name.starts_with("オーディオ")).all(|g| g.subs.is_empty()));
         // 絞ると当てはまらない分類は消え、見出しは中身があるものだけ残る
         let g = video.filter(|f| matches(*f, "モザイク"));
         assert!(g.items.is_empty() && g.subs.len() == 1 && g.subs[0].1 == [Fx::Video(EffectKind::Mosaic)]);
@@ -461,6 +668,8 @@ mod tests {
         assert!(!Fx::Video(EffectKind::Noise).changes_color() && !Fx::Video(EffectKind::Scanlines).changes_color() && !Fx::Video(EffectKind::Blur).changes_color());
         assert!(flat(false).contains(&(Fx::ChromaKey, true)));
         assert!(matches(Fx::ChromaKey, "グリーンバック"));
+        // VR の切り出しは色を変えないので、いつでも使える。「360」「全天球」でも見つかる
+        assert!(flat(false).contains(&(Fx::Vr, true)) && ["VR", "360", "全天球", "reframe"].iter().all(|q| matches(Fx::Vr, q)));
         assert!(flat(true).contains(&(Fx::Color, true)));
         assert!(flat(false).contains(&(Fx::Color, false)) && flat(false).contains(&(Fx::Video(EffectKind::Invert), false)));
         // どちらでも同じ並び。使えないのは色を変えるものだけ

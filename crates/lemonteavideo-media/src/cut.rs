@@ -5,6 +5,7 @@
 //! キーフレーム位置はコンテナのインデックス（MOV の stss / MKV の Cues など）から読むので、
 //! 100GB の素材でもファイル全体を読む必要はない。
 
+use lemonteavideo_core::vr::Vr;
 use crate::{MediaError, Result, init};
 use ffmpeg_next as ff;
 use std::path::{Path, PathBuf};
@@ -15,15 +16,19 @@ pub fn keyframes(path: &Path) -> Result<Vec<f64>> {
     let mut ictx = ff::format::input(path)?;
     // MKV・WebM の索引 (Cues) はファイルの後ろにあり、最初にシークするまで読まれない (読むまでは先頭のキーフレームしか分からない)
     let _ = ictx.seek(0, ..);
+    // TS・PS (MPG・VOB): 索引は読みながら作ったもので、キーの印も本物ではなく、頭と終わりのほかは抜けている
+    if ["mpeg", "mpegts"].contains(&ictx.format().name()) {
+        return Ok(Vec::new());
+    }
     let whole = ictx.duration();
-    // MOV・MP4 は開いたときに全部のフレームの索引を読むので、いつも最後まである
-    let complete = ictx.format().name().split(',').any(|n| n == "mov");
+    let mov = ictx.format().name().split(',').any(|n| n == "mov");
     let st = ictx.streams().best(ff::media::Type::Video).ok_or_else(|| MediaError::Other(tr!("映像ストリームがありません").into()))?;
     let tb = st.time_base();
     let tbf = tb.numerator() as f64 / tb.denominator() as f64;
     let origin = crate::container_origin(&ictx);
     let mut out = Vec::new();
     let mut first_ts: Option<i64> = None;
+    let mut last_ts = i64::MIN;
     unsafe {
         let s = st.as_ptr() as *mut ff::ffi::AVStream;
         let n = ff::ffi::avformat_index_get_entries_count(s);
@@ -32,8 +37,11 @@ pub fn keyframes(path: &Path) -> Result<Vec<f64>> {
             if e.is_null() {
                 continue;
             }
-            first_ts.get_or_insert((*e).timestamp);
-            // AVINDEX_KEYFRAME = 0x0001
+            // AVINDEX_KEYFRAME = 0x0001、AVINDEX_DISCARD_FRAME = 0x0002（頭を切った MP4・MOV の、見せないフレーム。時刻は開始より前）
+            if (*e).flags() & 2 == 0 {
+                first_ts.get_or_insert((*e).timestamp);
+            }
+            last_ts = last_ts.max((*e).timestamp);
             if (*e).flags() & 1 != 0 {
                 out.push((*e).timestamp as f64 * tbf - origin);
             }
@@ -48,20 +56,118 @@ pub fn keyframes(path: &Path) -> Result<Vec<f64>> {
             out.iter_mut().for_each(|k| *k += shift);
         }
     }
+    // AVI の索引はデコードの順なので、B フレームがあると、表示はその並べ替えの分だけ後ろ
+    if ictx.format().name() == "avi" {
+        // SAFETY: 開いているストリームの項目を読むだけ
+        let (delay, rate) = unsafe { ((*st.parameters().as_ptr()).video_delay, f64::from(st.rate())) };
+        if delay > 0 && rate > 0.0 {
+            out.iter_mut().filter(|k| **k > 0.0).for_each(|k| *k += delay as f64 / rate);
+        }
+    }
+    // 見せないキーフレームから始まるファイルも、切り出せるのは 0 秒から
+    out.iter_mut().for_each(|k| *k = k.max(0.0));
     out.sort_by(|a, b| a.total_cmp(b));
     out.dedup();
-    if !complete && whole > 0 && !covers(&out, whole as f64 / ff::ffi::AV_TIME_BASE as f64) {
+    // MOV・MP4 は、ふつう全部のフレームの索引が開いたときにある (分割して書いた MP4 は、頭の分だけのことがある)
+    let complete = mov && st.duration() > 0 && last_ts != i64::MIN && (st.start_time().max(0) + st.duration() - last_ts) as f64 * tbf <= 2.0;
+    // 長さの書かれていないファイル (途中で切れた録画・流しながら書いた WebM) では、一覧が終わりまであるか分からない
+    if !complete && (mov || whole <= 0 || !covers(&out, whole as f64 / ff::ffi::AV_TIME_BASE as f64, ictx.format().name() == "flv")) {
         out.clear();
     }
     Ok(out)
 }
 
 /// キーフレームの一覧が動画の終わりまであるか。索引のない形式 (TS・途中で切れた録画など) では、開くときに読んだ頭の分しかない。
-/// 頭の分だけの一覧を使うと、どこを開始点にしても頭のほうのキーフレームから切り出してしまうので、「分からない」とする
-fn covers(kfs: &[f64], whole: f64) -> bool {
+/// そのまま使うと、どこを開始点にしても頭のほうのキーフレームから切り出してしまうので、「分からない」とする
+/// `holes`: 途中にも穴のあることがある形式 (FLV。頭と終わりだけを読んである)
+fn covers(kfs: &[f64], whole: f64, holes: bool) -> bool {
     let Some(last) = kfs.last() else { return false };
-    let widest = kfs.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
-    whole - last <= (widest * 3.0).max(15.0)
+    let mut gaps: Vec<f64> = kfs.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(|a, b| a.total_cmp(b));
+    let widest = gaps.last().copied().unwrap_or(0.0);
+    if !holes {
+        return whole - last <= (widest * 3.0).max(15.0);
+    }
+    let most = (gaps.get(gaps.len().saturating_sub(1) / 2).copied().unwrap_or(0.0) * 1.5).max(3.0);
+    whole - last <= most && widest <= most
+}
+
+/// `t` を開始点にしたとき、実際に切り出しが始まる映像のキーフレームの時刻。`kfs` は `keyframes` の一覧
+/// 一覧のない形式 (TS・MPG・途中で切れた録画など) は、`t` の手前を読んで探す。MP4・MOV の一覧は、B フレームがあるとコマの並べ替えの分だけ
+/// ずれることがある (開いた GOP) ので、そこを読んで表示の時刻を確かめる。映像がなければ `t` のまま
+pub fn real_start(path: &Path, kfs: &[f64], t: f64) -> f64 {
+    let listed = (!kfs.is_empty()).then(|| keyframe_at_or_before(kfs, t));
+    if t <= 0.0 {
+        return 0.0;
+    }
+    read_start(path, kfs, t).or(listed).unwrap_or(t)
+}
+
+/// `real_start` が、ファイルを読んで確かめるものか（一覧がない・一覧の時刻がずれうる）
+pub fn unsure(path: &Path, kfs: &[f64]) -> bool {
+    init();
+    let Ok(i) = ff::format::input(path) else { return false };
+    let Some(st) = i.streams().best(ff::media::Type::Video) else { return false };
+    // SAFETY: 開いているストリームの項目を読むだけ
+    kfs.is_empty() || i.format().name().split(',').any(|n| n == "mov") && unsafe { (*st.parameters().as_ptr()).video_delay } > 0
+}
+
+/// `real_start` の、ファイルを読んで確かめるもの。読まなくてよい・分からないときは None
+fn read_start(path: &Path, kfs: &[f64], t: f64) -> Option<f64> {
+    init();
+    let mut ictx = ff::format::input(path).ok()?;
+    let mov = ictx.format().name().split(',').any(|n| n == "mov");
+    let (idx, tbf, delayed) = {
+        let st = ictx.streams().best(ff::media::Type::Video)?;
+        let tb = st.time_base();
+        // SAFETY: 開いているストリームの項目を読むだけ
+        (st.index(), tb.numerator() as f64 / tb.denominator() as f64, unsafe { (*st.parameters().as_ptr()).video_delay } > 0)
+    };
+    if !kfs.is_empty() && !(mov && delayed) {
+        return None;
+    }
+    let origin = crate::container_origin(&ictx);
+    let map = crate::timemap::for_path(path);
+    // `from` の手前へ頭出しして、`t` 以前の最後のキーフレームの表示の時刻
+    let mut look = |from: f64, first: bool| -> Option<f64> {
+        crate::video::seek_input(&mut ictx, from, origin, from <= 0.0, map.as_deref()).ok()?;
+        let mut best = None;
+        for (s, mut p) in ictx.packets() {
+            if s.index() != idx {
+                continue;
+            }
+            if let Some(m) = &map {
+                m.adjust(&mut p, s.time_base(), origin);
+            }
+            let time = |v: Option<i64>| v.map(|v| v as f64 * tbf - origin);
+            let Some(at) = time(p.pts().or(p.dts())) else { continue };
+            if p.is_key() && at <= t + 1e-6 {
+                best = Some(at.max(0.0));
+            }
+            // 並べ替えのぶん (最大でも 1 秒) を過ぎたら、もう出てこない。`first` は、そのキーフレームだけを見る
+            if time(p.dts().or(p.pts())).is_some_and(|d| d > t + 1.0) || first && p.is_key() {
+                break;
+            }
+        }
+        best
+    };
+    if !kfs.is_empty() {
+        // 一覧の、`t` の手前から順に確かめる (表示の時刻が `t` より後ろなら、もう 1 つ前)
+        let i = kfs.partition_point(|&k| k <= t + 1e-6);
+        return (0..i).rev().take(4).find_map(|i| look(kfs[i], true));
+    }
+    let mut back = 1.0;
+    loop {
+        let from = t - back;
+        if let Some(k) = look(from.max(0.0), false) {
+            return Some(k);
+        }
+        // 頭まで戻ってもなければ、頭から
+        if from <= 0.0 {
+            return Some(0.0);
+        }
+        back *= 2.0;
+    }
 }
 
 /// `t` 以前で最も近いキーフレーム（なければ 0）
@@ -77,30 +183,65 @@ pub struct Segment {
 }
 
 /// ffmpeg の `-ss` に足す秒数。B フレームのある動画では、ffmpeg は表示時刻で探せない形式のときに 3/23 秒手前を探す。
-/// MKV・WebM の索引は表示時刻なので、キーフレームちょうどを指定しても 1 つ前のキーフレームから切り出される。その分を先に足しておく
+/// MKV・WebM・AVI・FLV では、キーフレームちょうどを指定しても 1 つ前のキーフレームから切り出される。その分を先に足しておく
 /// （MOV・MP4 は手前を探さない。TS は手前を探すことで正しいキーフレームに着く）
 pub(crate) const MKV_SEEK_LEAD: f64 = 0.130435;
 
-fn seek_lead(path: &Path) -> f64 {
+/// 入力の範囲と場所の引数（`start` はキーフレームの時刻。`output` は出力のファイル）。`-ss` をずらした分は `-itsoffset` で戻し、ほかの入力との
+/// 時刻の関係を保つ
+fn input_args(path: &Path, start: f64, end: f64, output: &Path) -> Vec<String> {
     init();
-    let Ok(ictx) = ff::format::input(path) else { return 0.0 };
-    if !ictx.format().name().split(',').any(|n| n == "matroska" || n == "webm") {
-        return 0.0;
-    }
-    let delayed = ictx.streams().any(|s| unsafe { (*s.parameters().as_ptr()).video_delay } > 0);
-    if delayed { MKV_SEEK_LEAD } else { 0.0 }
-}
-
-/// 入力の範囲と場所の引数（`start` はキーフレームの時刻）。`-ss` をずらした分は `-itsoffset` で戻し、ほかの入力との時刻の関係を保つ
-fn input_args(path: &Path, start: f64, end: f64) -> Vec<String> {
-    let start = start.max(0.0);
-    let lead = if start > 0.0 { seek_lead(path) } else { 0.0 };
+    let (name, delayed) = match ff::format::input(path) {
+        // SAFETY: 開いた入力の項目を読むだけ
+        Ok(i) => (i.format().name().to_string(), i.streams().any(|s| unsafe { (*s.parameters().as_ptr()).video_delay } > 0)),
+        Err(_) => (String::new(), false),
+    };
+    let is = |list: &[&str]| name.split(',').any(|n| list.contains(&n));
     let mut a = Vec::new();
+    // 表示の時刻のないパケットを、前後から埋める (MKV・WebM には、時刻のないパケットを書けない)
+    if is(&["avi", "mpeg", "mpegts"]) && output.extension().is_some_and(|e| ["mkv", "webm", "mka"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+        a.extend(["-fflags".into(), "+genpts".into()]);
+    }
+    let (start, end) = (start.max(0.0), end.max(0.0));
+    // 頭から: `-ss 0` でも、B フレームがあると手前 (負の時刻) を探して失敗し、FLV・AVI では読んであった最初の GOP が捨てられる
+    if is(&["flv", "avi"]) && delayed && start <= MKV_SEEK_LEAD {
+        a.extend(["-to".into(), format!("{end:.6}"), "-i".into(), path.to_string_lossy().into_owned()]);
+        return a;
+    }
+    let lead = if start > 0.0 && delayed && is(&["matroska", "webm", "avi", "flv"]) { MKV_SEEK_LEAD } else { 0.0 };
+    // 表示の時刻ちょうどを渡すと、小数 6 桁への丸めで、キーフレームの方が手前になって捨てられることがある
+    let early = if start > 0.0 && is(&["mpeg", "mpegts"]) { 1e-5 } else { 0.0 };
     if lead > 0.0 {
         a.extend(["-itsoffset".into(), format!("{lead:.6}")]);
     }
-    a.extend(["-ss".into(), format!("{:.6}", start + lead), "-to".into(), format!("{:.6}", end + lead), "-i".into(), path.to_string_lossy().into_owned()]);
+    let len = end - start;
+    // 途中で時計が戻る録画 (`timemap`): 画面の時刻 (詰めたもの) を、ファイルの中の時刻に戻す。終わりは長さで
+    if let Some(raw) = crate::timemap::for_path(path).and_then(|m| m.raw_of(start)) {
+        a.extend(["-ss".into(), format!("{:.6}", (raw - early).max(0.0)), "-t".into(), format!("{len:.6}"), "-i".into(), path.to_string_lossy().into_owned()]);
+        return a;
+    }
+    a.extend(["-ss".into(), format!("{:.6}", start + lead - early), "-to".into(), format!("{:.6}", end + lead), "-i".into(), path.to_string_lossy().into_owned()]);
     a
+}
+
+/// ffmpeg.exe で切り出せない範囲なら、その理由: 途中で時計が戻る録画で、同じ時刻の所がほかにもある (`-ss` では、どちらか選べない)
+pub fn refuse(inputs: &[CutInput]) -> Option<String> {
+    let bad = inputs.iter().find(|i| i.start > MKV_SEEK_LEAD && crate::timemap::for_path(&i.path).is_some_and(|m| m.raw_of(i.start).is_none()))?;
+    Some(tf!("{} は、途中で時刻が戻る録画なので、この範囲を切り出せません。先に「変換」の「形式だけ変える」で MKV にすると、切り出せます", bad.path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// 出力の形式に合わせた、コーデックと書き手の引数
+fn output_args(output: &Path) -> Vec<String> {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    match output.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str() {
+        // 写すと、頭の情報の長さと要約 (MD5) が元のファイルのままになる。可逆なので、作り直しても音は同じ
+        "flac" => s(&["-c", "copy", "-c:a", "flac"]),
+        // 4 GB を超える WAV は、RF64 の見出しで
+        "wav" => s(&["-c", "copy", "-rf64", "auto"]),
+        // .m4v の書き手は、H.265 を断る
+        "m4v" => s(&["-c", "copy", "-f", "mp4"]),
+        _ => s(&["-c", "copy"]),
+    }
 }
 
 /// ストリームの種類
@@ -141,6 +282,9 @@ pub struct StreamInfo {
     pub sample_rate: u32,
     /// 音声の 1 サンプルのビット数（FLAC・PCM など。分からない・非可逆なら 0）
     pub bits: u32,
+    /// 音声のビットレート（kbps。書かれていなければ 0）と、FFmpeg に復号の部品がないか（写すことはできるが、変換できない）
+    pub kbps: f64,
+    pub unreadable: bool,
     /// 映像の解像度（映像以外は 0）
     pub width: u32,
     pub height: u32,
@@ -218,13 +362,21 @@ pub fn streams(path: &Path) -> Result<Vec<StreamInfo>> {
             detail.push(tr!("カバー画像").into());
         }
         let md = st.metadata();
+        let (mut kbps, mut unreadable) = (0.0, false);
+        if kind == StreamKind::Audio {
+            // MKV には、作ったソフトが統計としてビットレートを書いていることがある
+            let written = md.iter().find(|(k, _)| k.to_ascii_uppercase().starts_with("BPS")).and_then(|(_, v)| v.trim().parse::<f64>().ok());
+            // SAFETY: 開いている入力の項目を読むだけ
+            kbps = Some(unsafe { (*par.as_ptr()).bit_rate } as f64).filter(|b| *b > 0.0).or(written).unwrap_or(0.0) / 1000.0;
+            unreadable = ff::codec::decoder::find(par.id()).is_none();
+        }
         if let Some(l) = md.get("language").filter(|l| *l != "und") {
             detail.push(l.to_string());
         }
         if let Some(t) = md.get("title").or_else(|| md.get("handler_name")).filter(|t| !t.trim().is_empty()) {
             detail.push(t.trim().to_string());
         }
-        out.push(StreamInfo { index: st.index(), kind, codec: par.id().name().to_string(), detail: detail.join(tr!(" ・ ")), channels, sample_rate, bits, width, height, pix_fmt, fps, profile });
+        out.push(StreamInfo { index: st.index(), kind, codec: par.id().name().to_string(), detail: detail.join(tr!(" ・ ")), channels, sample_rate, bits, kbps, unreadable, width, height, pix_fmt, fps, profile });
     }
     Ok(out)
 }
@@ -324,14 +476,15 @@ fn fmt_fps(f: f64) -> String {
 pub fn multi_segment_args(inputs: &[CutInput], output: &Path) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-y", "-loglevel", "error"].iter().map(|s| s.to_string()).collect();
     for i in inputs {
-        a.extend(input_args(&i.path, i.start, i.end));
+        a.extend(input_args(&i.path, i.start, i.end, output));
     }
     for (n, i) in inputs.iter().enumerate() {
         for m in &i.maps {
             a.extend(["-map".into(), format!("{n}:{m}")]);
         }
     }
-    a.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", "-map_metadata", "0"].iter().map(|s| s.to_string()));
+    a.extend(output_args(output));
+    a.extend(["-avoid_negative_ts", "make_zero", "-map_metadata", "0"].iter().map(|s| s.to_string()));
     a.push(output.to_string_lossy().into_owned());
     a
 }
@@ -357,8 +510,8 @@ pub fn join_in_app(parts: &[PathBuf], output: &Path) -> bool {
 }
 
 /// `concat_args` と同じ結合を、このアプリの中で行う (MOV・MP4 の PCM の隙間は、無音で埋める)
-pub fn join_files(parts: &[PathBuf], output: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
-    crate::remux::concat(parts, output, crate::remux::Options { fill: true, ..Default::default() }, cancel, progress)
+pub fn join_files(parts: &[PathBuf], output: &Path, vr: Option<Vr>, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
+    crate::remux::concat(parts, output, crate::remux::Options { vr, fill: true, ..Default::default() }, cancel, progress)
 }
 
 /// ffmpeg.exe ではつなげないか (`needs_in_app` と同じ理由)
@@ -366,11 +519,11 @@ pub fn needs_join_in_app(parts: &[PathBuf]) -> bool {
     parts.first().is_some_and(|p| crate::remux::big_video(p).is_some())
 }
 
-/// `multi_segment_args` と同じ切り出しを、このアプリの中で行う
-pub fn copy_segment(inputs: &[CutInput], output: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
+/// `multi_segment_args` と同じ切り出しを、このアプリの中で行う。`vr` は VR の動画のメタデータ (None なら元のまま。`join_at_once`・`join_files` も同じ)
+pub fn copy_segment(inputs: &[CutInput], output: &Path, vr: Option<Vr>, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
     let list: Vec<crate::remux::Input> = inputs.iter().map(|i| crate::remux::Input { path: i.path.clone(), start: i.start, end: Some(i.end), zero: None }).collect();
     let order: Vec<(usize, usize)> = inputs.iter().enumerate().flat_map(|(n, i)| i.maps.iter().map(move |m| (n, *m))).collect();
-    crate::remux::copy(&list, &order, output, crate::remux::Options { make_zero: true, ..Default::default() }, cancel, progress)
+    crate::remux::copy(&list, &order, output, crate::remux::Options { make_zero: true, vr, ..Default::default() }, cancel, progress)
 }
 
 /// 区間ごとの入力 `pieces` (1 つだけでもよい) を、元から 1 回で `output` に書けるか (`remux::joinable`)
@@ -380,8 +533,8 @@ pub fn joins_at_once(pieces: &[&[CutInput]], output: &Path) -> bool {
 
 /// 区間ごとの入力 `pieces` を、順につないで `output` に書く (`remux::join`)。範囲の端のコマが抜けず、つなぐときも、区間ごとのファイルを作ってから
 /// つなぐ (`join_files`) より読み書きが半分で済む。できない形式だけ、`copy_segment`・ffmpeg.exe で切り出す
-pub fn join_at_once(pieces: &[&[CutInput]], output: &Path, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
-    crate::remux::join(&parts_of(pieces), output, Default::default(), cancel, progress)
+pub fn join_at_once(pieces: &[&[CutInput]], output: &Path, vr: Option<Vr>, cancel: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
+    crate::remux::join(&parts_of(pieces), output, crate::remux::Options { vr, ..Default::default() }, cancel, progress)
 }
 
 fn parts_of(pieces: &[&[CutInput]]) -> Vec<crate::remux::Part> {
@@ -401,8 +554,50 @@ pub fn concat_list(parts: &[PathBuf]) -> String {
         // シングルクォートのエスケープ: ' → '\''
         let esc = p.to_string_lossy().replace('\'', "'\\''");
         s.push_str(&format!("file '{esc}'\n"));
+        // AVI: 次の区間は、映像の終わりから始める (書かないと長いほうの音声の終わりからになり、`level_pcm` が余りを削れない)
+        if let Some(d) = avi_picture(&p) {
+            s.push_str(&format!("duration {d:.6}\n"));
+        }
     }
     s
+}
+
+/// 圧縮していない音声だけの AVI の、映像の長さ（秒）
+fn avi_picture(p: &Path) -> Option<f64> {
+    if !p.extension()?.eq_ignore_ascii_case("avi") {
+        return None;
+    }
+    init();
+    let i = ff::format::input(p).ok()?;
+    let st = i.streams().best(ff::media::Type::Video)?;
+    let plain = i.streams().filter(|s| s.parameters().medium() == ff::media::Type::Audio).all(|s| format!("{:?}", s.parameters().id()).starts_with("PCM_"));
+    let rate = f64::from(st.rate());
+    // 頭には、時刻をそろえるための空のコマが入っていることがある。写すと消えるので、数えない
+    // SAFETY: 開いた入力の索引を読むだけ
+    let n = unsafe {
+        let s = st.as_ptr() as *mut ff::ffi::AVStream;
+        (0..ff::ffi::avformat_index_get_entries_count(s)).filter(|i| { let e = ff::ffi::avformat_index_get_entry(s, *i); !e.is_null() && (*e).size() > 0 }).count()
+    };
+    (plain && n > 0 && rate > 0.0).then(|| n as f64 / rate)
+}
+
+/// AVI の音声には時刻がなく、頭から続けて鳴るので、区間ごとの映像との長さの差が、つなぎ目のたびに積み重なる。圧縮していない音声なら、つなぎ目で
+/// 足りない分を無音で埋め、余る分を削って、映像に合わせる（ほかの所の値は変わらない）
+fn level_pcm(list_file: &Path, output: &Path) -> Vec<String> {
+    if !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi")) {
+        return vec![];
+    }
+    let list = std::fs::read_to_string(list_file).unwrap_or_default();
+    let Some(first) = list.lines().find_map(|l| l.strip_prefix("file '")?.strip_suffix('\'').map(|p| p.replace("'\\''", "'"))) else { return vec![] };
+    let sound: Vec<String> = streams(Path::new(&first)).unwrap_or_default().into_iter().filter(|s| s.kind == StreamKind::Audio).map(|s| s.codec).collect();
+    let Some(codec) = sound.first().filter(|c| ["pcm_s16le", "pcm_u8", "pcm_s24le", "pcm_s32le", "pcm_f32le"].contains(&c.as_str()) && sound.iter().all(|x| x == *c)) else { return vec![] };
+    ["-c:a", codec, "-af", "aresample=async=1:min_hard_comp=0.002"].map(String::from).to_vec()
+}
+
+/// 区間ごとのファイルを結合するとき、音のずれが残る出力か（AVI で、圧縮した音声）
+pub fn join_drifts(parts: &[CutInput], output: &Path) -> bool {
+    let pcm = |i: &CutInput| streams(&i.path).unwrap_or_default().iter().filter(|s| s.kind == StreamKind::Audio && i.maps.contains(&s.index)).all(|s| s.codec.starts_with("pcm_"));
+    output.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi")) && !parts.iter().all(pcm)
 }
 
 pub fn concat_args(list_file: &Path, output: &Path) -> Vec<String> {
@@ -413,7 +608,9 @@ pub fn concat_args(list_file: &Path, output: &Path) -> Vec<String> {
     .map(|s| s.to_string())
     .chain([list_file.to_string_lossy().into_owned()])
     // タイムコードのトラック (切り出したファイルに自動で付くことがある) は、つなげないので除く
-    .chain(["-map", "0", "-map", "-0:d", "-ignore_unknown", "-c", "copy"].iter().map(|s| s.to_string()))
+    .chain(["-map", "0", "-map", "-0:d", "-ignore_unknown"].iter().map(|s| s.to_string()))
+    .chain(output_args(output))
+    .chain(level_pcm(list_file, output))
     .chain([output.to_string_lossy().into_owned()])
     .collect()
 }
@@ -595,8 +792,11 @@ mod tests {
             eprintln!("ffmpeg で素材を作れないので飛ばします");
         }
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(covers(&[0.0, 2.0, 4.0], 6.0) && covers(&[0.0], 10.0) && !covers(&[0.0, 2.0], 600.0) && !covers(&[], 1.0));
-        assert!(covers(&[0.0, 100.0, 110.0], 300.0));
+        let ok = |k: &[f64], whole| covers(k, whole, false);
+        assert!(ok(&[0.0, 2.0, 4.0], 6.0) && ok(&[0.0], 10.0) && !ok(&[0.0, 2.0], 600.0) && !ok(&[], 1.0));
+        assert!(ok(&[0.0, 100.0, 110.0], 300.0));
+        // 穴のあることがある形式 (FLV): 頭と終わりだけの一覧
+        assert!(covers(&[0.0, 2.5, 5.0, 7.5, 10.0], 12.0, true) && !covers(&[0.0, 2.5, 10.0], 12.0, true) && !covers(&[0.0, 2.5], 12.0, true));
     }
 
     #[test]

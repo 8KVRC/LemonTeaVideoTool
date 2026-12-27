@@ -23,6 +23,7 @@ fn video(w: u32, h: u32) -> VideoInfo {
         color_space: Some(ColorSpace::Bt2020Hlg),
         scan: None,
         sample_aspect: None, hdr: None,
+        vr: Default::default(), turn: Default::default(),
     }
 }
 
@@ -535,14 +536,14 @@ fn group_clips_sets_alpha_matte() {
 fn a29_one_video_track_keeps_multicam_audio() {
     let mut t = setup(false);
     let m = t.ed.apply(Command::AddMedia { path: "two.ts".into(), info: Some(two_program_info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-    let mc = t.ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![command::NewAngle { media_id: m.clone(), name: None, offset: r(0) }], settings: None }).unwrap().created[0].clone();
+    let mc = t.ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![command::NewAngle { media_id: m.clone(), name: None, offset: r(0), vr: None }], settings: None }).unwrap().created[0].clone();
     let audio = |ed: &Editor| ed.project.sequence(&mc).unwrap().tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.clips.len()).collect::<Vec<_>>();
     let before = audio(&t.ed);
     assert_eq!(before, vec![1, 1]);
     t.ed.apply(Command::SetMediaFx { media_id: m.clone(), fx: SourceFx { one_video_track: true, ..Default::default() }, video: None }).unwrap();
     assert_eq!(audio(&t.ed), before);
     // 1 本にしたあとで作るマルチカメラは、音声も 1 本
-    let mc2 = t.ed.apply(Command::CreateMulticam { name: "mc2".into(), angles: vec![command::NewAngle { media_id: m, name: None, offset: r(0) }], settings: None }).unwrap().created[0].clone();
+    let mc2 = t.ed.apply(Command::CreateMulticam { name: "mc2".into(), angles: vec![command::NewAngle { media_id: m, name: None, offset: r(0), vr: None }], settings: None }).unwrap().created[0].clone();
     assert_eq!(t.ed.project.sequence(&mc2).unwrap().tracks.iter().filter(|t| t.kind == TrackKind::Audio).count(), 1);
 }
 

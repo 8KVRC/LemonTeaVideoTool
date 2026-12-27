@@ -60,7 +60,7 @@ if ($Kind -eq 'release') {
     if (-not $Version) { $Version = Get-WorkspaceVersion }
     $base = "LemonTeaVideoTool-v$Version"
     $title = $Version
-    $projectNote = 'プロジェクトファイル (.ltvproj) は、1.0.0 で保存したものをこの先の版でも読み込めます'
+    $projectNote = 'プロジェクトファイル (.ltvproj) は、公開した版 (1.0.0 以降) で保存したものを、この先のすべての版で読み込めます'
 } else {
     $base = "LemonTeaVideoTool-$date-$commit"
     $title = "動作テスト版 $((Get-Date).ToString('yyyy-MM-dd')) / $commit"
@@ -132,9 +132,9 @@ if (-not $py) { throw 'Python (py か python) が見つかりません' }
 if ($LASTEXITCODE -ne 0) { throw 'licenses を作れません' }
 # ---- はじめにお読みください.txt (UTF-8 の BOM 付き・CRLF。メモ帳で文字化けしないように)
 $transcribeNote = if ($NoCuda) {
-    '  - 自動文字起こしは、Vulkan の使える GPU では Vulkan、使えなければ CPU で動きます (この版には CUDA を入れていません)'
+    '  - 自動文字起こしは、Vulkan の使える GPU では Vulkan、使えなければ CPU で動きます (Intel の UHD / HD Graphics だけの PC では CPU。この版には CUDA を入れていません)'
 } else {
-    "  - 自動文字起こしは、NVIDIA の対応する GPU では CUDA、ほかの GPU では Vulkan、どちらも使えなければ CPU で動きます`n" +
+    "  - 自動文字起こしは、NVIDIA の対応する GPU では CUDA、ほかの GPU では Vulkan、どちらも使えなければ CPU で動きます (Intel の UHD / HD Graphics だけの PC では、CPU のほうが速いので CPU)`n" +
     '  - フォルダの中の CUDA の DLL (cudart64_*・cublas64_*・cublasLt64_*) は、NVIDIA の GPU がない PC でも消さないでください (起動に使います)'
 }
 $readme = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dist\readme_ja.txt'), [Text.Encoding]::UTF8)

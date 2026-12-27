@@ -37,16 +37,26 @@ impl AngleStream {
 
     /// `hw` が true なら NVDEC + GPU 縮小を試す（8K 元素材を直接プレビューする場合）
     pub fn open_with(path: PathBuf, max_w: u32, max_h: u32, hw: bool) -> anyhow::Result<Self> {
-        Self::open_matrix(path, None, max_w, max_h, hw, lemonteavideo_media::video::Matrix::Bt709)
+        Self::open_as(path, None, max_w, max_h, hw, None, false)
     }
 
     /// `open_with` の、YUV → RGB の行列を選べるもの（動画編集のマルチカメラのタイルは、タイムラインの色空間の行列で
     /// メインのプレビューの合成と同じ色にする。`Matrix::of`）。`stream` は映像が何本もあるファイルの、別の映像トラックの番号
-    pub fn open_matrix(path: PathBuf, stream: Option<u32>, max_w: u32, max_h: u32, hw: bool, matrix: lemonteavideo_media::video::Matrix) -> anyhow::Result<Self> {
+    /// `light`: 何十本も同時に開くタイル。デコードを 1 本のスレッドにして、画面・音声・プレビューに譲る
+    pub fn open_matrix(path: PathBuf, stream: Option<u32>, max_w: u32, max_h: u32, hw: bool, matrix: lemonteavideo_media::video::Matrix, light: bool) -> anyhow::Result<Self> {
+        Self::open_as(path, stream, max_w, max_h, hw, Some(matrix), light)
+    }
+
+    /// `matrix` が None なら、ファイルの色の印のとおりに
+    fn open_as(path: PathBuf, stream: Option<u32>, max_w: u32, max_h: u32, hw: bool, matrix: Option<lemonteavideo_media::video::Matrix>, light: bool) -> anyhow::Result<Self> {
         // プレビューのデコードは前面の計算（CPU デコードのフレームスレッドを前面の候補に載せる。載せ分けをするときだけ）
         let _cpu = lemonteavideo_media::cpu::enter(lemonteavideo_media::cpu::Work::Foreground);
-        let mut dec = lemonteavideo_media::hw::with_quick_start(|| VideoDecoder::open_stream(&path, stream, max_w, max_h, lemonteavideo_media::video::OutFormat::Rgba, false, hw))?;
-        dec.set_matrix(matrix);
+        let open = || lemonteavideo_media::hw::with_quick_start(|| VideoDecoder::open_stream(&path, stream, max_w, max_h, lemonteavideo_media::video::OutFormat::Rgba, false, hw));
+        let mut dec = if light { lemonteavideo_media::cpu::with_decode_limit(1, open) } else { open() }?;
+        match matrix {
+            Some(m) => dec.set_matrix(m),
+            None => dec.use_own_matrix(),
+        }
         let size = dec.output_size();
         let shared = Arc::new((
             Mutex::new(Shared { want: 0.0, generation: 1, frames: VecDeque::new(), eof: false, quit: false, error: None, decoded: 0, waker: None }),
@@ -55,7 +65,7 @@ impl AngleStream {
         let s2 = shared.clone();
         let handle = std::thread::Builder::new()
             .name(format!("video {}", path.display()))
-            .spawn(move || worker(dec, s2))?;
+            .spawn(move || worker(dec, s2, light))?;
         Ok(AngleStream { shared, handle: Some(handle), size })
     }
 
@@ -83,7 +93,7 @@ impl AngleStream {
         s.want = t;
         let mut best = None;
         while let Some(f) = s.frames.front() {
-            if f.pts_secs <= t + frame_dur * lemonteavideo_media::cursor::FRAME_EPS {
+            if f.pts_secs <= t + lemonteavideo_media::cursor::eps(frame_dur) {
                 best = s.frames.pop_front();
             } else {
                 break;
@@ -107,13 +117,23 @@ impl Drop for AngleStream {
     }
 }
 
-fn worker(mut dec: VideoDecoder, shared: Arc<(Mutex<Shared>, Condvar)>) {
+/// 再生位置よりこれだけ（秒）遅れたら、順に読むのをやめて、再生位置の手前のキーフレームへ飛ぶ
+const TOO_LATE: f64 = 1.0;
+/// 飛んでも前に進めなかった（キーフレームの間が長い）とき、もう一度飛んでみるまでに進む再生位置（秒）
+const JUMP_AGAIN: f64 = 5.0;
+
+fn worker(mut dec: VideoDecoder, shared: Arc<(Mutex<Shared>, Condvar)>, light: bool) {
     // デコードを進めるこのスレッドも前面に（GPU から CPU に開き直したときのフレームスレッド・フィルタのスレッドもここで作られる。
     // 載せ分けをするときだけ）
     lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Foreground);
     let (m, cv) = &*shared;
     let frame_dur = 1.0 / dec.fps.max(1.0);
+    if light {
+        lemonteavideo_media::cpu::yield_to_ui();
+    }
     let mut my_gen = 0u64;
+    // 最後に読んだコマの時刻と、追いつくために飛んでよくなる再生位置
+    let (mut last, mut jump_from) = (f64::NAN, f64::MIN);
     loop {
         // 次にやることを決める
         let (generation, want) = {
@@ -142,9 +162,21 @@ fn worker(mut dec: VideoDecoder, shared: Arc<(Mutex<Shared>, Condvar)>) {
                 wake(&s);
                 continue;
             }
+            (last, jump_from) = (f64::NAN, f64::MIN);
+        } else if want - last > TOO_LATE && want > jump_from {
+            // デコードが再生に追いつかない（たくさんのカメラ・重い素材）: 遅れたコマを順に出しても、ずれは開くばかり
+            if dec.seek_near(want).is_err() {
+                jump_from = f64::MAX;
+            }
+            jump_from = jump_from.max(want + TOO_LATE);
         }
-        match dec.next_frame() {
+        let got = if light { lemonteavideo_media::cpu::with_tile_slot(|| dec.next_frame()) } else { dec.next_frame() };
+        match got {
             Ok(Some(f)) => {
+                if f.pts_secs <= last {
+                    jump_from = want + JUMP_AGAIN;
+                }
+                last = f.pts_secs;
                 let mut s = m.lock().unwrap();
                 if s.generation != my_gen {
                     continue; // シーク中に古いフレームが出来た

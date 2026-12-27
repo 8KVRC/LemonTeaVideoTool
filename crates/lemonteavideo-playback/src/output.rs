@@ -507,7 +507,7 @@ impl PcmFormat {
         match self {
             PcmFormat::F32 => "32-bit float",
             PcmFormat::I32 => tr!("32-bit 整数"),
-            PcmFormat::I24In32 => tr!("24-bit 整数 (32-bit の入れ物)"),
+            PcmFormat::I24In32 => tr!("24-bit 整数 (32-bit コンテナ)"),
             PcmFormat::I24 => tr!("24-bit 整数"),
             PcmFormat::I16 => tr!("16-bit 整数"),
         }

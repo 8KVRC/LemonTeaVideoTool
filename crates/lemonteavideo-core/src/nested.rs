@@ -213,7 +213,11 @@ pub fn keep(v: &mut Value) {
             rel.push(match s {
                 Seg::Key(k) => json!(k),
                 Seg::Index(i) => match (next.get("id"), next.get("time")) {
-                    (Some(id), _) => json!({ "id": id }),
+                    // 同じ id が並ぶとき (同じプラグインを 2 つ掛けたときなど) は、その id の何番目かも
+                    (Some(id), _) => match at.as_array().map_or(0, |a| a[..*i].iter().filter(|e| e.get("id") == Some(id)).count()) {
+                        0 => json!({ "id": id }),
+                        k => json!({ "id": id, "k": k }),
+                    },
                     (_, Some(t)) => json!({ "time": t }),
                     _ => json!({ "i": i, "n": at.as_array().map_or(0, Vec::len) }),
                 },
@@ -254,7 +258,8 @@ pub fn put_back(obj: &mut Map<String, Value>, items: Vec<Value>) {
                 (Value::Object(w), Value::Array(a)) => {
                     let len = a.len();
                     if let Some(id) = w.get("id") {
-                        a.iter_mut().find(|e| e.get("id") == Some(id))
+                        let k = w.get("k").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        a.iter_mut().filter(|e| e.get("id") == Some(id)).nth(k)
                     } else if let Some(t) = w.get("time") {
                         a.iter_mut().find(|e| e.get("time").is_some_and(|x| same_time(x, t)))
                     } else if w.get("n").and_then(Value::as_u64) == Some(len as u64) {

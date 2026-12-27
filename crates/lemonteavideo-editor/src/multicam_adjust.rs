@@ -580,7 +580,7 @@ mod tests {
         let info = crate::state::roll_tests::info(20);
         let files = ["a", "b", "c"].map(|n| (PathBuf::from(format!("C:/ltv_test/{n}.mp4")), info.clone())).to_vec();
         let ids = d.import_probed(files, crate::state::MatchChoice::Keep).unwrap();
-        let angle = |i: usize| NewAngle { media_id: ids[i].clone(), name: None, offset: Rational::ZERO };
+        let angle = |i: usize| NewAngle { media_id: ids[i].clone(), name: None, offset: Rational::ZERO, vr: None };
         let mc = d.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![angle(0), angle(1)], settings: None }).unwrap().created[0].clone();
         d.switch_seq(&mc);
         let names = |d: &Doc| -> Vec<String> { d.editor.project.sequence(&mc).unwrap().angles().iter().map(|a| a.id.clone()).collect() };

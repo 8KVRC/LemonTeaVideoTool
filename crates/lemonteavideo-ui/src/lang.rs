@@ -3,6 +3,7 @@
 //! - 設定ファイルの `language`（"auto" か `Lang::code`）。既定は `auto` で、OS の表示言語に合わせる（5 つにない言語は英語）
 //! - どの機能も起動したらすぐに `load` で読む（窓の名前・エラーの文にも使うので、画面を作る前に）
 //! - 訳の表は `lemonteavideo-i18n` の `lang/*.json`
+//! - 初めて起動したときに「初心者」を選ぶと、日本語の画面なら「やさしい日本語」になる（`follow_experience`）
 
 use eframe::egui;
 use lemonteavideo_i18n::Lang;
@@ -31,6 +32,23 @@ pub fn set(ctx: &egui::Context, l: Option<Lang>) {
     lemonteavideo_media::ffmpeg_exe::write_setting(SETTING_KEY, l.map_or("auto", Lang::code).into());
 }
 
+/// 初めて起動したときに選んだ使い方に合わせる: 日本語の画面で初心者を選んだら「やさしい日本語」に、ほかを選んだらふつうの日本語に戻す。
+/// ほかの言語の画面では変えない
+pub fn follow_experience(ctx: &egui::Context, e: crate::experience::Experience) {
+    if let Some(l) = for_experience(lemonteavideo_i18n::lang(), e == crate::experience::Experience::Beginner, Lang::of_system()) {
+        set(ctx, l);
+    }
+}
+
+/// `follow_experience` で替える言語（中の None は OS に合わせる）。替えないなら None
+fn for_experience(now: Lang, beginner: bool, system: Lang) -> Option<Option<Lang>> {
+    match (now, beginner) {
+        (Lang::Ja, true) => Some(Some(Lang::JaEasy)),
+        (Lang::JaEasy, false) => Some((system != Lang::Ja).then_some(Lang::Ja)),
+        _ => None,
+    }
+}
+
 /// 言語の表示名（言語の名前は、その言語のまま出す）
 pub fn label(l: Option<Lang>) -> &'static str {
     l.map_or(tr!("システムの設定に合わせる"), Lang::native_name)
@@ -53,7 +71,7 @@ pub fn current(ctx: &egui::Context) -> Option<Lang> {
 /// 言語のプルダウン（選ぶだけ）
 pub fn combo(ui: &mut egui::Ui, id: &str, cur: &mut Option<Lang>) {
     egui::ComboBox::from_id_salt(id).selected_text(label(*cur)).show_ui(ui, |ui| {
-        for l in std::iter::once(None).chain(Lang::ALL.into_iter().map(Some)) {
+        for l in std::iter::once(None).chain(Lang::MENU.into_iter().map(Some)) {
             ui.selectable_value(cur, l, label(l));
         }
     });
@@ -88,7 +106,7 @@ struct Check {
 /// 今の言語の画面に出るはずのない文字があるか（中国語は、仮名があるときだけ分かる）
 fn foreign(l: Lang, s: &str) -> bool {
     s.chars().any(|c| match c {
-        'ぁ'..='ゖ' | 'ァ'..='ヺ' => l != Lang::Ja,
+        'ぁ'..='ゖ' | 'ァ'..='ヺ' => !l.is_ja(),
         '\u{4e00}'..='\u{9fff}' => matches!(l, Lang::En | Lang::Ko),
         _ => false,
     })
@@ -131,5 +149,24 @@ impl egui::Plugin for Check {
                 let _ = f.write_all(out.as_bytes());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beginners_get_easy_japanese_only_in_japanese() {
+        for system in [Lang::Ja, Lang::En] {
+            assert_eq!(for_experience(Lang::Ja, true, system), Some(Some(Lang::JaEasy)));
+            assert_eq!((for_experience(Lang::Ja, false, system), for_experience(Lang::JaEasy, true, system)), (None, None));
+            for l in [Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko] {
+                assert_eq!((for_experience(l, true, system), for_experience(l, false, system)), (None, None));
+            }
+        }
+        // ふつうの日本語に戻す: OS が日本語なら「システムの設定に合わせる」に
+        assert_eq!(for_experience(Lang::JaEasy, false, Lang::Ja), Some(None));
+        assert_eq!(for_experience(Lang::JaEasy, false, Lang::En), Some(Some(Lang::Ja)));
     }
 }

@@ -17,7 +17,7 @@ fn info() -> MediaInfo {
     MediaInfo {
         video_tracks: Vec::new(),
         duration: r(100),
-        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None }),
+        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }),
         audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
     }
 }
@@ -312,4 +312,27 @@ fn low368_signature_ignores_spelling() {
     assert!(SourceFx::same_signature(Some(&a), Some(&spaced)));
     assert!(!SourceFx::same_signature(Some(&a), None));
     assert!(!SourceFx::same_signature(Some(&a), Some("{}")));
+}
+
+/// マルチカメラの中の音声トラックを全部消して保存しても、開き直したときに音声が戻らない（1.0.0 より前の形式と間違えない）
+#[test]
+fn removed_multicam_audio_stays_removed() {
+    let mut e = Editor::new(Project::new("p", SequenceSettings::default()));
+    let info = |i: u32| MediaInfo {
+        video_tracks: Vec::new(),
+        duration: Rational::integer(10),
+        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }),
+        audio: vec![AudioInfo { stream_index: i, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
+    };
+    let ids: Vec<String> = ["a.mov", "b.mov"].iter().map(|p| e.apply(Command::AddMedia { path: p.to_string(), info: Some(info(1)), proxy: None, fingerprint: None }).unwrap().created[0].clone()).collect();
+    let angles = ids.iter().map(|id| lemonteavideo_core::command::NewAngle { media_id: id.clone(), name: None, offset: Rational::ZERO, vr: None }).collect();
+    let mc = e.apply(Command::CreateMulticam { name: "mc".into(), angles, settings: None }).unwrap().created[0].clone();
+    let audio: Vec<String> = e.project.sequence(&mc).unwrap().tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.id.clone()).collect();
+    assert_eq!(audio.len(), 2);
+    for t in audio {
+        e.apply(Command::RemoveTrack { timeline_id: mc.clone(), track_id: t }).unwrap();
+    }
+    let (p, _) = io::load_from_str(&io::to_string(&e.project)).unwrap();
+    assert!(p.sequence(&mc).unwrap().tracks.iter().all(|t| t.kind == TrackKind::Video));
+    assert_eq!(p.sequences.len(), e.project.sequences.len());
 }

@@ -23,8 +23,8 @@ fn setup() -> (Editor, String, String, String, String) {
         .apply(Command::CreateMulticam {
             name: "mc".into(),
             angles: vec![
-                NewAngle { media_id: m1.clone(), name: None, offset: Rational::ZERO },
-                NewAngle { media_id: m2.clone(), name: None, offset: Rational::integer(3) },
+                NewAngle { media_id: m1.clone(), name: None, offset: Rational::ZERO, vr: None },
+                NewAngle { media_id: m2.clone(), name: None, offset: Rational::integer(3), vr: None },
             ],
             settings: None,
         })

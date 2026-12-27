@@ -3,6 +3,7 @@
 //! ファイルを指定して起動した場合は表示しない（そのまま開く）。
 
 use eframe::egui::{self, Color32, RichText, vec2};
+use crate::update_check;
 use lemonteavideo_ui::theme::Pal;
 use std::path::PathBuf;
 
@@ -118,7 +119,7 @@ fn mode_button_sized(ui: &mut egui::Ui, size: egui::Vec2, enabled: bool, hue: Hu
     enabled && resp.clicked()
 }
 
-pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave::Entry], message: &str) -> Action {
+pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave::Entry], message: &str, update: Option<&update_check::Status>) -> Action {
     let mut action = Action::None;
     egui::CentralPanel::default().show(root, |ui| {
         // 最上部: 左に作者情報のリンク (横に 3 つ)、右にテーマの切り替え (全機能で共通)
@@ -140,8 +141,15 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(lemonteavideo_ui::APP_NAME).size(34.0).strong());
             ui.label(RichText::new(tr!("使う機能を選んでください")).size(15.0).color(Pal::of(ui).text_weak()));
-            ui.add_space(24.0);
         });
+        // 新しい版のお知らせ。結果は少しあとに届くので、出たときに下のボタンがずれないように、いつも同じ高さを取る
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), egui::Sense::hover());
+        if let Some(s) = update {
+            // (`scope` で描くと、次の部品の位置が、描いたものの下まで戻ってしまう)
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)));
+            ui.add_space(8.0);
+            update_check::show(&mut ui, s, 14.0);
+        }
         // 横に 3 つ (動画編集の下に薄い「書き出しのキュー」。合わせてほかと同じ高さ)
         // 幅は見た目の面積をそろえるため、真ん中 (動画編集と書き出しのキュー) を広く、左右を狭く (合わせた幅は前と同じ)
         let gap = 24.0;
@@ -186,6 +194,9 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
                                 action = Action::Discard(i);
                             }
                             let src = e.source.as_ref().map(|s| s.display().to_string()).unwrap_or_else(|| tr!("まだ保存していないプロジェクト").into());
+                            if e.older {
+                                ui.label(RichText::new(tr!("保存したファイルの方が新しい")).color(Pal::of(ui).warn()));
+                            }
                             ui.label(format!("{}    {}", e.name(), e.saved.map(ago).unwrap_or_default())).on_hover_text(tf!("元のプロジェクト: {src}\n自動保存のファイル: {}", e.file.display()));
                         });
                     }
@@ -252,4 +263,33 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
         });
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 新しい版のお知らせは題の下に出て、あとから出ても下のボタンはずれない
+    #[test]
+    fn update_notice_keeps_the_layout() {
+        let texts = |update: Option<&update_check::Status>| -> Vec<(String, egui::Pos2)> {
+            let ctx = egui::Context::default();
+            let mut found = Vec::new();
+            // 1 回目は大きさを測るだけの部品があるので、2 回目を見る
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| drop(show(ui, &[], &[], "", update)));
+                out.textures_delta.clear();
+                found = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos)) } else { None }).collect();
+            }
+            found
+        };
+        let newer = update_check::Status::Newer("9.8.7".into(), "https://example.invalid/r".into());
+        let (without, with) = (texts(None), texts(Some(&newer)));
+        let at = |v: &[(String, egui::Pos2)], s: &str| v.iter().find(|t| t.0.contains(s)).map(|t| t.1);
+        let edit = at(&without, "動画編集").expect("動画編集のボタン");
+        assert_eq!(at(&with, "動画編集"), Some(edit));
+        let (title, notice) = (at(&with, "使う機能を選んでください").unwrap(), at(&with, "9.8.7").expect("お知らせ"));
+        assert!(at(&without, "9.8.7").is_none() && title.y < notice.y && notice.y + 14.0 < edit.y, "{title:?} {notice:?} {edit:?}");
+    }
 }

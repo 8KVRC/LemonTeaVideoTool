@@ -23,11 +23,36 @@ pub struct TransformUi {
     move_start: Option<(f64, f64)>,
     /// Shift で縦か横だけに動かす向き（true = 横）。一度決めたら Shift を離すかドラッグを終えるまで変えない
     axis_lock: Option<bool>,
+    /// 掴んでから動かしたか（押しただけでは、丸めや吸着で位置を変えない）
+    moved: bool,
+    /// 四隅を掴んだ所の、角の点からのずれ
+    grab: egui::Vec2,
+    /// 立体の VR: つまみを右目の側に出す（`vr_space::eye_rect`）
+    right_eye: bool,
 }
 
 /// 映像・画像・マルチカメラ・グループのクリップの、拡大 100% の大きさ（素材の解像度。グループはそのタイムラインの解像度。
 /// マルチカメラは時刻 `at`（タイムラインの時刻）のアングルの素材）。文字・大きさの分からないものは None
 pub fn source_size(p: &lemonteavideo_core::Project, c: &lemonteavideo_core::Clip, at: Rational) -> Option<(f64, f64)> {
+    // VR から切り出した画面は、クリップのあるタイムラインと同じ大きさ
+    if c.reframed() {
+        let s = &p.sequences.iter().find(|s| s.find_clip(&c.id).is_some())?.settings;
+        return Some((s.width as f64, s.height as f64));
+    }
+    let size = picture_size(p, c, at)?;
+    // VR の空間に置く平らな絵は、置く枠に収めた大きさ（合成と同じ）
+    if p.sequences.iter().any(|s| s.settings.vr.is_vr()) {
+        if let Some(s) = p.sequences.iter().find(|s| s.settings.vr.is_vr() && s.find_clip(&c.id).is_some()).filter(|s| p.floats(s, c)) {
+            let (w, h) = lemonteavideo_core::vr::canvas(s.settings.width, s.settings.height);
+            let k = (w as f64 / size.0).min(h as f64 / size.1);
+            return Some((size.0 * k, size.1 * k));
+        }
+    }
+    Some(size)
+}
+
+/// 素材・グループの元の大きさ（`source_size`）
+fn picture_size(p: &lemonteavideo_core::Project, c: &lemonteavideo_core::Clip, at: Rational) -> Option<(f64, f64)> {
     match &c.source {
         ClipSource::Media { media_id, stream_index } => {
             let v = p.media(media_id)?.stream_out(*stream_index)?;
@@ -65,8 +90,9 @@ impl TransformUi {
     }
 
     /// 再生位置にある選択中の映像系クリップ: (クリップ ID, 拡大前の大きさ (シーケンスのピクセル), 文字の位置のずれ, 変形, 文字の書式)
-    fn target(&mut self, doc: &Doc) -> Option<(String, (f64, f64), (f64, f64), Transform, Option<TextStyle>)> {
-        let at = Rational::from_seconds_f64(doc.position(), 1_000_000);
+    pub(crate) fn target(&mut self, doc: &Doc) -> Option<(String, (f64, f64), (f64, f64), Transform, Option<TextStyle>)> {
+        // (マイクロ秒に丸めると、クリップの頭のちょうどのコマで、クリップの外とみなすことがある)
+        let at = Rational::from_seconds_on_grid(doc.position(), doc.fps());
         let s = doc.seq();
         let p = &doc.editor.project;
         for t in s.tracks.iter().rev().filter(|t| t.kind == TrackKind::Video) {
@@ -129,7 +155,11 @@ impl TransformUi {
     pub fn overlay(&mut self, ui: &mut egui::Ui, pic: Rect, doc: &mut Doc, msg: &mut Option<String>) {
         let Some((clip_id, (bw, bh), (ox, oy), tf, text_style)) = self.target(doc) else { return };
         let s = doc.seq().settings.clone();
-        let (sw, sh) = (s.width as f64, s.height as f64);
+        // 立体の VR は、片目の画面の中で動かす（合成と同じ）
+        let (eye, twin) = crate::vr_space::eye_rect(ui, pic, doc, &clip_id, &mut self.right_eye);
+        let [_, _, pw, ph] = if twin.is_some() { s.vr.part(false) } else { [0.0, 0.0, 1.0, 1.0] };
+        let (pic, bw, bh) = (eye, bw * pw, bh * ph);
+        let (sw, sh) = (s.width as f64 * pw, s.height as f64 * ph);
         let k = pic.width() as f64 / sw;
         let to_screen = |x: f64, y: f64| pos2(pic.left() + ((sw / 2.0 + x) * k) as f32, pic.top() + ((sh / 2.0 + y) * k) as f32);
         let c = to_screen(ox + tf.x, oy + tf.y);
@@ -143,6 +173,13 @@ impl TransformUi {
             painter.line_segment([corners[i], corners[(i + 1) % 4]], line);
         }
         painter.circle_stroke(c, 4.0, line);
+        // もう片方の目にも、同じ枠（つまみはポインターのある側だけ）
+        if let Some(d) = twin {
+            let other = ui.painter_at(pic.translate(d).expand(12.0));
+            for i in 0..4 {
+                other.line_segment([corners[i] + d, corners[(i + 1) % 4] + d], Stroke::new(1.0, line.color.gamma_multiply(0.6)));
+            }
+        }
         let sid = doc.seq_id.clone();
         let key = format!("tf:{clip_id}");
         let mut new_tf: Option<Transform> = None;
@@ -163,9 +200,15 @@ impl TransformUi {
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(if i % 2 == 0 { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
             }
-            if let (true, Some(pp)) = (resp.dragged(), resp.interact_pointer_pos()) {
+            if resp.drag_started() {
+                self.grab = ui.input(|i| i.pointer.press_origin()).map_or(egui::Vec2::ZERO, |o| *p - o);
+            }
+            // 動いていない間は何もしない（今の大きさに比を掛け続けると、計算の誤差で少しずつ変わり続けて、描き直しが終わらない）
+            let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            if let (true, true, Some(pp)) = (resp.dragged(), moved, resp.interact_pointer_pos()) {
                 let d0 = (*p - c).length().max(1.0);
-                let d1 = (pp - c).length().max(1.0);
+                // 角の点から少しずれた所を掴んでも、そのずれを保つ（掴んだだけで大きさが変わらないように）
+                let d1 = (pp + self.grab - c).length().max(1.0);
                 let k = (d1 / d0) as f64;
                 if text_style.is_some() {
                     text_k = Some(k);
@@ -187,12 +230,14 @@ impl TransformUi {
         if resp.drag_started() || !resp.dragged() {
             self.move_start = resp.drag_started().then_some((ox + tf.x, oy + tf.y));
             self.axis_lock = None;
+            self.moved = false;
         }
         let origin = ui.input(|i| i.pointer.press_origin());
         if let (true, None, Some((x0, y0)), Some(o), Some(pp)) = (resp.dragged(), &new_tf, self.move_start, origin, resp.interact_pointer_pos()) {
             // マウスでの移動は整数の位置にする (数値の直接入力は小数のまま)。
             // 1 フレームごとの移動量を丸めると拡大表示でゆっくり動かしたときに動かないので、ドラッグ全体の移動量から求める
             let mut d = pp - o;
+            self.moved |= d.length() >= 3.0;
             let m = ui.input(|i| i.modifiers);
             // Shift: 縦か横だけ。向きは、ドラッグを始めた所から 6px 以上動いた時点の大きい方で決め、Shift を離すまで変えない
             // （毎回大きい方を選ぶと、斜め気味に動かしたときに向きが入れ替わってがたつく）。決まるまでは動かさない
@@ -218,7 +263,9 @@ impl TransformUi {
                     y = snap_axis(y, bh * tf.scale, sh / 2.0, 8.0 / k);
                 }
             }
-            new_pos = Some((x.round(), y.round()));
+            if self.moved {
+                new_pos = Some((x.round(), y.round()));
+            }
         }
         stopped |= resp.drag_stopped();
         let dragging = resp.dragged();

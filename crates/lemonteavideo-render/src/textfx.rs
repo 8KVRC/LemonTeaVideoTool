@@ -27,14 +27,13 @@ pub struct UnitDraw {
     pub tint: f64,
 }
 
-/// 文字のアニメーション・パスが付いているか（付いていれば、まとまりの単位）
+/// 文字のアニメーション・パスが付いているか、出し方・消し方の途中か（そうなら、まとまりの単位）
 pub fn unit_kind(fx: &[VideoEffect]) -> Option<u32> {
     let anim = fx.iter().find(|e| e.kind == EffectKind::TextAnimate);
     let path = fx.iter().any(|e| e.kind == EffectKind::TextPath);
     match anim {
         Some(a) => Some(a.get("unit").round().clamp(0.0, 2.0) as u32),
-        None if path => Some(0),
-        None => None,
+        None => crate::textshow::unit(fx).or(path.then_some(0)),
     }
 }
 

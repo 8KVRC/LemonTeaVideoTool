@@ -132,6 +132,8 @@ pub struct LengthShift {
     pub by: Rational,
     /// 速度を変えたクリップの頭の時刻。ここから `at` までは、中身と同じだけ縮む・伸びる（None なら、終わりを削る・伸ばす）
     pub scaled_from: Option<Rational>,
+    /// 速度を変えたクリップの中身の動き方: 動かない時刻（頭。映像とずれた音声では、合わせる相手の映像の頭）と、長さの倍率
+    pub scale: Option<(Rational, Rational)>,
 }
 
 /// 長さを決めたときの見込み（`plan`）
@@ -150,6 +152,10 @@ pub struct LengthPlan {
     pub speeds: Vec<LengthSpeed>,
     /// ずらしたトラックの (ID, 長さが変わる所)
     pub shifts: Vec<(String, Vec<LengthShift>)>,
+    /// 速度を変えると、前後のクリップの音にすべて隠れてしまう、リンクした音声のクリップ（あると変えられない）
+    pub hidden: Vec<String>,
+    /// 速度を変えて短くなった所のうち、後ろのリンクした組の音が前の音に当たるので、詰めきれずに隙間が残る所の数
+    pub gaps: usize,
     /// タイムラインの長さ（変える前・変えたあと）
     pub total: (Rational, Rational),
 }
@@ -236,6 +242,8 @@ struct Grow {
     speed: HashMap<K, Rational>,
     /// 速度を変えるもののうち、頭か終わりが相手とずれているもの（J カット・L カット）→ 相手と合わせるために頭を動かす量
     loose: BTreeMap<K, Rational>,
+    /// 長さを決めたクリップ → 後ろを詰めずに残す量（リンクした組が前の音に当たるとき。速度を変えるときだけ）
+    slack: HashMap<K, Rational>,
 }
 
 /// `plan` の途中のもの
@@ -325,7 +333,25 @@ impl<'a> Work<'a> {
 
     /// 終わりを動かす（`ripple` なら後ろのクリップをずらし、そうでなければ次のクリップの手前まで）。
     /// `fit` なら、速度のあるクリップは素材の範囲をそのままにして、速度で長さを合わせる
+    ///
+    /// 短くすると、後ろのリンクした組の音が前の音に当たって映像とずれるときは、当たる所までしか短くしない
     fn tails(&self, ripple: bool, fit: bool) -> LengthPlan {
+        let mut keep = HashMap::new();
+        for _ in 0..16 {
+            let (out, short) = self.tails_once(ripple, fit, &keep);
+            if short.is_empty() {
+                return out;
+            }
+            for (k, v) in short {
+                let e = keep.entry(k).or_insert(Rational::ZERO);
+                *e = *e + v;
+            }
+        }
+        self.tails_once(ripple, fit, &keep).0
+    }
+
+    /// `tails` の 1 回分。`keep` は、頼まれた長さより長く残す量。返すのは、まだ足りない量も
+    fn tails_once(&self, ripple: bool, fit: bool, keep: &HashMap<K, Rational>) -> (LengthPlan, BTreeMap<K, Rational>) {
         let mut out = LengthPlan::default();
         let own: HashSet<K> = self.targets.iter().copied().collect();
         // 選んだ音声の、終わりの時刻 → クリップ
@@ -354,9 +380,22 @@ impl<'a> Work<'a> {
                     group.push(x);
                 }
             }
+            if !fits {
+                // 同じトラックにリンクした相手がいくつもあるとき（途中で切った音声など）は、終わりが映像の終わりに一番近い
+                // 1 つだけ。前のものの終わりは、映像の終わりとは関係のない切れ目
+                let off = |x: K| {
+                    let d = self.clip(x).end() - c.end();
+                    (if d.is_negative() { -d } else { d }, std::cmp::Reverse(x.1))
+                };
+                let all = group.clone();
+                group.retain(|&x| x == k || all[1..].iter().filter(|y| y.0 == x.0).all(|&y| off(x) <= off(y)));
+            }
             g.with.extend(group[1..].iter().map(|&x| (x, k)));
             let want = self.by.of(c.duration).max(self.frame);
             let (mut d, mut stop) = (want - c.duration, (want != self.by.of(c.duration)).then_some(LengthStop::OneFrame));
+            if let Some(v) = keep.get(&k).filter(|_| d.is_negative()) {
+                (d, stop) = ((self.up(c.duration + d + *v) - c.duration).min(Rational::ZERO), Some(LengthStop::Neighbor));
+            }
             // 頭も終わりも同じなら同じ長さ。速度を変えるときにずれているものは、倍率をかけた長さで、当たる所はあとで切る
             let same = |x: K| self.clip(x).start == c.start && self.clip(x).end() == c.end();
             let has_speed = |x: K| speed_applies(self.p, self.clip(x));
@@ -384,7 +423,7 @@ impl<'a> Work<'a> {
                 }
             }
             // 止まった所がフレームの途中なら、その手前のフレームの区切りまで（今より短くはしない）
-            if stop.is_some_and(|w| w != LengthStop::OneFrame) {
+            if d > Rational::ZERO && stop.is_some_and(|w| w != LengthStop::OneFrame) {
                 d = (self.down(c.duration + d) - c.duration).max(Rational::ZERO);
             }
             // 速くする限り（これより短くできない。今より長くはしない）
@@ -410,8 +449,8 @@ impl<'a> Work<'a> {
             }
         }
         out.left = self.extra.iter().filter(|x| !g.with.contains_key(x)).count();
-        self.settle(&g, ripple, &mut out);
-        out
+        let short = self.settle(&g, ripple, &mut out);
+        (out, short)
     }
 
     /// 変えるクリップを全部、速度 `speed` にする（`Command::SetClipSpeed`）。リンクした映像と音声は、映像の頭を動かさずに合わせる
@@ -455,12 +494,27 @@ impl<'a> Work<'a> {
             }
         }
         g.speed = all.iter().filter(|&&k| self.clip(k).speed != speed).map(|&k| (k, speed)).collect();
+        // 後ろのリンクした組の音が前の音に当たるときは、当たる所までしか詰めない（速度は頼まれたとおりなので、隙間が残る）
+        for _ in 0..16 {
+            let mut now = out.clone();
+            let short = self.settle(&g, ripple, &mut now);
+            if short.is_empty() {
+                now.gaps = g.slack.len();
+                return now;
+            }
+            for (k, v) in short {
+                let e = g.slack.entry(k).or_insert(Rational::ZERO);
+                *e = *e + v;
+            }
+        }
         self.settle(&g, ripple, &mut out);
         out
     }
 
-    /// 変わり方 `g` から、後ろのクリップをずらす量（`ripple`）と、変わるクリップの位置・長さ・素材の範囲を決める
-    fn settle(&self, g: &Grow, ripple: bool, out: &mut LengthPlan) {
+    /// 変わり方 `g` から、後ろのクリップをずらす量（`ripple`）と、変わるクリップの位置・長さ・素材の範囲を決める。
+    /// 返すのは、リンクした映像と音声を同じだけずらすのに足りない量（長さを決めたクリップ → これだけ短くしすぎ）
+    fn settle(&self, g: &Grow, ripple: bool, out: &mut LengthPlan) -> BTreeMap<K, Rational> {
+        let mut short: BTreeMap<K, Rational> = BTreeMap::new();
         let of = |m: &HashMap<K, Rational>, k: K| m.get(&k).copied().unwrap_or_default();
         // ずらす量
         let mut shift: HashMap<K, Rational> = HashMap::new();
@@ -470,8 +524,19 @@ impl<'a> Work<'a> {
             for k in g.tail.keys().filter(|k| !g.with.contains_key(k)) {
                 leads.entry(k.0).or_default().push(*k);
             }
-            let mates: HashMap<(K, usize), K> = g.with.iter().map(|(x, k)| ((*k, x.0), *x)).collect();
-            let event = |x: K, k: K| LengthShift { at: self.clip(x).end(), by: of(&g.tail, k), scaled_from: g.speed.contains_key(&x).then(|| self.clip(x).start) };
+            // 同じトラックにいくつもあれば、一番後ろのもの
+            let mut mates: HashMap<(K, usize), K> = HashMap::new();
+            for (&x, &k) in &g.with {
+                let m = mates.entry((k, x.0)).or_insert(x);
+                *m = (*m).max(x);
+            }
+            let by = |k: K| of(&g.tail, k) + of(&g.slack, k);
+            let event = |x: K, k: K| {
+                let c = self.clip(x);
+                // 映像とずれている音声は、映像の頭を動かさずに、映像と同じ倍率で縮む・伸びる
+                let scale = g.speed.get(&x).map(|v| if g.loose.contains_key(&x) { (self.clip(k).start, c.speed / *v) } else { (c.start, (c.duration + of(&g.tail, x)) / c.duration) });
+                LengthShift { at: c.end(), by: by(k), scaled_from: scale.map(|_| c.start), scale }
+            };
             // トラックごとの、長さが変わる所。一緒に変わるものは、合わせる相手と同じだけ後ろをずらす
             let mut events: BTreeMap<usize, Vec<LengthShift>> = leads.iter().map(|(t, v)| (*t, v.iter().map(|&k| event(k, k)).collect())).collect();
             for (&x, &k) in g.with.iter().filter(|(x, _)| leads.contains_key(&x.0)) {
@@ -503,24 +568,37 @@ impl<'a> Work<'a> {
             }
             for (&t, from) in &lead {
                 // 一緒に変わるものがないトラックでは、中身は縮まずに、後ろだけがずれる
-                let of_lead = |&k: &K| mates.get(&(k, t)).map_or_else(|| LengthShift { scaled_from: None, ..event(k, k) }, |&x| event(x, k));
+                let of_lead = |&k: &K| mates.get(&(k, t)).map_or_else(|| LengthShift { scaled_from: None, scale: None, ..event(k, k) }, |&x| event(x, k));
                 events.insert(t, leads[from].iter().map(of_lead).collect());
             }
             // 合わせる相手のトラックが先になる順（映像が先）
             let mut rest: Vec<usize> = events.keys().copied().filter(|t| !plain.contains(t)).collect();
             rest.sort_by_key(|&t| (self.tracks[t].2 != TrackKind::Video, t));
             for t in rest {
-                let mut end = Rational::ZERO;
+                let (mut end, mut late) = (Rational::ZERO, Rational::ZERO);
                 for (i, c) in self.tracks[t].1.iter().enumerate() {
                     let k = (t, i);
-                    let d = pair.get(&k).and_then(|x| shift.get(x)).copied().unwrap_or_else(|| sum(&events[&t], c.start));
+                    let mate = pair.get(&k).copied();
+                    let d = mate.and_then(|x| shift.get(&x)).copied().unwrap_or_else(|| sum(&events[&t], c.start));
                     // 映像と合わせて置くもの（当たる所はあとで切るので、後ろのクリップを押さない）
                     if g.loose.contains_key(&k) {
                         shift.insert(k, d);
                         continue;
                     }
                     // 前のクリップと重なるなら、その終わりまで
-                    let at = (c.start + d).max(end);
+                    let want = c.start + d;
+                    let at = want.max(end);
+                    // リンクした相手と同じだけ動かせない: すぐ前で短くなったクリップを、足りない分だけ短くしない
+                    if let Some(x) = mate.filter(|_| at > want + late) {
+                        let from = self.clip(x).start;
+                        let lead = leads.values().flatten().copied().filter(|&l| by(l).is_negative() && self.clip(l).end() <= from).max_by_key(|&l| (self.clip(l).end(), l));
+                        if let Some(l) = lead {
+                            let v = self.up(at - want - late).min(-by(l));
+                            let e = short.entry(l).or_insert(v);
+                            *e = (*e).max(v);
+                            late = at - want;
+                        }
+                    }
                     shift.insert(k, at - c.start);
                     end = at + c.duration + of(&g.tail, k);
                 }
@@ -576,6 +654,7 @@ impl<'a> Work<'a> {
             }
             cut.insert(k, (a, b));
         }
+        out.hidden = cut.iter().filter(|(_, (a, b))| b <= a).map(|(k, _)| self.clip(*k).id.clone()).collect();
         let ids: std::collections::BTreeSet<K> = g.tail.keys().chain(shift.keys()).copied().collect();
         for k in ids {
             let c = self.clip(k);
@@ -594,6 +673,7 @@ impl<'a> Work<'a> {
                 out.moves.push(t);
             }
         }
+        short
     }
 
     /// 境目だけを動かす。選んだクリップのうち接しているものどうしの並びごとに、先頭の頭はそのままで、境目を長さの分だけ順に置く。

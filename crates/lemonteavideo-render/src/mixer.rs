@@ -1721,6 +1721,27 @@ mod channel_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// 最初の音声トラックに音量・ミュート・エフェクトがあっても、グループにまとめた音は変わらない（ほかのトラックの音にも掛かる・全部が無音になる、
+    /// ということがない）
+    #[test]
+    fn first_track_settings_do_not_spread_when_grouping() {
+        test_plugins();
+        for (k, muted, gain) in [("gain", None, Some(-6.0206)), ("mute", Some(true), None)] {
+            let (mut ed, seq, [t1, _], [ca, cb], d) = two_tracks(&format!("first_{k}"));
+            let n = 20000;
+            ed.apply(Command::SetTrack { timeline_id: seq.clone(), track_id: t1.clone(), name: None, muted, gain_db: gain }).unwrap();
+            if gain.is_some() {
+                ed.apply(Command::SetTrackPlugins { timeline_id: seq.clone(), track_id: t1, effects: vec![delay_fx(), gain_fx(-6.0206)] }).unwrap();
+            }
+            let (_, before) = mix(ed.project.clone(), &seq, n);
+            assert!(before.iter().any(|x| x.abs() > 0.01), "{k}: 元が無音");
+            ed.apply(Command::GroupClips { timeline_id: seq.clone(), clip_ids: vec![ca, cb], name: "g".into() }).unwrap();
+            let (_, after) = mix(ed.project.clone(), &seq, n);
+            assert!(close(&after, &before, 1.0), "{k}: グループにすると音が変わる");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     /// A2: ビットパーフェクトのタイムラインでは音声のプラグインを掛けない（プレビューも）。掛からないことを知らせる
     #[test]
     fn bit_perfect_disables_audio_plugins() {
@@ -2256,6 +2277,7 @@ mod edit_tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
         }
@@ -2266,7 +2288,7 @@ mod edit_tests {
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m1 = ed.apply(Command::AddMedia { path: "a".into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let m2 = ed.apply(Command::AddMedia { path: "b".into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-        let na = |m: String| NewAngle { media_id: m, name: None, offset: Rational::ZERO };
+        let na = |m: String| NewAngle { media_id: m, name: None, offset: Rational::ZERO, vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(m1), na(m2)], settings: None }).unwrap().created[0].clone();
         let o = ed.apply(Command::CreateMulticamTimeline { name: "tl".into(), multicam_id: mc.clone(), audio_mode }).unwrap();
         let a2 = ed.project.sequence(&mc).unwrap().angles()[1].id.clone();

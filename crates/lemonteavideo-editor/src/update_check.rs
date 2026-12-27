@@ -4,8 +4,9 @@
 //!   6 時間の間は覚えた結果を出す)。つながらない・失敗したときは数えず、何も出さない (次の起動でまた確かめる)
 //! - 通信は Windows に入っている curl.exe (System32) で、裏のスレッドで。最長 8 秒。送るのは版の名前だけ (User-Agent)
 //! - 環境設定の「起動時に新しい版を確かめる」(`Prefs::update_check`) がオフなら何もしない
-//! - 結果はメッセージの行の右端に出す (ポップアップは出さない)
+//! - 結果は、起動時の選択画面の題の下と、編集の画面のメッセージの行の右端に出す (ポップアップは出さない)
 
+use eframe::egui::{self, RichText};
 use lemonteavideo_core::{APP_VERSION, DOWNLOAD_URL};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -80,20 +81,31 @@ fn fetch() -> Option<(String, String)> {
     parse_release(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// 結果を出す: 新しい版があれば入手先へのリンク (字の大きさは `size`)、最新ならその旨 (いつも小さく薄く)
+pub fn show(ui: &mut egui::Ui, status: &Status, size: f32) {
+    match status {
+        Status::Newer(v, url) => {
+            ui.hyperlink_to(RichText::new(tf!("新しい版 {v} があります")).size(size), url).on_hover_text(tf!("今の版は {}。押すと入手先のページを開きます", APP_VERSION));
+        }
+        Status::Latest => drop(ui.label(RichText::new(tf!("最新の版です ({})", APP_VERSION)).small().weak())),
+    }
+}
+
 /// 起動時に呼ぶ。6 時間の間に確かめていれば覚えた結果を、そうでなければ裏で問い合わせた結果を、あとで `get` で返す
 pub struct Checker {
     result: Arc<Mutex<Option<Status>>>,
 }
 
 impl Checker {
-    pub fn start() -> Checker {
+    /// `ctx` は、結果が届いたら描き直すため (選択画面は、マウスを動かすまで描き直さないことがある)
+    pub fn start(ctx: &egui::Context) -> Checker {
         let result = Arc::new(Mutex::new(None));
         let path = cache_path();
         let cached: Option<Cache> = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok());
         match cached.filter(|c| now().saturating_sub(c.checked_at) < INTERVAL_SECS) {
             Some(c) => *result.lock().unwrap() = Some(status_of(&c.latest, &c.url)),
             None => {
-                let r = result.clone();
+                let (r, ctx) = (result.clone(), ctx.clone());
                 let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
                     let Some((latest, url)) = fetch() else { return };
                     if let Some(p) = &path {
@@ -104,10 +116,16 @@ impl Checker {
                         }
                     }
                     *r.lock().unwrap() = Some(status_of(&latest, &url));
+                    ctx.request_repaint();
                 });
             }
         }
         Checker { result }
+    }
+
+    /// 自己テスト: 問い合わせずに、最新のリリースの版を `latest` とみなす
+    pub fn fixed(latest: &str) -> Checker {
+        Checker { result: Arc::new(Mutex::new(Some(status_of(latest, "")))) }
     }
 
     pub fn get(&self) -> Option<Status> {

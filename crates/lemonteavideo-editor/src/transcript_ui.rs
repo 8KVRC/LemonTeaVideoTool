@@ -126,6 +126,8 @@ fn spans_for(doc: &Doc, src: &Source, (t0, t1): (f64, f64)) -> Result<Vec<transc
 }
 
 pub struct TranscriptUi {
+    /// `placed_now` の覚え: (編集の版, 結果)
+    placed_memo: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<PlacedSegment>>)>>,
     source: usize,
     range_mode: RangeMode,
     include_singing: bool,
@@ -165,6 +167,7 @@ struct LyricsUi {
 impl Default for TranscriptUi {
     fn default() -> Self {
         TranscriptUi {
+            placed_memo: Default::default(),
             source: 0,
             range_mode: RangeMode::View,
             include_singing: false,
@@ -237,6 +240,19 @@ pub fn is_hidden(doc: &Doc, g: &PlacedSegment) -> bool {
 }
 
 impl TranscriptUi {
+    /// `placed` の結果。編集したとき・タイムラインを切り替えたときだけ計算し直す（切れ目とカメラの多いタイムラインでは、数十ミリ秒かかる）
+    fn placed_now(&self, doc: &Doc) -> std::rc::Rc<Vec<PlacedSegment>> {
+        let mut memo = self.placed_memo.borrow_mut();
+        match &*memo {
+            Some((rev, v)) if *rev == doc.revision() => v.clone(),
+            _ => {
+                let v = std::rc::Rc::new(placed(doc));
+                *memo = Some((doc.revision(), v.clone()));
+                v
+            }
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some() || self.download.is_some()
     }
@@ -293,9 +309,12 @@ impl TranscriptUi {
         if !self.overlay {
             return String::new();
         }
-        let src = sources(doc).get(self.source).map(|s| s.media_id.clone());
+        // 再生中は毎コマ呼ばれる。文字起こしがなければ、何も調べない
+        let have = !doc.editor.project.transcripts.is_empty();
+        let src = if have && self.only_source { sources(doc).get(self.source).map(|s| s.media_id.clone()) } else { None };
         let mut lines: Vec<String> = Vec::new();
-        for g in placed(doc).iter().filter(|g| g.start.as_f64() <= t && t < g.end.as_f64()) {
+        let list = if have { self.placed_now(doc) } else { Default::default() };
+        for g in list.iter().filter(|g| g.start.as_f64() <= t && t < g.end.as_f64()) {
             if is_hidden(doc, g) || (self.only_source && src.as_ref() != Some(&g.media_id)) {
                 continue;
             }
@@ -810,13 +829,17 @@ fn place_text_clips(doc: &mut Doc, rows: Vec<(Rational, Rational, String)>, name
         let n = rows.len();
         let sid = doc.seq_id.clone();
         let tracks = doc.seq().tracks.iter().filter(|t| t.kind == TrackKind::Video).count();
+        let mark = doc.editor.undo_mark();
         let out = doc.apply(Command::AddTrack { timeline_id: sid.clone(), kind: TrackKind::Video, name: format!("{} {name}", TrackKind::Video.default_name(tracks + 1)) })?;
         let track_id = out.created[0].clone();
         let cmds = rows
             .into_iter()
             .map(|(s, e, text)| Command::AddClip { timeline_id: sid.clone(), track_id: track_id.clone(), source: ClipSource::Text { text, style: style.clone() }, start: s, source_in: Rational::ZERO, duration: e - s, link: None })
             .collect();
-        doc.apply_batch(cmds)?;
+        let r = doc.apply_batch(cmds);
+        // トラックを足すのと並べるのを、1 回の「元に戻す」で
+        doc.editor.join_undo(mark);
+        r?;
         Ok(n)
     }
 }

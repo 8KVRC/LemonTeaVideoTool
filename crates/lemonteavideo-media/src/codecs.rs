@@ -248,6 +248,11 @@ impl Codec {
 
     /// 1 秒のコマの数を、この形式で書けるものにする
     pub fn rate(self, r: Rational) -> Rational {
+        self.rate_up_to(r, None)
+    }
+
+    /// `rate` を、`most` までの中で決める
+    pub fn rate_up_to(self, r: Rational, most: Option<Rational>) -> Rational {
         let f = r.as_f64();
         match self {
             _ if f <= 0.0 => r,
@@ -255,13 +260,16 @@ impl Codec {
             // 決まった 8 つだけ
             Codec::H262 | Codec::Mpeg1 => {
                 let list = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)].map(|(n, d)| Rational::new(n, d));
+                let list: Vec<Rational> = list.into_iter().filter(|x| most.is_none_or(|m| *x <= m)).collect();
                 let off = |x: &Rational| (x.as_f64() / f - 1.0).abs();
                 let whole = |x: Rational| x.den() == 1;
                 // ほぼ同じ数 → 同じコマをくり返す (15 は 30 に) → 間引く (120 は 60 に) → 足りる、いちばん少ない数
                 let near = list.iter().copied().filter(|x| off(x) < 0.01).min_by(|a, b| off(a).total_cmp(&off(b)));
                 near.or_else(|| list.iter().copied().find(|x| whole(*x / r)))
                     .or_else(|| list.iter().rev().copied().find(|x| whole(r / *x) && f / x.as_f64() < 3.5))
-                    .or_else(|| list.iter().copied().find(|x| x.as_f64() >= f))
+                    // (20 は 23.976 でなく 24 に。くり返すコマの間隔がそろう)
+                    .or_else(|| list.iter().copied().find(|x| x.as_f64() >= f && (whole(*x) || !whole(r))))
+                    .or_else(|| list.last().copied())
                     .unwrap_or(Rational::integer(60))
             }
             _ => r,
@@ -337,11 +345,15 @@ pub struct Work {
     pub square: bool,
     /// ffmpeg が回す (縦撮りなど)
     pub turned: bool,
+    /// 元の映像が 10 ビット以上か
+    pub deep: bool,
     /// HDR から SDR にする (元の曲線)
     pub tone: Option<Trc>,
     pub from: ColorSpace,
     pub to: ColorSpace,
     pub full_range: bool,
+    /// 元の画素が RGB（YUV にするときの行列を決める。決めないと BT.601 で計算され、BT.709 の印と合わずに色がずれる）
+    pub rgb: bool,
     /// 色の印を書く (元に印がないとき・色を変えたとき。ffmpeg は、元のコマの印が「不明」だと、`-color_primaries` などを指定しても不明のまま書く)
     pub tag: bool,
     /// コマを間引いたあとの、1 秒の数
@@ -354,6 +366,16 @@ pub struct Work {
 
 /// swscale の正確な計算。色の行列を変えるとき・RGB にするときに付けないと、切り捨てが重なって、暗い所が 3 段ほど沈む
 pub const EXACT: &str = "+accurate_rnd+full_chroma_int+full_chroma_inp";
+
+/// `scale` に付ける、RGB を色空間 `to` の YUV (狭い範囲) にする指定
+pub fn rgb_to_yuv(to: ColorSpace) -> String {
+    let m = match to {
+        ColorSpace::Bt601 => "bt601",
+        ColorSpace::Bt709 => "bt709",
+        _ => "bt2020",
+    };
+    format!(":out_color_matrix={m}:out_range=tv")
+}
 
 impl Work {
     /// できあがりの色の印 (原色・曲線・行列)。BT.601 に直したものは、行列だけが変わっている
@@ -376,7 +398,7 @@ impl Work {
 
     /// 大きさと形式を変えるだけで、GPU の上で済むか
     pub fn on_gpu(&self) -> bool {
-        self.fx.is_none() && !self.turned && self.tone.is_none() && !self.full_range && self.from == self.to
+        self.fx.is_none() && !self.turned && self.tone.is_none() && !self.full_range && !self.rgb && self.from == self.to
     }
 
     /// CPU で掛けるフィルター。`pix_fmt` は、できあがりの画素の形式、`lut` は `tone` のときの LUT のファイル
@@ -391,7 +413,8 @@ impl Work {
             // 縮めてから、RGB にして LUT を掛ける (小さいほうが速い)
             (Some(_), Some(lut)) => v.extend([
                 format!("zscale=w={w}:h={h}:filter=lanczos"),
-                "zscale=matrix=gbr:range=full".into(),
+                // 行列の印のない HDR (曲線だけを書いたもの) もあるので、元の色は、読むと決めたとおりに渡す
+                format!("zscale=matrixin=2020_ncl:rangein={}:matrix=gbr:range=full", if self.full_range { "full" } else { "limited" }),
                 "format=gbrp16le".into(),
                 format!("lut3d=file='{}':interp=tetrahedral", lut.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "'\\\\\\''")),
                 "setparams=color_primaries=bt709:color_trc=bt709:colorspace=gbr".into(),
@@ -400,11 +423,13 @@ impl Work {
             // SDR の広い色域: 原色も変える
             _ if self.from == ColorSpace::Bt2020 && self.to != self.from => v.push(format!("zscale=w={w}:h={h}:filter=lanczos:primariesin=2020:transferin=709:matrixin=2020_ncl:primaries=709:transfer=709:matrix={}:range=limited", if old { "170m" } else { "709" })),
             _ => {
-                let mut s = format!("scale=w={w}:h={h}:flags=lanczos{}", if self.from == self.to { "" } else { EXACT });
-                if self.from != self.to {
+                let mut s = format!("scale=w={w}:h={h}:flags=lanczos{}", if self.from == self.to && !self.rgb { "" } else { EXACT });
+                if self.rgb {
+                    s.push_str(&rgb_to_yuv(self.to));
+                } else if self.from != self.to {
                     s.push_str(if old { ":in_color_matrix=bt709:out_color_matrix=bt601" } else { ":in_color_matrix=bt601:out_color_matrix=bt709" });
                 }
-                if self.full_range {
+                if self.full_range && !self.rgb {
                     s.push_str(":in_range=full:out_range=limited");
                 }
                 v.push(s);
@@ -424,7 +449,12 @@ impl Work {
         if let Some(r) = self.thin {
             v.push(format!("fps={}/{}", r.num(), r.den()));
         }
-        v.push(crate::hw::cuda_scale(self.source.0, self.source.1, w, h, if deep { "p010le" } else { "yuv420p" }));
+        // 10 ビットの映像を 8 ビットにするとき: GPU の上で変えると端数を捨てるだけなので、縮めてから取り出して、CPU で (ディザを掛けて) 丸める
+        let round = self.deep && !deep;
+        v.push(crate::hw::cuda_scale(self.source.0, self.source.1, w, h, if deep || round { "p010le" } else { "yuv420p" }));
+        if round {
+            v.extend(["hwdownload".to_string(), "format=p010le".to_string(), "format=yuv420p".to_string()]);
+        }
         v.extend(self.marks());
         v.join(",")
     }
@@ -506,7 +536,8 @@ impl CpuJob<'_> {
         let k = |bps: u64| format!("{}k", (bps / 1000).max(1));
         let q = self.cq.to_string();
         // DivX 対応の DVD プレーヤーなどの、最大ビットレートと、再生する側のバッファー (ビット)。細かい絵で超えると、再生が途切れる
-        let player = self.player.then_some((4_854_000, 3_145_728));
+        // (1 秒に数コマしかない動画では、1 コマがバッファーに収まらず作れないので、決めない)
+        let player = self.player.then_some((4_854_000, 3_145_728)).filter(|_| self.rate.as_f64() >= 5.0);
         // H.261〜H.263・WMV 8: `-mbd rd -trellis 1` で 1 割ほど小さくなる
         let old = |enc: &str, q: &str| {
             let rate = match (self.cap, player) {

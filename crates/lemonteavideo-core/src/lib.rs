@@ -21,6 +21,7 @@ pub mod lyrics;
 pub mod plugin;
 pub mod project;
 pub mod relink;
+pub mod sizes;
 pub mod source;
 #[doc(hidden)]
 pub mod testsupport;
@@ -29,13 +30,14 @@ pub mod text_parts;
 pub mod time;
 pub mod transcript;
 pub mod unknown;
+pub mod vr;
 
 pub use command::{Command, Editor};
 pub use effects::{BlendMode, EffectKind, VideoEffect};
 pub use keyframe::{Interp, Keyframe};
 pub use plugin::{EffectUid, PluginChannels, PluginEffect};
 pub use project::*;
-pub use source::{Crop, Deinterlace, FieldOrder, QualityMethod, Scan, SourceFx};
+pub use source::{Crop, Deinterlace, FieldOrder, QualityMethod, Scan, SourceFx, Turn};
 pub use time::Rational;
 
 pub fn written_by() -> String {

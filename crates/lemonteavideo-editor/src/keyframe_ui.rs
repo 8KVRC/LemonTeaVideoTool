@@ -47,6 +47,8 @@ pub enum Source {
     Stab,
     /// クロマキー
     Key,
+    /// VR の切り出し（向き・傾き・画角）
+    Vr,
     /// 色補正（ノード 1。色拡張）
     Color,
     /// 映像のエフェクト（`VideoEffect::id`）
@@ -71,6 +73,7 @@ impl Source {
             Param::StabStrength => Source::Stab,
             _ if p.is_text() => Source::Text,
             _ if Param::KEY.contains(&p) => Source::Key,
+            _ if p.is_vr() => Source::Vr,
             _ if p.is_color() => Source::Color,
             _ => Source::Transform,
         }
@@ -83,6 +86,7 @@ impl Source {
             Source::Text => Color32::from_rgb(226, 196, 84),
             Source::Stab => Color32::from_rgb(120, 170, 200),
             Source::Key => Color32::from_rgb(84, 196, 120),
+            Source::Vr => Color32::from_rgb(120, 140, 235),
             Source::Color => Color32::from_rgb(230, 134, 66),
             Source::Fx(_) => Color32::from_rgb(168, 120, 232),
             Source::Plugin(..) => Color32::from_rgb(222, 98, 168),
@@ -99,6 +103,7 @@ impl Source {
             Source::Text => Icon::Text,
             Source::Stab => Icon::ZoomFit,
             Source::Key => Icon::Image,
+            Source::Vr => Icon::ZoomFit,
             Source::Color => Icon::Dot,
             Source::Fx(_) => Icon::Star,
             Source::Plugin(..) => Icon::Link,
@@ -113,13 +118,14 @@ impl Source {
         match self {
             Source::Transform => 0,
             Source::Text => 1,
-            Source::Stab => 2,
-            Source::Key => 3,
-            Source::Color => 4,
+            Source::Vr => 2,
+            Source::Stab => 3,
+            Source::Key => 4,
+            Source::Color => 5,
             Source::Fx(id) => 10 + c.effects.iter().position(|e| e.id == id).unwrap_or(999),
             Source::Plugin(_, i) => 2000 + i,
-            Source::Volume => 5,
-            Source::Pan => 6,
+            Source::Volume => 6,
+            Source::Pan => 7,
             Source::Transition => 6000,
         }
     }
@@ -131,6 +137,7 @@ impl Source {
             Source::Text => tr!("文字").into(),
             Source::Stab => tr!("手ブレ補正").into(),
             Source::Key => tr!("クロマキー").into(),
+            Source::Vr => tr!("VR の切り出し").into(),
             Source::Color => {
                 if c.color.as_ref().is_some_and(|cc| !cc.nodes.is_empty()) {
                     tr!("色補正 (ノード 1)").into()
@@ -180,6 +187,7 @@ impl Source {
             Source::Text => tr!("インスペクターの「文字」の書式の値").into(),
             Source::Stab => tr!("インスペクターの「手ブレ補正」の強さ (揺れを打ち消す割合。解析の結果と拡大率はそのまま)").into(),
             Source::Key => tr!("インスペクターの「クロマキー」の値 (キーの色は割合で混ぜて変わります)").into(),
+            Source::Vr => tr!("インスペクターの「VR の切り出し」の向き・傾き・画角").into(),
             Source::Color => tr!("インスペクターの「色補正」の値 (ノード 1)").into(),
             Source::Fx(id) => match c.effects.iter().position(|e| e.id == id) {
                 Some(i) => tf!("インスペクターの「合成モード・エフェクト」の上から {} 番目のエフェクトの値", i + 1),
@@ -728,6 +736,10 @@ fn params_for(seq: &Sequence, ti: usize, c: &Clip) -> Vec<Param> {
             if let lemonteavideo_core::ClipSource::Text { style, .. } = &c.source {
                 v.retain(|p| *p != Param::Scale);
                 v.extend(Param::text_params(style).filter(|p| style.shadow.is_some() || !Param::SHADOW.contains(p)));
+            }
+            // VR での向き: 付けているとき（向き・傾き・画角。空間に置く平らな絵は、距離も）
+            if let Some(vr) = &c.vr {
+                v.extend(Param::VR.into_iter().filter(|p| *p != Param::VrDistance || vr.kind.is_flat()));
             }
             // 手ブレ補正: 付けているとき（強さ）
             if c.stabilize.is_some() {

@@ -52,6 +52,7 @@ fn info(secs: i64) -> MediaInfo {
             alpha: None,
             still: false,
             color_space: None, scan: None, sample_aspect: None, hdr: None,
+            vr: Default::default(), turn: Default::default(),
         }),
         audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
     }
@@ -71,7 +72,7 @@ fn multicam_initial_audio_is_first_video() {
     let mc = ed
         .apply(Command::CreateMulticam {
             name: "mc".into(),
-            angles: ids.iter().map(|m| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO }).collect(),
+            angles: ids.iter().map(|m| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None }).collect(),
             settings: None,
         })
         .unwrap()
@@ -112,7 +113,7 @@ fn multicam_audio_tracks_from_previous_format() {
         ids.push(ed.apply(Command::AddMedia { path: format!("m{i}"), info: Some(inf), proxy: None, fingerprint: None }).unwrap().created[0].clone());
     }
     let mc = ed
-        .apply(Command::CreateMulticam { name: "mc".into(), angles: ids.iter().map(|m| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO }).collect(), settings: None })
+        .apply(Command::CreateMulticam { name: "mc".into(), angles: ids.iter().map(|m| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None }).collect(), settings: None })
         .unwrap()
         .created[0]
         .clone();
@@ -174,7 +175,7 @@ fn multicam_switching_flow() {
             angles: ids
                 .iter()
                 .zip([2, 0, 5])
-                .map(|(m, o)| NewAngle { media_id: m.clone(), name: None, offset: Rational::integer(o) })
+                .map(|(m, o)| NewAngle { media_id: m.clone(), name: None, offset: Rational::integer(o), vr: None })
                 .collect(),
             settings: None,
         })
@@ -421,7 +422,7 @@ fn multicam_audio_ranges() {
     let mc = ed
         .apply(Command::CreateMulticam {
             name: "mc".into(),
-            angles: ids.iter().map(|m| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO }).collect(),
+            angles: ids.iter().map(|m| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None }).collect(),
             settings: None,
         })
         .unwrap()
@@ -474,6 +475,13 @@ fn reorder_media_and_timelines() {
     let t: Vec<String> = (0..2).map(|i| ed.apply(Command::CreateTimeline { name: format!("{i}"), settings: None }).unwrap().created[0].clone()).collect();
     ed.apply(Command::ReorderTimelines { timeline_ids: vec![t[1].clone()], before: Some(t[0].clone()) }).unwrap();
     assert_eq!(ed.project.sequences.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [t[1].clone(), t[0].clone()]);
+    // フォルダも同じ。入っている所は変わらず、保存しても並びが残る
+    let f: Vec<String> = ["a", "b", "c"].iter().map(|n| ed.apply(Command::AddFolder { name: n.to_string(), parent: None }).unwrap().created[0].clone()).collect();
+    ed.apply(Command::MoveToFolder { media_ids: vec![], folder_ids: vec![f[2].clone()], folder: Some(f[0].clone()) }).unwrap();
+    ed.apply(serde_json::from_value(serde_json::json!({"op": "reorder_folders", "folder_ids": [f[2], f[1]], "before": f[0]})).unwrap()).unwrap();
+    let (saved, _) = io::load_from_str(&io::to_string(&ed.project)).unwrap();
+    assert_eq!(saved.folders.iter().map(|x| (x.name.as_str(), x.parent.is_some())).collect::<Vec<_>>(), [("c", true), ("b", false), ("a", false)]);
+    assert!(ed.apply(Command::ReorderFolders { folder_ids: vec!["f99".into()], before: None }).is_err());
 }
 
 /// 画面の状態 (view) は保存して読み直しても同じ。ないファイルには書かない
@@ -762,7 +770,7 @@ fn multicam_multi_audio_streams() {
     for (i, inf) in [two(info(100)), info(100), audio_only].into_iter().enumerate() {
         ids.push(ed.apply(Command::AddMedia { path: format!("m{i}"), info: Some(inf), proxy: None, fingerprint: None }).unwrap().created[0].clone());
     }
-    let angles = ids.iter().map(|m| NewAngle { media_id: m.clone(), name: Some(format!("Cam{}", &m[1..])), offset: Rational::ZERO }).collect();
+    let angles = ids.iter().map(|m| NewAngle { media_id: m.clone(), name: Some(format!("Cam{}", &m[1..])), offset: Rational::ZERO, vr: None }).collect();
     let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles, settings: None }).unwrap().created[0].clone();
     let s = ed.project.sequence(&mc).unwrap().clone();
     let a = s.angles();

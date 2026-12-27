@@ -84,7 +84,8 @@ const DETAIL_SPAN: i64 = 8;
 /// グループの波形の覚え: プロジェクトの版と、(音の元, 区切りの幅) ごとに 区切りの番号 → 大きさ
 #[derive(Default)]
 struct GroupCache {
-    rev: u64,
+    /// プロジェクトの版と、ファイルの有無が変わった回数
+    rev: (u64, u64),
     map: HashMap<(String, u64), HashMap<i64, f32>>,
 }
 
@@ -540,11 +541,14 @@ pub fn paint_group(
     let step = 2f64.powf((sec_per_px * 2.0).max(1e-6).log2().floor());
     let mut view: Option<Option<lemonteavideo_render::timeline::TimelineView>> = None;
     let mut gc = waves.group.lock().unwrap();
+    // つながっていなかったドライブが戻ったときも（読めない音は無音として覚えるので）、覚えたものを捨てる
+    let rev = (rev, crate::file_check::changes());
     if gc.rev != rev {
         gc.rev = rev;
         gc.map.clear();
     }
-    if gc.map.len() > 64 {
+    // (「映像に合わせる」では、クリップごとに 1 つ覚える。見えている数より少ないと、毎コマ全部を計算し直す)
+    if gc.map.len() > 4096 {
         gc.map.clear();
     }
     let buckets = gc.map.entry((if follow.is_some() { format!("{src:?}{}", clip.id) } else { format!("{src:?}") }, step.to_bits())).or_default();

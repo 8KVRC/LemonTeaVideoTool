@@ -1,29 +1,39 @@
 //! GUI の表記ルール。
 //!
-//! 解像度: プログレッシブの「p」は付けない（インターレースは扱わないため）。1080 以上は K で表す。
-//! 1080 = 2K、1440 = 2.5K、2160 = 4K、2880 = 5K、4320 = 8K、8640 = 16K、17280 = 32K。1080 未満は数字だけ（480、720）。
+//! 解像度: プログレッシブの「p」は付けない。1080 以上は K で表す。
+//! インターレースの素材だけは、走査線の数に「i」を付ける（480i・576i・1080i。K にはしない。`footage_label`）。
+//! 1080 = 2K、1440 = 2.5K、2160 = 4K、2880 = 5K、4320 = 8K、5760 = 10K、6912 = 12K、8640 = 16K、17280 = 32K。1080 未満は数字だけ（480、720）。
+//! 呼び名の表は core の `sizes`（読み込みを止める理由の文など、画面のないクレートでも使う）。
 
 use lemonteavideo_core::Rational;
 
 /// 解像度の呼び名（短い辺で判断）。標準的でない大きさは `幅x高さ`。
 pub fn resolution_label(w: u32, h: u32) -> String {
-    let short = w.min(h);
-    match short {
-        17280 => "32K".into(),
-        8640 => "16K".into(),
-        4320 => "8K".into(),
-        2880 => "5K".into(),
-        2160 => "4K".into(),
-        1440 => "2.5K".into(),
-        1080 => "2K".into(),
-        240 | 360 | 480 | 540 | 576 | 720 | 900 => short.to_string(),
-        _ => format!("{w}x{h}"),
-    }
+    lemonteavideo_core::sizes::size_name(w, h).map_or_else(|| format!("{w}x{h}"), Into::into)
 }
 
 /// 呼び名と画素数（例: `4K (3840x2160)`）。呼び名がない大きさは画素数だけ。
 pub fn resolution_detail(w: u32, h: u32) -> String {
     let l = resolution_label(w, h);
+    if l.contains('x') { l } else { format!("{l} ({w}x{h})") }
+}
+
+/// 素材の映像の呼び名。インターレースの素材は、走査線の数（回す前の高さ）に「i」を付ける（例: `480i`・`1080i`）。ほかは `resolution_label` と同じ
+pub fn footage_label(w: u32, h: u32, interlaced: bool) -> String {
+    match h {
+        _ if !interlaced => resolution_label(w, h),
+        // 486 本は、480i の上下に余りの付いた業務用の形
+        486 => "480i".into(),
+        // アナログハイビジョンの世代
+        1034..=1036 => "1035i".into(),
+        240 | 288 | 480 | 576 | 720 | 1080 => format!("{h}i"),
+        _ => format!("{w}x{h}i"),
+    }
+}
+
+/// `footage_label` と画素数（例: `480i (720x480)`）
+pub fn footage_detail(w: u32, h: u32, interlaced: bool) -> String {
+    let l = footage_label(w, h, interlaced);
     if l.contains('x') { l } else { format!("{l} ({w}x{h})") }
 }
 

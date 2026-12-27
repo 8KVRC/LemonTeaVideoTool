@@ -27,6 +27,7 @@ use crate::text::RgbaImage;
 use crate::timeline::{Layer, LayerContent, TrackFrame};
 use anyhow::{Context, Result, anyhow, bail};
 use lemonteavideo_core::MatteMode;
+use lemonteavideo_core::vr::Eyes;
 use lemonteavideo_media::video::{Matrix, OutFormat};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -279,7 +280,43 @@ impl OutImage {
         OutImage { texture, view, w, h }
     }
 
-    /// 本体のメモリへ読み戻す（RGBA8、プリマルチプライド、行間の余白なし）。テスト・確認用
+    /// `step` 画素おきに間引いて読み戻す: (幅, 高さ, RGBA8)。スコープ用（8K の全部の画素を毎コマ読み戻すと、再生が遅くなる）。
+    /// 要る行だけを GPU で写すので、読み戻す量は `step` 分の 1
+    pub fn read_sparse(&self, gpu: &Gpu, step: u32) -> Result<(u32, u32, Vec<u8>)> {
+        let step = step.max(1);
+        let (sw, sh) = (self.w.div_ceil(step), self.h.div_ceil(step));
+        let padded = (self.w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let size = padded as u64 * sh as u64;
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("scope readback"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        for y in 0..sh {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y * step, z: 0 }, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: padded as u64 * y as u64, bytes_per_row: Some(padded), rows_per_image: None } },
+                wgpu::Extent3d { width: self.w, height: 1, depth_or_array_layers: 1 },
+            );
+        }
+        let idx = gpu.submit(enc);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: Some(std::time::Duration::from_secs(10)) }).map_err(|e| anyhow!(tf!("読み戻せません: {e}")))?;
+        rx.recv().context(tr!("読み戻せません"))?.map_err(|e| anyhow!(tf!("読み戻せません: {e}")))?;
+        let data = buf.slice(..).get_mapped_range().map_err(|e| anyhow!(tf!("読み戻せません: {e}")))?;
+        let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+        for r in data.chunks(padded as usize) {
+            for x in 0..sw as usize {
+                let i = x * step as usize * 4;
+                out.extend_from_slice(&r[i..i + 4]);
+            }
+        }
+        drop(data);
+        buf.unmap();
+        Ok((sw, sh, out))
+    }
+
+    /// 本体のメモリへ読み戻す（RGBA8、プリマルチプライド、行間の余白なし）
     pub fn read(&self, gpu: &Gpu) -> Result<Vec<u8>> {
         let row = self.w * 4;
         let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -322,12 +359,16 @@ struct Uni {
     h: [f32; 4],
     i: [f32; 4],
     j: [f32; 4],
+    /// 動きを見せるトランジションの「画面」（VR では正面の見える範囲。`wide::Area`）: 左上 (x, y)、大きさ。ほかの描画では使わない
+    v: [f32; 4],
+    /// 画面の外側で縮める度合い（`Area::near`。0 なら縮めない）、360 度の絵の端で両側を混ぜる幅（0 なら混ぜない）、VR か（1）
+    x: [f32; 4],
     /// 描く先の左上 (x, y) と、段の全体の大きさ (幅, 高さ)。幅が 0 なら、今の段の値を `State::op` が入れる
     o: [f32; 4],
 }
 
 /// `Uni` の大きさ（バイト）
-const UNI_SIZE: usize = 192;
+const UNI_SIZE: usize = 224;
 
 impl Uni {
     fn bytes(&self) -> [u8; UNI_SIZE] {
@@ -338,16 +379,23 @@ impl Uni {
         for (i, v) in self.m.iter().enumerate() {
             o[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (i, v) in self.d.iter().chain(&self.e).chain(&self.f).chain(&self.g).chain(&self.h).chain(&self.i).chain(&self.j).chain(&self.o).enumerate() {
+        for (i, v) in self.d.iter().chain(&self.e).chain(&self.f).chain(&self.g).chain(&self.h).chain(&self.i).chain(&self.j).chain(&self.v).chain(&self.x).chain(&self.o).enumerate() {
             o[64 + i * 4..68 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
         o
+    }
+
+    /// 場面を動かす画面 `a` を付ける。`near`: 画面の外側で縮める度合い
+    fn on(mut self, a: &crate::wide::Area, near: f32) -> Uni {
+        self.v = [a.at[0], a.at[1], a.size[0] as f32, a.size[1] as f32];
+        self.x = [near, if a.around { crate::wide::SEAM * a.all[0] as f32 } else { 0.0 }, f32::from(u8::from(a.wide)), 0.0];
+        self
     }
 }
 
 const UNI_STRIDE: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pipe {
     Convert,
     /// 素材の一部だけの変換（`fs_convert_win`。帯に分けた合成）
@@ -377,10 +425,31 @@ enum Pipe {
     Blend,
     /// 映像のエフェクトの前後で、タイムラインの色と SDR の値を行き来する段（`fs_fxcolor`。`fx::for_timeline`）
     FxColor,
+    /// 縮めて仕上げる（`fs_out_small`。マルチカメラのタイルへ渡す絵）
+    OutSmall,
+    /// VR の映像を普通の画面に写す（`fs_vr`。`vrview`）
+    Vr,
+    /// VR のタイムラインに絵を貼る（`fs_sphere`。`sphere`。足し合わせ / 上に重ねる）
+    SphereAdd,
+    SphereOver,
+    /// 飾りの粒（`fs_decor`。`decor`）・果物の粒（`fs_fruit`。`fruit`）
+    Decor,
+    Fruit,
+    /// 飾りのあるトランジション（`festive`）: 窓の画像の、画面全体の式と窓・上に重ねる光・窓で切り分けた映像（足し合わせ / 上に重ねる）
+    FieldMask,
+    Window,
+    FieldLight,
+    RevealAdd,
+    RevealOver,
+    /// 前の映像を形にして重ねる（`fs_stage`）・外れたパズルのピース（`fs_part`）・映像そのものを変えて足す（`fs_mix`。足し合わせ / 上に重ねる）。`stage`
+    Stage,
+    Part,
+    MixAdd,
+    MixOver,
 }
 
 impl Pipe {
-    const ALL: [Pipe; 20] = [
+    const ALL: [Pipe; 35] = [
         Pipe::Convert,
         Pipe::ConvertWin,
         Pipe::DrawAdd,
@@ -401,6 +470,21 @@ impl Pipe {
         Pipe::FxLine,
         Pipe::Blend,
         Pipe::FxColor,
+        Pipe::OutSmall,
+        Pipe::Vr,
+        Pipe::SphereAdd,
+        Pipe::SphereOver,
+        Pipe::Decor,
+        Pipe::Fruit,
+        Pipe::FieldMask,
+        Pipe::Window,
+        Pipe::FieldLight,
+        Pipe::RevealAdd,
+        Pipe::RevealOver,
+        Pipe::Stage,
+        Pipe::Part,
+        Pipe::MixAdd,
+        Pipe::MixOver,
     ];
 }
 
@@ -445,6 +529,11 @@ struct Level {
     fx: Vec<Arc<Target>>,
     /// 合成モードで重ねた結果（描いたらキャンバスと入れ替える）
     blend: Option<Arc<Target>>,
+    /// 飾りのあるトランジションの、窓で切り分ける前の映像（ふつうは 1 枚。頭と末尾の両方に掛かるときだけ 2 枚）
+    part: Vec<Arc<Target>>,
+    /// 窓の画像と、描いてあるもの（種類・進み具合のビット・場面を動かす画面。段を合成し始めるときに空にする）
+    mask: Option<Arc<Target>>,
+    mask_key: Option<(lemonteavideo_core::TransitionKind, u32, crate::wide::Area)>,
 }
 
 /// 今合成している段の範囲: 作業の画像が段の全体（`w` x `h`）のどこか。分けないなら全体
@@ -460,11 +549,13 @@ struct Img<'a> {
     t: &'a Target,
     org: (u32, u32),
     size: (u32, u32),
+    /// 画像の左上の、`t` の中の位置（両目の絵が並んだ画像の、右目の分だけを描くとき。`crate::eyes`）
+    at: (u32, u32),
 }
 
 impl<'a> Img<'a> {
     fn whole(t: &'a Target) -> Img<'a> {
-        Img { t, org: (0, 0), size: (t.w, t.h) }
+        Img { t, org: (0, 0), size: (t.w, t.h), at: (0, 0) }
     }
 }
 
@@ -579,7 +670,7 @@ impl Pipes {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        Pipes { pipes: Default::default(), module, layout, grade_pl, warming: Default::default(), tex_layout, uni_layout, sampler, dummy, float, grade_layout, grade_empty }
+        Pipes { pipes: std::array::from_fn(|_| std::sync::OnceLock::new()), module, layout, grade_pl, warming: Default::default(), tex_layout, uni_layout, sampler, dummy, float, grade_layout, grade_empty }
     }
 
     /// 装置 `gpu` の、合成の途中の画像の形式 `float` のもの（なければ作って置く）
@@ -620,10 +711,25 @@ impl Pipes {
                 Pipe::FxLine => ("fs_fxline", f16, None),
                 Pipe::Blend => ("fs_blend", f16, None),
                 Pipe::FxColor => ("fs_fxcolor", f16, None),
+                Pipe::OutSmall => ("fs_out_small", wgpu::TextureFormat::Rgba8Unorm, None),
+                Pipe::Vr => ("fs_vr", f16, Some(over)),
+                Pipe::SphereAdd => ("fs_sphere", f16, Some(add)),
+                Pipe::SphereOver => ("fs_sphere", f16, Some(over)),
+                Pipe::Decor => ("fs_decor", f16, Some(over)),
+                Pipe::Fruit => ("fs_fruit", f16, Some(over)),
+                Pipe::FieldMask => ("fs_field_mask", f16, None),
+                Pipe::Window => ("fs_window", f16, Some(over)),
+                Pipe::FieldLight => ("fs_field_light", f16, Some(over)),
+                Pipe::RevealAdd => ("fs_reveal", f16, Some(add)),
+                Pipe::RevealOver => ("fs_reveal", f16, Some(over)),
+                Pipe::Stage => ("fs_stage", f16, Some(over)),
+                Pipe::Part => ("fs_part", f16, Some(over)),
+                Pipe::MixAdd => ("fs_mix", f16, Some(add)),
+                Pipe::MixOver => ("fs_mix", f16, Some(over)),
             };
             dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
-                layout: Some(if entry == "fs_grade" { &self.grade_pl } else { &self.layout }),
+                layout: Some(if matches!(entry, "fs_grade" | "fs_shard") { &self.grade_pl } else { &self.layout }),
                 vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -763,6 +869,8 @@ struct State {
     /// 1 回の submit にまとめる仕事の量（`SUBMIT_PIXELS`。試験では小さくする）と、これまでに出した submit の数
     split: u64,
     submits: u64,
+    /// 画像を読まない描画の画像の組（`op_bare`）
+    bare: Option<wgpu::BindGroup>,
 }
 
 pub struct GpuCompositor {
@@ -787,6 +895,8 @@ pub struct GpuCompositor {
     /// 帯に分けた合成: タイルの大きさごとの `shared_out`（`render_tiles`）
     #[cfg(windows)]
     band_shared: Vec<Arc<crate::share::Image>>,
+    /// 素材 → 範囲に分けて読んだものが、出力と大きさ・形式の違うものか（`fast_shared`）
+    parts_unfit: HashMap<String, bool>,
     /// マルチカメラのタイルへ渡すために、変換した素材を読み戻す RGBA8 の画像（大きさごと。`Sources::gpu_taps`）
     tap_out: Vec<OutImage>,
     /// 書き出しの色差の間引き
@@ -893,7 +1003,7 @@ impl YuvOut {
             let size = self.layout(0).bytes();
             return Ok(device.create_buffer(&wgpu::BufferDescriptor { label: Some("compose yuv readback"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }));
         }
-        self.back_rx.recv_timeout(std::time::Duration::from_secs(120)).map_err(|_| fail(tr!("読み戻しの入れ物が返ってきません").into()))
+        self.back_rx.recv_timeout(std::time::Duration::from_secs(120)).map_err(|_| fail(tr!("読み戻しのバッファが返ってきません").into()))
     }
 
     /// 描いて、読み戻しの入れ物 `buf` へ写す描き先
@@ -1210,7 +1320,7 @@ impl GpuCompositor {
         c.st.max = c.st.max.min(max);
         c.st.banded = true;
         c.bands = Some(Bands { side: side.min(c.st.max) & !1 });
-        c.src.seen = Some(HashMap::new());
+        c.src.banded = true;
         Ok(c)
     }
 
@@ -1229,7 +1339,7 @@ impl GpuCompositor {
             unit: w as f64 / seq_w.max(1) as f64,
             fit: (w as f64, h as f64),
             src: Sources::new(hw, resolve, true).with_sink(gpu.shared_sink()),
-            st: State { gpu, p, grade_cache: HashMap::new(), next_id: 1, levels: Vec::new(), videos: HashMap::new(), stills: HashMap::new(), frame: 0, texts: HashMap::new(), live_texts: HashMap::new(), ops: Vec::new(), uniforms: Vec::new(), ubuf: None, matrix: Matrix::Bt709, view: Default::default(), shared_used: Vec::new(), shared_frames: 0, geo: Geo::default(), banded: false, max, scratch: Vec::new(), serial: 0, frame_tex: HashMap::new(), split: submit_pixels(), submits: 0 },
+            st: State { gpu, p, grade_cache: HashMap::new(), next_id: 1, levels: Vec::new(), videos: HashMap::new(), stills: HashMap::new(), frame: 0, texts: HashMap::new(), live_texts: HashMap::new(), ops: Vec::new(), uniforms: Vec::new(), ubuf: None, matrix: Matrix::Bt709, view: Default::default(), shared_used: Vec::new(), shared_frames: 0, geo: Geo::default(), banded: false, max, scratch: Vec::new(), serial: 0, frame_tex: HashMap::new(), split: submit_pixels(), submits: 0, bare: None },
             out: None,
             yuv_out: None,
             bands: None,
@@ -1238,6 +1348,7 @@ impl GpuCompositor {
             shared_out: None,
             #[cfg(windows)]
             band_shared: Vec::new(),
+            parts_unfit: HashMap::new(),
             tap_out: Vec::new(),
             chroma: lemonteavideo_core::Chroma::Yuv420,
             extended: false,
@@ -1590,7 +1701,11 @@ impl GpuCompositor {
             if crate::compose::fills(self.fit, w, h) {
                 if let Some((media_id, t)) = crate::compose::Compositor::simple(frames).map(|(m, t)| (m.to_string(), t)) {
                     let t0 = std::time::Instant::now();
-                    let parts = self.src.video_parts(&media_id, t, self.st.max, w, h)?.filter(|p| p.size == (w, h) && p.format == fmt);
+                    let parts = self.src.video_parts(&media_id, t, self.st.max, w, h)?;
+                    // 範囲に分けて読めた素材は、大きさ・形式が出力と違っても、このあとの合成で同じものを使う（別のデコーダーで
+                    // 全体を読み直さない）
+                    let read = parts.is_some();
+                    let parts = parts.filter(|p| p.size == (w, h) && p.format == fmt);
                     self.prof[0] += t0.elapsed().as_secs_f64();
                     if let Some(p) = parts {
                         let of = |r: &(u32, u32, u32, u32)| p.parts.iter().find(|(o, i)| i.deep() == deep && r.0 >= o.x && r.1 >= o.y && r.0 + r.2 <= o.x + o.w && r.1 + r.3 <= o.y + o.h);
@@ -1602,6 +1717,7 @@ impl GpuCompositor {
                             self.st.shared_frames += p.parts.len() as u64;
                             return Ok(TilesOut::Pushed);
                         }
+                    } else if read {
                     } else if let (_, _, Some(f)) = self.src.video(&media_id, t, w, h, w, h)? {
                         // 出力と同じ大きさ・形式で読めたフレームは、そのまま（拡大の要る素材は GPU で合成する）
                         if f.gpu.is_none() && (f.width, f.height) == (w, h) && f.format == fmt && f.data.len() == fmt_bytes(fmt, w, h) {
@@ -1646,6 +1762,24 @@ impl GpuCompositor {
         use lemonteavideo_media::gpu_share::GpuFrame;
         let (w, h) = (self.w, self.h);
         let t0 = std::time::Instant::now();
+        // 範囲に分けて GPU で読める素材 (32K など) は、大きさ・形式が出力と違えば、このあとの合成でその読み方を使う。ここで全体を
+        // 読むと、同じ素材を毎コマ 2 回読むことになるので、初めのコマで見分けて覚える
+        if self.bands.is_some() {
+            let unfit = match self.parts_unfit.get(media_id) {
+                Some(&u) => u,
+                None => {
+                    let u = self.src.video_parts(media_id, t, self.st.max, w, h)?.is_some_and(|p| p.size != (w, h) || p.format != fmt);
+                    if !u {
+                        self.src.close_parts(media_id);
+                    }
+                    self.parts_unfit.insert(media_id.to_string(), u);
+                    u
+                }
+            };
+            if unfit {
+                return Ok(None);
+            }
+        }
         let (_, _, frame) = self.src.video(media_id, t, w, h, w, h)?;
         let Some(f) = frame else { return Ok(None) };
         if f.gpu.is_none() && (f.width, f.height) == (w, h) && f.format == fmt && f.data.len() == fmt_bytes(fmt, w, h) {
@@ -1761,7 +1895,15 @@ impl GpuCompositor {
         let (w, h, unit, fit) = (self.w, self.h, self.unit, self.fit);
         let full = Win::full(w, h);
         let (band, rect) = if let Dst::Band { band, rect, .. } = &dst { (*band, *rect) } else { (full, full) };
-        let r = compose_level(&mut self.src, &mut self.st, &mut self.prof[0], 0, w, h, unit, fit, frames, band);
+        // 間引く色差は左右のとなりの画素も使うので、帯の境では少し広く合成する（画像の上限を超えるときは、境の画素を延ばす）
+        let wide = match &dst {
+            Dst::Band { yuv, .. } if yuv.csize.0 != yuv.size.0 => {
+                let (x0, x1) = (band.x.saturating_sub(2), (band.x + band.w + 2).min(w));
+                if x1 - x0 <= self.st.max { Win { x: x0, w: x1 - x0, ..band } } else { band }
+            }
+            _ => band,
+        };
+        let r = compose_level(&mut self.src, &mut self.st, &mut self.prof[0], 0, w, h, unit, fit, frames, wide);
         if r.as_ref().is_err_and(is_too_wide) {
             // もっと小さい帯でやり直す。ここまでに読んだ素材の変換は、変換したことにしてあるので済ませておく
             self.st.submit(|_| {});
@@ -1783,11 +1925,11 @@ impl GpuCompositor {
             };
             let ((ow, oh), (cw, ch)) = (o.size, o.csize);
             let (kr, kb) = matrix_k(self.st.matrix);
-            // 色差: 0 = 4:4:4、1 = 4:2:0（2x2 の平均）、2 = 4:2:2（横 2 の平均）
+            // 色差: 0 = 4:4:4、1 = 4:2:0（横 3・縦 2 の平均）、2 = 4:2:2（横 3 の平均）
             let mode = if cw == ow { 0 } else if ch != oh { 1 } else { 2 };
             // 描き先の画素 → 作業の画像の画素（帯に分けないなら同じ）
             let shift = [rect.x as f32 - win.x as f32, rect.y as f32 - win.y as f32, w as f32, h as f32];
-            let u = Uni { a: [kr, kb, 1.0 - kr - kb, 0.0], m: [mode, o.shift, 0, 0], o: shift, ..Default::default() };
+            let u = Uni { a: [kr, kb, 1.0 - kr - kb, 0.0], m: [mode, o.shift, 0, win.w - 1], o: shift, ..Default::default() };
             let (id1, id2) = (self.st.new_id(), self.st.new_id());
             let uni = self.st.push_uni(u);
             let (py, puv) = if o.deep { (Pipe::Y16, Pipe::Uv16) } else { (Pipe::Y, Pipe::Uv) };
@@ -1833,8 +1975,9 @@ impl GpuCompositor {
         Ok(idx)
     }
 
-    /// マルチカメラのタイルが頼んだ素材を GPU の上だけのフレームで読んだときは、変換したテクスチャ（効果・変形の前の絵）を
-    /// RGBA8 で読み戻して渡す（`lemonteavideo_render::tap`。タイルが自分で同じ 16K の素材をもう一度デコードしなくて済む。
+    /// マルチカメラのタイルが頼んだ素材を GPU の上だけのフレームで読んだときは、変換したテクスチャ（効果・変形の前の絵）を、
+    /// タイルの大きさに縮めて RGBA8 で読み戻して渡す（縮めずに 8K を毎フレーム読み戻すと、RTX 5090 でも 10 fps に落ちた）
+    /// （`lemonteavideo_render::tap`。タイルが自分で同じ 16K の素材をもう一度デコードしなくて済む。
     /// NVDEC 2 基をプレビューに使える）。HDR のタイムラインでは、変換した値がタイルの表示と違うので渡さない（タイルが自分で読む）
     fn offer_gpu_taps(&mut self) {
         if self.src.gpu_taps.is_empty() {
@@ -1844,9 +1987,12 @@ impl GpuCompositor {
         if self.src.target.is_hdr() {
             return;
         }
-        for (media_id, ci, pts, path) in taps {
-            let Some(conv) = self.st.videos.get(&(media_id.clone(), ci)).filter(|v| v.pts == pts).map(|v| v.conv.clone()) else { continue };
-            let (w, h) = (conv.w, conv.h);
+        for crate::compose::GpuTap { media_id, cursor, pts, path, size } in taps {
+            let Some(conv) = self.st.videos.get(&(media_id.clone(), cursor)).filter(|v| v.pts == pts).map(|v| v.conv.clone()) else { continue };
+            // タイルの枠に収まる大きさ（`ToRgba` と同じ決め方）
+            let k = (size.0 as f64 / conv.w as f64).min(size.1 as f64 / conv.h as f64);
+            let even = |v: u32| (((v as f64 * k).round() as u32) & !1).max(2);
+            let (w, h) = if k < 1.0 { (even(conv.w), even(conv.h)) } else { (conv.w, conv.h) };
             let i = match self.tap_out.iter().position(|o| (o.w, o.h) == (w, h)) {
                 Some(i) => i,
                 None => {
@@ -1861,8 +2007,9 @@ impl GpuCompositor {
             let out = &self.tap_out[i];
             let bind = self.st.bind([&conv.view, &self.st.p.dummy, &self.st.p.dummy]);
             let id = self.st.new_id();
-            let uni = self.st.push_uni(Uni::default());
-            self.st.ops.push(Op { target: id, view: out.view.clone(), size: (w, h), clear: true, draw: Some(Draw { pipe: Pipe::Out, bind, grade: None, uni, scissor: None }) });
+            let uni = self.st.push_uni(Uni { b: [conv.w as f32, conv.h as f32, w as f32, h as f32], ..Default::default() });
+            let pipe = if k < 1.0 { Pipe::OutSmall } else { Pipe::Out };
+            self.st.ops.push(Op { target: id, view: out.view.clone(), size: (w, h), clear: true, draw: Some(Draw { pipe, bind, grade: None, uni, scissor: None }) });
             let scope = self.st.gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             self.st.submit(|_| {});
             let err = pollster::block_on(scope.pop());
@@ -1964,9 +2111,26 @@ impl State {
         self.ops.push(Op { target: t.id, view: t.view.clone(), size: (t.w, t.h), clear: true, draw: None });
     }
 
+    /// 画像を読まない描画（飾りの粒・窓・画面全体の式）の `op`。粒は 1 フレームに数百あるので、画像の組は 1 つを使い回す
+    fn op_bare(&mut self, t: &Target, pipe: Pipe, u: Uni, scissor: Option<[u32; 4]>, clear: bool) {
+        let bind = match &self.bare {
+            Some(b) => b.clone(),
+            None => {
+                let d = self.p.dummy.clone();
+                self.bare.insert(self.bind([&d, &d, &d])).clone()
+            }
+        };
+        self.op_with(t, pipe, bind, u, scissor, clear);
+    }
+
     /// 描く命令を積む。`u.o` を入れていなければ今の段の作業の画像に描くもので、`scissor` は段の全体の座標（作業の画像の範囲に直す）。
     /// 入れてあれば（素材の変換・拡大）`t` の中の座標
-    fn op(&mut self, t: &Target, pipe: Pipe, views: [&wgpu::TextureView; 3], mut u: Uni, mut scissor: Option<[u32; 4]>, clear: bool) {
+    fn op(&mut self, t: &Target, pipe: Pipe, views: [&wgpu::TextureView; 3], u: Uni, scissor: Option<[u32; 4]>, clear: bool) {
+        let bind = self.bind(views);
+        self.op_with(t, pipe, bind, u, scissor, clear);
+    }
+
+    fn op_with(&mut self, t: &Target, pipe: Pipe, bind: wgpu::BindGroup, mut u: Uni, mut scissor: Option<[u32; 4]>, clear: bool) {
         let mut size = (t.w, t.h);
         if u.o[2] == 0.0 {
             let g = self.geo;
@@ -1981,7 +2145,6 @@ impl State {
                 scissor = Some([x0 - g.win.x, y0 - g.win.y, x1 - x0, y1 - y0]);
             }
         }
-        let bind = self.bind(views);
         let uni = self.push_uni(u);
         let grade = matches!(pipe, Pipe::GradeAdd | Pipe::GradeOver | Pipe::GradeCopy).then(|| self.p.grade_empty.clone());
         self.ops.push(Op { target: t.id, view: t.view.clone(), size, clear, draw: Some(Draw { pipe, bind, grade, uni, scissor }) });
@@ -2008,6 +2171,14 @@ impl State {
         if let Some(Draw { grade, .. }) = self.ops.last_mut().and_then(|o| o.draw.as_mut()) {
             *grade = Some(bind);
         }
+    }
+
+    /// 数の並びを、シェーダーが読む表（group 2）にする
+    fn table(&self, data: &[f32]) -> wgpu::BindGroup {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b = self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("compose table"), size: bytes.len() as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.gpu.queue.write_buffer(&b, 0, &bytes);
+        self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("compose table"), layout: &self.p.grade_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }] })
     }
 
     /// 素材の RGBA8（ストレートアルファ）を送ってプリマルチプライドに変換した画像を作る
@@ -2304,7 +2475,7 @@ impl State {
         let Some(rect) = source_of(&p, img.w, img.h, self.geo.win, self.geo.w, self.geo.h, region) else { return Ok(()) };
         rect.check(self.max)?;
         let t = self.rgba_window(key, img, rect);
-        self.draw_image(dst, Img { t: &t, org: (rect.x, rect.y), size: (img.w, img.h) }, p, opacity, mode, region);
+        self.draw_image(dst, Img { t: &t, org: (rect.x, rect.y), size: (img.w, img.h), at: (0, 0) }, p, opacity, mode, region);
         Ok(())
     }
 
@@ -2448,7 +2619,7 @@ impl State {
             b: [(1.0 / p.scale) as f32, iw as f32, ih as f32, opacity],
             c: [(1.0 / sy) as f32, p.scale as f32, sy.abs() as f32, 0.0],
             m: [0, nu, nv, 0],
-            d: [fu as f32, fv as f32, img.org.0 as f32, img.org.1 as f32],
+            d: [fu as f32, fv as f32, img.org.0 as f32 - img.at.0 as f32, img.org.1 as f32 - img.at.1 as f32],
             ..Default::default()
         };
         let d = self.p.dummy.clone();
@@ -2604,7 +2775,7 @@ fn compose_in(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
         let (cw, ch) = (win.w.max(old.0), win.h.max(old.1));
         let peak = st.levels.get(depth).map_or((0, 0), |l| l.peak);
         let canvas = st.target(cw, ch, "compose canvas");
-        let lv = Level { w: cw, h: ch, win, peak, fit, canvas, track: None, matte: None, shard: None, grade: None, fx: Vec::new(), blend: None };
+        let lv = Level { w: cw, h: ch, win, peak, fit, canvas, track: None, matte: None, shard: None, grade: None, fx: Vec::new(), blend: None, part: Vec::new(), mask: None, mask_key: None };
         if st.levels.len() <= depth {
             st.levels.push(lv);
         } else {
@@ -2613,6 +2784,7 @@ fn compose_in(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
     }
     let lv = &mut st.levels[depth];
     (lv.fit, lv.win) = (fit, win);
+    lv.mask_key = None;
     lv.peak = (lv.peak.0.max(win.w), lv.peak.1.max(win.h));
     let mut canvas = st.levels[depth].canvas.clone();
     st.clear(&canvas);
@@ -2681,11 +2853,156 @@ fn compose_in(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
 /// 映像のエフェクトの段を描く命令に（数の並びを a〜j に）
 fn fx_uni(ps: &lemonteavideo_core::effects::Pass) -> Uni {
     let q = |i: usize| [ps.p[i], ps.p[i + 1], ps.p[i + 2], ps.p[i + 3]];
-    Uni { a: q(0), b: q(4), c: q(8), d: q(12), e: q(16), f: q(20), g: q(24), h: q(28), i: q(32), j: q(36), m: [ps.op, 0, 0, 0], o: [0.0; 4] }
+    Uni { a: q(0), b: q(4), c: q(8), d: q(12), e: q(16), f: q(20), g: q(24), h: q(28), i: q(32), j: q(36), m: [ps.op, 0, 0, 0], o: [0.0; 4], ..Default::default() }
+}
+
+/// VR の映像 `inner`（素材・グループ。元の大きさ `size`）の絵と、その大きさ。何も映らなければ None
+/// `eye`: 片目ずつ描くとき（`draw_eye`）の、プラグインに渡す素材の両目の並び（立体でなければ `One`）と、右目か
+#[allow(clippy::too_many_arguments)]
+fn vr_source(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, inner: &LayerContent, size: (u32, u32), l: &Layer, eye: Option<(Eyes, bool)>) -> Result<Option<(Arc<Target>, u32, u32)>> {
+    let (bw, bh) = crate::vrview::read_box(size);
+    let tex = match inner {
+        LayerContent::Media { media_id, time, still, .. } if !l.plugins.is_empty() => {
+            let peak = l.grade_ctx.hdr_peak;
+            let got = match eye {
+                Some((eyes, right)) => src.plugin_for_eye(media_id, *time, *still, bw, bh, &l.plugins, peak, eyes, right)?,
+                None => src.plugin_frame_once(media_id, *time, *still, bw, bh, &l.plugins, peak)?,
+            };
+            let Some((key, img, _)) = got else { return Ok(None) };
+            match st.frame_tex.get(&key) {
+                Some(t) => t.clone(),
+                None => {
+                    let t = st.upload_rgba(&img);
+                    if st.banded {
+                        st.frame_tex.insert(key, t.clone());
+                    }
+                    t
+                }
+            }
+        }
+        LayerContent::Media { media_id, still: true, .. } => match st.still(media_id) {
+            Some(t) => t,
+            None => {
+                let img = src.still(media_id, bw, bh)?;
+                let t = st.upload_rgba(&img);
+                st.stills.insert(media_id.clone(), (t.clone(), st.frame));
+                t
+            }
+        },
+        LayerContent::Media { media_id, time, .. } => {
+            let t0 = std::time::Instant::now();
+            let (ci, _, frame) = src.video(media_id, *time, bw, bh, 1, 1)?;
+            let tex = frame.map(|f| st.upload_video((media_id.clone(), ci), f, 1, 1));
+            *prof += t0.elapsed().as_secs_f64();
+            let Some(tex) = tex else { return Ok(None) };
+            tex
+        }
+        LayerContent::Nested { frames, width, height } => {
+            compose_level(src, st, prof, depth + 1, *width, *height, 1.0, (*width as f64, *height as f64), frames, Win::full(*width, *height))?;
+            st.levels[depth + 1].canvas.clone()
+        }
+        _ => return Ok(None),
+    };
+    // グループの作業の画像は、帯に分けるときは要る大きさより大きいことがある
+    let (iw, ih) = if let LayerContent::Nested { width, height, .. } = inner { (*width, *height) } else { (tex.w, tex.h) };
+    Ok(Some((tex, iw, ih)))
+}
+
+/// VR のタイムラインに、絵 `tex`（`iw` x `ih`）を貼る（`fs_sphere`。`crate::sphere`）
+fn draw_sphere(st: &mut State, dst: &Target, tex: &Target, shots: Vec<crate::sphere::Shot>, opacity: f32, mode: Pipe) {
+    let pipe = if matches!(mode, Pipe::DrawAdd) { Pipe::SphereAdd } else { Pipe::SphereOver };
+    for s in shots {
+        let row = |i: usize, last: f32| [s.turn[i][0], s.turn[i][1], s.turn[i][2], last];
+        let u = Uni { a: s.out, b: row(0, s.span), c: row(1, s.depth), d: row(2, opacity), e: s.part, m: [s.taps, s.globe as u32, s.around as u32, 0], ..Default::default() };
+        let d = st.p.dummy.clone();
+        st.op(dst, pipe, [&tex.view, &d, &d], u, Some(s.area), false);
+    }
+}
+
+/// 粒 1 つを描く命令（`fs_decor`・`fs_window`）
+fn sprite_uni(s: &crate::decor::Sprite, tone: &crate::decor::Tone) -> Uni {
+    let [f, g, h] = tone.uniform();
+    let rgb = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
+    Uni { a: [s.at[0], s.at[1], s.alpha, s.soft], b: s.m, c: rgb(s.c0), d: rgb(s.c1), e: s.k, f, g, h, m: [s.shape, 0, 0, 0], ..Default::default() }
+}
+
+/// 画面全体の式を描く命令（`fs_field_mask`・`fs_field_light`）
+fn field_uni(v: &crate::festive::Field, tone: &crate::decor::Tone) -> Uni {
+    let q = |i: usize| [v.p[i], v.p[i + 1], v.p[i + 2], v.p[i + 3]];
+    let [f, g, h] = tone.uniform();
+    Uni { a: q(0), b: q(4), c: q(8), d: q(12), e: q(16), f, g, h, m: [v.kind, 0, 0, 0], ..Default::default() }
+}
+
+/// 粒を順に上に重ねる（CPU の `decor::draw` と同じ）。`region` は見える範囲（`Layer::region`）
+fn draw_sprites(st: &mut State, dst: &Target, w: u32, h: u32, list: &[crate::decor::Sprite], tone: &crate::decor::Tone, region: Option<[f32; 4]>) {
+    let f = |v: f32, n: u32| (v.clamp(0.0, 1.0) as f64 * n as f64).round() as u32;
+    let clip = region.map_or([0, 0, w, h], |r| [f(r[0], w), f(r[1], h), f(r[2], w), f(r[3], h)]);
+    for s in list {
+        let Some(b) = s.bbox(w, h) else { continue };
+        let b = [b[0].max(clip[0]), b[1].max(clip[1]), b[2].min(clip[2]), b[3].min(clip[3])];
+        if b[0] < b[2] && b[1] < b[3] {
+            let pipe = if crate::decor::shape::is_fruit(s.shape) { Pipe::Fruit } else { Pipe::Decor };
+            st.op_bare(dst, pipe, sprite_uni(s, tone), Some([b[0], b[1], b[2] - b[0], b[3] - b[1]]), false);
+        }
+    }
+}
+
+/// 飾りのあるトランジションの途中の映像: 別の画像に描いて（エフェクト・色補正も掛けて）から、窓の形で切り分けて重ねる
+/// （CPU の `Compositor::draw_reveal` と同じ）
+#[allow(clippy::too_many_arguments)]
+fn draw_reveal(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w: u32, h: u32, unit: f64, dst: &Target, l: &Layer, mode: Pipe) -> Result<()> {
+    let Some((r, rest)) = l.reveal.split_last() else { return Ok(()) };
+    let inner = Layer { reveal: rest.to_vec(), ..l.clone() };
+    let area = crate::wide::Area::of(r.view, w, h);
+    let s = crate::festive::scene(r.kind, r.p, &area);
+    if s.done && s.gain == [1.0, 1.0] {
+        return if r.incoming { draw_layer(src, st, prof, depth, w, h, unit, dst, &inner, mode) } else { Ok(()) };
+    }
+    while st.levels[depth].part.len() <= rest.len() {
+        let t = st.level_target(depth, "compose part");
+        st.levels[depth].part.push(t);
+    }
+    let part = st.levels[depth].part[rest.len()].clone();
+    st.clear(&part);
+    draw_layer(src, st, prof, depth, w, h, unit, &part, &inner, Pipe::DrawOver)?;
+    if crate::stage::mixes(r.kind) {
+        // 万華鏡・水彩: 映像そのものを変えて足す
+        let t = crate::stage::stage(r.kind, r.p, &area, &crate::decor::Tone::of(src.target));
+        let d = st.p.dummy.clone();
+        st.op(dst, if mode == Pipe::DrawOver { Pipe::MixOver } else { Pipe::MixAdd }, [&part.view, &d, &d], stage_uni(&t, r.incoming as u32), None, false);
+        return Ok(());
+    }
+    // 窓の画像は、前後の映像で同じものを使う
+    if st.levels[depth].mask.is_none() {
+        st.levels[depth].mask = Some(st.level_target(depth, "compose mask"));
+    }
+    let mask = st.levels[depth].mask.clone().unwrap();
+    let key = (r.kind, r.p.to_bits(), area);
+    if st.levels[depth].mask_key != Some(key) {
+        let none = crate::decor::Tone::of(crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt709));
+        match &s.field {
+            Some(f) => st.op_bare(&mask, Pipe::FieldMask, field_uni(f, &none).on(&area, f.near), None, true),
+            None => st.clear(&mask),
+        }
+        for v in &s.windows {
+            if let Some(b) = v.bbox(w, h) {
+                st.op_bare(&mask, Pipe::Window, sprite_uni(v, &none), Some([b[0], b[1], b[2] - b[0], b[3] - b[1]]), false);
+            }
+        }
+        st.levels[depth].mask_key = Some(key);
+    }
+    let d = st.p.dummy.clone();
+    let pipe = if mode == Pipe::DrawOver { Pipe::RevealOver } else { Pipe::RevealAdd };
+    let u = Uni { a: [s.gain[r.incoming as usize], 0.0, 0.0, 0.0], m: [r.incoming as u32, s.done as u32, 0, 0], ..Default::default() };
+    st.op(dst, pipe, [&part.view, &mask.view, &d], u, None, false);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_layer(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w: u32, h: u32, unit: f64, dst: &Target, l: &Layer, mode: Pipe) -> Result<()> {
+    if !l.reveal.is_empty() {
+        return draw_reveal(src, st, prof, depth, w, h, unit, dst, l, mode);
+    }
     let prog = crate::compose::post_program(l, w, h, unit, src.target);
     // プッシュのずらし: エフェクトがなければ変形の x に足して描く（CPU の `draw_layer` と同じ。A106）
     if l.push != 0.0 && prog.is_none() {
@@ -2737,23 +3054,10 @@ fn draw_layer(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
             st.op(&out, pipe, [&a.view, &b.view, &d], fx_uni(ps), None, true);
         }
         let res = bufs[prog.result as usize].clone();
-        match l.shatter {
-            Some(p) => {
-                let f = crate::shatter::frame(p, w, h);
-                let d = st.p.dummy.clone();
-                for s in &f.shards {
-                    let x0 = s.bbox[0].floor().max(0.0) as u32;
-                    let y0 = s.bbox[1].floor().max(0.0) as u32;
-                    let x1 = s.bbox[2].ceil().min(w as f32).max(0.0) as u32;
-                    let y1 = s.bbox[3].ceil().min(h as f32).max(0.0) as u32;
-                    if x0 >= x1 || y0 >= y1 || s.alpha <= 0.0 {
-                        continue;
-                    }
-                    st.op(dst, Pipe::Shard, [&res.view, &d, &d], shard_uni(&f, s), Some([x0, y0, x1 - x0, y1 - y0]), false);
-                }
-            }
+        match l.over {
+            Some(p) => draw_over(st, dst, &res.view, w, h, p, src.target),
             None => {
-                let img = Img { t: &res, org: (st.geo.win.x, st.geo.win.y), size: (w, h) };
+                let img = Img { t: &res, org: (st.geo.win.x, st.geo.win.y), size: (w, h), at: (0, 0) };
                 st.draw_image(dst, img, crate::compose::result_placement(l, unit, w, h), 1.0, mode, l.region);
             }
         }
@@ -2782,7 +3086,7 @@ fn draw_layer(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
                 u.d = [k.spill, 0.0, 0.0, 0.0];
                 u.m[0] |= 2;
             }
-            if l.shatter.is_none() {
+            if l.over.is_none() {
                 let pipe = if mode == Pipe::DrawOver { Pipe::GradeOver } else { Pipe::GradeAdd };
                 st.op_grade(dst, pipe, &tmp.view, u, gp.as_deref(), false);
                 return Ok(());
@@ -2792,7 +3096,7 @@ fn draw_layer(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
         None => None,
     };
     // ガラスが割れる: 別の画像に描いてから、破片にして over で重ねる（CPU の `draw_shards` と同じ）
-    if let Some(p) = l.shatter {
+    if let Some(p) = l.over {
         if st.levels[depth].shard.is_none() {
             st.levels[depth].shard = Some(st.level_target(depth, "compose shard"));
         }
@@ -2806,40 +3110,143 @@ fn draw_layer(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
                 draw_content(src, st, prof, depth, w, h, unit, &tmp, l, Pipe::DrawOver)?;
             }
         }
-        let f = crate::shatter::frame(p, w, h);
-        let d = st.p.dummy.clone();
-        for s in &f.shards {
-            let x0 = s.bbox[0].floor().max(0.0) as u32;
-            let y0 = s.bbox[1].floor().max(0.0) as u32;
-            let x1 = s.bbox[2].ceil().min(w as f32).max(0.0) as u32;
-            let y1 = s.bbox[3].ceil().min(h as f32).max(0.0) as u32;
-            if x0 >= x1 || y0 >= y1 || s.alpha <= 0.0 {
-                continue;
-            }
-            st.op(dst, Pipe::Shard, [&tmp.view, &d, &d], shard_uni(&f, s), Some([x0, y0, x1 - x0, y1 - y0]), false);
-        }
+        draw_over(st, dst, &tmp.view, w, h, p, src.target);
         return Ok(());
     }
     draw_content(src, st, prof, depth, w, h, unit, dst, l, mode)
 }
 
-/// 割れた破片 1 つを描く命令（`fs_shard`）
-fn shard_uni(f: &crate::shatter::Frame, s: &crate::shatter::Shard) -> Uni {
-    let [e0, e1, e2, e3] = s.edges;
-    Uni {
-        a: [s.inv[0], s.inv[1], s.inv[2], s.inv[3]],
-        b: [s.inv[4], s.inv[5], s.shade, s.alpha],
-        c: [f.impact[0], f.impact[1], f.crack_r, f.line],
-        d: [e0[0], e0[1], e0[2], e1[0]],
-        e: [e1[1], e1[2], e2[0], e2[1]],
-        f: [e2[2], e3[0], e3[1], e3[2]],
-        g: [s.center[0], s.center[1], s.spec[0], s.spec[1]],
-        h: [s.spec[2], s.refr[0], s.refr[1], f.jag[0]],
-        i: [f.jag[1], crate::shatter::LIGHT[0], crate::shatter::LIGHT[1], s.rim],
-        j: [0.0; 4],
-        m: [0; 4],
-        o: [0.0; 4],
+/// 映像の形を変える式の値を渡す命令（`fs_stage`・`fs_mix`）。`side` は、次の映像なら 1（`fs_mix`）
+fn stage_uni(s: &crate::stage::Stage, side: u32) -> Uni {
+    let q = |i: usize| [s.p[i], s.p[i + 1], s.p[i + 2], s.p[i + 3]];
+    let c = |i: usize| [s.paint[i][0], s.paint[i][1], s.paint[i][2], 0.0];
+    Uni { a: q(0), b: q(4), c: q(8), d: q(12), e: q(16), f: c(0), g: c(1), h: c(2), i: c(3), m: [s.kind, side, 0, 0], ..Default::default() }.on(&s.area, 0.0)
+}
+
+/// 前の映像 `img` を形にして上に重ねる（CPU の `compose::draw_over` と同じ）
+fn draw_over(st: &mut State, dst: &Target, img: &wgpu::TextureView, w: u32, h: u32, o: crate::timeline::Over, target: crate::hdr::Target) {
+    if o.kind.is_shatter() {
+        return draw_shards(st, dst, img, w, h, o, target);
     }
+    let s = crate::stage::stage(o.kind, o.p, &crate::wide::Area::of(o.view, w, h), &crate::decor::Tone::of(target));
+    let d = st.p.dummy.clone();
+    let bind = st.bind([img, &d, &d]);
+    let u = stage_uni(&s, 0);
+    st.op_with(dst, Pipe::Stage, bind.clone(), u, None, false);
+    for t in crate::stage::parts(&s) {
+        let u = Uni { b: [s.p[4], s.p[5], t.soft, t.lift], c: [t.at[0], t.at[1], t.turn[0], t.turn[1]], d: [t.scale, t.cell[0], t.cell[1], s.p[15]], m: [t.shadow as u32, 0, 0, 0], ..u };
+        let [x0, y0, x1, y1] = t.bbox;
+        st.op_with(dst, Pipe::Part, bind.clone(), u, Some([x0, y0, x1 - x0, y1 - y0]), false);
+    }
+}
+
+/// 割れた破片を順に重ねる（CPU の `draw_shards` と同じ）。`img` は割れる前の絵。破片の値は 1 つの表にまとめて渡す
+fn draw_shards(st: &mut State, dst: &Target, img: &wgpu::TextureView, w: u32, h: u32, o: crate::timeline::Over, target: crate::hdr::Target) {
+    let area = crate::wide::Area::of(o.view, w, h);
+    let f = crate::shatter::frame(o.p, &area);
+    let paint = crate::shatter::Paint::of(target);
+    if f.shards.is_empty() {
+        return;
+    }
+    let table = st.table(&f.shards.iter().flat_map(|s| s.pack()).collect::<Vec<f32>>());
+    let d = st.p.dummy.clone();
+    let bind = st.bind([img, &d, &d]);
+    let rgb = |c: [f32; 3], a: f32| [c[0], c[1], c[2], a];
+    let u = Uni { a: [f.impact[0], f.impact[1], f.px, f.diag], b: [f.flash, f.wave[0], f.wave[1], 0.0], c: rgb(paint.white, 0.0), d: rgb(paint.deep, 0.0), e: rgb(paint.rim, 0.0), ..Default::default() }.on(&area, 0.0);
+    for (i, s) in f.shards.iter().enumerate() {
+        if let Some([x0, y0, x1, y1]) = s.pixels(w, h) {
+            st.op_with(dst, Pipe::Shard, bind.clone(), Uni { m: [i as u32, 0, 0, 0], ..u }, Some([x0, y0, x1 - x0, y1 - y0]), false);
+            if let Some(Draw { grade, .. }) = st.ops.last_mut().and_then(|o| o.draw.as_mut()) {
+                *grade = Some(table.clone());
+            }
+        }
+    }
+}
+
+/// 両目の絵が並んだ `inner` の、`right` の目の分だけを描く（`LayerContent::Eye`。この画面は片目の分の大きさ）。CPU の `draw_eye` と同じ
+#[allow(clippy::too_many_arguments)]
+fn draw_eye(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w: u32, h: u32, unit: f64, dst: &Target, l: &Layer, inner: &LayerContent, eyes: Eyes, right: bool, opacity: f32, mode: Pipe) -> Result<()> {
+    let own = st.levels[depth].fit;
+    let (kx, ky) = crate::eyes::grid(eyes);
+    // 両目の分の画面の大きさと、素材を収める枠
+    let (fw, fh) = (w * kx, h * ky);
+    let fit = (own.0 * kx as f64, own.1 * ky as f64);
+    if let LayerContent::Sphere { inner, map, view, onto, size } = inner {
+        let crate::sphere::Map::Screen { canvas, .. } = map else {
+            let (view, cut) = crate::sphere::for_plugins(view, l);
+            let Some((tex, iw, ih)) = vr_source(src, st, prof, depth, inner, *size, l, Some((cut, right)))? else { return Ok(()) };
+            let shots = crate::sphere::eye_shots(right, *map, &view, *onto, (iw, ih), fw, fh, iw, ih);
+            draw_sphere(st, dst, &tex, shots, opacity, mode);
+            return Ok(());
+        };
+        let LayerContent::Nested { frames, .. } = &**inner else { return Ok(()) };
+        let (iw, ih) = crate::sphere::texture(view, *onto, *canvas, *size, fw, fh);
+        let shots = crate::sphere::eye_shots(right, *map, view, *onto, *size, fw, fh, iw, ih);
+        if !shots.is_empty() {
+            compose_level(src, st, prof, depth + 1, iw, ih, iw as f64 / size.0.max(1) as f64, (iw as f64, ih as f64), frames, Win::full(iw, ih))?;
+            let tex = st.levels[depth + 1].canvas.clone();
+            draw_sphere(st, dst, &tex, shots, opacity, mode);
+        }
+        return Ok(());
+    }
+    // 両目の分の画像・その大きさ・元の大きさ
+    let (tex, (iw, ih), size) = match inner {
+        LayerContent::Media { media_id, time, still, native } if !l.plugins.is_empty() && !src.is_svg(media_id) => {
+            let (bw, bh) = crate::compose::decode_box(fw, fh, *native);
+            let Some((key, img, size)) = src.plugin_for_eye(media_id, *time, *still, bw, bh, &l.plugins, l.grade_ctx.hdr_peak, eyes, right)? else { return Ok(()) };
+            // もう片目の分だけになっている
+            let tex = st.frame_tex.get(&key).cloned().unwrap_or_else(|| st.upload_rgba(&img));
+            if st.banded {
+                st.frame_tex.insert(key, tex.clone());
+            }
+            let fs = crate::compose::fit_scale(own, tex.w, tex.h, size);
+            st.draw_image(dst, Img::whole(&tex), placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1), opacity, mode, l.region);
+            return Ok(());
+        }
+        LayerContent::Media { media_id, still: true, native, .. } => {
+            let svg = src.is_svg(media_id);
+            let tex = match st.still(media_id).filter(|_| !svg) {
+                Some(t) => t,
+                None => {
+                    let img = if svg {
+                        let (bw, bh) = crate::compose::svg_box(fw, fh, l.transform.as_ref());
+                        src.svg(media_id, bw, bh)?.1
+                    } else {
+                        let (bw, bh) = crate::compose::still_box(fw, fh, *native);
+                        src.still(media_id, bw, bh)?
+                    };
+                    let t = st.upload_rgba(&img);
+                    if !svg {
+                        st.stills.insert(media_id.clone(), (t.clone(), st.frame));
+                    }
+                    t
+                }
+            };
+            let dims = (tex.w, tex.h);
+            (tex, dims, if svg { (0, 0) } else { src.src_size(media_id) })
+        }
+        LayerContent::Media { media_id, time, native, .. } => {
+            let t0 = std::time::Instant::now();
+            let (bw, bh) = crate::compose::decode_box(fw, fh, *native);
+            let (ci, size, frame) = src.video(media_id, *time, bw, bh, fw, fh)?;
+            let tex = frame.map(|f| st.upload_video((media_id.clone(), ci), f, fw, fh));
+            *prof += t0.elapsed().as_secs_f64();
+            let Some(tex) = tex else { return Ok(()) };
+            let dims = (tex.w, tex.h);
+            (tex, dims, size)
+        }
+        LayerContent::Nested { frames, width, height } => {
+            let n = Nested::of(l, fit, unit, fw, fh, *width, *height);
+            compose_level(src, st, prof, depth + 1, n.w, n.h, n.unit, n.fit, frames, Win::full(n.w, n.h))?;
+            (st.levels[depth + 1].canvas.clone(), (n.w, n.h), (*width, *height))
+        }
+        _ => return Ok(()),
+    };
+    let [x, y, hw, hh] = crate::eyes::half(eyes, right, iw, ih);
+    let fs = crate::compose::fit_scale(own, hw, hh, crate::eyes::one_size(eyes, size));
+    let p = placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1);
+    st.draw_image(dst, Img { t: &tex, org: (0, 0), size: (hw, hh), at: (x, y) }, p, opacity, mode, l.region);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2857,6 +3264,15 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
             let px = [c[0] * a, c[1] * a, c[2] * a, a];
             let d = st.p.dummy.clone();
             st.op(dst, mode, [&d, &d, &d], Uni { c: px, m: [1, 0, 0, 0], ..Default::default() }, None, false);
+        }
+        // 飾りのあるトランジションの光と粒（いつも over で重ねる）
+        LayerContent::Decor { kind, p, view } => {
+            let s = crate::festive::scene(*kind, *p, &crate::wide::Area::of(*view, w, h));
+            let tone = crate::decor::Tone::of(src.target);
+            if let Some(f) = &s.field {
+                st.op_bare(dst, Pipe::FieldLight, field_uni(f, &tone).on(&s.area, f.near), None, false);
+            }
+            draw_sprites(st, dst, w, h, &s.sprites, &tone, None);
         }
         // 外部プラグインの映像のエフェクトの付いた素材: CPU の合成と同じ画像（`Sources::plugin_frame`）を毎フレーム送って重ねる
         LayerContent::Media { media_id, time, still, native } if !l.plugins.is_empty() && !src.is_svg(media_id) => {
@@ -2941,7 +3357,7 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
                     let p = place(full, parts.size);
                     let Some(rect) = source_of(&p, full.0, full.1, st.geo.win, w, h, l.region) else { return Ok(()) };
                     let (t, org) = st.video_window((media_id.clone(), usize::MAX), WinSrc::Parts(&parts), full, rect)?;
-                    st.draw_image(dst, Img { t: &t, org, size: full }, p, opacity, mode, l.region);
+                    st.draw_image(dst, Img { t: &t, org, size: full, at: (0, 0) }, p, opacity, mode, l.region);
                     return Ok(());
                 }
                 let (ci, size, frame) = src.video(media_id, *time, bw, bh, w, h)?;
@@ -2952,7 +3368,7 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
                     let p = place(full, size);
                     let Some(rect) = source_of(&p, full.0, full.1, st.geo.win, w, h, l.region) else { return Ok(()) };
                     let (t, org) = st.video_window((media_id.clone(), ci), WinSrc::Frame(f), full, rect)?;
-                    st.draw_image(dst, Img { t: &t, org, size: full }, p, opacity, mode, l.region);
+                    st.draw_image(dst, Img { t: &t, org, size: full, at: (0, 0) }, p, opacity, mode, l.region);
                     return Ok(());
                 }
             }
@@ -2975,11 +3391,48 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
             compose_level(src, st, prof, depth + 1, n.w, n.h, n.unit, n.fit, frames, need)?;
             let lv = &st.levels[depth + 1];
             let (inner, org) = (lv.canvas.clone(), (lv.win.x, lv.win.y));
-            st.draw_image(dst, Img { t: &inner, org, size: (n.w, n.h) }, n.place, opacity, mode, l.region);
+            st.draw_image(dst, Img { t: &inner, org, size: (n.w, n.h), at: (0, 0) }, n.place, opacity, mode, l.region);
+        }
+        LayerContent::Eye { inner, eyes, right } => draw_eye(src, st, prof, depth, w, h, unit, dst, l, inner, *eyes, *right, opacity, mode)?,
+        LayerContent::Vr { inner, view, size } => {
+            let Some((tex, iw, ih)) = vr_source(src, st, prof, depth, inner, *size, l, None)? else { return Ok(()) };
+            let s = crate::vrview::Shot::of(view, w, h, iw, ih);
+            let row = |i: usize, last: f32| [s.turn[i][0], s.turn[i][1], s.turn[i][2], last];
+            let u = Uni {
+                a: [s.focal, s.center[0], s.center[1], opacity],
+                b: row(0, s.part[0]),
+                c: row(1, s.part[1]),
+                d: row(2, s.part[2]),
+                e: [s.part[3], s.span, 0.0, 0.0],
+                m: [s.taps, s.around as u32, 0, 0],
+                ..Default::default()
+            };
+            let d = st.p.dummy.clone();
+            st.op(dst, Pipe::Vr, [&tex.view, &d, &d], u, None, false);
+        }
+        LayerContent::Sphere { inner, map: map @ crate::sphere::Map::Screen { canvas, .. }, view, onto, size } => {
+            // 平らな絵: 枠の広さを別の画像に合成してから、空間に浮かぶ画面として貼る
+            let LayerContent::Nested { frames, .. } = &**inner else { return Ok(()) };
+            let (iw, ih) = crate::sphere::texture(view, *onto, *canvas, *size, w, h);
+            let shots = crate::sphere::shots(*map, view, *onto, *size, w, h, iw, ih);
+            if shots.is_empty() {
+                return Ok(());
+            }
+            compose_level(src, st, prof, depth + 1, iw, ih, iw as f64 / size.0.max(1) as f64, (iw as f64, ih as f64), frames, Win::full(iw, ih))?;
+            let tex = st.levels[depth + 1].canvas.clone();
+            draw_sphere(st, dst, &tex, shots, opacity, mode);
+        }
+        LayerContent::Sphere { inner, map, view, onto, size } => {
+            let Some((tex, iw, ih)) = vr_source(src, st, prof, depth, inner, *size, l, None)? else { return Ok(()) };
+            let shots = crate::sphere::shots(*map, view, *onto, (iw, ih), w, h, iw, ih);
+            draw_sphere(st, dst, &tex, shots, opacity, mode);
         }
         LayerContent::Text { text, style } if crate::textfx::unit_kind(&l.fx).is_some() => {
             // 文字のアニメーション・パス: まとまりごとに描いて置く（CPU の合成と同じ置き方）
-            for (key, img, p, op, region, over) in crate::compose::text_unit_draws(src, text, style, l, unit, w, h)? {
+            let crate::compose::UnitDraws { back, items, front } = crate::compose::text_unit_draws(src, text, style, l, unit, w, h)?;
+            let tone = crate::decor::Tone::of(src.target);
+            draw_sprites(st, dst, w, h, &back, &tone, l.region);
+            for (key, img, p, op, region, over) in items {
                 let mode = if over { Pipe::DrawOver } else { mode };
                 if st.oversize(&img) {
                     let k = (!key.starts_with(crate::compose::LIVE_TEXT)).then_some(key.as_str());
@@ -3002,6 +3455,7 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
                 let p = fit_placement(p, &img, &tex);
                 st.draw_image(dst, Img::whole(&tex), p, opacity * op, mode, region);
             }
+            draw_sprites(st, dst, w, h, &front, &tone, l.region);
         }
         LayerContent::Text { text, style } => {
             // 文字は出力の解像度で描く
@@ -3061,7 +3515,7 @@ mod tests {
     }
 
     fn layer(content: LayerContent, weight: f32, transform: Option<Transform>) -> Layer {
-        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, shatter: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
+        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
     }
 
     fn track(layers: Vec<Layer>) -> TrackFrame {
@@ -3132,6 +3586,10 @@ mod tests {
         }
     }
 
+    fn glass(p: f32) -> crate::timeline::Over {
+        crate::timeline::Over { kind: lemonteavideo_core::TransitionKind::GlassShatter, p, view: None }
+    }
+
     /// 同じフレームを CPU と GPU で合成して比べる
     fn both(g: &Gpu, w: u32, h: u32, seq_w: u32, frames: &[TrackFrame], resolve: impl Fn(&str) -> Option<PathBuf> + Send + Clone + 'static) -> (Vec<u8>, Vec<u8>) {
         let resolve2 = resolve.clone();
@@ -3183,6 +3641,33 @@ mod tests {
         None
     }
 
+    /// この PC のすべての GPU（内蔵 GPU も）の、DirectX 12 と Vulkan の両方で、すべてのパイプラインが作れる
+    /// （GPU のドライバーによっては、正しいシェーダーでも作れない書き方がある。`dc_face` の目の光で起きた）
+    #[test]
+    fn every_pipeline_builds_on_every_gpu() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+            flags: Default::default(),
+            backend_options: wgpu::BackendOptions::from_env_or_default(),
+            memory_budget_thresholds: Default::default(),
+            display: None,
+        });
+        for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)) {
+            if !Gpu::supported(&a.get_info()) {
+                continue;
+            }
+            let Ok(g) = Gpu::from_adapter(a) else { continue };
+            let pipes = Pipes::new(&g.device, wgpu::TextureFormat::Rgba16Float);
+            for pipe in Pipe::ALL {
+                let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal].map(|f| g.device.push_error_scope(f));
+                pipes.get(&g.device, pipe);
+                let errors: Vec<_> = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).collect();
+                assert!(errors.is_empty(), "{} で {pipe:?} を作れない: {errors:?}", g.name);
+            }
+            eprintln!("{}: {} 個のパイプラインを作れた", g.name, Pipe::ALL.len());
+        }
+    }
+
     /// パイプラインは使うときに作り、同じ装置の合成器で共有する（作り直した合成器で、色補正・エフェクトのシェーダーを
     /// コンパイルし直さない。プレビューの最初の 1 枚が全部のコンパイルを待って、内蔵 GPU で数秒止まっていた）
     #[test]
@@ -3231,15 +3716,15 @@ mod tests {
         assert!(max <= 3 && over < 1e-4, "max {max} mean {mean} over {over}");
     }
 
-    /// ガラスが割れる（割れ始め・落ちている途中・消える前。下のトラックの上と、1 つのトラックの中で次の映像の上）
+    /// ガラスが割れる（打った瞬間・ひびが走る途中・はじける前と後・落ちている途中・落ちきる前。下のトラックの上と、1 つのトラックの中で次の映像の上）
     #[test]
     fn matches_cpu_shatter() {
         let Some(g) = gpu() else { return };
-        for p in [0.08f32, 0.45, 0.9] {
+        for p in [0.012f32, 0.08, 0.18, 0.24, 0.4, 0.62, 0.9] {
             let mut sh = layer(text("ガラス GLASS", 70.0, 0.0, 0.0), 1.0, None);
-            sh.shatter = Some(p);
+            sh.over = Some(glass(p));
             let mut black = layer(LayerContent::Solid([0, 0, 0, 255]), 1.0, None);
-            black.shatter = Some(p);
+            black.over = Some(glass(p));
             let frames = vec![
                 track(vec![layer(LayerContent::Solid([30, 90, 160, 255]), 1.0, None), layer(LayerContent::Solid([200, 180, 40, 255]), 0.0, None)]),
                 track(vec![layer(text("次の映像", 50.0, 0.0, 60.0), 0.7, None), sh]),
@@ -3249,6 +3734,186 @@ mod tests {
             let (max, mean, over) = diff(&a, &b, 2);
             eprintln!("shatter {p}: max {max} mean {mean:.4} over2 {over:.6}");
             assert!(mean < 0.05 && over < 2e-3, "p {p}: max {max} mean {mean} over {over}");
+        }
+    }
+
+    /// 飾りのあるトランジションの途中の 1 トラック（前の映像・次の映像・光と粒）
+    fn festive(kind: lemonteavideo_core::TransitionKind, p: f32, old: LayerContent, new: LayerContent) -> TrackFrame {
+        let cut = |c: LayerContent, incoming: bool| {
+            let mut l = layer(c, 1.0, None);
+            l.reveal = vec![crate::timeline::Reveal { kind, p, incoming, view: None }];
+            l
+        };
+        track(vec![cut(old, false), cut(new, true), layer(LayerContent::Decor { kind, p, view: None }, 1.0, None)])
+    }
+
+    /// 前の映像を形にして重ねるトランジション（ページめくり・カーテン・ファスナー・パズル）が CPU と同じ。下のトラックの上と、透明な所のある文字でも
+    #[test]
+    fn matches_cpu_stage() {
+        let Some(g) = gpu() else { return };
+        for kind in lemonteavideo_core::TransitionKind::STAGE {
+            for p in [0.03f32, 0.12, 0.3, 0.48, 0.66, 0.85] {
+                let over = Some(crate::timeline::Over { kind, p, view: None });
+                let old = Layer { over, ..layer(LayerContent::Nested { frames: vec![track(vec![layer(LayerContent::Solid([40, 110, 190, 255]), 1.0, None)]), track(vec![layer(text("前の映像 OLD", 90.0, 0.0, 0.0), 1.0, None)])], width: 640, height: 360 }, 1.0, None) };
+                let letters = Layer { over, ..layer(text("文字だけ", 80.0, 0.0, 90.0), 1.0, None) };
+                let frames = vec![track(vec![layer(LayerContent::Solid([230, 180, 60, 255]), 1.0, None), old]), track(vec![layer(text("次", 60.0, 200.0, -90.0), 1.0, None), letters])];
+                let (a, b) = both(&g, 640, 360, 640, &frames, none);
+                let (max, mean, over) = diff(&a, &b, 2);
+                eprintln!("{kind:?} {p}: max {max} mean {mean:.4} over2 {over:.6}");
+                assert!(max <= 4 && over < 5e-4, "{kind:?} {p}: max {max} mean {mean} over {over}");
+            }
+        }
+    }
+
+    /// 飾りのあるトランジション（流れ星・猫・ハートなど）: 切り分けた映像・光・粒が CPU と同じ。一番下のトラック（不透明な映像どうし）と、
+    /// 下に別のトラックがある所（透明な所のある文字どうし）。帯に分けても同じ（`both` の中で確かめる）
+    #[test]
+    fn matches_cpu_festive() {
+        let Some(g) = gpu() else { return };
+        for (i, kind) in lemonteavideo_core::TransitionKind::DECOR.into_iter().chain(lemonteavideo_core::TransitionKind::FRUIT).enumerate() {
+            for p in [0.27f32, 0.52, 0.68 + 0.02 * i as f32] {
+                let frames = vec![
+                    festive(kind, p, LayerContent::Solid([30, 60, 130, 255]), LayerContent::Solid([235, 220, 180, 255])),
+                    festive(kind, (p + 0.1).min(0.99), text("前の映像 OLD", 60.0, 0.0, -50.0), text("次の映像 NEW", 70.0, 0.0, 40.0)),
+                ];
+                let (a, b) = both(&g, 480, 270, 480, &frames, none);
+                let (max, mean, over) = diff(&a, &b, 2);
+                eprintln!("{kind:?} {p:.2}: max {max} mean {mean:.4} over2 {over:.6}");
+                assert!(max <= 6 && mean < 0.12 && over < 2e-4, "{kind:?} {p}: max {max} mean {mean} over {over}");
+            }
+        }
+    }
+
+    /// VR の映像では、動きを見せるトランジションの画面（正面の見える範囲）の外側にも続きを描く: CPU と GPU・帯に分けた合成（`both` の中で確かめる）で
+    /// 同じ絵。180 度の立体の片目と、360 度
+    #[test]
+    fn matches_cpu_outside_the_view() {
+        use lemonteavideo_core::TransitionKind;
+        use lemonteavideo_core::vr::Vr;
+        let Some(g) = gpu() else { return };
+        let kinds: Vec<TransitionKind> = TransitionKind::STAGE.into_iter().chain(TransitionKind::DECOR).chain(TransitionKind::FRUIT).chain([TransitionKind::GlassShatter]).collect();
+        for (vr, w, h, right) in [(Vr::HalfLeftRight, 288u32, 320u32, Some(true)), (Vr::Full, 480, 240, None)] {
+            let view = crate::eyes::view(w, h, &lemonteavideo_core::SequenceSettings { vr, ..Default::default() }, right);
+            for (i, &kind) in kinds.iter().enumerate() {
+                for p in [0.22f32 + 0.004 * i as f32, 0.58 + 0.01 * i as f32] {
+                    let solid = |c: [u8; 4]| LayerContent::Solid(c);
+                    let picture = |s: &str, back: [u8; 4]| LayerContent::Nested { frames: vec![track(vec![layer(solid(back), 1.0, None)]), track(vec![layer(text(s, 60.0, 0.0, 0.0), 1.0, None)])], width: w, height: h };
+                    let (old, new) = (picture("前の映像 OLD", [40, 110, 190, 255]), picture("次の映像 NEW", [230, 200, 120, 255]));
+                    let mut f = if kind.is_decor() {
+                        festive(kind, p, old, new)
+                    } else {
+                        track(vec![layer(new, 1.0, None), Layer { over: Some(crate::timeline::Over { kind, p, view: None }), ..layer(old, 1.0, None) }])
+                    };
+                    f.layers.iter_mut().for_each(|l| crate::eyes::put_view(l, view));
+                    let (a, b) = both(&g, w, h, w, &[f], none);
+                    let (max, mean, over) = diff(&a, &b, 2);
+                    eprintln!("{} {kind:?} {p:.2}: max {max} mean {mean:.4} over2 {over:.6}", vr.id());
+                    assert!(max <= 6 && mean < 0.12 && over < 6e-4, "{} {kind:?} {p}: max {max} mean {mean} over {over}", vr.id());
+                }
+            }
+        }
+    }
+
+    /// 文字の出し方・消し方の途中（`show` は `TEXT_SHOWS` の番号、`t` は 0〜1 の進み）
+    fn show_text(show: usize, out: bool, t: f64, set: impl Fn(&mut lemonteavideo_core::TextStyle, &mut lemonteavideo_core::effects::VideoEffect)) -> Layer {
+        use lemonteavideo_core::effects::VideoEffect;
+        let mut l = layer(text("星の歌 Star", 64.0, 0.0, 0.0), 1.0, Some(Transform { x: 12.0, y: -8.0, scale: 1.1, rotation_deg: 7.0, opacity: 0.9, aspect_x: 1.0, aspect_y: 1.0 }));
+        let mut e = VideoEffect::text_show(show, 1);
+        e.set("show_in", if out { 0.0 } else { show as f64 + 1.0 });
+        e.set("show_out", if out { show as f64 + 1.0 } else { 0.0 });
+        e.set("progress", if out { 100.0 } else { t * 100.0 });
+        e.set("leave", if out { t * 100.0 } else { 0.0 });
+        let LayerContent::Text { style, .. } = &mut l.content else { unreachable!() };
+        set(style, &mut e);
+        l.fx = vec![e];
+        l
+    }
+
+    /// 文字の出し方・消し方: 登場・退場の途中が CPU と GPU で同じ。帯に分けても同じ（`both` の中で確かめる）
+    #[test]
+    fn matches_cpu_text_show() {
+        let Some(g) = gpu() else { return };
+        let back = || track(vec![layer(LayerContent::Solid([26, 30, 58, 255]), 1.0, None)]);
+        for (i, k) in lemonteavideo_core::effects::TEXT_SHOWS.iter().enumerate() {
+            for (out, t) in [(false, 0.34), (false, 0.63), (false, 0.84), (true, 0.22), (true, 0.55)] {
+                let (a, b) = both(&g, 640, 360, 640, &[back(), track(vec![show_text(i, out, t, |_, _| {})])], none);
+                let (max, mean, over) = diff(&a, &b, 2);
+                eprintln!("{} {} {t}: max {max} mean {mean:.4} over2 {over:.6}", k.id, if out { "out" } else { "in" });
+                assert!(max <= 6 && mean < 0.12 && over < 3e-4, "{} out {out} {t}: max {max} mean {mean} over {over}", k.id);
+            }
+        }
+    }
+
+    /// 縦書き・2 行・縁取りと影・2 重の縁取り・下線・単語や行ごと・選んだ色・曲げた文字・見える範囲と組み合わせても、CPU と GPU で同じ
+    #[test]
+    fn matches_cpu_text_show_with_styles() {
+        use lemonteavideo_core::effects::{EffectKind, VideoEffect};
+        let Some(g) = gpu() else { return };
+        let back = || track(vec![layer(LayerContent::Solid([210, 214, 230, 255]), 1.0, None)]);
+        let check = |name: &str, l: Layer| {
+            let (a, b) = both(&g, 640, 360, 640, &[back(), track(vec![l])], none);
+            let (max, mean, over) = diff(&a, &b, 2);
+            eprintln!("{name}: max {max} mean {mean:.4} over2 {over:.6}");
+            assert!(max <= 6 && mean < 0.12 && over < 5e-4, "{name}: max {max} mean {mean} over {over}");
+        };
+        for (i, k) in lemonteavideo_core::effects::TEXT_SHOWS.iter().enumerate() {
+            check(&format!("{} 縦書き", k.id), show_text(i, false, 0.6, |s, _| s.vertical = true));
+            let mut two = show_text(i, true, 0.35, |s, e| {
+                (s.outline_width, s.outline_color) = (5.0, "#402060".into());
+                s.underline = Some(lemonteavideo_core::TextUnderline::for_size(64.0));
+                e.set("unit", (i % 3) as f64);
+                e.set("palette", 1.0);
+            });
+            let LayerContent::Text { text, .. } = &mut two.content else { unreachable!() };
+            *text = "流れる 雲\nと 空".into();
+            let mut border = VideoEffect::new(EffectKind::TextBorder, 2);
+            border.set("border", 6.0);
+            two.fx.push(border);
+            two.region = Some([0.1, 0.0, 0.8, 1.0]);
+            check(&format!("{} 2 行と縁取り", k.id), two);
+        }
+        let mut bent = show_text(1, false, 0.5, |_, _| {});
+        let mut path = VideoEffect::new(EffectKind::TextPath, 3);
+        path.set("bend", 1.0);
+        bent.fx.push(path);
+        check("曲げた文字と一緒に", bent);
+        let mut moving = show_text(9, true, 0.3, |_, _| {});
+        let mut a = VideoEffect::new(EffectKind::TextAnimate, 4);
+        a.set("progress", 60.0);
+        moving.fx.push(a);
+        check("文字のアニメーションと一緒に", moving);
+    }
+
+    /// HDR（PQ・HLG）のタイムラインでも、飾りの色が CPU と GPU で同じで、白が SDR の白の基準を超えない（まぶしすぎない）
+    #[test]
+    fn festive_colours_on_hdr_timelines() {
+        use lemonteavideo_core::{ColorSpace, TransitionKind};
+        let Some(g) = gpu() else { return };
+        let (w, h) = (320u32, 180u32);
+        for cs in [ColorSpace::Bt2020Pq, ColorSpace::Bt2020Hlg] {
+            // 何枚も重ねた光の丸めの分 (255 段のうち 2 段) までは見逃す
+            let white = (crate::hdr::Target::of(cs).white_signal() * 255.0).ceil() as u8 + 2;
+            let black = LayerContent::Solid([0, 0, 0, 255]);
+            let cuts = [(TransitionKind::ShootingStar, 0.4), (TransitionKind::Bubbles, 0.5), (TransitionKind::Ribbons, 0.5), (TransitionKind::Hearts, 0.3), (TransitionKind::Kaleidoscope, 0.2), (TransitionKind::MagicCircle, 0.45), (TransitionKind::Watercolor, 0.4), (TransitionKind::Lemon, 0.35), (TransitionKind::Apple, 0.45), (TransitionKind::Pineapple, 0.42), (TransitionKind::Peach, 0.3), (TransitionKind::Carrot, 0.5)];
+            // 文字の出し方・消し方（星くず・光でなぞる・にじみ・ネオン・折り紙・歩く猫・手書き）の光と粒・紙も
+            let texts = [0, 2, 5, 7, 13, 14, 15, 17, 19, 20, 21, 22, 24].map(|i| (lemonteavideo_core::effects::TEXT_SHOWS[i].id.to_string(), vec![track(vec![layer(black.clone(), 1.0, None)]), track(vec![show_text(i, false, 0.62, |_, _| {})])]));
+            // 割れるガラスの、打った所の光と、ひび・断面・きらめき
+            let glass = [0.02, 0.35].map(|p| (format!("ガラス {p}"), vec![track(vec![layer(black.clone(), 1.0, None), Layer { over: Some(glass(p)), ..layer(black.clone(), 1.0, None) }])]));
+            // 白い映像が形になるしかけ: 光の当たる所も、白より明るくならない
+            let white_clip = LayerContent::Solid([255, 255, 255, 255]);
+            let stage = TransitionKind::STAGE.map(|kind| (format!("{kind:?}"), vec![track(vec![layer(black.clone(), 1.0, None), Layer { over: Some(crate::timeline::Over { kind, p: 0.45, view: None }), ..layer(white_clip.clone(), 1.0, None) }])]));
+            let mixed = [(TransitionKind::Kaleidoscope, 0.45), (TransitionKind::Watercolor, 0.5)].map(|(k, p)| (format!("白い {k:?}"), vec![festive(k, p, white_clip.clone(), white_clip.clone())]));
+            for (kind, frames) in cuts.map(|(k, p)| (format!("{k:?}"), vec![festive(k, p, black.clone(), black.clone())])).into_iter().chain(texts).chain(glass).chain(stage).chain(mixed) {
+                let mut cpu = Compositor::new(w, h, w, false, Box::new(none)).with_color(cs);
+                let mut gpu = GpuCompositor::new(g.clone(), w, h, w, false, Box::new(none)).unwrap().with_color(cs);
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                cpu.render_rgba(&frames, &mut a).unwrap();
+                gpu.render_rgba(&frames, &mut b).unwrap();
+                let (max, mean, over) = diff(&a, &b, 2);
+                assert!(max <= 6 && over < 5e-4, "{cs:?} {kind:?}: max {max} mean {mean} over {over}");
+                let top = a.chunks(4).map(|c| c[0].max(c[1]).max(c[2])).max().unwrap();
+                assert!(top <= white && top as f32 > white as f32 * 0.8, "{cs:?} {kind:?}: いちばん明るい所 {top}、白 {white}");
+            }
         }
     }
 
@@ -3490,6 +4155,566 @@ mod tests {
         assert!((avg(&cpu) - avg(&gpu_out)).abs() < 0.1, "CPU {} GPU {}", avg(&cpu), avg(&gpu_out));
     }
 
+    /// VR の切り出しの 1 枚
+    fn vr_layer(inner: LayerContent, view: lemonteavideo_core::vr::VrView, size: (u32, u32), w: u32, h: u32) -> Vec<TrackFrame> {
+        let l = layer(LayerContent::Vr { inner: Box::new(inner), view, size }, 1.0, None);
+        vec![track(vec![layer(LayerContent::Nested { frames: vec![track(vec![l])], width: w, height: h }, 1.0, None)])]
+    }
+
+    /// 画素の色がその位置（目の絵の中の横を赤、縦を緑。右目は青を明るく）を表す、正距円筒の絵の PNG
+    fn vr_chart(dir: &std::path::Path, kind: lemonteavideo_core::vr::Vr, w: u32, h: u32) -> PathBuf {
+        let [_, _, pw, ph] = kind.part(false);
+        let (pw, ph) = ((w as f64 * pw) as u32, (h as f64 * ph) as u32);
+        let level = |i: u32, n: u32| (((i % n) as f64 + 0.5) / n as f64 * 255.0).round() as u8;
+        let raw: Vec<u8> = (0..w * h).map(|i| (i % w, i / w)).flat_map(|(x, y)| [level(x, pw), level(y, ph), if x >= pw || y >= ph { 200 } else { 50 }, 255]).collect();
+        let (from, to) = (dir.join("chart.raw"), dir.join(format!("{}.png", kind.id())));
+        std::fs::write(&from, raw).unwrap();
+        let ok = std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg())
+            .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-i"])
+            .arg(&from)
+            .arg(&to)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        to
+    }
+
+    /// VR の切り出し: 画面のどの点にも、計算どおりの向きの絵が見える。CPU・GPU・帯に分けた合成で同じ。180 度の後ろは透明
+    #[test]
+    fn vr_shows_the_right_direction() {
+        use lemonteavideo_core::vr::{Vr, VrView};
+        let Some(g) = gpu() else { return };
+        let dir = std::env::temp_dir().join(format!("ltv_vr_chart_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (kind, iw, ih) in [(Vr::Full, 1024, 512), (Vr::HalfLeftRight, 1024, 576), (Vr::FullTopBottom, 512, 512)] {
+            let png = vr_chart(&dir, kind, iw, ih);
+            for (yaw, pitch, roll, fov, right_eye, w, h) in [(0.0, 0.0, 0.0, 90.0, false, 320, 180), (30.0, -20.0, 0.0, 120.0, true, 320, 180), (170.0, 40.0, 15.0, 60.0, false, 180, 320), (-80.0, 85.0, -30.0, 90.0, true, 64, 64)] {
+                // 180 度では、絵のある前の側を（端の向こうの、絵のない所も入る）
+                let yaw = if kind.half() { yaw * 0.4 } else { yaw };
+                let v = VrView { right_eye, yaw, pitch, roll, fov, ..VrView::front(kind) };
+                let still = LayerContent::Media { media_id: "chart".into(), time: 0.0, still: true, native: 1.0 };
+                let (cpu, gpu) = {
+                    let p = png.clone();
+                    both(&g, w, h, w, &vr_layer(still, v, (iw, ih), w, h), move |_| Some(p.clone()))
+                };
+                let (max, _, over) = diff(&cpu, &gpu, 2);
+                assert!(max <= 12 && over < 0.003, "{v:?}: CPU と GPU の差 {max}、2 を超える割合 {over}");
+                let (m, f) = (v.turn(), v.focal(w as f64, h as f64));
+                let mut seen = 0;
+                for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                    let r = [(x as f64 + 0.5 - w as f64 / 2.0) / f, (h as f64 / 2.0 - y as f64 - 0.5) / f, 1.0];
+                    let d = m.map(|m| m[0] * r[0] + m[1] * r[1] + m[2] * r[2]);
+                    let (s, t) = (d[0].atan2(d[2]).to_degrees() / kind.span() + 0.5, 0.5 - d[1].atan2(d[0].hypot(d[2])).to_degrees() / 180.0);
+                    let c = &gpu[(y * w + x) as usize * 4..][..4];
+                    // 左右の端（360 度では色が飛ぶ。真上・真下に近いほど、1 画素に入る方位が広い）と、真上・真下のすぐそばは見ない
+                    let edge = 0.02 / (t * std::f64::consts::PI).sin().max(0.05);
+                    let pole = !(0.06..=0.94).contains(&t);
+                    if !(-edge..=1.0 + edge).contains(&s) && !pole {
+                        assert_eq!(c[3], 0, "{v:?} ({x}, {y}): 後ろに絵がある");
+                    }
+                    if !(edge..=1.0 - edge).contains(&s) || pole {
+                        continue;
+                    }
+                    let want = [s * 255.0, t * 255.0, if right_eye && kind != Vr::Full { 200.0 } else { 50.0 }];
+                    for k in 0..3 {
+                        assert!((c[k] as f64 - want[k]).abs() <= 2.0, "{v:?} ({x}, {y}): {c:?}、正しくは {want:?}");
+                    }
+                    seen += 1;
+                }
+                assert!(seen > w * h / 4, "{v:?}: 見た点が {seen} 個だけ");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VR のタイムラインの 1 枚
+    fn on_sphere(inner: LayerContent, map: crate::sphere::Map, view: lemonteavideo_core::vr::VrView, onto: lemonteavideo_core::vr::Vr, size: (u32, u32)) -> Vec<TrackFrame> {
+        vec![track(vec![layer(LayerContent::Sphere { inner: Box::new(inner), map, view, onto, size }, 1.0, None)])]
+    }
+
+    /// VR のタイムラインに置いた平らな絵: 置いた向きに、決めた大きさで、両目に距離の分だけずれて見える。後ろは透明。CPU・GPU・帯に分けた合成で同じ
+    #[test]
+    fn flat_picture_floats_in_vr() {
+        use lemonteavideo_core::vr::{Eyes, Vr, VrView};
+        let Some(g) = gpu() else { return };
+        let dir = std::env::temp_dir().join(format!("ltv_vr_flat_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 位置を色で表す絵を、枠 (640x360) いっぱいに
+        let png = vr_chart(&dir, Vr::Full, 640, 360);
+        for (onto, w, h) in [(Vr::HalfLeftRight, 640, 360), (Vr::Full, 640, 320), (Vr::FullTopBottom, 320, 320), (Vr::Half, 300, 300)] {
+            for (yaw, pitch, roll, fov, distance) in [(0.0, 0.0, 0.0, 60.0, 2.0), (30.0, -20.0, 25.0, 80.0, 0.4), (-50.0, 60.0, 0.0, 50.0, 100.0), (170.0, 10.0, 0.0, 60.0, 1.0)] {
+                if onto.half() && f64::abs(yaw) > 90.0 {
+                    continue;
+                }
+                let v = VrView { yaw, pitch, roll, fov, distance, ..VrView::screen() };
+                let still = LayerContent::Media { media_id: "chart".into(), time: 0.0, still: true, native: 1.0 };
+                let inner = LayerContent::Nested { frames: vec![track(vec![layer(still, 1.0, None)])], width: 640, height: 360 };
+                let (cpu, gpu) = {
+                    let p = png.clone();
+                    both(&g, w, h, w, &on_sphere(inner, crate::sphere::Map::Screen { canvas: 640, ipd: VrView::IPD_DEFAULT }, v, onto, (640, 360)), move |_| Some(p.clone()))
+                };
+                let (max, _, over) = diff(&cpu, &gpu, 3);
+                assert!(max <= 40 && over < 0.004, "{onto:?} {v:?}: CPU と GPU の差 {max}、3 を超える割合 {over}");
+                let mut seen = [0u32; 2];
+                for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                    let (right, d) = onto.direction((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+                    let eye = (onto.eyes() != Eyes::One).then_some(right);
+                    let (m, f) = (v.for_eye(eye, VrView::IPD_DEFAULT).turn(), v.focal(640.0, 360.0));
+                    let s: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| m[j][i] * d[j]).sum());
+                    let (a, b) = if s[2] > 0.01 { (0.5 + s[0] / s[2] * f / 640.0, 0.5 - s[1] / s[2] * f / 360.0) } else { (-9.0, -9.0) };
+                    let c = &gpu[((y * w + x) * 4) as usize..][..4];
+                    let out = |e: f64| !(-e..=1.0 + e).contains(&a) || !(-e..=1.0 + e).contains(&b);
+                    if out(0.06) {
+                        assert_eq!(c[3], 0, "{onto:?} {v:?} ({x}, {y}): 画面の外に絵がある");
+                    } else if !out(-0.06) {
+                        assert!(c[3] == 255 && (c[0] as f64 - a * 255.0).abs() <= 6.0 && (c[1] as f64 - b * 255.0).abs() <= 6.0, "{onto:?} {v:?} ({x}, {y}): {c:?}、正しくは {:.0} {:.0}", a * 255.0, b * 255.0);
+                        seen[right as usize] += 1;
+                    }
+                }
+                assert!(seen[0] > 100 && (seen[1] > 100 || onto.eyes() == Eyes::One), "{onto:?} {v:?}: {seen:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 種類の違う VR の絵・正面を直した VR の絵を貼る: どの向きにも、元の絵の同じ向きの絵が見える。立体でない絵は両目に同じ絵、
+    /// 180 度の絵の後ろは透明。CPU・GPU・帯に分けた合成で同じ
+    #[test]
+    fn vr_picture_matches_the_timeline() {
+        use lemonteavideo_core::vr::{Eyes, Vr, VrView};
+        let Some(g) = gpu() else { return };
+        let dir = std::env::temp_dir().join(format!("ltv_vr_globe_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (kind, iw, ih) in [(Vr::Full, 1024, 512), (Vr::HalfLeftRight, 1024, 576), (Vr::Half, 512, 512), (Vr::FullTopBottom, 512, 512)] {
+            let png = vr_chart(&dir, kind, iw, ih);
+            for (onto, w, h) in [(Vr::HalfLeftRight, 480, 270), (Vr::Full, 480, 240), (Vr::FullLeftRight, 480, 240)] {
+                for (yaw, pitch, roll) in [(0.0, 0.0, 0.0), (25.0, -10.0, 5.0)] {
+                    let v = VrView { yaw, pitch, roll, ..VrView::front(kind) };
+                    let still = LayerContent::Media { media_id: "chart".into(), time: 0.0, still: true, native: 1.0 };
+                    let (cpu, gpu) = {
+                        let p = png.clone();
+                        both(&g, w, h, w, &on_sphere(still, crate::sphere::Map::Globe, v, onto, (iw, ih)), move |_| Some(p.clone()))
+                    };
+                    let (max, _, over) = diff(&cpu, &gpu, 3);
+                    assert!(max <= 60 && over < 0.004, "{kind:?} → {onto:?} {v:?}: CPU と GPU の差 {max}、3 を超える割合 {over}");
+                    let m = v.turn();
+                    let mut seen = 0;
+                    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                        let (right, d) = onto.direction((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+                        let r = m.map(|m| m[0] * d[0] + m[1] * d[1] + m[2] * d[2]);
+                        let (lon, lat) = (r[0].atan2(r[2]).to_degrees(), r[1].atan2(r[0].hypot(r[2])).to_degrees());
+                        let (s, t) = (lon / kind.span() + 0.5, 0.5 - lat / 180.0);
+                        let c = &gpu[((y * w + x) * 4) as usize..][..4];
+                        let edge = 0.03;
+                        // 真上・真下の近くは、1 画素に入る方位が広い
+                        if lat.abs() > 70.0 {
+                            continue;
+                        }
+                        if kind.half() && !(-edge..=1.0 + edge).contains(&s) {
+                            assert_eq!(c[3], 0, "{kind:?} → {onto:?} ({x}, {y}): 後ろに絵がある");
+                            continue;
+                        }
+                        if !(edge..=1.0 - edge).contains(&s) {
+                            continue;
+                        }
+                        // 立体の並びが両方にあるときだけ、右目には右目の絵（青が明るい）
+                        let eye = right && kind.eyes() != Eyes::One && onto.eyes() != Eyes::One;
+                        let want = [s * 255.0, t * 255.0, if eye { 200.0 } else { 50.0 }];
+                        for k in 0..3 {
+                            assert!((c[k] as f64 - want[k]).abs() <= 3.0, "{kind:?} → {onto:?} {v:?} ({x}, {y}): {c:?}、正しくは {want:?}");
+                        }
+                        seen += 1;
+                    }
+                    assert!(seen > w * h / 5, "{kind:?} → {onto:?} {v:?}: {seen}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VR のタイムラインを通しで: VR と決めた素材は全体に、普通の動画と文字は空間に浮かぶ画面になる。フェードと合成モードも効く
+    #[test]
+    fn vr_timeline_mixes_flat_and_vr() {
+        use lemonteavideo_core::command::{Command, Editor};
+        use lemonteavideo_core::vr::Vr;
+        use lemonteavideo_core::*;
+        let Some(g) = gpu() else { return };
+        let Some(p) = testmedia("Proxies/cam1_Proxy.mov") else { return };
+        let mut ed = Editor::new(Project::new("t", SequenceSettings { width: 1280, height: 720, vr: Vr::HalfLeftRight, ..Default::default() }));
+        let info = lemonteavideo_media::probe::probe(&p).unwrap();
+        let add = |ed: &mut Editor| ed.apply(Command::AddMedia { path: p.to_string_lossy().into_owned(), info: Some(info.clone()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+        let (vr, flat) = (add(&mut ed), add(&mut ed));
+        ed.apply(Command::SetMediaVr { media_id: vr.clone(), vr: Some(Vr::HalfLeftRight) }).unwrap();
+        let s = ed.apply(Command::CreateTimeline { name: "s".into(), settings: None }).unwrap().created[0].clone();
+        let put = |ed: &mut Editor, source: ClipSource| {
+            let t = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V".into() }).unwrap().created[0].clone();
+            ed.apply(Command::AddClip { timeline_id: s.clone(), track_id: t, source, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::integer(4), link: None }).unwrap().created[0].clone()
+        };
+        let media = |id: &String| ClipSource::Media { media_id: id.clone(), stream_index: None };
+        put(&mut ed, media(&vr));
+        let screen = put(&mut ed, media(&flat));
+        let text = put(&mut ed, ClipSource::Text { text: "VR".into(), style: TextStyle { size: 200.0, ..Default::default() } });
+        let shot = |ed: &Editor| {
+            let v = crate::timeline::TimelineView::new(&ed.project, &s).unwrap();
+            let q = p.clone();
+            both(&g, 1280, 720, 1280, &v.frame_at(1.0), move |_| Some(q.clone()))
+        };
+        let (cpu, all) = shot(&ed);
+        let (max, mean, over) = diff(&cpu, &all, 12);
+        assert!(mean < 0.6 && over < 0.01, "CPU と GPU: max {max} mean {mean} over {over}");
+        ed.apply(Command::SetClipDisabled { timeline_id: s.clone(), clip_ids: vec![screen, text], disabled: true }).unwrap();
+        let (_, only) = shot(&ed);
+        // 幅 60 度の画面: 片目 (640 画素 = 180 度) の真ん中の 213 画素くらいだけが変わる。両目で、横にずれた同じ所
+        let changed = |x0: u32| -> (u32, u32, u32, u32) {
+            let hit: Vec<(u32, u32)> = (0..720).flat_map(|y| (0..640).map(move |x| (x, y))).filter(|(x, y)| { let i = ((y * 1280 + x0 + x) * 4) as usize; (0..3).any(|k| all[i + k].abs_diff(only[i + k]) > 24) }).collect();
+            (hit.iter().map(|p| p.0).min().unwrap(), hit.iter().map(|p| p.0).max().unwrap(), hit.iter().map(|p| p.1).min().unwrap(), hit.iter().map(|p| p.1).max().unwrap())
+        };
+        let (l, r) = (changed(0), changed(640));
+        println!("左目 {l:?} 右目 {r:?}");
+        assert!(l.0.abs_diff(216) < 12 && l.1.abs_diff(429) < 12 && l.2 > 280 && l.3 < 440, "{l:?}");
+        // 2 m 先: 片目 0.917 度 = 3.3 画素ずつ、左目は右へ・右目は左へ
+        assert!((4..=9).contains(&(l.0 as i32 - r.0 as i32)) && (4..=9).contains(&(l.1 as i32 - r.1 as i32)), "{l:?} {r:?}");
+    }
+
+    /// 2 枚の絵（前・後のクリップ）の、左目・右目・両目を並べたもの
+    fn eye_pictures(dir: &std::path::Path, kind: lemonteavideo_core::vr::Vr, w: u32, h: u32) -> [[PathBuf; 3]; 2] {
+        let make = |args: &[&str], out: &std::path::Path| {
+            assert!(std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg()).args(["-v", "error", "-y"]).args(args).arg(out).status().unwrap().success());
+        };
+        [("a", format!("testsrc2=s={w}x{h}:d=1")), ("b", format!("gradients=s={w}x{h}:d=1:seed=3:c0=orange:c1=navy:x0=0:y0=0:x1={}:y1={}", w - 1, h - 1))].map(|(n, art)| {
+            let [l, r, both] = ["l", "r", kind.id()].map(|x| dir.join(format!("{n}_{}_{x}.png", kind.id())));
+            make(&["-f", "lavfi", "-i", &art, "-frames:v", "1"], &l);
+            make(&["-i", l.to_str().unwrap(), "-vf", "hue=h=90,scroll=h=0.05"], &r);
+            let join = match kind.eyes() {
+                lemonteavideo_core::vr::Eyes::LeftRight => "hstack",
+                lemonteavideo_core::vr::Eyes::TopBottom => "vstack",
+                lemonteavideo_core::vr::Eyes::One => "[0]null",
+            };
+            make(&["-i", l.to_str().unwrap(), "-i", r.to_str().unwrap(), "-filter_complex", join], &both);
+            [l, r, both]
+        })
+    }
+
+    /// 絵 2 枚を 4 秒ずつ並べたプロジェクト: (編集, タイムライン, クリップ)。設定が VR なら、絵も VR の素材
+    fn two_clips(pics: &[PathBuf; 2], st: &lemonteavideo_core::SequenceSettings) -> (lemonteavideo_core::Editor, String, Vec<String>) {
+        use lemonteavideo_core::command::{Command, Editor};
+        use lemonteavideo_core::*;
+        let mut ed = Editor::new(Project::new("t", st.clone()));
+        let s = ed.apply(Command::CreateTimeline { name: "s".into(), settings: None }).unwrap().created[0].clone();
+        let t = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V".into() }).unwrap().created[0].clone();
+        let clips = pics.iter().enumerate().map(|(k, p)| {
+            let info = lemonteavideo_media::probe::probe(p).unwrap();
+            let m = ed.apply(Command::AddMedia { path: p.to_string_lossy().into_owned(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+            if st.vr.is_vr() {
+                ed.apply(Command::SetMediaVr { media_id: m.clone(), vr: Some(st.vr) }).unwrap();
+            }
+            let source = ClipSource::Media { media_id: m, stream_index: None };
+            ed.apply(Command::AddClip { timeline_id: s.clone(), track_id: t.clone(), source, start: Rational::integer(k as i64 * 4), source_in: Rational::ZERO, duration: Rational::integer(4), link: None }).unwrap().created[0].clone()
+        });
+        let clips = clips.collect();
+        (ed, s, clips)
+    }
+
+    /// 素材の ID → ファイル
+    fn resolver(ed: &lemonteavideo_core::Editor) -> impl Fn(&str) -> Option<PathBuf> + Send + Clone + 'static {
+        let map: HashMap<String, PathBuf> = ed.project.media.iter().map(|m| (m.id.clone(), PathBuf::from(&m.path))).collect();
+        move |id: &str| map.get(lemonteavideo_core::plain_key(id)).cloned()
+    }
+
+    /// VR の映像の、動きを見せるトランジションは、正面の見える範囲で動く: 範囲の真ん中は、そこだけを切り出した普通の動画と同じ絵。範囲の外にも、
+    /// 同じ場面の続きが出て、始まる前と終わったあとの映像には切れ目なくつながる。立体では、飾りが瞳孔間距離と距離（2 m）の分だけ左右の目でずれる
+    /// （映像はずれない）。CPU と GPU でも同じ
+    #[test]
+    fn vr_animations_stay_in_view() {
+        use lemonteavideo_core::command::{Command, TransitionEdge};
+        use lemonteavideo_core::vr::Vr;
+        use lemonteavideo_core::*;
+        let Some(g) = gpu() else { return };
+        let dir = std::env::temp_dir().join(format!("ltv-eyes3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ew, eh) = (720u32, 720u32);
+        // 違っていた所は、まとめて出す
+        let mut bad: Vec<String> = Vec::new();
+        for (kind, ipd) in [(Vr::HalfLeftRight, 64.0), (Vr::HalfLeftRight, 200.0), (Vr::Half, 64.0)] {
+            let stereo = kind == Vr::HalfLeftRight;
+            let w = if stereo { ew * 2 } else { ew };
+            let pics = eye_pictures(&dir, kind, ew, eh);
+            let st = SequenceSettings { width: w, height: eh, vr: kind, vr_ipd: ipd, color_extended: true, edit_extended: true, ..Default::default() };
+            let mut vr = two_clips(&pics.clone().map(|p| p[2].clone()), &st);
+            // 見える範囲: 1 度 4 画素で、横 100 度・縦 84 度。2 m 先の、両目のずれ
+            let (vw, vh) = (400u32, 336u32);
+            let shift = if stereo { ((ipd / 2000.0 / 2.0f64).asin().to_degrees() * 4.0).round() as i64 } else { 0 };
+            assert_eq!(shift, if !stereo { 0 } else if ipd == 64.0 { 4 } else { 11 });
+            // 目ごとの、真ん中を切り出した絵の、普通のタイムライン
+            let mut flats: Vec<_> = (0..if stereo { 2 } else { 1 })
+                .map(|e| {
+                    let x = (ew - vw) as i64 / 2 + if e == 0 { shift } else { -shift };
+                    let cut = [0, 1].map(|n| {
+                        let out = dir.join(format!("cut_{}_{ipd}_{n}_{e}.png", kind.id()));
+                        let crop = format!("crop={vw}:{vh}:{x}:{}", (eh - vh) / 2);
+                        assert!(std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg()).args(["-v", "error", "-y", "-i"]).arg(&pics[n][e]).args(["-vf", &crop]).arg(&out).status().unwrap().success());
+                        out
+                    });
+                    two_clips(&cut, &SequenceSettings { width: vw, height: vh, vr: Vr::Flat, ..st.clone() })
+                })
+                .collect();
+            let mut big = GpuCompositor::new(g.clone(), w, eh, w, false, Box::new(resolver(&vr.0))).unwrap();
+            let mut small: Vec<GpuCompositor> = flats.iter().map(|f| GpuCompositor::new(g.clone(), vw, vh, vw, false, Box::new(resolver(&f.0))).unwrap()).collect();
+            let frame = |p: &(Editor, String, Vec<String>), t: f64| crate::timeline::TimelineView::new(&p.0.project, &p.1).unwrap().frame_at(t);
+            let draw = |c: &mut GpuCompositor, f: &[TrackFrame]| { let mut o = Vec::new(); c.render_rgba(f, &mut o).unwrap(); o };
+            let (old, new) = (draw(&mut big, &frame(&vr, 1.0)), draw(&mut big, &frame(&vr, 7.0)));
+            let kinds: Vec<TransitionKind> = TransitionKind::STAGE.into_iter().chain(TransitionKind::DECOR).chain(TransitionKind::FRUIT).chain([TransitionKind::GlassShatter]).collect();
+            for (n, k) in kinds.into_iter().enumerate().filter(|(n, _)| ipd == 64.0 || n % 5 == 0) {
+                for p in flats.iter_mut().chain([&mut vr]) {
+                    let transition = Some(Transition { kind: k, duration: Rational::integer(2) });
+                    p.0.apply(Command::SetClipTransition { timeline_id: p.1.clone(), clip_id: p.2[1].clone(), edge: TransitionEdge::In, audio: false, transition }).unwrap();
+                }
+                // 範囲の外で、前後の映像のどちらでもない画素（飾り・光・形を変えた映像）の割合
+                let mut lively = 0.0f64;
+                for at in [3.5, 4.3] {
+                    let got = draw(&mut big, &frame(&vr, at));
+                    for (e, (f, c)) in flats.iter().zip(&mut small).enumerate() {
+                        let want = draw(c, &frame(f, at));
+                        let left = e as u32 * ew;
+                        let x0 = (left + (ew - vw) / 2) as i64 + if e == 0 { shift } else { -shift };
+                        let (mut worst, mut sum, mut count) = (0u8, 0u64, 0u64);
+                        for y in vh * 3 / 10..vh * 7 / 10 {
+                            for x in vw * 3 / 10..vw * 7 / 10 {
+                                let a = &got[(((y + (eh - vh) / 2) * w) as usize + (x0 + x as i64) as usize) * 4..][..4];
+                                let b = &want[((y * vw + x) * 4) as usize..][..4];
+                                for i in 0..4 {
+                                    let d = a[i].abs_diff(b[i]);
+                                    (worst, sum, count) = (worst.max(d), sum + d as u64, count + 1);
+                                }
+                            }
+                        }
+                        let mean = sum as f64 / count as f64;
+                        // 後半は、めくるページや渦が範囲の外まで届くように少しずつ速くなり、外側から来たものも横切る
+                        if if at < 4.0 { worst > 6 || mean >= 0.1 } else { mean >= 0.4 } {
+                            bad.push(format!("{} {k:?} {at} 目 {e}: 真ん中が違う (最大 {worst}、平均 {mean:.3})", kind.id()));
+                        }
+                        let outside = |x: u32, y: u32| (x as i64) < x0 || x as i64 >= x0 + vw as i64 || y < (eh - vh) / 2 || y >= (eh + vh) / 2;
+                        let (mut other, mut all) = (0u64, 0u64);
+                        for (x, y) in (0..eh).step_by(2).flat_map(|y| (left..left + ew).step_by(2).map(move |x| (x, y))).filter(|(x, y)| outside(*x, *y)) {
+                            let i = ((y * w + x) * 4) as usize;
+                            let far = |img: &[u8]| (0..3).any(|c| got[i + c].abs_diff(img[i + c]) > 6);
+                            (other, all) = (other + u64::from(far(&old) && far(&new)), all + 1);
+                        }
+                        lively = lively.max(other as f64 / all as f64);
+                    }
+                    if n % 7 == 0 && at < 4.0 && ipd == 64.0 {
+                        let (c, g) = both(&g, w, eh, w, &frame(&vr, at), resolver(&vr.0));
+                        let (max, mean, over) = diff(&c, &g, 8);
+                        if mean >= 0.6 || over >= 0.02 {
+                            bad.push(format!("{} {k:?}: CPU と GPU で max {max} mean {mean} over {over}", kind.id()));
+                        }
+                    }
+                }
+                eprintln!("{} {k:?}: 外側の {:.1}% に飾りか形", kind.id(), lively * 100.0);
+                if lively < 0.01 {
+                    bad.push(format!("{} {k:?}: 範囲の外に何も出ない ({lively})", kind.id()));
+                }
+                // 始まってすぐは前の映像、終わりの 1 コマは次の映像（端まで。飾りのごく薄い残りと、真下から出てくる音の棒の頭は見逃す）
+                for (at, want) in [(3.0 + 1.0 / 600.0, &old), (5.0 - 1.0 / 60.0, &new)] {
+                    let (_, mean, over) = diff(&draw(&mut big, &frame(&vr, at)), want, 16);
+                    if mean >= 0.8 || over >= 0.008 {
+                        bad.push(format!("{} {k:?} {at:.3}: 前後の映像につながらない (平均 {mean:.3}、16 より違う画素 {over:.5})", kind.id()));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// 立体の VR のタイムラインでは、エフェクト・変形・トランジション・色補正の窓が片目ずつ掛かる: 左半分（上下の並びなら上半分）は、左目の絵だけを
+    /// 置いた普通のタイムラインと同じ絵になり、右半分も同じ。CPU と GPU でも同じ
+    #[test]
+    fn vr_changes_each_eye_alone() {
+        use lemonteavideo_core::command::{Command, Editor, TransitionEdge};
+        use lemonteavideo_core::effects::{EffectKind, VideoEffect};
+        use lemonteavideo_core::vr::{Eyes, Vr};
+        use lemonteavideo_core::*;
+        let Some(g) = gpu() else { return };
+        let dir = std::env::temp_dir().join(format!("ltv-eyes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ew, eh) = (320u32, 240u32);
+        for kind in [Vr::HalfLeftRight, Vr::FullTopBottom] {
+            let across = kind.eyes() == Eyes::LeftRight;
+            let (w, h) = if across { (ew * 2, eh) } else { (ew, eh * 2) };
+            let pics = eye_pictures(&dir, kind, ew, eh);
+            let flat = SequenceSettings { width: ew, height: eh, color_extended: true, edit_extended: true, ..Default::default() };
+            let both_eyes = SequenceSettings { width: w, height: h, vr: kind, ..flat.clone() };
+            // 左目だけ・右目だけ（普通のタイムライン）・両目（VR のタイムライン）
+            let mut all = [two_clips(&pics.clone().map(|p| p[0].clone()), &flat), two_clips(&pics.clone().map(|p| p[1].clone()), &flat), two_clips(&pics.map(|p| p[2].clone()), &both_eyes)];
+            let mut comps: Vec<GpuCompositor> = all.iter().enumerate().map(|(i, p)| { let (a, b) = if i == 2 { (w, h) } else { (ew, eh) }; GpuCompositor::new(g.clone(), a, b, a, false, Box::new(resolver(&p.0))).unwrap() }).collect();
+            // 両目の絵の、目ごとの半分
+            let part = |img: &[u8], right: bool| -> Vec<u8> {
+                let [x, y, pw, ph] = crate::eyes::half(kind.eyes(), right, w, h);
+                (y..y + ph).flat_map(|r| img[((r * w + x) * 4) as usize..((r * w + x + pw) * 4) as usize].iter().copied()).collect()
+            };
+            let mut check = |all: &[(Editor, String, Vec<String>); 3], at: f64, what: &str, cpu: bool| {
+                let frames: Vec<Vec<TrackFrame>> = all.iter().map(|(ed, s, _)| crate::timeline::TimelineView::new(&ed.project, s).unwrap().frame_at(at)).collect();
+                let shots: Vec<Vec<u8>> = comps.iter_mut().zip(&frames).map(|(c, f)| { let mut o = Vec::new(); c.render_rgba(f, &mut o).unwrap(); o }).collect();
+                assert!(matches!(frames[2][0].layers[..], [Layer { content: LayerContent::Nested { width, .. }, .. }, _] if width == ew), "{what}: 片目ずつになっていない");
+                for right in [false, true] {
+                    let (max, mean, over) = diff(&part(&shots[2], right), &shots[right as usize], 2);
+                    assert!(max <= 4 && mean < 0.05 && over < 0.001, "{} {what} 右目 {right}: max {max} mean {mean} over {over}", kind.id());
+                }
+                if cpu {
+                    let (c, g) = both(&g, w, h, w, &frames[2], resolver(&all[2].0));
+                    let (max, mean, over) = diff(&c, &g, 8);
+                    assert!(mean < 0.6 && over < 0.02, "{} {what}: CPU と GPU で max {max} mean {mean} over {over}", kind.id());
+                }
+            };
+            let each = |all: &mut [(Editor, String, Vec<String>); 3], f: &dyn Fn(String, String, String) -> Command| {
+                for (ed, s, c) in all {
+                    ed.apply(f(s.clone(), c[0].clone(), c[1].clone())).unwrap();
+                }
+            };
+            // トランジション: 見える範囲と位置で切り替えるもの（動きを見せるものは `vr_animations_stay_in_view`）
+            for (n, k) in [TransitionKind::WipeRight, TransitionKind::WipeLeft, TransitionKind::WipeDown, TransitionKind::WipeUp, TransitionKind::PushLeft, TransitionKind::PushRight].into_iter().enumerate() {
+                each(&mut all, &|timeline_id, _, clip_id| Command::SetClipTransition { timeline_id, clip_id, edge: TransitionEdge::In, audio: false, transition: Some(Transition { kind: k, duration: Rational::integer(2) }) });
+                for at in [3.5, 4.4] {
+                    check(&all, at, &format!("{k:?} {at}"), n % 3 == 0 && at < 4.0);
+                }
+            }
+            each(&mut all, &|timeline_id, _, clip_id| Command::SetClipTransition { timeline_id, clip_id, edge: TransitionEdge::In, audio: false, transition: None });
+            // エフェクト
+            for (n, k) in [EffectKind::Invert, EffectKind::Threshold, EffectKind::Posterize, EffectKind::GradientMap, EffectKind::Fill, EffectKind::Noise, EffectKind::BlockNoise, EffectKind::Scanlines, EffectKind::Blur, EffectKind::DirectionalBlur, EffectKind::RadialBlur, EffectKind::Glow, EffectKind::Sharpen, EffectKind::LightRays, EffectKind::Mask, EffectKind::Transform3d, EffectKind::Tile, EffectKind::Lens, EffectKind::Ripple, EffectKind::Wave, EffectKind::Mosaic, EffectKind::RgbSplit, EffectKind::Edges, EffectKind::Outline].into_iter().enumerate() {
+                each(&mut all, &|timeline_id, clip_id, _| Command::SetClipEffects { timeline_id, clip_id, effects: vec![VideoEffect::new(k, 1)] });
+                check(&all, 1.0, &format!("{k:?}"), n % 8 == 0);
+            }
+            each(&mut all, &|timeline_id, clip_id, _| Command::SetClipEffects { timeline_id, clip_id, effects: vec![] });
+            // 変形: それぞれの目の真ん中を中心に
+            let tf = |t: Transform| move |timeline_id, clip_id, _| Command::SetClipTransform { timeline_id, clip_id, transform: Some(t.clone()) };
+            let plain = Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 };
+            for (n, t) in [Transform { scale: 0.6, x: 40.0, ..plain.clone() }, Transform { scale: 1.7, rotation_deg: 20.0, y: -30.0, ..plain.clone() }].into_iter().enumerate() {
+                each(&mut all, &tf(t));
+                check(&all, 1.0, &format!("変形 {n}"), true);
+            }
+            each(&mut all, &tf(plain));
+            // 色補正の窓
+            let win = lemonteavideo_core::color::Window { x: 0.3, y: 0.4, w: 0.3, h: 0.3, softness: 0.05, ..Default::default() };
+            each(&mut all, &|timeline_id, clip_id, _| Command::SetClipColor { timeline_id, clip_id, color: Some(ColorCorrection { exposure: 1.5, windows: vec![win.clone()], ..Default::default() }) });
+            check(&all, 1.0, "色補正の窓", true);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 立体の VR を片目ずつに分けて合成しても、何も変えない処理なら、両目をまとめて合成したものと同じ絵: 動画・静止画・グループ・向きや種類の違う
+    /// VR の素材・平らな絵と混ざるトラック・外部プラグイン。素材を読むデコーダーは 1 つのまま
+    #[test]
+    fn vr_split_changes_nothing_by_itself() {
+        use lemonteavideo_core::effects::{EffectKind, VideoEffect};
+        use lemonteavideo_core::vr::{Vr, VrView};
+        let Some(g) = gpu() else { return };
+        let Some(video) = testmedia("Proxies/cam1_Proxy.mov") else { return };
+        let dir = std::env::temp_dir().join(format!("ltv-eyes2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for onto in [Vr::HalfLeftRight, Vr::FullTopBottom] {
+            // そのまま置く素材は、タイムラインと同じ縦横比のものだけ（`TimelineView::fits_globe`）
+            let (w, h) = (640u32, 360u32);
+            let chart = |kind: Vr, w, h| vr_chart(&dir, kind, w, h);
+            let files: HashMap<String, PathBuf> =
+                [("v", video.clone()), ("own", chart(onto, w, h)), ("wide", chart(Vr::Full, 512, 256)), ("lr", chart(Vr::FullLeftRight, 640, 160))].map(|(k, v)| (k.to_string(), v)).into();
+            let st = lemonteavideo_core::SequenceSettings { width: w, height: h, vr: onto, ..Default::default() };
+            let media = |id: &str, still: bool| LayerContent::Media { media_id: id.into(), time: 1.0, still, native: 1.0 };
+            let globe = |id: &str, kind: Vr, size: (u32, u32), plugins: Vec<crate::timeline::PluginFx>| {
+                let content = LayerContent::Sphere { inner: Box::new(media(&lemonteavideo_core::vr_key(id), true)), map: crate::sphere::Map::Globe, view: VrView { yaw: 25.0, pitch: 10.0, ..VrView::front(kind) }, onto, size };
+                LayerContent::Nested { frames: vec![track(vec![Layer { plugins, ..layer(content, 1.0, None) }])], width: w, height: h }
+            };
+            let screen = || {
+                let flat = LayerContent::Nested { frames: vec![track(vec![layer(text("立体", 90.0, 0.0, 0.0), 1.0, None)])], width: 640, height: 360 };
+                LayerContent::Sphere { inner: Box::new(flat), map: crate::sphere::Map::Screen { canvas: 640, ipd: VrView::IPD_DEFAULT }, view: VrView { yaw: -8.0, distance: 1.0, ..VrView::screen() }, onto, size: (640, 360) }
+            };
+            let plug = |key: &str| crate::timeline::PluginFx { seq: (w, h), ..crate::compose::tests::test_plugin("C:/virtual/render-eyes.ofx", key) };
+            let group = LayerContent::Nested { frames: vec![track(vec![layer(media("own", true), 1.0, None)]), track(vec![layer(screen(), 1.0, None)])], width: w, height: h };
+            let cases: Vec<(&str, Vec<Layer>)> = vec![
+                ("動画", vec![layer(media("v", false), 1.0, None)]),
+                ("静止画", vec![layer(media("own", true), 0.7, None)]),
+                ("グループ", vec![layer(group, 1.0, None)]),
+                ("360 度の素材", vec![layer(globe("wide", Vr::Full, (512, 256), vec![]), 1.0, None)]),
+                ("立体の素材", vec![layer(globe("lr", Vr::FullLeftRight, (640, 160), vec![]), 1.0, None)]),
+                ("平らな絵と混ざる", vec![layer(media("own", true), 0.5, None), layer(screen(), 0.5, None)]),
+                ("プラグイン", vec![Layer { plugins: vec![plug("a")], ..layer(media("v", false), 1.0, None) }]),
+                ("素材のプラグイン", vec![layer(globe("lr", Vr::FullLeftRight, (640, 160), vec![plug("b")]), 1.0, None)]),
+            ];
+            for (name, layers) in cases {
+                let whole = track(layers);
+                // 何もしないエフェクトを足して、片目ずつに分ける
+                let mut marked = whole.clone();
+                let mut none = VideoEffect::new(EffectKind::Sharpen, 1);
+                none.set("amount", 0.0);
+                marked.layers[0].fx.push(none);
+                let cut = crate::eyes::split(marked, &st);
+                assert!(cut.layers.len() == 2 && cut.layers.iter().all(|l| matches!(l.content, LayerContent::Nested { .. })), "{name}");
+                let files = files.clone();
+                let find = move |id: &str| files.get(lemonteavideo_core::plain_key(id)).cloned();
+                let (_, one) = both(&g, w, h, w, &[whole], find.clone());
+                let (cpu, two) = both(&g, w, h, w, std::slice::from_ref(&cut), find.clone());
+                let (max, mean, over) = diff(&one, &two, 2);
+                assert!(mean < 0.05 && over < 0.001, "{} {name}: 分けると max {max} mean {mean} over {over}", onto.id());
+                let (max, mean, over) = diff(&cpu, &two, 8);
+                assert!(mean < 0.6 && over < 0.02, "{} {name}: CPU と GPU で max {max} mean {mean} over {over}", onto.id());
+                let mut c = GpuCompositor::new(g.clone(), w, h, w, false, Box::new(find)).unwrap();
+                let mut out = Vec::new();
+                for _ in 0..2 {
+                    c.render_rgba(std::slice::from_ref(&cut), &mut out).unwrap();
+                }
+                let most = c.src.most_cursors();
+                assert!(most <= 1, "{name}: 両目で {most} 本のデコーダーを開いた");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VR の切り出し: 動画と、その動画を元の大きさで置いたグループは、同じ絵になる。CPU とも合う
+    #[test]
+    fn vr_of_video_and_group() {
+        use lemonteavideo_core::vr::{Vr, VrView};
+        let Some(g) = gpu() else { return };
+        let Some(p) = testmedia("Proxies/cam1_Proxy.mov") else { return };
+        let v = VrView { yaw: 40.0, pitch: 15.0, roll: 5.0, fov: 100.0, ..VrView::front(Vr::Full) };
+        let media = |id: String| LayerContent::Media { media_id: id, time: 2.0, still: false, native: 1.0 };
+        let (w, h) = (320, 180);
+        let run = |inner: LayerContent| {
+            let p = p.clone();
+            both(&g, w, h, w, &vr_layer(inner, v, (640, 360), w, h), move |_| Some(p.clone()))
+        };
+        let (cpu, one) = run(media(lemonteavideo_core::vr_key("v")));
+        let (max, mean, over) = diff(&cpu, &one, 8);
+        println!("CPU と GPU: max {max} mean {mean:.4} over8 {over:.6}");
+        assert!(mean < 0.6 && over < 0.02, "CPU と GPU: max {max} mean {mean} over {over}");
+        assert!(one.chunks_exact(4).all(|c| c[3] == 255), "360 度なのに透明な所がある");
+        let group = LayerContent::Nested { frames: vec![track(vec![layer(media("v".into()), 1.0, None)])], width: 640, height: 360 };
+        let (_, two) = run(group);
+        let (max, mean, _) = diff(&one, &two, 1);
+        assert!(max <= 2 && mean < 0.05, "素材とグループの差: max {max} mean {mean}");
+    }
+
+    /// 大きい素材をプレビューの合成で流したときの速さ（`LTV_SPEED_SRC` のファイルを読む。数字を見るだけ）
+    #[test]
+    #[ignore]
+    fn preview_speed() {
+        let (Some(g), Ok(src)) = (gpu(), std::env::var("LTV_SPEED_SRC")) else { return };
+        for (w, h) in [(3584u32, 2016u32), (4096, 2304), (7680, 4320)] {
+            let p = PathBuf::from(&src);
+            let mut c = GpuCompositor::new(g.clone(), w, h, 7680, true, Box::new(move |_| Some(p.clone()))).unwrap();
+            let outs = [0, 1].map(|_| Arc::new(OutImage::new(&g, w, h)));
+            let (mut t0, mut from, n) = (std::time::Instant::now(), 0, 150);
+            for i in 0..n {
+                if i == 30 {
+                    (t0, from) = (std::time::Instant::now(), lemonteavideo_media::gpu_share::stitched_frames());
+                }
+                let frames = vec![track(vec![layer(LayerContent::Media { media_id: "v".into(), time: 1.0 + i as f64 / 60.0, still: false, native: 1.0 }, 1.0, None)])];
+                c.render_to(&frames, &outs[i % 2], true).unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / (n - 30) as f64;
+            println!("{w}x{h}: 1 枚 {ms:.1} ms、GPU の上で渡した {} / {} 枚", lemonteavideo_media::gpu_share::stitched_frames() - from, n - 30);
+        }
+    }
+
     /// 書き出し（YUV）: 合成した場面は CPU の `canvas_to_yuv` と同じ式で GPU が YUV にする。
     /// 映像 1 本だけの場面（高速経路）は CPU と同じ処理なので完全に同じ
     #[test]
@@ -3555,7 +4780,7 @@ mod tests {
             l
         };
         let mut shard = graded(layer(text("割れる", 80.0, 0.0, 0.0), 1.0, None));
-        shard.shatter = Some(0.4);
+        shard.over = Some(glass(0.4));
         let inner = vec![track(vec![graded(layer(LayerContent::Solid([40, 120, 200, 255]), 1.0, None))]), track(vec![layer(text("中", 50.0, 0.0, 0.0), 1.0, None)])];
         let frames = vec![
             track(vec![graded(layer(LayerContent::Solid([90, 80, 70, 255]), 1.0, None))]),
@@ -3640,7 +4865,7 @@ mod tests {
             })
             .collect();
         let mut shard = with(layer(text("割れる", 80.0, 0.0, 0.0), 1.0, None), &full);
-        shard.shatter = Some(0.4);
+        shard.over = Some(glass(0.4));
         let inner = vec![track(vec![with(layer(LayerContent::Solid([40, 120, 200, 255]), 1.0, None), &full)]), track(vec![layer(text("中", 50.0, 0.0, 0.0), 1.0, None)])];
         let frames = vec![
             track(stripes),
@@ -3747,7 +4972,7 @@ mod tests {
             l
         };
         let mut shard = keyed(layer(LayerContent::Solid([40, 190, 70, 255]), 1.0, tr(0.0, 0.0, 0.5, 0.0, 1.0)), k(0.0, 10.0), false);
-        shard.shatter = Some(0.5);
+        shard.over = Some(glass(0.5));
         let inner = vec![track(vec![layer(LayerContent::Solid([30, 200, 60, 255]), 1.0, None)]), track(vec![layer(text("中", 50.0, 0.0, 0.0), 1.0, None)])];
         let frames = vec![
             track(vec![layer(LayerContent::Solid([90, 80, 170, 255]), 1.0, None)]),
@@ -3863,7 +5088,17 @@ mod tests {
             (a, b)
         };
         let (plain, _) = run(&scene(Vec::new(), BlendMode::Normal), false);
-        let mut cases: Vec<(String, Vec<VideoEffect>, BlendMode)> = KINDS.iter().map(|k| (k.key.to_string(), vec![VideoEffect::new(k.kind, 1)], BlendMode::Normal)).collect();
+        let mut cases: Vec<(String, Vec<VideoEffect>, BlendMode)> = KINDS
+            .iter()
+            .map(|k| {
+                let mut e = VideoEffect::new(k.kind, 1);
+                // 文字の出し方・消し方は、登場が終わればいつもの文字なので、途中で
+                if k.kind == EffectKind::TextShow {
+                    e.set("progress", 60.0);
+                }
+                (k.key.to_string(), vec![e], BlendMode::Normal)
+            })
+            .collect();
         // 値を変えたもの
         let with = |k: EffectKind, vals: &[(&str, f64)]| {
             let mut e = VideoEffect::new(k, 1);
@@ -4240,7 +5475,7 @@ mod tests {
             proxy: None,
             folder: None,
             fx: Some(lemonteavideo_core::SourceFx { crop: Some(lemonteavideo_core::Crop { x: s.0 / 2 & !1, y: 0, width: s.0 / 2 & !1, height: s.1 & !1 }), ..Default::default() }),
-            extra: Default::default(),
+            vr: None, extra: Default::default(),
         });
         // CPU と GPU のあいだにほかの試験が登録を戻すことがあるので、そろうまで数回（直す前は GPU が古いままで、何回でもそろわない）
         let mut stat = (0, 0.0, 0.0);
@@ -4779,7 +6014,7 @@ mod tests {
         let _lock = crate::tap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s2 = src.clone();
         let mut c = GpuCompositor::new(g.clone(), w, h, w, true, Box::new(move |_| Some(s2.clone()))).unwrap().with_tap();
-        crate::tap::want(&[("v".into(), src.clone())]);
+        crate::tap::want(&[("v".into(), src.clone(), (w, h))]);
         for t in [0.0, 0.5, 1.0] {
             let frames = vec![track(vec![layer(LayerContent::Media { media_id: "v".into(), time: t, still: false, native: 1.0 }, 1.0, None)])];
             let before = c.shared_frames();
@@ -4793,6 +6028,33 @@ mod tests {
             assert!((f.pts_secs - t).abs() < 0.04, "時刻 {} / {t}", f.pts_secs);
             let d = diff(&f.data, &out, 0);
             assert_eq!(d.0, 0, "合成の結果と違う (t={t}): {d:?}");
+            // タイルが小さければ、縮めてから渡す: 1 画素が、入る画素すべての平均
+            for (tile, tw, th) in [((160, 96), 160usize, 96usize), ((200, 200), 200, 120)] {
+                crate::tap::want(&[("v".into(), src.clone(), tile)]);
+                c.render_rgba(&frames, &mut out).unwrap();
+                let f = crate::tap::take("v", t, 1.0 / 30.0).0.expect("縮めたフレームがない");
+                assert_eq!((f.width as usize, f.height as usize), (tw, th));
+                let (kx, ky) = (w as f64 / tw as f64, h as f64 / th as f64);
+                let mut worst = 0.0f64;
+                for y in 0..th {
+                    for x in 0..tw {
+                        for ch in 0..3 {
+                            let (mut acc, mut sum) = (0.0, 0.0);
+                            for sy in (y as f64 * ky) as usize..(((y + 1) as f64 * ky).ceil() as usize).min(h as usize) {
+                                for sx in (x as f64 * kx) as usize..(((x + 1) as f64 * kx).ceil() as usize).min(w as usize) {
+                                    let part = |a: usize, i: usize, k: f64| ((a + 1) as f64).min((i + 1) as f64 * k) - (a as f64).max(i as f64 * k);
+                                    let g = part(sx, x, kx) * part(sy, y, ky);
+                                    acc += out[(sy * w as usize + sx) * 4 + ch] as f64 * g;
+                                    sum += g;
+                                }
+                            }
+                            worst = worst.max((acc / sum - f.data[(y * tw + x) * 4 + ch] as f64).abs());
+                        }
+                    }
+                }
+                assert!(worst <= 1.5, "{tw}x{th} が平均と {worst} 違う (t={t})");
+            }
+            crate::tap::want(&[("v".into(), src.clone(), (w, h))]);
         }
         crate::tap::want(&[]);
         let _ = std::fs::remove_file(&src);

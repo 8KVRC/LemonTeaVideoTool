@@ -427,6 +427,11 @@ impl SourceUi {
 }
 
 impl Review {
+    /// 1035i (アナログハイビジョンの世代) か。画素の縦横比 (`Detection::sample_aspect`) は、ファイルに書かれたものではなく、16:9 になる値
+    fn old_hd(&self) -> bool {
+        lemonteavideo_core::source::HIVISION_LINES.contains(&self.src.height) && self.det.as_ref().is_some_and(|d| d.interlaced() && d.sample_aspect.is_some())
+    }
+
     fn new(doc: &Doc, media_id: &str, path: PathBuf, det: Option<Detection>, from_import: bool) -> Review {
         let p = &doc.editor.project;
         let m = p.media(media_id);
@@ -551,6 +556,7 @@ impl Review {
                 for (k, order) in [FieldOrder::Tff, FieldOrder::Bff].into_iter().enumerate() {
                     let fx = SourceFx { deinterlace: method, field_order: Some(order), video_stream: track, ..Default::default() };
                     let Ok(mut d) = lemonteavideo_media::video::VideoDecoder::open_fx(&path, COMPARE_W, COMPARE_H, lemonteavideo_media::video::OutFormat::Rgba, false, Some(&fx)) else { return };
+                    d.use_own_matrix();
                     // シークバーの位置から（既定は素材の 1 割の位置 (10 秒まで)）
                     if start > 0.0 {
                         let _ = d.seek(start);
@@ -609,6 +615,7 @@ impl Review {
                 use lemonteavideo_media::video::{OutFormat, VideoDecoder};
                 let fx = SourceFx { tiles: Some(g), ..Default::default() };
                 let r = VideoDecoder::open_fx(&path, 2 * COMPARE_W, 2 * COMPARE_H, OutFormat::Rgba, false, Some(&fx)).and_then(|mut d| {
+                    d.use_own_matrix();
                     if at > 0.0 {
                         d.seek(at)?;
                     }
@@ -710,12 +717,15 @@ impl Review {
             (None, None) => "-".into(),
         };
         let file_par = self.det.as_ref().and_then(|d| d.sample_aspect);
+        let old_hd = self.old_hd();
+        let size = match self.det.as_ref().is_some_and(|d| d.interlaced()) {
+            true => crate::labels::footage_detail(s.width, s.height, true),
+            false => format!("{}x{}", s.width, s.height),
+        };
         ui.label(tf!(
-            "元の映像: {}x{} {}  ・  走査: {scan}  ・  ファイルの画素の縦横比: {}",
-            s.width,
-            s.height,
+            "元の映像: {size} {}  ・  走査: {scan}  ・  ファイルの画素の縦横比: {}",
             crate::labels::fps_label(s.frame_rate),
-            file_par.map(|a| format!("{}:{}", a.num(), a.den())).unwrap_or(tr!("1:1 (書かれていない)").into())
+            file_par.map(|a| format!("{}:{}{}", a.num(), a.den(), if old_hd { " (1035i)" } else { "" })).unwrap_or(tr!("1:1 (書かれていない)").into())
         ));
         if let Some([t, b, p, _]) = self.det.as_ref().and_then(|d| d.idet) {
             ui.label(RichText::new(tf!("フレームを調べた目安: TFF {t} / BFF {b} / プログレッシブ {p}")).small().color(weak));
@@ -751,6 +761,7 @@ impl Review {
         self.fx.pixel_aspect = v.sample_aspect;
         self.aspect = if v.sample_aspect.is_some() { AspectChoice::File } else { AspectChoice::Square };
         self.fx.field_order = None;
+        self.fx.turn = v.turn;
         // 解除はトラックの走査に合わせる（インターレースなら高品質、ほかは解除しない。調べた結果で比べる画面を出す）
         self.fx.deinterlace = if matches!(v.scan, Some(lemonteavideo_core::Scan::Interlaced(_))) { Deinterlace::Quality } else { Deinterlace::Off };
         self.compare = None;
@@ -804,12 +815,14 @@ impl Review {
             let cur = self.track();
             let mut pick = None;
             for (n, v) in self.tracks.iter().enumerate() {
+                let size = match v.scan {
+                    Some(lemonteavideo_core::Scan::Interlaced(_)) => crate::labels::footage_detail(v.width, v.height, true),
+                    _ => format!("{}x{}", v.width, v.height),
+                };
                 let label = format!(
-                    "{}: {} {}x{} {}{}",
+                    "{}: {} {size} {}{}",
                     n + 1,
                     v.codec,
-                    v.width,
-                    v.height,
                     crate::labels::fps_label(v.frame_rate),
                     if Some(v.stream_index) == self.default_track { tr!(" (既定)") } else { "" }
                 );
@@ -863,11 +876,17 @@ impl Review {
         ui.separator();
 
         // ---- 画素の縦横比 ----
+        let old_hd = self.old_hd();
         ui.label(RichText::new(tr!("比率 (画素の縦横比)")).strong());
         ui.radio_value(&mut self.aspect, AspectChoice::Square, tr!("そのまま (正方形の画素)"));
         if let Some(a) = file_par {
             let dar = SourceFx { pixel_aspect: Some(a), ..Default::default() }.display_aspect(s.width, s.height);
-            ui.radio_value(&mut self.aspect, AspectChoice::File, tf!("ファイルの情報 (画素 {}:{}、全体 {:.3}:1)", a.num(), a.den(), dar.as_f64()));
+            if old_hd {
+                ui.radio_value(&mut self.aspect, AspectChoice::File, tf!("1035i の比率 (画素 {}:{}、全体 {:.3}:1)", a.num(), a.den(), dar.as_f64()));
+                ui.label(RichText::new(tr!("1035i はアナログハイビジョンの世代の形で、1035 本で 16:9 の絵です。縦に伸ばして 1920x1080 にするのが正しい見え方です")).small().color(weak));
+            } else {
+                ui.radio_value(&mut self.aspect, AspectChoice::File, tf!("ファイルの情報 (画素 {}:{}、全体 {:.3}:1)", a.num(), a.den(), dar.as_f64()));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             for (w, h) in DISPLAY_ASPECTS {
@@ -903,6 +922,9 @@ impl Review {
             }
             ui.radio_value(&mut self.crop, CropChoice::Custom, tr!("数値で"));
         });
+        if self.crop != CropChoice::None && !self.fx.turn.is_none() {
+            ui.label(RichText::new(tr!("位置と大きさは、向きを直す前の映像でのものです")).small().color(weak));
+        }
         if self.crop == CropChoice::Custom {
             let c = &mut self.custom_crop;
             ui.horizontal_wrapped(|ui| {
@@ -1126,7 +1148,7 @@ impl Review {
                 c.playing = false;
                 c.index = (c.index + 1) % n;
             }
-            ui.label(RichText::new(tf!("{} / {n} コマ (無音、{} で解除)", if n > 0 { c.index + 1 } else { 0 }, c.method.short())).small().weak());
+            ui.label(RichText::new(tf!("{} / {n} コマ (無音。{})", if n > 0 { c.index + 1 } else { 0 }, c.method.short())).small().weak());
         });
     }
 }
@@ -1166,7 +1188,7 @@ pub fn auto_fx(doc: &Doc, media_id: &str, d: &Detection) -> (SourceFx, bool) {
 
 /// タイムライン設定が素材の処理前の形 (大きさ・フレームレート) か（読み込んだときに、この素材に合わせたもの）
 pub fn timeline_from(cur: &lemonteavideo_core::SequenceSettings, v: &lemonteavideo_core::VideoInfo) -> bool {
-    let s = lemonteavideo_media::builder::settings_for(v);
+    let s = lemonteavideo_media::builder::settings_for(&v.upright());
     (cur.width, cur.height, cur.frame_rate) == (s.width, s.height, s.frame_rate)
 }
 
@@ -1233,6 +1255,10 @@ pub fn badge(m: &lemonteavideo_core::Media) -> Option<String> {
     if !fx.plugins.is_empty() {
         v.push(tr!("プラグイン").into());
     }
+    // ファイルに書かれたとおりなら、知らせるまでもない
+    if fx.turn != m.info.as_ref().and_then(|i| i.video.as_ref()).map(|v| v.turn).unwrap_or_default() {
+        v.push(tr!("向き").into());
+    }
     if let Some(g) = fx.tiles {
         v.push(tf!("{}x{} タイル", g.cols, g.rows));
     }
@@ -1241,5 +1267,5 @@ pub fn badge(m: &lemonteavideo_core::Media) -> Option<String> {
     } else if let Some(i) = fx.video_stream {
         v.push(tf!("映像トラック #{i}"));
     }
-    Some(v.join(tr!("・")))
+    (!v.is_empty()).then(|| v.join(tr!("・")))
 }

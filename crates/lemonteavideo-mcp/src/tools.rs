@@ -47,7 +47,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - trim_clips {timeline_id, trims: [{clip_id, start?, source_in?, duration?}, ..]}  複数のクリップをまとめてトリム (すべて変えてから重なりを確かめる。隣り合うクリップの境目を動かすときに: 片方を伸ばし、もう片方を同じだけ削る)
 - set_clip_transform {timeline_id, clip_id, transform: {x, y, scale, rotation_deg, opacity, aspect_x?, aspect_y?} | null}  x,y は画面中央からのピクセル、scale 1 は素材の解像度どおり (素材の 1 画素 = タイムラインの 1 画素)。aspect_x・aspect_y は表示比率 (横・縦の倍率。scale に掛ける。0〜100、省略は 1。横だけ・縦だけ伸び縮みさせる。文字は比率の形で文字そのものを描くのでにじまない。0 で見えない)。1 つだけ変えるなら set_clip_values (例 [["aspect_y", 0.2]])。文字のクリップの scale は style の size・outline_width に繰り入れて 1 にする (文字の大きさは set_clip_text の size で)
 - set_clip_transition {timeline_id, clip_id, edge: "in"|"out", audio: false|true, transition: {kind, duration} | null}
-    映像 kind: cross_dissolve / dip_to_black / dip_to_white / wipe_right / wipe_left / wipe_down / wipe_up / push_left / push_right / glass_shatter (ガラスが割れる)、音声 kind: constant_power / constant_gain。
+    映像 kind: cross_dissolve / dip_to_black / dip_to_white / wipe_right / wipe_left / wipe_down / wipe_up / push_left / push_right / glass_shatter (ガラスが割れる。2 秒くらいが見やすい)、飾りのあるもの (2 秒くらいが見やすい) shooting_star (流れ星) / cat (猫) / hearts (ハート) / paw_prints (肉球) / sakura (桜吹雪) / glitter (きらめき) / bubbles (シャボン玉) / fireworks (花火) / ribbons (リボン) / snow_crystals (雪の結晶) / music_notes (音符) / rainbow (にじ) / penlights (ペンライト) / kaleidoscope (万華鏡) / magic_circle (魔法陣) / watercolor (水彩) / lemon (レモン) / orange (オレンジ) / apple (りんご) / grapes (ぶどう) / pineapple (パイナップル) / peach (桃) / cherries (さくらんぼ) / carrot (にんじん)、前の映像が形になるもの (2 秒くらいが見やすい) page_turn (ページめくり) / curtain (カーテン) / zipper (ファスナー) / puzzle (パズル)、音声 kind: constant_power / constant_gain。
     頭(in)は直前のクリップと隣接していれば切れ目を中心に切り替え、なければフェードイン。out はフェードアウト (後ろにクリップが接している所の out は、次のクリップの in として付く)。長さはクリップ (切れ目では前後の短い方) まで
 - 文字: add_clip の source に {"type":"text","text":"本文","style":{size, color:"#FFFFFF", outline_color, outline_width, align, v_center: "line"|"ink", x, y, font, shadow: {color:"#000000", blur, opacity, distance, angle}, brightness, vertical, parts, underline}} (brightness は HDR のタイムラインでの文字の白の明るさ nits。省略は 203) (v_center は縦の中心: line = 行の高さの真ん中 (既定) / ink = 描かれた字の上端〜下端の真ん中。数字・大文字だけを真ん中に置くとき) (font はフォントのフォルダのファイル名か絶対パス。.ttc の 2 つ目以降の書体は "YuGothM.ttc#1" のように #番号。空なら既定)
     parts = 文字の要素 (一部の字だけの色): [{color: "#RRGGBB", find: "github" か ["/", "."] (その文字のあるところすべて) | ranges: [[始まり, 終わりの次], ..] (字の番号。0 から。改行も 1 文字), gradient?: {color: 終わりの色, angle?: 度 (0 = 左 → 右、90 = 上 → 下), repeat?: くり返しの回数, speed?: 流れる速さ} (color からの 2 色のグラデーション。行ごとに要素の端から端まで。下線もこの色なら下線の端から端まで。repeat が 0 より大きければ (50 まで)、文字全体の端から端までに color → 終わりの色 → color をなめらかにその回数くり返し、speed (1 秒に何回分。±20 まで。負なら逆向き) で angle の向きへ流れ続ける。例 repeat 1、speed 0.25 で 4 秒で一回り), underline?: true (下線もこの色にする)}, ..]。離れた字も 1 つの要素にまとめられ、色には要素ごとにキーフレームを打てる (set_clip_keyframes の param "part{id}.color"。グラデーションは "part{id}.end_color"・"part{id}.angle" も。id は省くと 1 から付く)。重なる字は後ろの要素のもの
@@ -61,6 +61,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - set_track_matte {timeline_id, track_id, matte: {track_id, mode: "alpha"|"alpha_inverted"|"luma"|"luma_inverted"|"luma_on_black"} | null}  luma_on_black = 黒い背景で録画した映像 (OBS の録画など) を、アルファマットの明るさで切り抜く。半透明の縁が暗くならないように、黒と混ざる前の色に戻す
 - patch_timeline_settings {timeline_id, settings: {変える項目だけ}, adjust?: fill|fit|width|frame}  タイムラインの設定の、書いた項目だけを変える (書かなかった項目は今のまま。こちらを使う)。項目の名前と今の値は get_timeline の「設定」(JSON):
     width, height, frame_rate ("60"・"30000/1001")、sample_rate、color_space: bt709|bt601|bt2020|bt2020_pq|bt2020_hlg、chroma: yuv420|yuv422|yuv444、bit_depth: "8"|"10"、
+    vr: flat|180_lr|180|360|360_tb|360_lr (タイムラインの絵が VR の映像か、その種類。VR の映像は全体に貼り、文字・画像・普通の動画は空間に浮かぶ平らな画面になる。書き出しに、VR の動画と見分けるためのメタデータも付ける)、vr_ipd: 瞳孔間距離 (mm。0〜500、既定 64。立体の VR で、平らな絵とトランジションの飾りに付ける左右の目の視差)、
     color_extended、edit_extended、non_drop_frame、loudness: {target_lufs: -14 | null, peak_db: -1 | null}、audio_processing: bit_perfect|float32|float64、audio_priority、audio_layout: mono|stereo|2.1|3.0|quad|5.0|5.1|6.1|7.1、
     color_working: timeline|aces_cct、color_output、color_hdr_peak、hdr_mastering ({primaries: display_p3|bt2020, max_nits, min_nits, max_cll, max_fall}。PQ の書き出しに付けるマスタリングの情報。null で自動 = 最大は color_hdr_peak)、color_groups (グループのグレード。配列全体の置き換え。クリップの color.group が指しているグループは消せない)、audio_plugins (タイムライン全体の音声のエフェクト。set_timeline_plugins と同じ)。
     adjust を付けると解像度が変わったときに配置を合わせる (このタイムラインのクリップの拡大・位置、文字の大きさ・位置を倍率で直す。縦横比が変わるときの倍率は fill = 画面を埋める (幅と高さの比の大きい方)、fit = 画面に収める (小さい方)、width = 幅の比、frame = 16:9 の枠 (16:9 (縦長は 9:16) の素材が画面を埋める大きさの比。比率だけ変えるなら 1 倍)。縦横比が変わらないときはどれでも解像度の比。このタイムラインを使うグループのクリップは拡大を逆に直す)。
@@ -76,19 +77,23 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - patch_clip_color {timeline_id, clip_id, color: {変える項目だけ}}  (MCP からの操作だけの書き方) 今の色補正に color の項目を重ねる (オブジェクトの中も項目ごと。配列 (nodes・curves の点など) は置き換え。null の項目は消す)。例 {"exposure": 0.5}
 - set_clip_chroma_key {timeline_id, clip_id, key: {color: "#00B140", tolerance, softness?, spill?} | null}  映像のクリップのクロマキー (指定の色を透明にして下のトラックと重ねる)。色拡張がオフでも使える。color はキーの色 (緑 #00B140・青 #0047BB・任意)、tolerance = 許容の幅、softness = 境界のぼかし、spill = スピル除去 (すべて 0〜100)。tolerance は省けない。softness・spill は省くと 0 (GUI で付けたときの値は tolerance 30・softness 10・spill 0)。spill は色を変えるので color_extended が true のときだけ付けられる。null で外す
 - set_clip_keyframes {timeline_id, clip_id, param, keyframes: [{time, value, interp?, handles?}, ..]}  編集拡張 (edit_extended が true のタイムラインだけ)。値 param のキーフレームの列を置き換える ([] で外す。外すと最初の値が固定の値として残る)。
-    param: fx{id}.{値の名前} (映像のエフェクトの数の値。例 "fx1.radius"・"fx2.progress"。色の値は 0xRRGGBBAA の数) / x / y (位置、画面中央からのピクセル) / scale (1 = 素材の解像度どおり) / rotation (度) / opacity (0〜1) / aspect_x・aspect_y (表示比率の横・縦の倍率。1 = そのまま、0〜100) / volume (dB) / exposure・contrast・saturation・temperature・tint・lift_cb・lift_cr・lift_luma・gamma_cb・gamma_cr・gamma_luma・gain_cb・gain_cr・gain_luma (-100〜100)・lut_strength (0〜100) (色補正。color_extended も true のとき) / curves・lut_file (形の値: トーンカーブの形・LUT のファイル。value は色補正の curve_keys / lut_keys の番号 (0 から)、-1 はその時刻の形 (キーフレームがなければ固定の curves / lut) を写した新しい形。区間は前後の形・LUT を割合で混ぜる (bezier の dy は割合 0〜1 の差)。打ったあとに番号はキーフレームの順に振り直し、使わない形は消える。形を変えるには get_timeline で番号を見て set_clip_color / patch_clip_color の curve_keys / lut_keys を書き換える。[] で外すと頭の形が固定の値に残る) / text_size・outline_width・shadow_blur・shadow_distance (px)・line_height (倍率)・shadow_opacity (0〜100)・shadow_angle (度)・text_color・part{id}.color・part{id}.end_color (文字の要素の色・グラデーションの終わりの色。向きは part{id}.angle (度))・outline_color・shadow_color (色。value は "#RRGGBB" / "#RRGGBBAA" の文字か 0xRRGGBBAA の数。区間は変わり方の割合で色を混ぜ、bezier の dy は割合 0〜1 の差) (文字のクリップだけ。シャドウの値を打つとシャドウが付く) / key_color (クロマキーの色。value は text_color と同じく "#RRGGBB" か 0xRRGGBBFF の数。区間は割合で色を混ぜる)・key_tolerance・key_softness・key_spill (0〜100。クロマキーを付けたクリップだけ。key_spill は color_extended も true のとき) / stabilize_strength (手ブレ補正の強さ 0〜100%。揺れを打ち消す割合。解析の結果と拡大率はそのまま。手ブレ補正を付けたクリップだけ) / pan_x・pan_y (パンの左右・前後 -100〜100。音声トラックの素材のクリップだけ。打つと pan も付く)。volume・pan_x・pan_y 以外は映像のクリップだけ
+    param: fx{id}.{値の名前} (映像のエフェクトの数の値。例 "fx1.radius"・"fx2.progress"。色の値は 0xRRGGBBAA の数) / x / y (位置、画面中央からのピクセル) / scale (1 = 素材の解像度どおり) / rotation (度) / opacity (0〜1) / vr_yaw・vr_pitch・vr_roll (VR の切り出しの向きと傾き。度) / vr_fov (画角。度) / aspect_x・aspect_y (表示比率の横・縦の倍率。1 = そのまま、0〜100) / volume (dB) / exposure・contrast・saturation・temperature・tint・lift_cb・lift_cr・lift_luma・gamma_cb・gamma_cr・gamma_luma・gain_cb・gain_cr・gain_luma (-100〜100)・lut_strength (0〜100) (色補正。color_extended も true のとき) / curves・lut_file (形の値: トーンカーブの形・LUT のファイル。value は色補正の curve_keys / lut_keys の番号 (0 から)、-1 はその時刻の形 (キーフレームがなければ固定の curves / lut) を写した新しい形。区間は前後の形・LUT を割合で混ぜる (bezier の dy は割合 0〜1 の差)。打ったあとに番号はキーフレームの順に振り直し、使わない形は消える。形を変えるには get_timeline で番号を見て set_clip_color / patch_clip_color の curve_keys / lut_keys を書き換える。[] で外すと頭の形が固定の値に残る) / text_size・outline_width・shadow_blur・shadow_distance (px)・line_height (倍率)・shadow_opacity (0〜100)・shadow_angle (度)・text_color・part{id}.color・part{id}.end_color (文字の要素の色・グラデーションの終わりの色。向きは part{id}.angle (度))・outline_color・shadow_color (色。value は "#RRGGBB" / "#RRGGBBAA" の文字か 0xRRGGBBAA の数。区間は変わり方の割合で色を混ぜ、bezier の dy は割合 0〜1 の差) (文字のクリップだけ。シャドウの値を打つとシャドウが付く) / key_color (クロマキーの色。value は text_color と同じく "#RRGGBB" か 0xRRGGBBFF の数。区間は割合で色を混ぜる)・key_tolerance・key_softness・key_spill (0〜100。クロマキーを付けたクリップだけ。key_spill は color_extended も true のとき) / stabilize_strength (手ブレ補正の強さ 0〜100%。揺れを打ち消す割合。解析の結果と拡大率はそのまま。手ブレ補正を付けたクリップだけ) / pan_x・pan_y (パンの左右・前後 -100〜100。音声トラックの素材のクリップだけ。打つと pan も付く)。volume・pan_x・pan_y 以外は映像のクリップだけ
     time はクリップの素材の中の時刻 (source_in と同じ基準。タイムラインの時刻 t なら source_in + (t - start) × speed。静止画 (freeze) のクリップは時刻によらず source_in の値)。get_timeline のキーフレームの時刻はタイムラインの時刻 (start + (time - source_in) / speed)。タイムラインの時刻で打つなら set_clip_values の at が確実キーフレームのある値は、クリップの固定の値 (transform・gain_db・color) の代わりにこの曲線を使う (最初より前は最初の値、最後より後は最後の値)
     interp は次のキーフレームまでの変わり方 (補間): linear (既定) / ease_in (ゆっくり始まる) / ease_out (ゆっくり終わる) / ease_in_out / bezier / hold (補間なし。次まで値を保ち段差で切り替わる)。
     handles は bezier のハンドル [x1, dy1, x2, dy2]: x1・x2 は区間の長さに対する割合 (0〜1)、dy1 はこのキーフレームの値からの差、dy2 は次のキーフレームの値からの差 (省略で直線)
 - set_clip_effects {timeline_id, clip_id, effects: [{id, kind, off?, values: {名前: 値 (色は "#RRGGBB")}}, ..]}  映像のクリップの映像のエフェクトの列を置き換える ([] で外す)。上から順に、クリップを描いた絵 (位置・拡大・回転のあと) に掛ける。
     kind と values の名前・範囲は list_effects で見る (例: blur {radius}、glow {threshold, radius, intensity, color}、gradient_map {dark, mid, light, use_mid, amount}、mask {shape, x, y, width, height, roundness, feather, invert}、
-    transform_3d {rot_x, rot_y, distance, pivot_x, pivot_y}、tile {count_x, count_y, mirror, offset_x, offset_y}、noise、scanlines、mosaic、text_animate・text_path・text_karaoke {progress, color, edge, edge_color, feather, wipe_unit (0 滑らか / 1 1 文字ずつ / 2 単語ずつ), direction (0 左から / 1 右から), timing (0 キーフレーム / 1 クリップの長さに合わせる), lead_in, lead_out (秒)}・text_animate の timing・in_secs・out_secs・tint・tint_color・text_gradient {start_color, end_color, angle, span, target}・text_border {color, border} (文字のクリップだけ))。省いた値は既定の値。
+    transform_3d {rot_x, rot_y, distance, pivot_x, pivot_y}、tile {count_x, count_y, mirror, offset_x, offset_y}、noise、scanlines、mosaic、text_animate・text_path・text_karaoke {progress, color, edge, edge_color, feather, wipe_unit (0 滑らか / 1 1 文字ずつ / 2 単語ずつ), direction (0 左から / 1 右から), timing (0 キーフレーム / 1 クリップの長さに合わせる), lead_in, lead_out (秒)}・text_animate の timing・in_secs・out_secs・tint・tint_color・text_gradient {start_color, end_color, angle, span, target}・text_border {color, border}・text_show {show_in, in_secs, show_out, out_secs, unit, intensity, palette, color, seed} (文字のクリップだけ))。省いた値は既定の値。
+    text_show は題名・曲名などの出し方・消し方 (キーフレームは要らない。クリップの頭と終わりに合わせて動く)。show_in (登場)・show_out (退場) は 0 なし / 1 星くず / 2 流れ星 / 3 光でなぞる / 4 ぷるん / 5 花びら / 6 にじみ / 7 きらめき / 8 ネオン / 9 水面 / 10 シャボン玉 / 11 音符 / 12 線から / 13 グリッチ / 14 折り紙 / 15 歩く猫 / 16 手書き / 17 タイプライター / 18 レモン / 19 オレンジ / 20 りんご / 21 ぶどう / 22 パイナップル / 23 桃 / 24 さくらんぼ / 25 にんじん、in_secs・out_secs は長さ (秒)、palette 1 で飾りを color の色にそろえる
     id はクリップの中で一意な 1〜65535 (0 なら付け直す)。キーフレームはエフェクトの id に付くので、並べ替えても付いたまま。外したエフェクトのキーフレームは消える
 - set_clip_blend {timeline_id, clip_id, blend}  合成モード: normal / add / screen / multiply / overlay / difference / lighten / darken (このクリップのトラックの絵を下のトラックに重ねるときの色の混ぜ方)
 - patch_clip_keyframes {timeline_id, clip_id, param, interp?, handles?, from?, to?}  値 param のキーフレームの、書いた項目だけを変える (時刻と値はそのまま。補間を変えるだけならこちら)。from〜to (素材の中の時刻、set_clip_keyframes の time と同じ基準。両端を含む。省くと端まで) にあるキーフレームから始まる区間を変える (最後のキーフレームは区間がないので変えない)。interp は set_clip_keyframes と同じ。bezier にしてハンドルがない区間には直線に沿うハンドルが付く。handles を書くとハンドルも置き換える。例 {"param": "x", "interp": "ease_in_out"} ですべての区間をイーズイン・アウトに
 - set_clip_values {timeline_id, clip_id, at, values: [["x", 100], ["opacity", 0.5], ..]}  値を変える。キーフレームのある値はタイムラインの時刻 at にキーフレームを置き (あれば値を変える)、ない値は固定の値を変える
 - set_clip_link {timeline_id, clip_ids, link: "任意の文字列" | null}  同じ link のクリップ (同じ素材の映像と音声など) は GUI で一緒に動く
 - set_clip_stabilize {timeline_id, clip_id, stabilize: {smooth_secs (0.2〜5、既定 1), zoom? (拡大率。省略は自動), strength? (強さ 0〜100%。揺れを打ち消す割合。省略は 100)} | null}  手ブレ補正。補正には素材の動きの解析が要る (解析は動画編集の画面の「手ブレ補正」でだけできる。get_timeline に解析の有無が出る。解析のない所は補正なしで書き出される)
+- set_media_vr {media_id, vr: "180_lr"|"180"|"360"|"360_tb"|"360_lr"|"flat" | null}  素材が VR の映像か、その種類を決める (null はファイルのメタデータのとおり)。録画ソフトで録ったままの動画にはメタデータがないので、利用者に確かめて決める。VR のタイムライン (設定の vr) では、VR の素材は全体に貼り (種類が違えば合わせ直す)、普通の動画・画像・文字は、空間に浮かぶ平らな画面として両目に置く
+- set_clip_vr {timeline_id, clip_id, vr: {kind: "flat", yaw?, pitch?, roll?, fov?, distance?} | null}  VR のタイムラインで、平らなクリップ (文字・画像・普通の動画) を空間に置く向き (度。右・上が正)・大きさ (fov = 16:9 の画面の幅が何度に見えるか。10〜150)・距離 (メートル。0.3〜100。両目の視差。人や物より手前の文字は、それより近くに)。付けていないクリップは正面の 2 m 先に 60 度の大きさ。VR の素材のクリップに kind を VR の種類にして付けると、VR のタイムラインでは球を回して正面と水平を直す
+- set_clip_vr {timeline_id, clip_id, vr: {kind: "180_lr"|"180"|"360"|"360_tb"|"360_lr", right_eye?, yaw?, pitch?, roll?, fov?} | null}  普通のタイムラインで、VR の映像 (180 度・360 度の正距円筒) のクリップを、普通のカメラで撮ったような画面に切り出す。kind は映像に入っている景色 (素材の一覧に VR とあればそれ)。yaw (右が正)・pitch (上が正、-90〜90)・roll (絵を時計回り) は度、fov は画面の長い方の辺の画角 (10〜150、既定 90)。切り出した画面はタイムラインと同じ大きさになり、位置・大きさ・エフェクト・色補正はその画面に掛かる。手ブレ補正は掛からない。向きと画角を動かすには set_clip_keyframes の vr_yaw・vr_pitch・vr_roll・vr_fov (平らなクリップは vr_distance も)。切り出した画面は平らなので、タイムラインの設定の vr は "flat" にする (VR のままだと、書き出した動画に VR のメタデータが付く)
 外部プラグイン (OpenFX・LTV・CLAP・VST3。使えるものと値は list_plugins):
 - set_timeline_plugins {timeline_id, effects: [..]}  タイムライン全体の音声のプラグインのエフェクト (形は set_clip_plugins と同じ。[] で外す)。全部のトラックを混ぜた音に上から順に掛かり、そのあとに書き出しの音量の仕上げ (loudness) が掛かる (マスターのリミッターなど。loudness をオフにすると、ここのエフェクトが最後)。
     今の列は get_timeline の「設定」の audio_plugins (patch_timeline_settings の audio_plugins でも変えられる)。keyframes の time はタイムラインの時刻。掛かるのはそのタイムラインを再生・書き出すときだけ (グループとして使ったときは掛からない)。bit_perfect では掛からない
@@ -106,7 +111,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - rename_markers_by_color {timeline_id, color?, names: [..]}  色 color のマーカー (省略するとすべてのマーカー) に時刻順で names を 1 つずつ付ける (セトリの曲名など。既定の色は yellow。名前が多ければ余りは使わず、少なければ残りはそのまま)。1 回の取り消しで戻る
 タイムラインとグループ (プロジェクトの中に素材・グループ・タイムラインがある。内部では sequence と呼ぶ。素材やグループをタイムラインに置く):
 - 素材のフォルダ (プロジェクトの中だけの分類): add_folder {name, parent?} / rename_folder {folder_id, name} / remove_folder {folder_id, contents?} (contents: true で中の素材・フォルダもいっしょに消す。置かれている素材が中にあれば断る。false (既定) は中身をひとつ上へ) / move_to_folder {media_ids?, folder_ids?, folder (null で一番上)}
-- 一覧の並び (手動の並びのとき。編集の中身は変わらない): reorder_media {media_ids, before? (この素材の前へ。省略で最後)} / reorder_timelines {timeline_ids, before?}
+- 一覧の並び (手動の並びのとき。編集の中身は変わらない): reorder_media {media_ids, before? (この素材の前へ。省略で最後)} / reorder_folders {folder_ids, before?} (フォルダの並び。入っている所は move_to_folder) / reorder_timelines {timeline_ids, before?}
 - 素材のファイルの場所を変える (移した素材・見つからない素材): relink_media {media_id, path (新しいファイルの絶対パス), allow_different?}  クリップ・同期・文字起こしはそのまま。前と中身の違うファイルは、違う所を答えて断る (それでも使うなら allow_different: true)。プロキシも新しい場所の Proxies から探す
 - 素材を外す: remove_media {media_ids} (ファイルは消さない。その素材の文字起こしも消える。タイムラインなどに置かれている素材があれば断る)
 - create_group {name, media_ids, settings?}  素材を前から並べたグループを作る (映像 Video 1、音声 Audio 1〜)。本体 X.mov とアルファマット X.alpha.mov (白黒の映像) を一緒に渡すと、マットをトラックマットに設定して本体を透明にする
@@ -318,6 +323,7 @@ pub fn list() -> Vec<Value> {
                 "from": time.clone(), "duration": time,
                 "use_proxy": {"type": "boolean", "description": "プロキシから書き出す (下書き用、速い)"},
                 "audio_codec": {"type": "string", "enum": ["pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_f64le"], "description": "音声の PCM の深度 (master・wav のみ。既定 pcm_s16le。16 ビット以下はディザを掛ける。pcm_f64le は音声の内部処理が 32-bit float のタイムラインでは断る。タイムラインがビットパーフェクトなら素材と同じ深度になる)"},
+                "multipass": {"type": "boolean", "description": "マルチパス: 最初から最後まで 2 回通して、ビットレートをうまく割り振る (既定 false。CPU のエンコーダーの一部だけで、対応していなければ断る。時間は 2 倍近く掛かる)"},
                 "no_audio": {"type": "boolean", "description": "音声なし: 音声トラックを入れずに、映像だけを書き出す (既定 false。wav では断る。audio_codec は使わない)"},
                 "decode": {"type": "string", "enum": ["cpu", "auto", "gpu"], "description": "動画の素材を何で読むか。auto (既定、書き出し画面と同じ): 素材を開くたびに GPU のメモリ (VRAM) の空きを確かめ、合成の分を残して足りる間は GPU のデコーダー、足りなくなったら CPU (空きが分からない環境では CPU)。cpu: すべて CPU。gpu: すべて GPU のデコーダー (8K などが多いと VRAM が足りず遅くなることがある)。どの素材をどちらで読んだかは結果に出る"},
                 "chapters": {"type": "boolean", "description": "チャプター (マーカー) を動画に埋め込む (既定 true)"},
@@ -381,6 +387,8 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 
 /// 画面から受け取ったプロジェクトの写し
 struct Snapshot {
+    /// 画面で開いているプロジェクトの番号 (開き直すと変わる。前の版の画面にはない)
+    doc: Option<u64>,
     project: Project,
     seq_id: String,
     time: f64,
@@ -389,7 +397,7 @@ struct Snapshot {
 fn snapshot(c: &mut Client) -> Result<Snapshot> {
     let v = c.call("snapshot", &json!({}))?;
     let project: Project = serde_json::from_str(v.get("project").and_then(Value::as_str).context("snapshot の形式が違います")?)?;
-    Ok(Snapshot { project, seq_id: v.get("seq_id").and_then(Value::as_str).unwrap_or_default().to_string(), time: v.get("time").and_then(Value::as_f64).unwrap_or(0.0) })
+    Ok(Snapshot { doc: v.get("doc").and_then(Value::as_u64), project, seq_id: v.get("seq_id").and_then(Value::as_str).unwrap_or_default().to_string(), time: v.get("time").and_then(Value::as_f64).unwrap_or(0.0) })
 }
 
 fn as_text(v: Value) -> String {
@@ -450,7 +458,12 @@ impl Server {
             "transcribe" => {
                 let snap = snapshot(c)?;
                 let (cmd, note) = ops::transcribe_command(&snap.project, a)?;
-                let r = as_text(c.call("edit", &json!({"commands": [cmd]}))?);
+                // 文字起こしには何分もかかる。その間に画面で別のプロジェクトに替わっていたら、入れない (素材の ID は重なることがある)
+                let mut edit = json!({"commands": [cmd]});
+                if let Some(id) = snap.doc {
+                    edit["doc"] = json!(id);
+                }
+                let r = as_text(c.call("edit", &edit)?);
                 Ok(format!("{note}。{}get_transcript で内容を確認できます", r.replace("1: OK 作成 ", "作成 ").trim_end().to_string() + "。").into())
             }
             "export_video" => {
@@ -537,6 +550,7 @@ impl Server {
         for n in lemonteavideo_plugin::import::restore_missing(&mut p, &lemonteavideo_media::ffmpeg_exe::find()) {
             note += &format!("({n})\n");
         }
+        lemonteavideo_media::vr::read_marks(&mut p);
         if r.migrated {
             note += "(古い形式から変換して読み込みました)\n";
         }

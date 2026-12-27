@@ -26,6 +26,7 @@ fn info(w: u32, h: u32) -> MediaInfo {
             color_space: None,
             scan: None,
             sample_aspect: None, hdr: None,
+            vr: Default::default(), turn: Default::default(),
         }),
         audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
     }
@@ -49,7 +50,7 @@ fn multicam(size_a: (u32, u32)) -> Mc {
     let add = |ed: &mut Editor, p: &str, i: MediaInfo| ed.apply(Command::AddMedia { path: p.into(), info: Some(i), proxy: None, fingerprint: None }).unwrap().created[0].clone();
     let m1 = add(&mut ed, "a", info(size_a.0, size_a.1));
     let m2 = add(&mut ed, "b", info(640, 360));
-    let na = |m: &String| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO };
+    let na = |m: &String| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None };
     let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(&m1), na(&m2)], settings: Some(settings()) }).unwrap().created[0].clone();
     let o = ed.apply(Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc.clone(), audio_mode: MulticamAudioMode::FollowVideo }).unwrap();
     let (tl, vt) = (o.created[0].clone(), o.created[1].clone());
@@ -305,7 +306,7 @@ fn other_video_stream_angle_uses_its_size() {
     let v = two.video.clone().unwrap();
     two.video_tracks = vec![v.clone(), VideoInfo { stream_index: 2, width: 1280, height: 720, ..v }];
     let m = ed.apply(Command::AddMedia { path: "ts".into(), info: Some(two), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-    let na = NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO };
+    let na = NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None };
     let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na], settings: Some(settings()) }).unwrap().created[0].clone();
     let o = ed.apply(Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc.clone(), audio_mode: MulticamAudioMode::FollowVideo }).unwrap();
     let tl = o.created[0].clone();

@@ -102,7 +102,11 @@ pub fn load_from_str(s: &str) -> Result<(Project, LoadReport), LoadError> {
     // 手書き・AI が作ったファイルで通し番号がない・小さいとき、もうある ID を新しいものに付けない
     p.next_id = p.next_id.max(max_id + 1);
     let converted = migrate_legacy_multicam(&mut p);
-    split_multicam_audio(&mut p);
+    // 音声トラックのないマルチカメラは、1.0.0 より前の形式か、利用者が音声トラックを全部消したもの。版の書いてあるファイル（1.0.0 から
+    // いつも書いている）は後ろのほうなので、音声を作り直さない
+    if p.app_version.trim().is_empty() || p.sequences.iter().flat_map(|s| &s.tracks).any(|t| t.legacy_audio_off) {
+        split_multicam_audio(&mut p);
+    }
     add_group_audio_clips(&mut p, &converted);
     // 文字のクリップの拡大は大きさに繰り入れる（前の版で拡大していた文字）
     for s in &mut p.sequences {
@@ -373,6 +377,24 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// ファイル `path` を、別のファイルで置き換えられるか（ほかのソフトが、消されない開き方で開いていないか）。なければ Ok。
+/// 長い書き出しの前に確かめる（終わってから失敗すると、全部がむだになる）
+pub fn replaceable(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // DELETE だけを求めて開く。ほかのソフトが「消す」を許さずに開いていれば失敗する。中身は変わらない
+        o.access_mode(0x0001_0000).share_mode(7);
+    }
+    #[cfg(not(windows))]
+    o.write(true);
+    o.open(path).map(drop)
+}
+
 /// ディスクに書き終えてから置き換える。先に置き換えだけが記録されると、直後の停電・ブルースクリーンで、
 /// 前の中身も新しい中身も失う
 fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -465,16 +487,56 @@ fn update_relative_paths(p: &mut Project, project_dir: &Path) {
 /// 4. プロキシ: 元素材の隣の `Proxies/<名前>_Proxy.mkv`（なければ以前の `.mov` / `.mp4`）、素材の隣に書けないときのフォルダ（`spare_proxy_dir`）
 /// 5. プロジェクトのフォルダ・その中の `Proxies` フォルダにある同じ名前のファイル
 ///
+/// 素材に大きさの記録（`Media::fingerprint`）があるときは、上の順で最初に見つかったものの大きさが違えば、大きさの合うものを先にする。
+/// カメラは同じ名前のファイルを何度も作るので、フォルダごと移したプロジェクトの元の場所に、別の動画があることがある
+///
 /// 2 以外で見つかった場合は、もとのパスを `home_path` に残す（協力者が保存しても、元の PC で元の場所に戻れる）。
 ///
 /// LUT（`Project::lut_files`）も同じ順で探す（4 の代わりにプロジェクトのフォルダの `LUTs` フォルダ）。見つけた場所に、
 /// 同じパスを指すクリップ・ノード・グループ・キーフレームの LUT をすべて書き換える
+///
+/// 受け取ったプロジェクトをさらに別の人に渡して、戻ってきたとき（元の場所に戻った素材があるとき）は、最初に渡した人の記録と
+/// 場所も元に戻す（`Collaboration::received`。最初の人に返せるように）
 pub fn resolve_media_paths(p: &mut Project, project_dir: &Path) {
+    let away = |p: &Project| p.media.iter().filter(|m| m.home_path.is_some()).count() + p.media.iter().filter_map(|m| m.proxy.as_ref()).filter(|x| x.home_path.is_some()).count();
+    let before = away(p);
+    resolve_paths(p, project_dir);
+    if away(p) < before {
+        back_to_receiver(p);
+    }
+}
+
+fn back_to_receiver(p: &mut Project) {
+    let Some(r) = p.collaboration.as_mut().and_then(|c| c.received.take()) else { return };
+    for m in &mut p.media {
+        // 途中の人が別のファイルに差し替えた素材は、最初の人のファイルとは中身が違う
+        if m.extra.contains_key(crate::collab::REPLACED) {
+            continue;
+        }
+        let put = |home: &mut Option<String>, path: &str, old: Option<&String>| {
+            if let Some(o) = old.filter(|o| *o != path) {
+                *home = Some(o.clone());
+            }
+        };
+        put(&mut m.home_path, &m.path, r.media.get(&m.id));
+        if let Some(px) = &mut m.proxy {
+            put(&mut px.home_path, &px.path, r.proxies.get(&m.id));
+        }
+    }
+    for l in &mut p.lut_files {
+        if let Some(o) = r.luts.get(&l.path) {
+            l.home_path = Some(o.clone());
+        }
+    }
+    p.collaboration = Some(r.record);
+}
+
+fn resolve_paths(p: &mut Project, project_dir: &Path) {
     let mut moved: Vec<(String, String)> = Vec::new();
     for l in &mut p.lut_files {
         let before = l.path.clone();
         let luts_dir: Vec<PathBuf> = Path::new(&before).file_name().map(|n| project_dir.join("LUTs").join(n)).into_iter().collect();
-        resolve_one(&mut l.path, &mut l.home_path, l.relative_path.as_deref(), project_dir, luts_dir);
+        resolve_one(&mut l.path, &mut l.home_path, l.relative_path.as_deref(), project_dir, luts_dir, None);
         if l.path != before {
             moved.push((before, l.path.clone()));
         }
@@ -487,14 +549,15 @@ pub fn resolve_media_paths(p: &mut Project, project_dir: &Path) {
         });
     }
     for m in &mut p.media {
-        resolve_one(&mut m.path, &mut m.home_path, m.relative_path.as_deref(), project_dir, Vec::new());
+        let size = m.fingerprint.as_ref().map(|f| f.size);
+        let other = resolve_one(&mut m.path, &mut m.home_path, m.relative_path.as_deref(), project_dir, Vec::new(), size);
         // 変換した素材の元のファイル（中間ファイルがないときに作り直す元）
         if let Some(Value::Object(o)) = m.extra.get_mut(IMPORTED_FROM) {
             if let Some(mut orig) = o.get("original").and_then(Value::as_str).map(str::to_string) {
                 let rel = o.get("relative_original").and_then(Value::as_str).map(str::to_string);
                 // もとの場所を残す（別の PC で保存されて戻ってきても、元の PC で作り直せるように。`home_path` と同じ）
                 let mut home = o.get("home_original").and_then(Value::as_str).map(str::to_string);
-                resolve_one(&mut orig, &mut home, rel.as_deref(), project_dir, Vec::new());
+                resolve_one(&mut orig, &mut home, rel.as_deref(), project_dir, Vec::new(), None);
                 o.insert("original".into(), Value::String(orig));
                 match home {
                     Some(h) => drop(o.insert("home_original".into(), Value::String(h))),
@@ -503,6 +566,21 @@ pub fn resolve_media_paths(p: &mut Project, project_dir: &Path) {
             }
         }
         let media_path = m.path.clone();
+        // 元の場所には別の動画があった: プロキシも、そこのものは別の動画から作ったもの。選んだ素材の隣のものを使う
+        if other {
+            let near = m.proxy.as_ref().map(|px| match &px.source_fx {
+                None => proxy_path_candidates(Path::new(&media_path)),
+                sig => vec![proxy_output_path(Path::new(&media_path), sig.as_deref())],
+            });
+            match near.into_iter().flatten().find(|c| c.exists()) {
+                Some(c) => {
+                    let px = m.proxy.as_mut().unwrap();
+                    (px.path, px.home_path) = (c.to_string_lossy().into_owned(), None);
+                }
+                None => m.proxy = None,
+            }
+            continue;
+        }
         if let Some(px) = &mut m.proxy {
             // 映像の処理を焼き込んだプロキシは、同じ処理のものだけを代わりにする
             let mut conv = match &px.source_fx {
@@ -512,21 +590,36 @@ pub fn resolve_media_paths(p: &mut Project, project_dir: &Path) {
             if !Path::new(&px.path).exists() {
                 conv.extend(find_spare_proxy(Path::new(&media_path), px.source_fx.as_deref()));
             }
-            resolve_one(&mut px.path, &mut px.home_path, px.relative_path.as_deref(), project_dir, conv);
+            resolve_one(&mut px.path, &mut px.home_path, px.relative_path.as_deref(), project_dir, conv, None);
         }
     }
 }
 
-fn resolve_one(abs: &mut String, home: &mut Option<String>, rel: Option<&str>, dir: &Path, extra: Vec<PathBuf>) {
+/// `size`: 記録してある大きさ。ふつうの順で選ぶものと大きさが違い、合うものがほかにあれば、それを選んで true を返す
+fn resolve_one(abs: &mut String, home: &mut Option<String>, rel: Option<&str>, dir: &Path, extra: Vec<PathBuf>, size: Option<u64>) -> bool {
+    if let Some(size) = size {
+        let fits = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size);
+        let usual = home.as_deref().filter(|h| Path::new(h).exists()).or(Some(abs.as_str()).filter(|a| Path::new(a).exists())).map(PathBuf::from);
+        let name = Path::new(abs.as_str()).file_name().map(|n| n.to_os_string());
+        let near = [Some(PathBuf::from(abs.as_str())), rel.map(|r| dir.join(r)), name.map(|n| dir.join(n))];
+        // ふつうの順の最初のもの (元の場所か、相対パスか、プロジェクトのフォルダ)
+        let first = usual.or_else(|| near.iter().flatten().find(|p| p.exists()).cloned());
+        if let Some(other) = first.filter(|f| !fits(f)).and_then(|_| near.iter().flatten().find(|p| fits(p))) {
+            // 元の場所のものは別の動画なので、もう戻らない
+            *home = None;
+            *abs = std::path::absolute(other).unwrap_or_else(|_| other.clone()).to_string_lossy().into_owned();
+            return true;
+        }
+    }
     if let Some(h) = home.as_deref() {
         if Path::new(h).exists() {
             *abs = h.to_string();
             *home = None;
-            return;
+            return false;
         }
     }
     if Path::new(abs.as_str()).exists() {
-        return;
+        return false;
     }
     let name = Path::new(abs.as_str()).file_name().map(|n| n.to_os_string());
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -544,6 +637,7 @@ fn resolve_one(abs: &mut String, home: &mut Option<String>, rel: Option<&str>, d
         }
         *abs = std::path::absolute(&c).unwrap_or(c).to_string_lossy().into_owned();
     }
+    false
 }
 
 fn to_slash(p: PathBuf) -> String {
@@ -947,6 +1041,7 @@ mod tests {
             proxy: Some(ProxyRef { path: s(rec.join("Proxies").join("cam1_Proxy.mov")), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None }),
             folder: None,
             fx: None,
+            vr: None,
             extra: Default::default(),
         });
         let main_proj = main_dir.join("proj").join("a.ltvproj");

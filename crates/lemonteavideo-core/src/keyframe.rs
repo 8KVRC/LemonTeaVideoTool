@@ -90,6 +90,12 @@ pub enum Param {
     KeySpill,
     /// 手ブレ補正: 強さ（0〜100%。解析した揺れを打ち消す割合。拡大率は変えない）
     StabStrength,
+    /// VR での向き（度。右が正、上が正）・傾き（度。絵を時計回り）・画角（度）・距離（メートル。平らな画面を空間に置くとき）
+    VrYaw,
+    VrPitch,
+    VrRoll,
+    VrFov,
+    VrDistance,
     /// 音量（dB）
     Volume,
     /// パン: 左右（-100 = 左 〜 100 = 右。`Pan::x`）
@@ -142,7 +148,7 @@ impl<'de> Deserialize<'de> for Param {
 }
 
 impl Param {
-    pub const ALL: [Param; 42] = [
+    pub const ALL: [Param; 47] = [
         Param::X,
         Param::Y,
         Param::Scale,
@@ -165,6 +171,11 @@ impl Param {
         Param::KeySoftness,
         Param::KeySpill,
         Param::StabStrength,
+        Param::VrYaw,
+        Param::VrPitch,
+        Param::VrRoll,
+        Param::VrFov,
+        Param::VrDistance,
         Param::Volume,
         Param::PanX,
         Param::PanY,
@@ -208,6 +219,8 @@ impl Param {
     pub const SHADOW: [Param; 5] = [Param::ShadowColor, Param::ShadowOpacity, Param::ShadowBlur, Param::ShadowDistance, Param::ShadowAngle];
     /// クロマキーの値（クロマキーを付けているとき）
     pub const KEY: [Param; 4] = [Param::KeyColor, Param::KeyTolerance, Param::KeySoftness, Param::KeySpill];
+    /// VR での向きの値（クリップの `vr` があるとき）
+    pub const VR: [Param; 5] = [Param::VrYaw, Param::VrPitch, Param::VrRoll, Param::VrFov, Param::VrDistance];
     /// 色補正のすべて（映像のクリップ。色拡張がオンのとき）
     pub const COLOR: [Param; 15] = [
         Param::Exposure,
@@ -262,6 +275,11 @@ impl Param {
             Param::KeySoftness => tr!("キーの境界のぼかし"),
             Param::KeySpill => tr!("スピル除去"),
             Param::StabStrength => tr!("手ブレ補正の強さ"),
+            Param::VrYaw => tr!("VR の向き (左右)"),
+            Param::VrPitch => tr!("VR の向き (上下)"),
+            Param::VrRoll => tr!("VR の傾き"),
+            Param::VrFov => tr!("VR の画角"),
+            Param::VrDistance => tr!("VR の距離"),
             Param::Volume => tr!("音量"),
             Param::PanX => tr!("パン (左右)"),
             Param::PanY => tr!("パン (前後)"),
@@ -321,6 +339,11 @@ impl Param {
             Param::KeySoftness => "key_softness",
             Param::KeySpill => "key_spill",
             Param::StabStrength => "stabilize_strength",
+            Param::VrYaw => "vr_yaw",
+            Param::VrPitch => "vr_pitch",
+            Param::VrRoll => "vr_roll",
+            Param::VrFov => "vr_fov",
+            Param::VrDistance => "vr_distance",
             Param::Volume => "volume",
             Param::PanX => "pan_x",
             Param::PanY => "pan_y",
@@ -371,7 +394,10 @@ impl Param {
             Param::X | Param::Y => (-100_000.0, 100_000.0),
             Param::Scale => (0.0001, 100.0),
             Param::AspectX | Param::AspectY => (0.0, 100.0),
-            Param::Rotation | Param::ShadowAngle | Param::TextPart(_, PartValue::Angle) => (-36_000.0, 36_000.0),
+            Param::Rotation | Param::ShadowAngle | Param::TextPart(_, PartValue::Angle) | Param::VrYaw | Param::VrRoll => (-36_000.0, 36_000.0),
+            Param::VrPitch => (-90.0, 90.0),
+            Param::VrFov => crate::vr::VrView::FOV,
+            Param::VrDistance => crate::vr::VrView::DISTANCE,
             Param::Opacity => (0.0, 1.0),
             Param::TextSize => (1.0, 10_000.0),
             Param::OutlineWidth => (0.0, 2_000.0),
@@ -450,6 +476,11 @@ impl Param {
         matches!(self, Param::PanX | Param::PanY)
     }
 
+    /// VR での向きの値か
+    pub fn is_vr(&self) -> bool {
+        Param::VR.contains(self)
+    }
+
     /// クロマキーの値か
     pub fn is_key(&self) -> bool {
         Param::KEY.contains(self)
@@ -475,7 +506,8 @@ impl Param {
             },
             Param::X | Param::Y => format!("{v:.1}"),
             Param::Scale | Param::Opacity | Param::AspectX | Param::AspectY => format!("{:.1}%", v * 100.0),
-            Param::Rotation | Param::ShadowAngle | Param::TextPart(_, PartValue::Angle) => format!("{v:.1}°"),
+            Param::Rotation | Param::ShadowAngle | Param::TextPart(_, PartValue::Angle) | Param::VrYaw | Param::VrPitch | Param::VrRoll | Param::VrFov => format!("{v:.1}°"),
+            Param::VrDistance => format!("{v:.2} m"),
             Param::TextSize | Param::OutlineWidth | Param::ShadowBlur | Param::ShadowDistance => format!("{v:.1} px"),
             Param::LineHeight => format!("{v:.2}"),
             Param::TextColor | Param::TextPart(..) | Param::OutlineColor | Param::ShadowColor | Param::KeyColor => rgba_hex(unpack_rgba(v)),
@@ -503,7 +535,8 @@ impl Param {
         match self {
             Param::Fx(..) => tf!("{v:+.1} {}/秒", self.fx().map_or("", |(_, s)| lemonteavideo_i18n::tr(s.unit))),
             Param::Scale | Param::Opacity | Param::AspectX | Param::AspectY => tf!("{:+.1}%/秒", v * 100.0),
-            Param::Rotation | Param::ShadowAngle | Param::TextPart(_, PartValue::Angle) => tf!("{v:+.1}°/秒"),
+            Param::Rotation | Param::ShadowAngle | Param::TextPart(_, PartValue::Angle) | Param::VrYaw | Param::VrPitch | Param::VrRoll | Param::VrFov => tf!("{v:+.1}°/秒"),
+            Param::VrDistance => tf!("{v:+.2} m/秒"),
             Param::TextSize | Param::OutlineWidth | Param::ShadowBlur | Param::ShadowDistance | Param::X | Param::Y => tf!("{v:+.1} px/秒"),
             Param::LineHeight => tf!("{v:+.2}/秒"),
             Param::Volume => tf!("{v:+.1} dB/秒"),
@@ -533,6 +566,7 @@ impl Param {
             },
             p if p.is_key() => p.key_value(&c.chroma_key.clone().unwrap_or_default()),
             Param::StabStrength => c.stabilize.unwrap_or_default().strength,
+            p if p.is_vr() => p.vr_value(&c.vr.unwrap_or(crate::vr::VrView::front(crate::vr::Vr::Full))),
             Param::Fx(id, _) => {
                 let name = self.fx().map_or("", |(_, s)| s.name);
                 c.effects.iter().find(|e| e.id == *id as u32).map_or(0.0, |e| e.get(name))
@@ -540,6 +574,29 @@ impl Param {
             // 形の値: 固定の形を写して新しい番号にする印（`SetClipKeyframes` が番号に直す）
             Param::Curves | Param::LutFile => NEW_SHAPE,
             _ => c.color.as_ref().map(|cc| self.color_value(cc)).unwrap_or_else(|| if *self == Param::LutStrength { 100.0 } else { 0.0 }),
+        }
+    }
+
+    /// VR での向きの値（VR の値でなければ 0）
+    pub fn vr_value(&self, v: &crate::vr::VrView) -> f64 {
+        match self {
+            Param::VrYaw => v.yaw,
+            Param::VrPitch => v.pitch,
+            Param::VrRoll => v.roll,
+            Param::VrFov => v.fov,
+            Param::VrDistance => v.distance,
+            _ => 0.0,
+        }
+    }
+
+    pub fn set_vr_value(&self, v: &mut crate::vr::VrView, x: f64) {
+        match self {
+            Param::VrYaw => v.yaw = x,
+            Param::VrPitch => v.pitch = x,
+            Param::VrRoll => v.roll = x,
+            Param::VrFov => v.fov = x,
+            Param::VrDistance => v.distance = x,
+            _ => {}
         }
     }
 
@@ -573,6 +630,10 @@ impl Param {
 
     /// 文字のスタイルの値を書き換える（文字の値でなければ何もしない。シャドウの値はシャドウがあるときだけ）
     pub fn set_text_value(&self, st: &mut TextStyle, v: f64) {
+        // 同じ値なら、書き方も変えない（小文字の色などを大文字に直すと、触っていないのに変わったことになる）
+        if self.text_value(st) == v {
+            return;
+        }
         let hex = || rgba_hex(unpack_rgba(v));
         match self {
             Param::TextSize => st.size = v,
@@ -616,6 +677,9 @@ impl Param {
 
     /// クロマキーの値を書き換える
     pub fn set_key_value(&self, k: &mut ChromaKey, v: f64) {
+        if self.key_value(k) == v {
+            return;
+        }
         match self {
             Param::KeyColor => {
                 let [r, g, b, _] = unpack_rgba(v);
@@ -1151,6 +1215,76 @@ pub fn split_segment_param(p: Param, k0: &Keyframe, k1: &Keyframe, t: Rational) 
     if p.is_rgba() { split_segment_rgba(k0, k1, t) } else { split_segment(k0, k1, t) }
 }
 
+/// ベジェの区間 `k0`〜`k1` のうち、時刻 `a`〜`b` を、同じ形のまま 1 つ以上の区間に切り出す（`b` のキーフレームは入れない）。
+///
+/// 曲線を 1 回で切ると、ハンドルを深く交差させた形では、残す側のハンドルの x が 0〜1 の外に出て、書けない
+/// (切り詰めると動きの形が変わる)。その区間は途中にキーフレームを足して、どのハンドルも収まるまで分ける
+fn cut_bezier(p: Param, k0: &Keyframe, k1: &Keyframe, a: Rational, b: Rational) -> Vec<Keyframe> {
+    let (t0, len) = (k0.time.as_f64(), k1.time.as_f64() - k0.time.as_f64());
+    // 色の値は、割合 0 → 1 の曲線を切って、あとで区間ごとの 0 → 1 に直す
+    let (v0, v1) = if p.is_rgba() { (0.0, 1.0) } else { (k0.value, k1.value) };
+    let [x1, y1, x2, y2] = Keyframe { value: v0, ..*k0 }.control_points(v1);
+    let pts = [(0.0, v0), (x1, y1), (x2, y2), (1.0, v1)];
+    let lerp = |a: (f64, f64), b: (f64, f64), s: f64| (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s);
+    // 曲線の s0〜s1 の部分の制御点（極形式）
+    let sub = |s0: f64, s1: f64| {
+        let at = |u: f64, v: f64, w: f64| {
+            let q = [lerp(pts[0], pts[1], u), lerp(pts[1], pts[2], u), lerp(pts[2], pts[3], u)];
+            let r = [lerp(q[0], q[1], v), lerp(q[1], q[2], v)];
+            lerp(r[0], r[1], w)
+        };
+        [at(s0, s0, s0), at(s0, s0, s1), at(s0, s1, s1), at(s1, s1, s1)]
+    };
+    let param = |t: Rational| solve_t(x1, x2, ((t.as_f64() - t0) / len).clamp(0.0, 1.0));
+    let mut todo = vec![(a, param(a), b, param(b), 0)];
+    let mut out = Vec::new();
+    while let Some((ta, sa, tb, sb, depth)) = todo.pop() {
+        let q = sub(sa, sb);
+        let w = q[3].0 - q[0].0;
+        let rel = |x: f64| if w > 1e-12 { (x - q[0].0) / w } else { 0.0 };
+        let (r1, r2) = (rel(q[1].0), rel(q[2].0));
+        let fits = |r: f64| (-1e-6..=1.0 + 1e-6).contains(&r);
+        if !(fits(r1) && fits(r2)) && depth < 12 {
+            let sm = (sa + sb) / 2.0;
+            let tm = Rational::from_seconds_f64(t0 + len * bez(x1, x2, sm), 1_000_000);
+            if tm > ta && tm < tb {
+                let sm = param(tm);
+                todo.push((tm, sm, tb, sb, depth + 1));
+                todo.push((ta, sa, tm, sm, depth + 1));
+                continue;
+            }
+        }
+        let u = |x: f64| x.clamp(0.0, 1.0);
+        let (ya, yb) = (q[0].1, q[3].1);
+        let mut k = Keyframe { time: ta, value: ya, interp: Interp::Bezier, handles: Some([u(r1), q[1].1 - ya, u(r2), q[2].1 - yb]) };
+        if p.is_rgba() {
+            k.value = mix_rgba(k0.value, k1.value, ya);
+            let d = yb - ya;
+            // 割合がほとんど動かない所は直線に（区間ごとの 0 → 1 に直せない）
+            (k.interp, k.handles) = if d.abs() > 1e-6 { (Interp::Bezier, k.handles.map(|h| [h[0], h[1] / d, h[2], h[3] / d])) } else { (Interp::Linear, None) };
+        }
+        out.push(k);
+    }
+    out
+}
+
+/// 分けると、書けないハンドル（x が 0〜1 の外）になるか（`split_segment` が切り詰めて、形が変わる）
+fn split_bends(k0: &Keyframe, k1: &Keyframe, t: Rational) -> bool {
+    if matches!(k0.interp, Interp::Hold | Interp::Linear) || k1.time <= k0.time {
+        return false;
+    }
+    let [x1, _, x2, _] = k0.control_points(k1.value);
+    if x1 <= x2 {
+        return false;
+    }
+    let x = ((t.as_f64() - k0.time.as_f64()) / (k1.time.as_f64() - k0.time.as_f64())).clamp(0.0, 1.0);
+    let s = solve_t(x1, x2, x);
+    let (p01, p12, p23) = (x1 * s, x1 + (x2 - x1) * s, x2 + (1.0 - x2) * s);
+    let (p012, p123) = (p01 + (p12 - p01) * s, p12 + (p23 - p12) * s);
+    let over = 1e-6;
+    p01 > x + over || p012 > x + over || p123 < x - over || p23 < x - over || p012 < -over || p123 > 1.0 + over
+}
+
 /// 列を素材の中の時刻 `a`〜`b` に収める: 範囲の外にキーフレームがある側は、端にその位置の値のキーフレームを作り
 /// （区間の形も保つ）、外のキーフレームを消す。範囲の中の値は変わらない。端にちょうどキーフレームがあればそれを残す
 pub fn trim(keys: &mut Vec<Keyframe>, a: Rational, b: Rational) {
@@ -1181,11 +1315,18 @@ pub fn trim_param(p: Param, keys: &mut Vec<Keyframe>, a: Rational, b: Rational) 
                 keys.insert(0, k);
             } else {
                 let (l, m) = split_segment_param(p, &keys[i - 1], &keys[i], b);
-                keys[i - 1] = l;
-                keys.insert(i, m);
+                let mut left = vec![l];
+                if split_bends(&keys[i - 1], &keys[i], b) {
+                    left = cut_bezier(p, &keys[i - 1], &keys[i], keys[i - 1].time, b);
+                    left[0].value = keys[i - 1].value;
+                }
+                left.push(m);
+                keys.truncate(i - 1);
+                keys.extend(left);
             }
         }
-        keys.truncate(i + 1);
+        let n = keys.partition_point(|k| k.time <= b);
+        keys.truncate(n);
     }
     // 頭の端
     if keys.first().is_some_and(|k| k.time < a) {
@@ -1196,8 +1337,8 @@ pub fn trim_param(p: Param, keys: &mut Vec<Keyframe>, a: Rational, b: Rational) 
             k.handles = None;
             keys.push(k);
         } else if keys[j].time != a {
-            let (_, m) = split_segment_param(p, &keys[j - 1], &keys[j], a);
-            keys.insert(j, m);
+            let right = if split_bends(&keys[j - 1], &keys[j], a) { cut_bezier(p, &keys[j - 1], &keys[j], a, keys[j].time) } else { vec![split_segment_param(p, &keys[j - 1], &keys[j], a).1] };
+            keys.splice(j..j, right);
         }
         let j = keys.partition_point(|k| k.time < a);
         keys.drain(..j);
@@ -1383,6 +1524,17 @@ impl Clip {
         Some(st)
     }
 
+    /// 素材の中の時刻 `local`（秒）の VR での向き（付いていなければ None。キーフレームのある値はその時刻の値）
+    pub fn vr_at(&self, local: f64) -> Option<crate::vr::VrView> {
+        let mut v = self.vr?;
+        for p in Param::VR {
+            if self.is_animated(p) {
+                p.set_vr_value(&mut v, self.value_at(p, local));
+            }
+        }
+        Some(v)
+    }
+
     /// 素材の中の時刻 `local`（秒）の変形（キーフレームのある値はその時刻の値）。キーフレームがなければ `transform` のまま
     pub fn transform_at(&self, local: f64) -> Option<Transform> {
         if !Param::TRANSFORM.iter().any(|p| self.is_animated(*p)) {
@@ -1456,7 +1608,8 @@ impl Clip {
 
     /// 進め方が「クリップの長さに合わせる」の文字のエフェクトの進みを、クリップの中の経過時間（タイムラインの秒）から決める
     /// （キーフレームより優先）。色送り: 始まりの余白のあと終わりの余白の前までで 0 → 100%。文字のアニメーション: 頭から登場の長さで
-    /// 100% まで進み、終わりの退場の長さで 0% へ戻る（退場の長さが 0 なら戻らない）
+    /// 100% まで進み、終わりの退場の長さで 0% へ戻る（退場の長さが 0 なら戻らない）。文字の出し方・消し方: 頭から登場の長さで進みが、
+    /// 終わりの退場の長さで退場の進みが、0 → 100% になる
     fn auto_timing(&self, out: &mut [crate::effects::VideoEffect], local: f64) {
         use crate::effects::EffectKind;
         if !out.iter().any(|e| e.get("timing") >= 0.5) {
@@ -1478,6 +1631,16 @@ impl Clip {
                     let a = if i > 1e-9 { elapsed / i } else { 1.0 };
                     let b = if o > 1e-9 { (dur - elapsed) / o } else { 1.0 };
                     e.set("progress", a.min(b).clamp(0.0, 1.0) * 100.0);
+                }
+                // 登場の進みと退場の進みは別々（登場と退場で違う動きをする）。短いクリップでは、重ならないように両方を同じ割合で縮める
+                EffectKind::TextShow => {
+                    let (i, o) = (e.get("in_secs").max(0.0), e.get("out_secs").max(0.0));
+                    let k = if i + o > dur && i + o > 1e-9 { dur / (i + o) } else { 1.0 };
+                    let (i, o) = (i * k, o * k);
+                    let a = if i > 1e-9 { elapsed / i } else { 1.0 };
+                    let b = if o > 1e-9 { (elapsed - (dur - o)) / o } else { 0.0 };
+                    e.set("progress", a.clamp(0.0, 1.0) * 100.0);
+                    e.set("leave", b.clamp(0.0, 1.0) * 100.0);
                 }
                 _ => {}
             }
@@ -1544,6 +1707,10 @@ impl Clip {
         } else if p == Param::StabStrength {
             if let Some(st) = self.stabilize.as_mut() {
                 st.strength = v;
+            }
+        } else if p.is_vr() {
+            if let Some(r) = self.vr.as_mut() {
+                p.set_vr_value(r, v);
             }
         } else if p.is_pan() {
             let pan = self.pan.get_or_insert_with(Default::default);

@@ -28,6 +28,7 @@ use estimate::{Estimate, Measuring};
 use look::Look;
 use make::{Decision, Fix, Kind, Make, Purpose, Quality, VideoMode, Want};
 use plan::{AacEncoder, AudioFormat, AudioMode, VIDEO_FORMATS};
+use lemonteavideo_core::vr::Vr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,7 +64,7 @@ impl Setup {
         }
         take!(
             want.purpose, want.site.site, want.site.account, want.site.short, want.site.high_quality, want.site.dither, want.site.no_audio, want.any_preset, want.web_preset, want.any_size, want.web_size, want.quality,
-            want.no_audio, want.keep, want.container, want.audio, want.sound, want.custom.container, want.custom.video, want.custom.audio, want.custom.size, want.custom.video_args, want.custom.audio_args, letterbox, fix_auto, aac
+            want.no_audio, want.multipass, want.keep, want.container, want.audio, want.sound, want.custom.container, want.custom.video, want.custom.audio, want.custom.size, want.custom.video_args, want.custom.audio_args, want.vr, letterbox, fix_auto, aac
         );
         for (k, f) in self.want.fps.iter_mut().enumerate() {
             if before.want.fps[k] != after.want.fps[k] {
@@ -120,6 +121,73 @@ impl Item {
 }
 
 /// ファイル 1 つですること
+/// 保存先のフォルダがあるか。つながらない共有フォルダは、答えが返るまで何秒もかかるので、画面とは別のスレッドで確かめて覚える
+#[derive(Default)]
+struct DirSeen {
+    path: PathBuf,
+    asked: Option<std::time::Instant>,
+    /// 分かった答え（まだなら None）
+    answer: Arc<Mutex<Option<bool>>>,
+    busy: Arc<AtomicBool>,
+}
+
+impl DirSeen {
+    /// `dir` があるか（まだ分からなければ「ある」とみなし、分かったら描き直す）
+    fn ok(&mut self, ctx: &egui::Context, dir: &std::path::Path) -> bool {
+        if self.path != dir {
+            *self = DirSeen { path: dir.to_path_buf(), ..Default::default() };
+        }
+        if self.asked.is_none_or(|t| t.elapsed().as_secs() >= 3) && !self.busy.swap(true, Ordering::Relaxed) {
+            self.asked = Some(std::time::Instant::now());
+            let (p, answer, busy, ctx) = (self.path.clone(), self.answer.clone(), self.busy.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let is = p.is_dir();
+                if answer.lock().unwrap().replace(is) != Some(is) {
+                    ctx.request_repaint();
+                }
+                busy.store(false, Ordering::Relaxed);
+            });
+        }
+        self.answer.lock().unwrap().unwrap_or(true)
+    }
+}
+
+/// 書き始める直前に、できるファイルの名前を取っておく: 決めたときには空いていた名前が、ほかの窓の「変換」やほかのソフトに
+/// 使われていれば、番号を付け直す（空のファイルを先に作るので、同時でも重ならない）。引数の中の名前も直す。
+/// 引数にその名前がそのまま出てこないもの（直接入力で、連番の画像などにしたとき）は、そのまま
+fn claim(out: PathBuf, args: Option<&mut Vec<String>>) -> PathBuf {
+    let same = |a: &String| std::path::Path::new(a) == out;
+    if args.as_ref().is_some_and(|a| !a.iter().any(same)) {
+        return out;
+    }
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    // もう付いている番号「 (2)」は外してから
+    let base = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map_or(stem.as_str(), |x| x.0);
+    let ext = out.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let names = std::iter::once(out.clone()).chain((2..10_000).map(|n| out.with_file_name(format!("{base} ({n}){ext}"))));
+    for p in names {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => {
+                if let Some(a) = args {
+                    a.iter_mut().filter(|a| same(a)).for_each(|a| *a = p.to_string_lossy().into_owned());
+                }
+                return p;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // 書けない理由は、変換のほうで知らせる
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// 取っておいただけで、何も書かれなかった名前を片付ける
+fn unclaim(out: &std::path::Path) {
+    if std::fs::metadata(out).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        let _ = std::fs::remove_file(out);
+    }
+}
+
 enum Work {
     /// ffmpeg の引数のとおりに（出力ごと）
     Args(Vec<(PathBuf, Vec<String>)>),
@@ -131,18 +199,20 @@ struct Job {
     item: usize,
     work: Work,
     seconds: f64,
+    /// 付ける VR のメタデータ
+    vr: Option<Vr>,
 }
 
 struct Running {
     cancel: Arc<AtomicBool>,
-    /// (今のファイルの番号, 進み具合 0〜1)
+    /// (今のファイルの番号, 進み具合 0〜1。上限を超えて作り直しているときは、その回数を足したもの (`exec::round_of`))
     progress: Arc<Mutex<(usize, f64)>>,
     results: Arc<Mutex<Vec<(usize, Status)>>>,
     handle: Option<std::thread::JoinHandle<()>>,
     /// この回に始めたもの（`items` の番号）
     jobs: Vec<usize>,
-    /// 今のファイルを始めた時刻
-    since: (usize, Instant),
+    /// 今のファイルの、今の回を始めた時刻: ((ファイルの番号, 作り直した回数), 時刻)
+    since: ((usize, usize), Instant),
 }
 
 /// (映像, 音声) のエンコーダーの、名前と表示
@@ -187,6 +257,8 @@ struct App {
     open_list: String,
     /// 保存先を選んだフォルダにする（オフなら元のファイルと同じフォルダ）
     use_out_dir: bool,
+    /// 保存先のフォルダがあるか
+    out_dir_seen: DirSeen,
     /// 選んだ保存先（オフにしても覚えておく）
     out_dir: PathBuf,
     /// 見込みを測っているもの
@@ -263,7 +335,7 @@ impl Options {
                 "--purpose"
                 // 動画サイト（niconico,premium,hq など）・web と legacy の形式 (webm / mp4 / mpg)・解像度 (original / 240 / 360 / 480 / 720 / 2k / 2.5k / 4k)・コマの数 (original / 60 / 60000/1001)・
                 // 画質 (fine / standard / small)・上限 (MB)・古い映像の直し (auto / manual)・レターボックス (on / off)
-                | "--site" | "--format" | "--size" | "--fps" | "--quality" | "--limit" | "--fix" | "--letterbox" | "--video-args" | "--audio-args"
+                | "--site" | "--format" | "--size" | "--fps" | "--quality" | "--limit" | "--fix" | "--letterbox" | "--video-args" | "--audio-args" | "--vr"
                 // カスタムのコンテナ (mp4 / mkv など) と映像 (`make::VideoMode::id`。hevc / h264 / copy / none など)
                 | "--container" | "--video"
                 // コンテナ: mp4 / mov / mkv / webm / wmv / mpg / avi / audio（音声だけ）。映像を作り直さない用途になる。
@@ -321,7 +393,9 @@ impl Options {
                 "--audio-args" => w.custom.audio_args = Some(plan::intern(v)),
                 "--fix" => app.batch.fix_auto = v != "manual",
                 "--letterbox" => app.batch.letterbox = v != "off",
+                "--vr" => w.vr = Vr::from_id(v),
                 "--no-audio" => w.no_audio = true,
+                "--multipass" => w.multipass = true,
                 "--remake" => w.keep = false,
                 "--target" => {
                     if let Some(i) = VIDEO_FORMATS.iter().position(|f| f.ext == v) {
@@ -452,6 +526,7 @@ impl App {
             tracks_open: false,
             open_list: String::new(),
             use_out_dir: s.use_out_dir,
+            out_dir_seen: DirSeen::default(),
             out_dir: s.out_dir,
             encoders,
             search: Default::default(),
@@ -614,7 +689,10 @@ impl App {
     /// そのファイルの直し方
     fn fix(&self, it: &Item) -> Fix {
         let s = self.setup(it);
-        Fix { letterbox: s.letterbox && it.fix.letterbox, ..if s.fix_auto { Fix::AUTO } else { it.fix } }
+        let vr = it.found().and_then(|l| l.video.as_ref()).is_some_and(|v| s.want.vr_of(v).is_vr());
+        let f = if s.fix_auto { Fix::AUTO } else { it.fix };
+        // VR の動画では、`decide` と同じく、帯も比率も直さない
+        Fix { letterbox: s.letterbox && it.fix.letterbox && !vr, aspect: f.aspect && !vr, ..f }
     }
 
     /// そのファイルですること（調べ終えていない・読めないファイルは None）
@@ -636,7 +714,7 @@ impl App {
     /// レターボックスを調べ終わるのを待っているか (削る設定で、映像を作り直すときだけ)
     fn banding(&self, it: &Item) -> bool {
         let s = self.setup(it);
-        s.letterbox && s.want.makes() && self.bands_left(it)
+        s.letterbox && s.want.makes() && !s.want.vr.is_some_and(Vr::is_vr) && self.bands_left(it)
     }
 
     /// レターボックスを、これから調べる映像か (音声だけを取り出すときと、コマンドを自分で書くときは要らない)
@@ -702,6 +780,7 @@ impl App {
                 taken.push(p.clone());
                 p
             };
+            let mut vr = None;
             let work = if self.custom {
                 let args = plan::split_args(&plan::normalize(&self.custom_text));
                 let ext = plan::custom_ext(&args).unwrap_or_else(|| "mkv".into());
@@ -711,6 +790,7 @@ impl App {
                 Work::Args(vec![(o.clone(), plan::fill(&args, &it.path, &o))])
             } else {
                 let Some(d) = self.decide(it) else { continue };
+                vr = d.vr;
                 match d.kind {
                     Kind::Make(m) => Work::Make(m, path(&d.plan.outputs[0].suffix, &d.plan.outputs[0].ext)),
                     _ => Work::Args(d.plan.outputs.iter().map(|o| {
@@ -719,7 +799,7 @@ impl App {
                     }).collect()),
                 }
             };
-            out.push(Job { item: i, work, seconds });
+            out.push(Job { item: i, work, seconds, vr });
         }
         out
     }
@@ -751,6 +831,7 @@ impl App {
         let measuring = self.measuring.take().inspect(Measuring::stop);
         let first = numbers[0];
         let handle = std::thread::spawn(move || {
+            let _awake = lemonteavideo_media::awake::Awake::new();
             if let Some(m) = measuring {
                 m.wait();
             }
@@ -764,19 +845,24 @@ impl App {
                 let mut done = Vec::new();
                 let mut err = None;
                 match j.work {
-                    Work::Make(m, out) => match exec::make(&ffmpeg, fdk.as_deref(), input, &out, &m, &c, &mut |v| *p.lock().unwrap() = (i, v)) {
+                    Work::Make(m, out) => { let out = claim(out, None); match exec::make(&ffmpeg, fdk.as_deref(), input, &out, &m, &c, &mut |v| *p.lock().unwrap() = (i, v)).and_then(|m| exec::finish_vr(&out, j.vr, &c).map(|_| m)) {
                         Ok(made) => {
                             println!("{} → {} ({}{})", input.display(), out.display(), made.encoder, if made.redone > 0 { format!("、上限を超えたので {} 回作り直し", made.redone) } else { String::new() });
                             done.push(out);
                         }
-                        Err(e) => err = Some(e),
-                    },
+                        Err(e) => {
+                            unclaim(&out);
+                            err = Some(e);
+                        }
+                    } }
                     Work::Args(outs) => {
                         let n = outs.len() as f64;
-                        for (k, (out, args)) in outs.into_iter().enumerate() {
-                            match exec::run(&ffmpeg, fdk.as_deref(), input, &out, &args, j.seconds, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n)) {
+                        for (k, (out, mut args)) in outs.into_iter().enumerate() {
+                            let out = claim(out, Some(&mut args));
+                            match exec::run_marked(&ffmpeg, fdk.as_deref(), input, &out, &args, j.seconds, j.vr, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n)).and_then(|_| exec::finish_vr(&out, j.vr, &c)) {
                                 Ok(()) => done.push(out),
                                 Err(e) => {
+                                    unclaim(&out);
                                     err = Some(e);
                                     break;
                                 }
@@ -790,7 +876,7 @@ impl App {
                 }));
             }
         });
-        self.running = Some(Running { cancel, progress, results, handle: Some(handle), jobs: numbers, since: (first, Instant::now()) });
+        self.running = Some(Running { cancel, progress, results, handle: Some(handle), jobs: numbers, since: ((first, 0), Instant::now()) });
         self.message.clear();
     }
 
@@ -801,7 +887,8 @@ impl App {
             }
         }
         let Some(r) = self.running.as_mut() else { return };
-        let now = r.progress.lock().unwrap().0;
+        let (i, p) = *r.progress.lock().unwrap();
+        let now = (i, exec::round_of(p).0);
         if r.since.0 != now {
             r.since = (now, Instant::now());
         }
@@ -935,6 +1022,7 @@ impl eframe::App for App {
         self.screen(root);
         if self.ask_experience {
             if let Some(e) = lemonteavideo_ui::experience::dialog(ctx) {
+                lemonteavideo_ui::lang::follow_experience(ctx, e);
                 self.choose_experience(e);
             }
         }
@@ -1128,5 +1216,30 @@ mod tests {
         app.items.clear();
         app.keep_picked();
         assert_eq!(app.selected, 0);
+    }
+
+    /// 書き始める直前に名前を取っておく: 埋まっていれば番号を付け直し、引数の中の名前も直す。書かれなかった名前は片付ける
+    #[test]
+    fn output_names_are_claimed_when_writing_starts() {
+        let d = std::env::temp_dir().join(format!("ltv-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n);
+        let args = |f: &PathBuf| vec!["-i".to_string(), "x".into(), f.to_string_lossy().into_owned()];
+        let mut a = args(&p("a.mp4"));
+        assert_eq!((claim(p("a.mp4"), Some(&mut a)), a.last().cloned()), (p("a.mp4"), Some(p("a.mp4").to_string_lossy().into_owned())));
+        // もう 1 つの窓が、同じ名前で始めた
+        let mut a = args(&p("a.mp4"));
+        assert_eq!((claim(p("a.mp4"), Some(&mut a)), a.last().cloned()), (p("a (2).mp4"), Some(p("a (2).mp4").to_string_lossy().into_owned())));
+        assert_eq!(claim(p("a (2).mp4"), None), p("a (3).mp4"));
+        // 引数に名前がそのまま出てこないもの (連番の画像など) は、そのまま
+        let mut odd = vec![format!("{}_%03d.png", p("b.mkv").display())];
+        assert_eq!(claim(p("b.mkv"), Some(&mut odd)), p("b.mkv"));
+        assert!(!p("b.mkv").exists());
+        std::fs::write(p("a.mp4"), b"done").unwrap();
+        for f in ["a.mp4", "a (2).mp4", "a (3).mp4"] {
+            unclaim(&p(f));
+        }
+        assert!(p("a.mp4").is_file() && !p("a (2).mp4").exists() && !p("a (3).mp4").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -182,8 +182,11 @@ pub fn build(muxer: &str, video: &str, video_args: &[String], audio: Option<(&st
 /// 組み合わせを実際に確かめる: `args`（`build` の結果）で、`w` x `h`・`pix_fmt` の映像 2 フレームと、`rate` Hz・`channels` ch の
 /// 無音を一時ファイル（拡張子 `ext`）に書き出せるか。書き出せなければ ffmpeg のエラーの最後の行
 /// CoreAudio AAC は ffmpeg が知らないので、コンテナに入るかだけ FFmpeg の AAC で確かめる（同じ AAC のビットストリーム）
-pub fn check(ffmpeg: &Path, args: &[String], ext: &str, w: u32, h: u32, pix_fmt: &str, rate: u32, channels: u32) -> Result<(), String> {
+pub fn check(ffmpeg: &Path, args: &[String], ext: &str, w: u32, h: u32, pix_fmt: &str, rate: u32, layout: lemonteavideo_core::AudioLayout) -> Result<(), String> {
+    // マルチパスの印は、書き出すときに 1 回目と 2 回目に分ける（ここでは 1 回で試す）
+    let args = &lemonteavideo_media::passes::strip(args)[..];
     let mut args = args.to_vec();
+    let channels = layout.channels() as u32;
     // 書き出しと同じように、音声のチャンネルの数・サンプリング周波数を合わせる
     crate::finish::fit_audio(&mut args, Path::new(&format!("x.{ext}")), channels, rate);
     if let Some(i) = args.windows(2).position(|x| x[0] == "-c:a" && x[1] == COREAUDIO_AAC) {
@@ -202,11 +205,8 @@ pub fn check(ffmpeg: &Path, args: &[String], ext: &str, w: u32, h: u32, pix_fmt:
     let dir = std::env::temp_dir().join(format!("lemonteavideo-check-{}-{n}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let out = dir.join(format!("check.{}", if ext.is_empty() { "bin" } else { ext }));
-    let layout = match channels {
-        1 => "mono".to_string(),
-        2 => "stereo".to_string(),
-        n => format!("{n}c"),
-    };
+    // 書き出しと同じ並びの名前で（数だけで「4c」とすると、別の並び (4.0) とみなされて、書き出せる形式まで断られる）
+    let layout = layout.ffmpeg_name();
     // GPU のエンコーダーの上限を超える大きさはタイルに分けて書く（`export_tile_grid`）ので、タイルの大きさで確かめる
     let (w, h) = crate::export_tile_grid(&args, w, h).map_or((w, h), |(c, r)| (w / c, h / r));
     // OS に入っているエンコーダー (WMV・VC-1。使えなければ代わりのもの) は、このアプリの中で作ってみる
@@ -329,26 +329,31 @@ mod tests {
         assert!(caps.audio.iter().any(|e| e.name == "opus" && e.experimental));
         let none: Vec<String> = vec![];
         let ok = build("matroska", "libsvtav1", &presets::split_args(&recommended_video_args("libsvtav1")), Some(("pcm_f32le", &none)), false);
-        assert_eq!(check(&ff, &ok, "mkv", 320, 240, "yuv420p10le", 48000, 2), Ok(()));
+        assert_eq!(check(&ff, &ok, "mkv", 320, 240, "yuv420p10le", 48000, lemonteavideo_core::AudioLayout::Stereo), Ok(()));
         // WebM に PCM は入らない（ffmpeg の理由の行を返す）
         let bad = build("webm", "libsvtav1", &none, Some(("pcm_s16le", &none)), false);
-        let e = check(&ff, &bad, "webm", 320, 240, "yuv420p", 48000, 2).unwrap_err();
+        let e = check(&ff, &bad, "webm", 320, 240, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo).unwrap_err();
         assert!(e.contains("WebM") && !e.starts_with('['), "{e}");
         // MOV に AV1 は入らない
         let bad = build("mov", "libsvtav1", &none, Some(("pcm_s16le", &none)), false);
-        assert!(check(&ff, &bad, "mov", 320, 240, "yuv420p", 48000, 2).unwrap_err().contains("av1"));
+        assert!(check(&ff, &bad, "mov", 320, 240, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo).unwrap_err().contains("av1"));
         // この ffmpeg では MP4 に PCM が入る（ffmpeg の実際の動きで判定する）
         let pcm_mp4 = build("mp4", "libsvtav1", &none, Some(("pcm_f32le", &none)), false);
-        eprintln!("mp4 + pcm_f32le: {:?}", check(&ff, &pcm_mp4, "mp4", 320, 240, "yuv420p", 48000, 2));
+        eprintln!("mp4 + pcm_f32le: {:?}", check(&ff, &pcm_mp4, "mp4", 320, 240, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo));
         // 音声なし
         let an = build("mp4", "libsvtav1", &none, None, false);
-        assert_eq!(check(&ff, &an, "mp4", 320, 240, "yuv420p", 48000, 2), Ok(()));
+        assert_eq!(check(&ff, &an, "mp4", 320, 240, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo), Ok(()));
         // 存在しないエンコーダー
         let x = build("matroska", "no_such_encoder", &none, None, false);
-        assert!(check(&ff, &x, "mkv", 320, 240, "yuv420p", 48000, 2).unwrap_err().contains("no_such_encoder"));
+        assert!(check(&ff, &x, "mkv", 320, 240, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo).unwrap_err().contains("no_such_encoder"));
+        // Opus は 4.0 (クアッド)・3.0 の並びでも書き出せる
+        let opus = build("matroska", "ffv1", &none, Some(("libopus", &none)), false);
+        for l in [lemonteavideo_core::AudioLayout::Quad, lemonteavideo_core::AudioLayout::L3_0, lemonteavideo_core::AudioLayout::L5_1] {
+            assert_eq!(check(&ff, &opus, "mkv", 320, 240, "yuv420p", 48000, l), Ok(()), "{l:?}");
+        }
         // CoreAudio AAC は FFmpeg の AAC で確かめる（MP4 に入る）
         let at = build("mp4", "libsvtav1", &none, Some((COREAUDIO_AAC, &presets::split_args("-aac_at_mode vbr -q:a 2"))), false);
-        assert_eq!(check(&ff, &at, "mp4", 320, 240, "yuv420p", 48000, 2), Ok(()));
+        assert_eq!(check(&ff, &at, "mp4", 320, 240, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo), Ok(()));
     }
     /// custom の引数で実際に書き出す: 初期選択 (MKV・この PC で使える AV1・PCM 32-bit float)、MP4・SVT-AV1・Opus、
     /// WebM・SVT-AV1・音声なし。出力の映像・音声のコーデックを確かめる（ffmpeg がなければ飛ばす）
@@ -378,7 +383,7 @@ mod tests {
         ];
         for (muxer, ext, venc, audio, want_audio) in cases {
             let args = build(muxer, venc, &presets::split_args(&recommended_video_args(venc)), audio, false);
-            assert_eq!(check(&ff, &args, ext, 320, 180, "yuv420p", 48000, 2), Ok(()), "{args:?}");
+            assert_eq!(check(&ff, &args, ext, 320, 180, "yuv420p", 48000, lemonteavideo_core::AudioLayout::Stereo), Ok(()), "{args:?}");
             let out = std::env::temp_dir().join(format!("lemonteavideo-test-custom-{}.{ext}", std::process::id()));
             let spec = crate::ExportSpec {
                 timeline_id: s.clone(),

@@ -1,7 +1,7 @@
 //! 動画サイト向けの書き出し（書き出しの画面の「動画サイト向け」）。サイト・アカウントごとの上限と形式の表と、設定の決め方は、「変換」と共通なので media の
 //! `sites` にある。ここは、タイムラインから書き出す分（`source`・`export`）。
 //!
-//! 色: SDR で書き出すときは、タイムラインの色空間を BT.709 にした写しを書き出して変換する（素材の色は合成で合わせる）。ffmpeg では変換しない。
+//! 色: SDR のサイトに HDR・BT.601 のタイムラインを書き出すときは、タイムラインの色のまま合成し、仕上げ（`finish`）で BT.709 にする。
 //! 書き出したあとに大きさを確かめ、超えていたら最大ビットレートを下げて書き直す（2 回まで）。
 
 use crate::{ExportReport, ExportSpec, Progress};
@@ -60,6 +60,7 @@ pub fn source_checked(
         sample_rate: s.sample_rate.max(1),
         bit_depth: s.bit_depth,
         color_space: s.color_space,
+        vr: s.vr.is_vr(),
         bit_perfect,
     })
 }
@@ -107,21 +108,9 @@ pub fn export_profile(project: &Project, spec: &ExportSpec, p: &Profile, o: &Opt
     let Some(enc) = pick_encoder(&spec.ffmpeg, &plan, p.cq) else {
         bail!(tf!("この PC で使える H.265/HEVC のエンコーダーがありません ({} を試しました)", Encoder::ORDER.map(|e| e.name()).join(tr!("・"))));
     };
-    // 色を変換するとき: タイムラインの色空間を書き出す色空間にした写しを書き出す (素材の色は合成で合わせる)
-    let converted;
-    let project = if plan.color_out != plan.color_in {
-        let mut pj = project.clone();
-        if let Some(seq) = pj.sequence_mut(&spec.timeline_id) {
-            seq.settings.color_space = plan.color_out;
-        }
-        converted = pj;
-        &converted
-    } else {
-        project
-    };
     let mut attempt = 1;
     loop {
-        let mut args = encoder_args(enc, &plan, p.cq);
+        let mut args = fitted_args(enc, &plan, p.cq);
         // ビットパーフェクトは素材のサンプルのまま
         if src.bit_perfect.is_none() {
             crate::set_dither(&mut args, o.dither);
@@ -134,6 +123,9 @@ pub fn export_profile(project: &Project, spec: &ExportSpec, p: &Profile, o: &Opt
             chroma: Some(Chroma::Yuv420),
             bit_depth: Some(plan.bit_depth),
             chapters: false,
+            // HDR・BT.601 のタイムラインは、そのまま合成してから BT.709 にする (`finish`。動画の素材の値は、タイムラインの色空間のものとして
+            // 使われるので、タイムラインの色空間だけを書き換えると、動画だけが変換されずに白っぽくなる)
+            sdr: plan.color_out != plan.color_in,
             ..spec.clone_light()
         };
         let report = crate::export(project, &s, |pr| {
@@ -184,11 +176,24 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     fn src(w: u32, h: u32, fps: f64, seconds: f64) -> Source {
-        Source { width: w, height: h, fps, seconds, channels: 2, sample_rate: 48000, bit_depth: BitDepth::Ten, color_space: ColorSpace::Bt709, bit_perfect: None }
+        Source { width: w, height: h, fps, seconds, channels: 2, sample_rate: 48000, bit_depth: BitDepth::Ten, color_space: ColorSpace::Bt709, vr: false, bit_perfect: None }
     }
 
     fn opts(site: Site, account: Account) -> Options {
         Options { site, account, ..Default::default() }
+    }
+
+    /// X は、96 kHz より高い PCM を受け取らないので、半分のレートにする。ほかのサイトは、タイムラインのまま
+    #[test]
+    fn x_gets_a_rate_it_accepts() {
+        for (rate, want) in [(48000, None), (96000, None), (176_400, Some("88200")), (192_000, Some("96000"))] {
+            for site in Site::ALL {
+                let pl = plan(profile(site, Account::Free), &opts(site, Account::Free), &Source { sample_rate: rate, ..src(1280, 720, 30.0, 30.0) }).unwrap();
+                let a = encoder_args(Encoder::Nvenc, &pl, 18);
+                let ar = a.windows(2).find(|w| w[0] == "-ar").map(|w| w[1].as_str());
+                assert!(matches!(pl.audio, Audio::Pcm(_)) && ar == want.filter(|_| site == Site::X), "{site:?} {rate}: {a:?}");
+            }
+        }
     }
 
     /// 音声なし: 音声のぶんの大きさを使わず、ビットパーフェクトの決まり (サイトが受け取れない形式・書き出せない箇所) も関係ない

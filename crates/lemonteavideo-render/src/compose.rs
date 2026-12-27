@@ -14,6 +14,7 @@
 use crate::text::{RgbaImage, TextRenderer, parse_color};
 use crate::timeline::{Layer, LayerContent, TrackFrame};
 use anyhow::{Context, Result};
+use lemonteavideo_core::vr::Eyes;
 use lemonteavideo_core::{MatteMode, Transform};
 use lemonteavideo_media::cursor::FrameCursor;
 use lemonteavideo_media::video::{Matrix, OutFormat, VideoDecoder, with_gpu_tiles};
@@ -23,6 +24,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub type Resolver = Box<dyn Fn(&str) -> Option<PathBuf> + Send>;
+
+/// 同じ素材の 2 つ目からのカーソルを、使わなくなってから閉じるまでのフレームの数
+const IDLE_CURSOR: u64 = 120;
 
 /// 同じ素材の複数箇所（トランジションで同じ素材の前後が重なる場合）に備え、素材ごとにカーソルを複数持つ
 struct CursorPool {
@@ -37,9 +41,19 @@ impl CursorPool {
     }
 
     /// フレーム `frame_no` でまだ使っていないカーソルの番号（同じフレームで同じ素材の別の時刻が要るときは別のカーソル。
-    /// 足りなければ `open` で足す）。しばらく使っていない追加のカーソルは閉じる（先頭の 1 つは残す）
-    fn pick(&mut self, frame_no: u64, open: impl FnOnce() -> Result<FrameCursor>) -> Result<usize> {
-        let i = match (0..self.cursors.len()).find(|&i| self.last_used[i] != frame_no) {
+    /// 足りなければ `open` で足す）。時刻 `time` にいちばん近いものを選ぶ: 同じ動画を切ってつないだ所のトランジションのあとで、続きを読んでいる
+    /// ほうを使わずに、前のクリップの続きにいるほうをシークし直すと、そこで止まる。しばらく使っていないカーソルは閉じる（1 つは残す）
+    fn pick(&mut self, frame_no: u64, time: f64, open: impl FnOnce() -> Result<FrameCursor>) -> Result<usize> {
+        // 番号が変わるので、このフレームでまだ何も選んでいないときだけ
+        let newest = self.last_used();
+        if self.cursors.len() > 1 && newest != frame_no && self.last_used.iter().any(|u| frame_no.saturating_sub(*u) > IDLE_CURSOR) {
+            let used = std::mem::take(&mut self.last_used);
+            let mut keep = used.iter().map(|u| *u == newest || frame_no.saturating_sub(*u) <= IDLE_CURSOR);
+            self.cursors.retain(|_| keep.next().unwrap_or(true));
+            self.last_used = used.into_iter().filter(|u| *u == newest || frame_no.saturating_sub(*u) <= IDLE_CURSOR).collect();
+        }
+        let free = (0..self.cursors.len()).filter(|&i| self.last_used[i] != frame_no);
+        let i = match free.min_by(|a, b| self.cursors[*a].reach(time).total_cmp(&self.cursors[*b].reach(time))) {
             Some(i) => i,
             None => {
                 self.cursors.push(open()?);
@@ -48,16 +62,24 @@ impl CursorPool {
             }
         };
         self.last_used[i] = frame_no;
-        while self.cursors.len() > 1 && self.cursors.len() - 1 != i && frame_no.saturating_sub(*self.last_used.last().unwrap()) > 120 {
-            self.cursors.pop();
-            self.last_used.pop();
-        }
         Ok(i)
     }
 
     fn last_used(&self) -> u64 {
         self.last_used.iter().copied().max().unwrap_or(0)
     }
+}
+
+/// マルチカメラのタイルへ渡す、GPU の上だけのフレーム
+pub(crate) struct GpuTap {
+    pub media_id: String,
+    /// 素材のカーソルの番号
+    pub cursor: usize,
+    pub pts: f64,
+    /// 読んだファイル
+    pub path: Option<std::path::PathBuf>,
+    /// タイルの大きさ
+    pub size: (u32, u32),
 }
 
 /// 素材の読み込み（動画のデコーダー・静止画・文字の画像）。CPU と GPU の合成で共通に使う
@@ -77,19 +99,23 @@ pub(crate) struct Sources {
     paths: HashMap<String, Option<std::path::PathBuf>>,
     /// プレビュー: デコードした素材のフレームをマルチカメラのタイルへ渡す（`crate::tap`。書き出しでは使わない）
     pub(crate) tap: bool,
-    /// このフレームで、マルチカメラのタイルが頼んだ素材を GPU の上だけのフレーム（CUDA と共有した画像）で読んだもの:
-    /// (素材の ID, カーソルの番号, 時刻, 読んだファイル)。GPU の合成が、変換したテクスチャを読み戻してタイルへ渡す（`GpuCompositor::frame`）
-    pub(crate) gpu_taps: Vec<(String, usize, f64, Option<std::path::PathBuf>)>,
+    /// このフレームで、マルチカメラのタイルが頼んだ素材を GPU の上だけのフレーム（CUDA と共有した画像）で読んだもの。
+    /// GPU の合成が、変換したテクスチャを縮めて読み戻し、タイルへ渡す（`GpuCompositor::frame`）
+    pub(crate) gpu_taps: Vec<GpuTap>,
     /// 静止画と、最後に使ったフレーム（`frame_no`）
     stills: HashMap<String, (Arc<RgbaImage>, u64)>,
     /// SVG: 読んだ図形（素材ごと。SVG でない素材は None）と、最後に描いた大きさの画像
     svgs: HashMap<String, Option<Arc<resvg::usvg::Tree>>>,
+    /// 素材が 10 ビット以上か（外部プラグインのエフェクトを付けたクリップで使う。コマごとにファイルを開いて調べない）
+    deep_src: HashMap<String, bool>,
     svg_imgs: HashMap<String, Arc<RgbaImage>>,
     texts: HashMap<String, Arc<RgbaImage>>,
     /// 色送りの途中の文字の画像（毎フレーム変わりうる。進みが止まっているあいだは使い回す。少しだけ覚える）
     live_texts: HashMap<String, Arc<RgbaImage>>,
     /// 文字の見た目の中心のずれ（`text_ink_dy`）
     ink_dys: HashMap<String, f64>,
+    /// 文字の出し方・消し方で使う、字の形から求めたもの（`glyph_map`）
+    glyph_maps: HashMap<String, Arc<crate::textshow::GlyphMap>>,
     text: TextRenderer,
     /// 素材の元の大きさ（デコーダーが縮小する前。動画と静止画）。縮小した画像は縦横を偶数に丸めてあるので、
     /// 置くときは元の縦横比に戻す（`fit_scale`）
@@ -124,14 +150,38 @@ pub(crate) struct Sources {
     sink: Option<Arc<dyn lemonteavideo_media::gpu_share::SharedSink>>,
     /// 素材をタイルとして読むか（`gpu_tiled`）
     tiled: HashMap<String, bool>,
-    /// 帯に分けた GPU の合成（`GpuCompositor::new_banded`）: 1 フレームの中で同じ素材・同じ時刻を帯の数だけ読むので、
-    /// このフレームで選んだカーソルの番号を (素材の ID, 時刻) ごとに覚える。分けないときは None
-    pub(crate) seen: Option<HashMap<(String, u64), usize>>,
+    /// このフレームで選んだカーソルの番号（(素材の ID, 時刻) ごと）: 同じ時刻を何か所かで使うとき（重ねた同じ動画・立体の VR の両目・帯に分けた
+    /// 合成のそれぞれの帯）に、1 つのカーソルで済ませる
+    pub(crate) seen: HashMap<(String, u64), usize>,
+    /// 帯に分けた GPU の合成（`GpuCompositor::new_banded`）。プラグインの結果も、1 フレームに 1 回だけ作る（`plugin_frame_once`）
+    pub(crate) banded: bool,
     /// 帯に分けた GPU の合成用: このフレームで作った、プラグインのエフェクトの結果（`plugin_frame_once`）
     plugin_done: HashMap<String, Option<(Arc<RgbaImage>, (u32, u32))>>,
     /// 帯に分けた合成: GPU の画像 1 枚の上限を超えるタイルの素材を、上限以下の範囲に分けて GPU の上で組んで読むもの（`video_parts`）。
     /// 使えない素材は空
     parts: HashMap<String, Vec<PartSet>>,
+    /// 立体の VR を片目ずつ描くとき（`LayerContent::Eye`）に、もう片方の目のために取っておくもの
+    eye: EyeStore,
+}
+
+/// 片目ずつ描くときの、このフレームの間だけ覚えておくもの（両目でプラグインに素材を 2 回渡さない）
+#[derive(Default)]
+struct EyeStore {
+    /// プラグインに渡すために切り分けた、もう片方の目の絵: (素材と時刻, 右目か, 絵, 片目の分の元の大きさ)
+    other: Option<((String, u64), bool, lemonteavideo_plugin::Image, (u32, u32))>,
+    /// プラグインを掛けた結果
+    done: HashMap<String, Option<(Arc<RgbaImage>, (u32, u32))>>,
+}
+
+/// 画像の一部 `[左, 上, 幅, 高さ]`
+fn cut_image(img: &lemonteavideo_plugin::Image, [x, y, w, h]: [u32; 4]) -> lemonteavideo_plugin::Image {
+    fn rows<T: Copy>(d: &[T], iw: u32, [x, y, w, h]: [u32; 4]) -> Vec<T> {
+        (y..y + h).flat_map(|r| { let a = ((r * iw + x) * 4) as usize; d[a..a + w as usize * 4].iter().copied() }).collect()
+    }
+    match &img.pixels {
+        lemonteavideo_plugin::Pixels::Rgba8(d) => lemonteavideo_plugin::Image::rgba8(w, h, rows(d, img.width, [x, y, w, h])),
+        lemonteavideo_plugin::Pixels::Rgba16(d) => lemonteavideo_plugin::Image::rgba16(w, h, rows(d, img.width, [x, y, w, h])),
+    }
 }
 
 /// 大きなタイルの素材の範囲ごとの読み手（全体の中の範囲と、その範囲だけを読むカーソル）
@@ -165,12 +215,15 @@ pub(crate) struct Parts {
 const CURSOR_REST_AFTER: u64 = 90;
 /// 使わないカーソル（デコーダー）を閉じるまでのフレームの数
 pub(crate) const CURSOR_DROP_AFTER: u64 = 600;
+/// 使っていない動画のカーソルを取っておく本数と、「使っていない」とみなすまでのフレームの数（`trim_idle`）
+const KEEP_IDLE: usize = 8;
+const IDLE_AFTER: u64 = 45;
 /// 使わないプラグインのエフェクトの実体を捨てるまでのフレームの数
 const FX_DROP_AFTER: u64 = 120;
 
 impl Sources {
     pub(crate) fn new(hw: bool, resolve: Resolver, gpu: bool) -> Self {
-        Sources { hw, decode: None, matrix: Matrix::Bt709, resolve, gpu, deep: false, rgba: HashMap::new(), paths: HashMap::new(), tap: false, gpu_taps: Vec::new(), stills: HashMap::new(), svgs: HashMap::new(), svg_imgs: HashMap::new(), texts: HashMap::new(), live_texts: HashMap::new(), ink_dys: HashMap::new(), text: TextRenderer::default(), src_size: HashMap::new(), frame_no: 0, fx_gen: lemonteavideo_media::source_fx::generation(), fragile_gen: lemonteavideo_media::fragile::generation(), target: crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt709), fx_cursors: HashMap::new(), fx_inst: HashMap::new(), fx_reg: lemonteavideo_plugin::registry::generation(), fx_warned: Default::default(), yuv: HashMap::new(), with_alpha: Default::default(), table: None, catalog: None, epoch: 0, evicted: Vec::new(), sink: None, tiled: HashMap::new(), seen: None, plugin_done: HashMap::new(), parts: HashMap::new() }
+        Sources { hw, decode: None, matrix: Matrix::Bt709, resolve, gpu, deep: false, rgba: HashMap::new(), paths: HashMap::new(), tap: false, gpu_taps: Vec::new(), stills: HashMap::new(), svgs: HashMap::new(), deep_src: HashMap::new(), svg_imgs: HashMap::new(), texts: HashMap::new(), live_texts: HashMap::new(), ink_dys: HashMap::new(), glyph_maps: HashMap::new(), text: TextRenderer::default(), src_size: HashMap::new(), frame_no: 0, fx_gen: lemonteavideo_media::source_fx::generation(), fragile_gen: lemonteavideo_media::fragile::generation(), target: crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt709), fx_cursors: HashMap::new(), fx_inst: HashMap::new(), fx_reg: lemonteavideo_plugin::registry::generation(), fx_warned: Default::default(), yuv: HashMap::new(), with_alpha: Default::default(), table: None, catalog: None, epoch: 0, evicted: Vec::new(), sink: None, tiled: HashMap::new(), seen: HashMap::new(), banded: false, plugin_done: HashMap::new(), eye: EyeStore::default(), parts: HashMap::new() }
     }
 
     /// GPU の合成: 共有する画像の置き場を渡す（`Gpu::shared_sink`）
@@ -212,11 +265,10 @@ impl Sources {
     /// 1 フレームの合成の始め: フレームの番号を進め、素材の処理の変更を確かめ、しばらく使っていないものを休ませる・捨てる
     pub(crate) fn begin_frame(&mut self) {
         self.frame_no += 1;
+        self.eye = EyeStore::default();
         self.gpu_taps.clear();
-        if let Some(m) = &mut self.seen {
-            m.clear();
-            self.plugin_done.clear();
-        }
+        self.seen.clear();
+        self.plugin_done.clear();
         let n = self.frame_no;
         self.parts.retain(|_, v| v.is_empty() || v.iter().any(|p| n.saturating_sub(p.last_used) <= CURSOR_REST_AFTER));
         self.check_fx();
@@ -254,9 +306,37 @@ impl Sources {
             }
             true
         });
+        self.trim_idle();
         self.stills.retain(|_, (_, last)| idle(*last) <= CURSOR_DROP_AFTER);
         // プラグインのエフェクトの実体（分割などで使わなくなったクリップのものも、ここで捨てる。捨てると destroy を呼ぶ）
         self.fx_inst.retain(|_, (_, _, last)| idle(*last) <= FX_DROP_AFTER);
+    }
+
+    /// 今使っていない動画のカーソル（デコーダー）を `KEEP_IDLE` 本までにして、古いものから閉じる。カメラを次々に切り替えると、
+    /// 1 台ずつ GPU のメモリを持ったまま増え、足りなくなる
+    fn trim_idle(&mut self) {
+        if self.rgba.len() + self.fx_cursors.len() + self.yuv.len() <= KEEP_IDLE {
+            return;
+        }
+        let now = self.frame_no;
+        let idle = |last: u64| now.saturating_sub(last) > IDLE_AFTER;
+        // (最後に使ったコマ, どの表か, 素材)
+        let mut v: Vec<(u64, u8, String)> = Vec::new();
+        v.extend(self.rgba.iter().filter(|(_, p)| idle(p.last_used())).map(|(id, p)| (p.last_used(), 0, id.clone())));
+        v.extend(self.yuv.iter().filter(|(_, (_, last))| idle(*last)).map(|(id, (_, last))| (*last, 1, id.clone())));
+        v.sort_unstable();
+        v.truncate(v.len().saturating_sub(KEEP_IDLE));
+        for (_, table, id) in v {
+            // デコーダーを閉じるのは少し掛かるので、別のスレッドで（合成を待たせない）
+            if table == 0 {
+                let p = self.rgba.remove(&id);
+                std::thread::spawn(move || drop(p));
+                self.evicted.push(id);
+            } else {
+                let c = self.yuv.remove(&id);
+                std::thread::spawn(move || drop(c));
+            }
+        }
     }
 
     /// `video` が返したカーソルの番号が、まだあるか（同じ素材を同時に使う数が減ると後ろから閉じる）
@@ -285,15 +365,17 @@ impl Sources {
             if self.table.is_none() {
                 self.rgba.clear();
                 self.stills.clear();
+                // SVG の図形と、描いた画像・「SVG ではない」という覚えも（別のファイルに指定し直したとき）
+                self.svgs.clear();
+                self.deep_src.clear();
+                self.svg_imgs.clear();
                 self.src_size.clear();
                 self.fx_cursors.clear();
                 self.yuv.clear();
                 self.parts.clear();
                 self.tiled.clear();
                 // このフレームで選んだカーソルの番号も（残すと、捨てたカーソルを使って落ちる）
-                if let Some(m) = &mut self.seen {
-                    m.clear();
-                }
+                self.seen.clear();
                 self.plugin_done.clear();
                 self.epoch += 1;
             }
@@ -304,9 +386,7 @@ impl Sources {
             let resolve = &self.resolve;
             let fragile = |id: &String| resolve(id).is_some_and(|p| lemonteavideo_media::fragile::is_fragile(&p));
             self.rgba.retain(|id, _| !fragile(id));
-            if let Some(m) = &mut self.seen {
-                m.retain(|(id, _), _| self.rgba.contains_key(id));
-            }
+            self.seen.retain(|(id, _), _| self.rgba.contains_key(id));
             // プラグインのエフェクトを付けたクリップのデコーダーも（A55）
             self.fx_cursors.retain(|id, _| !fragile(&id.trim_end_matches("#16").to_string()));
         }
@@ -410,16 +490,21 @@ impl Sources {
 
     /// 動画の時刻 `time` のフレーム（`w` x `h` に収まる大きさ）。カーソルの番号も返す（同じフレームの中で
     /// 同じ素材を別の時刻で使うと別の番号になる）と、素材の元の大きさ（`src_size`）も返す
+    /// 同じ時刻を 2 か所で使うとき（同じ動画を重ねたもの・立体の VR の両目など）は、1 つのカーソルで読む
     pub(crate) fn video(&mut self, media_id: &str, time: f64, w: u32, h: u32, sw: u32, sh: u32) -> Result<(usize, (u32, u32), Option<&lemonteavideo_media::video::Frame>)> {
         self.check_fx();
-        let seen = self.seen.as_ref().and_then(|m| m.get(&(media_id.to_string(), time.to_bits())).copied());
-        let i = match seen {
-            Some(i) => i,
-            None => {
-                let i = self.cursor_for(media_id, w, h, sw, sh)?;
-                if let Some(m) = &mut self.seen {
-                    m.insert((media_id.to_string(), time.to_bits()), i);
+        let at = (media_id.to_string(), time.to_bits());
+        let i = match self.seen.get(&at).copied() {
+            Some(i) => {
+                // `release` で空けたものも、また使っていることにする
+                if let Some(u) = self.rgba.get_mut(media_id).and_then(|p| p.last_used.get_mut(i)) {
+                    *u = self.frame_no;
                 }
+                i
+            }
+            None => {
+                let i = self.cursor_for(media_id, time, w, h, sw, sh)?;
+                self.seen.insert(at, i);
                 i
             }
         };
@@ -433,12 +518,14 @@ impl Sources {
         // マルチカメラのタイルが頼んだ素材なら、そのままの絵を渡す（同じ素材を二重にデコードしない）。GPU の上だけのフレーム
         // （16K のタイルを GPU の上で組んだもの）は、GPU の合成が変換したものを読み戻して渡す（`gpu_taps`）
         if let (Some(path), Some(f)) = (tap, f) {
-            if matches!(f.gpu, Some(lemonteavideo_media::gpu_share::GpuFrame::Shared(_))) && crate::tap::wants(media_id, path.as_deref()) {
-                if !self.gpu_taps.iter().any(|(m, c, _, _)| m == media_id && *c == i) {
-                    self.gpu_taps.push((media_id.to_string(), i, f.pts_secs, path));
+            let shared = matches!(f.gpu, Some(lemonteavideo_media::gpu_share::GpuFrame::Shared(_)));
+            match crate::tap::wants(media_id, path.as_deref()).filter(|_| shared) {
+                Some(size) => {
+                    if !self.gpu_taps.iter().any(|t| t.media_id == media_id && t.cursor == i) {
+                        self.gpu_taps.push(GpuTap { media_id: media_id.to_string(), cursor: i, pts: f.pts_secs, path, size });
+                    }
                 }
-            } else {
-                crate::tap::offer(media_id, path.as_deref(), f);
+                None => crate::tap::offer(media_id, path.as_deref(), f),
             }
         }
         Ok((i, size, f))
@@ -500,6 +587,11 @@ impl Sources {
         r
     }
 
+    /// `video_parts` の読み手を閉じる（ふつうの読み方だけで読むと決めた素材）
+    pub(crate) fn close_parts(&mut self, media_id: &str) {
+        self.parts.remove(media_id);
+    }
+
     /// `video_parts` の読み手を開く（使えなければ None）
     fn open_parts(&self, media_id: &str, max: u32, w: u32, h: u32) -> Option<PartSet> {
         let sink = self.sink.clone()?;
@@ -543,7 +635,8 @@ impl Sources {
                 // 一部のタイルだけを GPU で読むときは、範囲ごとに同じくらいの数に分ける
                 let part = d.gpu_tiles.map(|k| k * (i + 1) / n - k * i / n);
                 let open = |deep| with_gpu_tiles(part, || VideoDecoder::open_gpu_region(&path, (x, y, pw, ph), deep, sink.clone()));
-                let r = if self.deep { open(true).or_else(|_| open(false)) } else { open(false) };
+                // 10 ビットの素材は、8 ビットのタイムラインでも 10 ビットのまま読む（`VideoDecoder::open_gpu_shared` と同じ理由）
+                let r = open(true).or_else(|_| open(false));
                 match r {
                     Ok(mut c) => {
                         c.set_matrix(self.matrix);
@@ -564,6 +657,12 @@ impl Sources {
         })
     }
 
+    /// GPU の合成で開いた、素材 `media_id` のカーソルが時刻 `t` の続きを読んでいて、合成しない経路（`fast_yuv`）のカーソルはシークが要るか
+    fn continues(&self, media_id: &str, t: f64) -> bool {
+        let near = |c: &FrameCursor| c.reach(t) < FrameCursor::SEEK;
+        self.gpu && self.rgba.get(media_id).is_some_and(|p| p.cursors.iter().any(near)) && !self.yuv.get(media_id).is_some_and(|(c, _)| near(c))
+    }
+
     /// `video` で読んだカーソルを、このフレームでまだ使っていないことにする: 速い経路で読んだフレームが使えず、ふつうの合成で
     /// 同じ素材をもう一度読むとき、別のカーソル（デコーダー）を足さずに、今のフレームをそのまま使う
     pub(crate) fn release(&mut self, media_id: &str) {
@@ -576,7 +675,7 @@ impl Sources {
     /// `plugin_frame` の、帯に分けた合成では 1 フレームに 1 回だけ作る形（プラグインを同じ時刻で何度も動かさない）。
     /// 先頭は、フレームの中で画像を見分けるための名前
     pub(crate) fn plugin_frame_once(&mut self, media_id: &str, time: f64, still: bool, w: u32, h: u32, fx: &[crate::timeline::PluginFx], peak: f64) -> Result<Option<(String, Arc<RgbaImage>, (u32, u32))>> {
-        if self.seen.is_none() {
+        if !self.banded {
             return Ok(self.plugin_frame(media_id, time, still, w, h, fx, peak)?.map(|(i, s)| (String::new(), Arc::new(i), s)));
         }
         let mut key = format!("{media_id}\u{0}{}", time.to_bits());
@@ -600,6 +699,50 @@ impl Sources {
     /// 16 ビットのまま渡す（A100）。HDR を理解しないプラグインには、HDR・BT.2020 のタイムラインでも SDR の BT.709 に直して渡し、結果を戻す（A85）。
     /// `peak` はタイムラインの HDR のピーク（nits。プラグインに伝える）
     pub(crate) fn plugin_frame(&mut self, media_id: &str, time: f64, still: bool, w: u32, h: u32, fx: &[crate::timeline::PluginFx], peak: f64) -> Result<Option<(RgbaImage, (u32, u32))>> {
+        let Some((img, size)) = self.plugin_source(media_id, time, still, w, h)? else { return Ok(None) };
+        Ok(Some((self.plugin_apply(img, size, fx, peak), size)))
+    }
+
+    /// 立体の VR を片目ずつ描くとき（`LayerContent::Eye`）の `plugin_frame`: 両目の絵が並んだ素材（並び `eyes`）の、`right` の目の絵だけを渡して
+    /// 掛ける（大きさも片目の分）。実体は目ごとに分ける（前のコマを覚えるプラグインが、左右の絵を交互に受け取らないように）。立体でない素材
+    /// （`eyes` が `One`）は、どちらの目にも同じ結果を使う。先頭は、フレームの中で画像を見分けるための名前
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plugin_for_eye(&mut self, media_id: &str, time: f64, still: bool, w: u32, h: u32, fx: &[crate::timeline::PluginFx], peak: f64, eyes: Eyes, right: bool) -> Result<Option<(String, Arc<RgbaImage>, (u32, u32))>> {
+        let right = right && eyes != Eyes::One;
+        let mut key = format!("{media_id}\u{0}{}\u{0}{right}", time.to_bits());
+        for f in fx {
+            key += "\u{0}";
+            key += &f.key;
+        }
+        if let Some(v) = self.eye.done.get(&key) {
+            return Ok(v.clone().map(|(i, s)| (key, i, s)));
+        }
+        let v = if eyes == Eyes::One {
+            self.plugin_frame(media_id, time, still, w, h, fx, peak)?
+        } else {
+            let at = (media_id.to_string(), time.to_bits());
+            let got = match self.eye.other.take().filter(|o| o.0 == at && o.1 == right) {
+                Some(o) => Some((o.2, o.3)),
+                None => self.plugin_source(media_id, time, still, w, h)?.map(|(img, size)| {
+                    let [mine, other] = [right, !right].map(|r| cut_image(&img, crate::eyes::half(eyes, r, img.width, img.height)));
+                    let size = crate::eyes::one_size(eyes, size);
+                    self.eye.other = Some((at, !right, other, size));
+                    (mine, size)
+                }),
+            };
+            got.map(|(img, size)| {
+                let fx: Vec<crate::timeline::PluginFx> =
+                    fx.iter().map(|f| crate::timeline::PluginFx { key: format!("{}/{}", f.key, if right { "R" } else { "L" }), seq: crate::eyes::one_size(eyes, f.seq), ..f.clone() }).collect();
+                (self.plugin_apply(img, size, &fx, peak), size)
+            })
+        };
+        let v = v.map(|(i, s)| (Arc::new(i), s));
+        self.eye.done.insert(key.clone(), v.clone());
+        Ok(v.map(|(i, s)| (key, i, s)))
+    }
+
+    /// 外部プラグインに渡す素材の 1 フレーム（RGBA）と、素材の元の大きさ
+    fn plugin_source(&mut self, media_id: &str, time: f64, still: bool, w: u32, h: u32) -> Result<Option<(lemonteavideo_plugin::Image, (u32, u32))>> {
         self.check_fx();
         let reg = lemonteavideo_plugin::registry::generation();
         if reg != self.fx_reg {
@@ -610,7 +753,7 @@ impl Sources {
             }
         }
         let frame_no = self.frame_no;
-        let (mut img, size) = if still {
+        Ok(Some(if still {
             let s = self.still(media_id, w, h)?;
             let img = if s.deep { lemonteavideo_plugin::Image::rgba16(s.w, s.h, s.data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()) } else { lemonteavideo_plugin::Image::rgba8(s.w, s.h, s.data.clone()) };
             (img, self.src_size(media_id))
@@ -618,9 +761,18 @@ impl Sources {
             // 通常の経路（`cursor_for`）と同じく、同じフレームで同じ素材の別の時刻（分割したクリップのあいだのトランジション）には
             // 別のカーソルを使う（1 つのカーソルを前後にシークし直さない。A97）
             // 10 ビットのタイムラインでは、10 ビット以上の素材を RGBA 16 ビットで読む（通常の経路と同じ。A100）
-            let fmt = match (self.resolve)(media_id) {
-                Some(path) if self.deep => OutFormat::Rgba.with_depth(lemonteavideo_media::video::source_is_deep_stream(&path, lemonteavideo_core::split_video_key(media_id).1)),
-                _ => OutFormat::Rgba,
+            let fmt = if self.deep {
+                let deep = match self.deep_src.get(media_id) {
+                    Some(d) => *d,
+                    None => {
+                        let d = (self.resolve)(media_id).is_some_and(|path| lemonteavideo_media::video::source_is_deep_stream(&path, lemonteavideo_core::split_video_key(media_id).1));
+                        self.deep_src.insert(media_id.to_string(), d);
+                        d
+                    }
+                };
+                OutFormat::Rgba.with_depth(deep)
+            } else {
+                OutFormat::Rgba
             };
             // 読む形式ごとにカーソルを分ける（タイムラインの深さを変えたときに 8 ビットのカーソルを使い回さない）
             let pool_key = if fmt.is_deep() { format!("{media_id}#16") } else { media_id.to_string() };
@@ -632,7 +784,7 @@ impl Sources {
                     CursorPool::new(FrameCursor::new(dec))
                 }
             };
-            let i = pool.pick(frame_no, || self.open(media_id, fmt, w, h).map(FrameCursor::new));
+            let i = pool.pick(frame_no, time, || self.open(media_id, fmt, w, h).map(FrameCursor::new));
             let f = i.and_then(|i| {
                 Ok(pool.cursors[i].frame_at(time)?.map(|f| {
                     if f.format.is_deep() {
@@ -646,7 +798,12 @@ impl Sources {
             let size = self.src_size(media_id);
             let Some(img) = f? else { return Ok(None) };
             (img, size)
-        };
+        }))
+    }
+
+    /// 素材の 1 フレーム `img`（元の大きさは `size`）に、外部プラグインの映像のエフェクトを順に掛ける
+    fn plugin_apply(&mut self, mut img: lemonteavideo_plugin::Image, size: (u32, u32), fx: &[crate::timeline::PluginFx], peak: f64) -> RgbaImage {
+        let frame_no = self.frame_no;
         // 渡す画像の、素材の元の解像度に対する倍率（プレビューは画面の大きさに縮めて渡す。プラグインは画素の単位の値をこれで換算する）
         let render_scale = if size.0 > 0 { img.width as f64 / size.0 as f64 } else { 1.0 };
         // HDR を理解しないプラグインに渡すときは SDR (BT.709) に直す。続けて同じ扱いのプラグインなら直したまま渡す
@@ -692,11 +849,16 @@ impl Sources {
         if in_sdr {
             plugin_color_convert(&mut img, target, false);
         }
-        let out = match img.pixels {
+        match img.pixels {
             lemonteavideo_plugin::Pixels::Rgba8(d) => RgbaImage { w: img.width, h: img.height, data: d, deep: false },
             lemonteavideo_plugin::Pixels::Rgba16(d) => RgbaImage { w: img.width, h: img.height, data: d.iter().flat_map(|v| v.to_le_bytes()).collect(), deep: true },
-        };
-        Ok(Some((out, size)))
+        }
+    }
+
+    /// 1 つの素材に開いている動画のカーソルの、いちばん多い数
+    #[cfg(test)]
+    pub(crate) fn most_cursors(&self) -> usize {
+        self.rgba.values().chain(self.fx_cursors.values()).map(|p| p.cursors.len()).max().unwrap_or(0)
     }
 
     /// 使えずに素通しにしたエフェクト（書き出しの結果に出す）
@@ -866,9 +1028,37 @@ impl Sources {
         Ok(p.for_unit(line, cx, cy, if st.vertical { h } else { w } as f64))
     }
 
+    /// まとまりの字の形から求めるもの（粒の行き先・輪郭など。`crate::textshow`）と、その鍵。`paint` は塗りを描く回のもの。
+    /// 色には関係しないので、色が毎フレーム変わる文字でも使い回す
+    pub(crate) fn glyph_map(&mut self, text: &str, st: &lemonteavideo_core::TextStyle, xy: [f64; 2], paint: Option<&crate::text::TextPaint>) -> Result<(String, Arc<crate::textshow::GlyphMap>)> {
+        let shape = lemonteavideo_core::TextStyle { parts: Vec::new(), color: String::new(), outline_color: String::new(), brightness: None, ..st.clone() };
+        let key = format!("{text}\u{0}{shape:?}\u{0}{xy:?}\u{0}{:?}\u{0}{}", paint.and_then(|p| p.join), paint.map_or(0.0, |p| p.border));
+        if let Some(m) = self.glyph_maps.get(&key) {
+            return Ok((key, m.clone()));
+        }
+        if self.glyph_maps.len() > 512 || self.glyph_maps.values().map(|m| m.bytes()).sum::<usize>() > TEXT_CACHE_BYTES {
+            self.glyph_maps.clear();
+        }
+        let (w, h, fill) = self.text.fill_of(text, st, xy, paint)?;
+        let m = Arc::new(crate::textshow::GlyphMap::new(text, w, h, fill, (st.size * (xy[0] * xy[1]).sqrt()) as f32));
+        self.glyph_maps.insert(key.clone(), m.clone());
+        Ok((key, m))
+    }
+
+    /// まとまりのまわりの光の画像（`GlyphMap::glow`）と、その 1 画素が字の画像の何画素か
+    fn glow_image(&mut self, key: &str, m: &crate::textshow::GlyphMap, color: [f32; 3], gain: f32) -> (String, Arc<RgbaImage>, f32) {
+        let key = format!("glow\u{0}{key}\u{0}{color:?}\u{0}{gain}");
+        if let Some(i) = self.texts.get(&key) {
+            return (key, i.clone(), m.glow_step());
+        }
+        let i = Arc::new(m.glow(color, gain));
+        self.texts.insert(key.clone(), i.clone());
+        (key, i, m.glow_step())
+    }
+
     /// 素材のカーソルを選ぶ。同じ素材の別の時刻が同じフレームで要るとき（トランジションで
     /// 同じ素材の前後が重なる場合）は別のカーソルを使う。
-    fn cursor_for(&mut self, media_id: &str, w: u32, h: u32, sw: u32, sh: u32) -> Result<usize> {
+    fn cursor_for(&mut self, media_id: &str, time: f64, w: u32, h: u32, sw: u32, sh: u32) -> Result<usize> {
         let frame_no = self.frame_no;
         let mut pool = match self.rgba.remove(media_id) {
             Some(p) => p,
@@ -879,11 +1069,14 @@ impl Sources {
                 CursorPool::new(FrameCursor::new(dec))
             }
         };
-        let i = pool.pick(frame_no, || self.open_video(media_id, w, h, sw, sh).map(FrameCursor::new));
+        let i = pool.pick(frame_no, time, || self.open_video(media_id, w, h, sw, sh).map(FrameCursor::new));
         self.rgba.insert(media_id.to_string(), pool);
         i
     }
 }
+
+/// 窓の画像の鍵: 種類・進み具合（ビット）・幅・高さ
+type MaskKey = (lemonteavideo_core::TransitionKind, u32, crate::wide::Area);
 
 pub struct Compositor {
     pub w: u32,
@@ -902,6 +1095,9 @@ pub struct Compositor {
     matte: Vec<f32>,
     /// ガラスが割れるトランジションの割れる前の絵（作業用）
     shard: Vec<f32>,
+    /// 飾りのあるトランジションの、窓で切り分ける前の映像（作業用）と、最後に作った窓の画像（種類・進み具合・大きさ。`crate::festive::mask`）
+    part: Vec<f32>,
+    mask: Option<(MaskKey, Vec<[f32; 3]>)>,
     /// 色補正を掛けるレイヤーを描く画像（作業用）
     grade: Vec<f32>,
     /// 映像のエフェクトの作業用の画像（`crate::fx::run`）
@@ -936,6 +1132,8 @@ impl Compositor {
             track: Vec::new(),
             matte: Vec::new(),
             shard: Vec::new(),
+            part: Vec::new(),
+            mask: None,
             grade: Vec::new(),
             fxbufs: Vec::new(),
             view: Default::default(),
@@ -1004,7 +1202,7 @@ impl Compositor {
     pub(crate) fn simple(frames: &[TrackFrame]) -> Option<(&str, f64)> {
         let [f] = frames else { return None };
         let [l] = f.layers.as_slice() else { return None };
-        if f.matte.is_some() || l.weight < 0.9999 || !is_identity(l.transform.as_ref()) || l.region.is_some() || l.push != 0.0 || l.shatter.is_some() || l.color.is_some() || l.key.is_some() || !l.plugins.is_empty() || !l.fx.is_empty() || !l.blend.is_normal() {
+        if f.matte.is_some() || l.weight < 0.9999 || !is_identity(l.transform.as_ref()) || l.region.is_some() || l.push != 0.0 || l.over.is_some() || !l.reveal.is_empty() || l.color.is_some() || l.key.is_some() || !l.plugins.is_empty() || !l.fx.is_empty() || !l.blend.is_normal() {
             return None;
         }
         match &l.content {
@@ -1135,7 +1333,57 @@ impl Compositor {
         Ok(())
     }
 
+    /// 飾りのあるトランジションの途中の映像: 別の画像に描いて（エフェクト・色補正も掛けて）から、窓の形で切り分けて重ねる（`crate::festive`）
+    fn draw_reveal(&mut self, dst: &mut [f32], l: &Layer, mode: Blend) -> Result<()> {
+        let Some((r, rest)) = l.reveal.split_last() else { return Ok(()) };
+        let (w, h) = (self.w, self.h);
+        let inner = Layer { reveal: rest.to_vec(), ..l.clone() };
+        let area = crate::wide::Area::of(r.view, w, h);
+        let s = crate::festive::scene(r.kind, r.p, &area);
+        // 次の映像が画面をすっかり覆ったら、前の映像は描かず、次の映像はそのまま描く
+        if s.done && s.gain == [1.0, 1.0] {
+            return if r.incoming { self.draw_layer(dst, &inner, mode) } else { Ok(()) };
+        }
+        let mut tmp = std::mem::take(&mut self.part);
+        zeroed(&mut tmp, (w * h * 4) as usize)?;
+        let res = self.draw_layer(&mut tmp, &inner, Blend::Over);
+        if res.is_ok() && crate::stage::mixes(r.kind) {
+            // 万華鏡・水彩: 映像そのものを変えて足す
+            let t = crate::stage::stage(r.kind, r.p, &area, &crate::decor::Tone::of(self.src.target));
+            dst.par_chunks_mut(4 * w as usize).enumerate().for_each(|(y, row)| {
+                for (x, d) in row.chunks_mut(4).enumerate() {
+                    let c = crate::stage::mix_px(&t, x as f32 + 0.5, y as f32 + 0.5, r.incoming, |x, y| pick(&tmp, w, h, x, y));
+                    if c[3] > 0.0 {
+                        put(d, c, mode);
+                    }
+                }
+            });
+        } else if res.is_ok() {
+            // 窓の画像は、前後の映像で同じものを使う
+            let key = (r.kind, r.p.to_bits(), area);
+            if self.mask.as_ref().is_none_or(|m| m.0 != key) {
+                self.mask = Some((key, crate::festive::mask(&s, w, h)));
+            }
+            let m = &self.mask.as_ref().unwrap().1;
+            let (n, src) = (w as usize, &tmp);
+            let gain = s.gain[r.incoming as usize];
+            dst.par_chunks_mut(4 * n).enumerate().for_each(|(y, row)| {
+                for (x, d) in row.chunks_mut(4).enumerate() {
+                    let c = crate::festive::reveal_px(src, &m[y * n + x], n, h as usize, x, y, r.incoming, gain);
+                    if c[3] != 0.0 || c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 {
+                        put(d, c, mode);
+                    }
+                }
+            });
+        }
+        self.part = tmp;
+        res
+    }
+
     fn draw_layer(&mut self, dst: &mut [f32], l: &Layer, mode: Blend) -> Result<()> {
+        if !l.reveal.is_empty() {
+            return self.draw_reveal(dst, l, mode);
+        }
         let prog = post_program(l, self.w, self.h, self.unit, self.src.target);
         // プッシュのずらし: エフェクトがなければ変形の x に足して描く（エフェクトがあれば、掛けた結果をずらす。A106）
         if l.push != 0.0 && prog.is_none() {
@@ -1168,8 +1416,8 @@ impl Compositor {
                 bufs[0] = b0;
                 crate::fx::run(&prog, &mut bufs, self.w, self.h);
                 let res = &bufs[prog.result as usize];
-                match l.shatter {
-                    Some(p) => draw_shards(dst, res, self.w, self.h, p),
+                match l.over {
+                    Some(p) => draw_over(dst, res, self.w, self.h, p, self.src.target),
                     // ワイプの見える範囲・プッシュのずらし: 結果を置き直す（GPU の `draw_image` と同じ）
                     None if l.region.is_some() || l.push != 0.0 => draw_image(dst, self.w, self.h, &F32(res), self.w, self.h, result_placement(l, self.unit, self.w, self.h), 1.0, mode, l.region),
                     None => dst.par_chunks_mut(4 * w).zip(res.par_chunks(4 * w)).for_each(|(d, t)| {
@@ -1199,12 +1447,12 @@ impl Compositor {
                 let k = l.key;
                 let (w, h) = (self.w as usize, self.h as usize);
                 let size = [w as f32, h as f32];
-                match l.shatter {
+                match l.over {
                     Some(p) => {
                         tmp.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
                             row.chunks_mut(4).enumerate().for_each(|(x, c)| c.copy_from_slice(&filter_px([c[0], c[1], c[2], c[3]], k.as_ref(), g, [x as f32 + 0.5, y as f32 + 0.5], size)))
                         });
-                        draw_shards(dst, &tmp, self.w, self.h, p);
+                        draw_over(dst, &tmp, self.w, self.h, p, self.src.target);
                     }
                     None => dst.par_chunks_mut(4 * w).zip(tmp.par_chunks(4 * w)).enumerate().for_each(|(y, (d, t))| {
                         for (x, (d, t)) in d.chunks_mut(4).zip(t.chunks(4)).enumerate() {
@@ -1220,18 +1468,153 @@ impl Compositor {
             return r;
         }
         // ガラスが割れる: 別の画像に描いてから、破片にして over で重ねる
-        if let Some(p) = l.shatter {
+        if let Some(p) = l.over {
             let n = (self.w * self.h * 4) as usize;
             let mut tmp = std::mem::take(&mut self.shard);
             zeroed(&mut tmp, n)?;
             let r = self.draw_content(&mut tmp, l, Blend::Over);
             if r.is_ok() {
-                draw_shards(dst, &tmp, self.w, self.h, p);
+                draw_over(dst, &tmp, self.w, self.h, p, self.src.target);
             }
             self.shard = tmp;
             return r;
         }
         self.draw_content(dst, l, mode)
+    }
+
+    /// グループの中身を、別のキャンバス（`w` x `h`）で合成したもの
+    fn nested_canvas(&mut self, frames: &[TrackFrame], w: u32, h: u32, unit: f64, fit: (f64, f64)) -> Result<Vec<f32>> {
+        let saved = (std::mem::take(&mut self.canvas), std::mem::take(&mut self.track), std::mem::take(&mut self.matte), self.w, self.h, self.unit, self.fit);
+        (self.w, self.h, self.unit, self.fit) = (w, h, unit, fit);
+        let r = self.compose(frames);
+        let inner = std::mem::replace(&mut self.canvas, saved.0);
+        self.track = saved.1;
+        self.matte = saved.2;
+        (self.w, self.h, self.unit, self.fit) = (saved.3, saved.4, saved.5, saved.6);
+        r.map(|()| inner)
+    }
+
+    /// VR の映像 `inner`（素材・グループ。元の大きさ `size`）を読んで、`p` で描く。何も映らなければ描かない
+    /// `eye`: 片目ずつ描くとき（`draw_eye`）の、プラグインに渡す素材の両目の並び（立体でなければ `One`）と、右目か
+    fn vr_picture(&mut self, inner: &LayerContent, size: (u32, u32), l: &Layer, eye: Option<(Eyes, bool)>, mut p: impl PaintVr) -> Result<()> {
+        let img = |p: &mut dyn FnMut(u32, u32, bool, &[u8]), iw: u32, ih: u32, deep: bool, data: &[u8]| p(iw, ih, deep, data);
+        let mut paint = |iw: u32, ih: u32, deep: bool, data: &[u8]| {
+            if deep {
+                p.paint(iw, ih, |i| Rgba16(data).get(i));
+            } else {
+                p.paint(iw, ih, |i| Rgba8(data).get(i));
+            }
+        };
+        let (bw, bh) = crate::vrview::read_box(size);
+        match inner {
+            LayerContent::Media { media_id, time, still, .. } if !l.plugins.is_empty() => {
+                let i = match eye {
+                    Some((eyes, right)) => self.src.plugin_for_eye(media_id, *time, *still, bw, bh, &l.plugins, l.grade_ctx.hdr_peak, eyes, right)?.map(|(_, i, _)| i),
+                    None => self.src.plugin_frame(media_id, *time, *still, bw, bh, &l.plugins, l.grade_ctx.hdr_peak)?.map(|(i, _)| Arc::new(i)),
+                };
+                if let Some(i) = i {
+                    img(&mut paint, i.w, i.h, i.deep, &i.data);
+                }
+            }
+            LayerContent::Media { media_id, still: true, .. } => {
+                let i = self.src.still(media_id, bw, bh)?;
+                img(&mut paint, i.w, i.h, i.deep, &i.data);
+            }
+            LayerContent::Media { media_id, time, .. } => {
+                let t0 = std::time::Instant::now();
+                let (_, _, frame) = self.src.video(media_id, *time, bw, bh, 1, 1)?;
+                let t1 = std::time::Instant::now();
+                if let Some(f) = frame {
+                    img(&mut paint, f.width, f.height, f.format.is_deep(), &f.data);
+                }
+                self.prof[0] += (t1 - t0).as_secs_f64();
+                self.prof[1] += t1.elapsed().as_secs_f64();
+            }
+            LayerContent::Nested { frames, width, height } => {
+                let inner = self.nested_canvas(frames, *width, *height, 1.0, (*width as f64, *height as f64))?;
+                p.paint(*width, *height, |i| F32(&inner).get(i));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 両目の絵が並んだ `inner` の、`right` の目の分だけを描く（`LayerContent::Eye`。この画面は片目の分の大きさ）。GPU の `draw_eye` と同じ
+    #[allow(clippy::too_many_arguments)]
+    fn draw_eye(&mut self, dst: &mut [f32], l: &Layer, inner: &LayerContent, eyes: Eyes, right: bool, opacity: f32, mode: Blend) -> Result<()> {
+        let (w, h, unit) = (self.w, self.h, self.unit);
+        let (kx, ky) = crate::eyes::grid(eyes);
+        // 両目の分の画面の大きさと、素材を収める枠
+        let (fw, fh) = (w * kx, h * ky);
+        let fit = (self.fit.0 * kx as f64, self.fit.1 * ky as f64);
+        if let LayerContent::Sphere { inner, map, view, onto, size } = inner {
+            let crate::sphere::Map::Screen { canvas, .. } = map else {
+                let (view, cut) = crate::sphere::for_plugins(view, l);
+                return self.vr_picture(inner, *size, l, Some((cut, right)), Globe { dst, w, view: &view, onto: *onto, full: (fw, fh), eye: Some(right), opacity, add: mode == Blend::Add });
+            };
+            let LayerContent::Nested { frames, .. } = &**inner else { return Ok(()) };
+            let (iw, ih) = crate::sphere::texture(view, *onto, *canvas, *size, fw, fh);
+            let img = self.nested_canvas(frames, iw, ih, iw as f64 / size.0.max(1) as f64, (iw as f64, ih as f64))?;
+            for s in crate::sphere::eye_shots(right, *map, view, *onto, *size, fw, fh, iw, ih) {
+                crate::sphere::draw(dst, w, iw, |i| F32(&img).get(i), &s, opacity, mode == Blend::Add);
+            }
+            return Ok(());
+        }
+        // 片目の分の絵（`hw` x `hh`。元の大きさ `size`）を、この画面に収めて置く
+        let own = self.fit;
+        let place = |hw: u32, hh: u32, size: (u32, u32)| {
+            let fs = fit_scale(own, hw, hh, size);
+            placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1)
+        };
+        // 両目の分の画像（`iw` x `ih`。元の大きさ `size`）から
+        let mut paint = |data: &[u8], deep: bool, iw: u32, ih: u32, size: (u32, u32)| {
+            let at = crate::eyes::half(eyes, right, iw, ih);
+            let p = place(at[2], at[3], crate::eyes::one_size(eyes, size));
+            if deep {
+                draw_image(dst, w, h, &Half::new(&Rgba16(data), iw, at), at[2], at[3], p, opacity, mode, l.region);
+            } else {
+                draw_image(dst, w, h, &Half::new(&Rgba8(data), iw, at), at[2], at[3], p, opacity, mode, l.region);
+            }
+        };
+        match inner {
+            LayerContent::Media { media_id, time, still, native } if !l.plugins.is_empty() && !self.src.is_svg(media_id) => {
+                let (bw, bh) = decode_box(fw, fh, *native);
+                if let Some((_, img, size)) = self.src.plugin_for_eye(media_id, *time, *still, bw, bh, &l.plugins, l.grade_ctx.hdr_peak, eyes, right)? {
+                    let p = place(img.w, img.h, size);
+                    if img.deep {
+                        draw_image(dst, w, h, &Rgba16(&img.data), img.w, img.h, p, opacity, mode, l.region);
+                    } else {
+                        draw_image(dst, w, h, &Rgba8(&img.data), img.w, img.h, p, opacity, mode, l.region);
+                    }
+                }
+            }
+            LayerContent::Media { media_id, still: true, native, .. } => {
+                let (img, size) = if self.src.is_svg(media_id) {
+                    let (bw, bh) = svg_box(fw, fh, l.transform.as_ref());
+                    (self.src.svg(media_id, bw, bh)?.1, (0, 0))
+                } else {
+                    let (bw, bh) = still_box(fw, fh, *native);
+                    (self.src.still(media_id, bw, bh)?, self.src.src_size(media_id))
+                };
+                paint(&img.data, img.deep, img.w, img.h, size);
+            }
+            LayerContent::Media { media_id, time, native, .. } => {
+                let (bw, bh) = decode_box(fw, fh, *native);
+                if let (_, size, Some(f)) = self.src.video(media_id, *time, bw, bh, fw, fh)? {
+                    paint(&f.data, f.format.is_deep(), f.width, f.height, size);
+                }
+            }
+            LayerContent::Nested { frames, width, height } => {
+                let k = nested_scale(fit, unit, *width, *height, l.transform.as_ref());
+                let (nw, nh) = ((((*width as f64 * k) as u32) & !1).max(2), (((*height as f64 * k) as u32) & !1).max(2));
+                let img = self.nested_canvas(frames, nw, nh, k, (*width as f64 * k, *height as f64 * k))?;
+                let at = crate::eyes::half(eyes, right, nw, nh);
+                let p = place(at[2], at[3], crate::eyes::one_size(eyes, (*width, *height)));
+                draw_image(dst, w, h, &Half::new(&F32(&img), nw, at), at[2], at[3], p, opacity, mode, l.region);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn draw_content(&mut self, dst: &mut [f32], l: &Layer, mode: Blend) -> Result<()> {
@@ -1248,6 +1631,8 @@ impl Compositor {
                 let px = [c[0] * a, c[1] * a, c[2] * a, a];
                 dst.par_chunks_mut(4 * 1024).for_each(|d| d.chunks_mut(4).for_each(|d| put(d, px, mode)));
             }
+            // 飾りのあるトランジションの光と粒（いつも over で重ねる）
+            LayerContent::Decor { kind, p, view } => crate::festive::draw(dst, w, h, &crate::festive::scene(*kind, *p, &crate::wide::Area::of(*view, w, h)), &crate::decor::Tone::of(self.src.target)),
             // 外部プラグインの映像のエフェクトの付いた素材（SVG は除く）: エフェクトを掛けた画像を静止画と同じように重ねる
             LayerContent::Media { media_id, time, still, native } if !l.plugins.is_empty() && !self.src.is_svg(media_id) => {
                 let (bw, bh) = decode_box(w, h, *native);
@@ -1301,25 +1686,32 @@ impl Compositor {
                 // 別のキャンバスで合成してから、1 枚の画像として重ねる（位置・大きさ・不透明度・トランジションが効く）。
                 // ネストしたシーケンスの解像度・縦横比が違う場合は、映像と同じく画面に収まる大きさを基準にする。
                 // ネストの解像度どおりの大きさ（拡大 100%）の方が大きければ、その大きさで合成する（拡大してぼやけないように）
-                let k = nested_scale(self.fit, unit, *width, *height);
+                let k = nested_scale(self.fit, unit, *width, *height, l.transform.as_ref());
                 let (nw, nh) = ((((*width as f64 * k) as u32) & !1).max(2), (((*height as f64 * k) as u32) & !1).max(2));
-                let saved = (std::mem::take(&mut self.canvas), std::mem::take(&mut self.track), std::mem::take(&mut self.matte), self.w, self.h, self.unit, self.fit);
-                (self.w, self.h, self.unit, self.fit) = (nw, nh, k, (*width as f64 * k, *height as f64 * k));
-                let r = self.compose(frames);
-                let inner = std::mem::replace(&mut self.canvas, saved.0);
-                self.track = saved.1;
-                self.matte = saved.2;
-                (self.w, self.h, self.unit, self.fit) = (saved.3, saved.4, saved.5, saved.6);
+                let inner = self.nested_canvas(frames, nw, nh, k, (*width as f64 * k, *height as f64 * k))?;
                 // 中の合成結果（プリマルチプライドの f32）をそのまま重ねる（8 ビットに丸めない。GPU の合成と同じ）。
                 // 中の画像は偶数に丸めた大きさなので、グループの縦横比に戻して置く
                 let fs = fit_scale(self.fit, nw, nh, (*width, *height));
-                let res = r.map(|()| draw_image(dst, w, h, &F32(&inner), nw, nh, placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1), opacity, mode, l.region));
-                drop(inner);
-                res?;
+                draw_image(dst, w, h, &F32(&inner), nw, nh, placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1), opacity, mode, l.region);
             }
+            LayerContent::Vr { inner, view, size } => self.vr_picture(inner, *size, l, None, Reframe { dst, w, h, view, opacity })?,
+            LayerContent::Eye { inner, eyes, right } => self.draw_eye(dst, l, inner, *eyes, *right, opacity, mode)?,
+            LayerContent::Sphere { inner, map: map @ crate::sphere::Map::Screen { canvas, .. }, view, onto, size } => {
+                // 平らな絵: 枠の広さを別のキャンバスで合成してから、空間に浮かぶ画面として貼る
+                let LayerContent::Nested { frames, .. } = &**inner else { return Ok(()) };
+                let (iw, ih) = crate::sphere::texture(view, *onto, *canvas, *size, w, h);
+                let img = self.nested_canvas(frames, iw, ih, iw as f64 / size.0.max(1) as f64, (iw as f64, ih as f64))?;
+                for s in crate::sphere::shots(*map, view, *onto, *size, w, h, iw, ih) {
+                    crate::sphere::draw(dst, w, iw, |i| F32(&img).get(i), &s, opacity, mode == Blend::Add);
+                }
+            }
+            LayerContent::Sphere { inner, view, onto, size, .. } => self.vr_picture(inner, *size, l, None, Globe { dst, w, view, onto: *onto, full: (w, h), eye: None, opacity, add: mode == Blend::Add })?,
             LayerContent::Text { text, style } if crate::textfx::unit_kind(&l.fx).is_some() => {
                 // 文字のアニメーション・パス: まとまりごとに描いて置く（GPU の合成と同じ置き方。`text_unit_draws`）
-                for (_, img, p, op, region, over) in text_unit_draws(&mut self.src, text, style, l, unit, w, h)? {
+                let UnitDraws { back, items, front } = text_unit_draws(&mut self.src, text, style, l, unit, w, h)?;
+                let tone = crate::decor::Tone::of(self.src.target);
+                crate::decor::draw(dst, w, h, &back, &tone, l.region);
+                for (_, img, p, op, region, over) in items {
                     let blend = if over { Blend::Over } else { mode };
                     if img.deep {
                         draw_image(dst, w, h, &Rgba16(&img.data), img.w, img.h, p, opacity * op, blend, region);
@@ -1327,6 +1719,7 @@ impl Compositor {
                         draw_image(dst, w, h, &Rgba8(&img.data), img.w, img.h, p, opacity * op, blend, region);
                     }
                 }
+                crate::decor::draw(dst, w, h, &front, &tone, l.region);
             }
             LayerContent::Text { text, style } => {
                 // 文字は出力の解像度で描く（縮小した画像を拡大しないので常にくっきり）
@@ -1515,17 +1908,25 @@ pub(crate) fn layer_anchor(l: &Layer, unit: f64, w: u32, h: u32) -> (f64, f64) {
     (w as f64 / 2.0 + (tx + ox) * unit, h as f64 / 2.0 + (ty + oy) * unit)
 }
 
-/// トラックの合成モード（重みの一番大きいレイヤーのもの。`BlendMode::code`）。そのレイヤーに下の映像を読む文字
+/// トラックの重ね方を決めるレイヤー: 重みの一番大きいもの。飾りのあるトランジションの途中（どちらも重みは 1）では、前半は前の映像、
+/// 後半は次の映像
+pub(crate) fn main_layer(f: &TrackFrame) -> Option<&Layer> {
+    let own = || f.layers.iter().filter(|l| l.weight > 0.0 && !matches!(l.content, LayerContent::Decor { .. }));
+    let half = |l: &&Layer| l.reveal.iter().all(|r| r.incoming == (r.p >= 0.5));
+    own().find(|l| !l.reveal.is_empty() && half(l)).or_else(|| own().max_by(|a, b| a.weight.total_cmp(&b.weight)))
+}
+
+/// トラックの合成モード（`main_layer` のもの。`BlendMode::code`）。そのレイヤーに下の映像を読む文字
 /// （`effects::backdrop`）があれば、その式の番号（100 番台）
 pub(crate) fn track_blend(f: &TrackFrame) -> u32 {
-    let Some(l) = f.layers.iter().filter(|l| l.weight > 0.0).max_by(|a, b| a.weight.total_cmp(&b.weight)) else { return 0 };
+    let Some(l) = main_layer(f) else { return 0 };
     lemonteavideo_core::effects::backdrop(&l.fx).map_or(l.blend.code(), |b| b.code)
 }
 
 /// 下の映像を読む文字の値（`track_blend` が 100 番台のとき）: (しきい値, やわらかさ, 暗い所の色, 明るい所の色)。
 /// 色はタイムラインの色の信号の値（ストレート。HDR は SDR の白の基準）、アルファは 0〜1
 pub(crate) fn track_backdrop(f: &TrackFrame, target: crate::hdr::Target) -> (f32, f32, [f32; 4], [f32; 4]) {
-    let b = f.layers.iter().filter(|l| l.weight > 0.0).max_by(|a, b| a.weight.total_cmp(&b.weight)).and_then(|l| lemonteavideo_core::effects::backdrop(&l.fx));
+    let b = main_layer(f).and_then(|l| lemonteavideo_core::effects::backdrop(&l.fx));
     let Some(b) = b else { return (0.5, 0.0, [1.0; 4], [0.0, 0.0, 0.0, 1.0]) };
     let conv = |c: [u8; 4]| {
         let o = target.srgb8_to_signal([c[0], c[1], c[2]]);
@@ -1534,22 +1935,34 @@ pub(crate) fn track_backdrop(f: &TrackFrame, target: crate::hdr::Target) -> (f32
     (b.threshold, b.softness, conv(b.on_dark), conv(b.on_bright))
 }
 
-/// 文字のアニメーション・パスのまとまりごとの (文字の画像の鍵, 画像, 置き方, 不透明度, 見える範囲)。画像は `Sources::text` で作ってある。
+/// まとまり 1 つを描く命令: (文字の画像の鍵, 画像, 置き方, 不透明度, 見える範囲, 上に重ねて描くか)
+pub(crate) type UnitItem = (String, Arc<RgbaImage>, Placement, f32, Option<[f32; 4]>, bool);
+
+/// 文字のまとまりを描く命令（`text_unit_draws`）
+#[derive(Default)]
+pub(crate) struct UnitDraws {
+    /// 文字の下と上に重ねる飾りの粒（文字の出し方・消し方。画面の位置で、クリップの不透明度も掛けてある）
+    pub(crate) back: Vec<crate::decor::Sprite>,
+    pub(crate) items: Vec<UnitItem>,
+    pub(crate) front: Vec<crate::decor::Sprite>,
+}
+
+/// 文字のアニメーション・パス・出し方と消し方の、まとまりごとの (文字の画像の鍵, 画像, 置き方, 不透明度, 見える範囲)。画像は `Sources::text` で作ってある。
 /// 見える範囲は `Layer::region` と同じ形（出力の割合）で、文字を曲げる帯では隣の帯と画素の境でちょうど接するように切る
 /// 最後の値が true のものは、上に重ねて描く (over。2 重の縁取りを先に描いたときの塗りと縁取り。足し込むと下の 2 重の縁取りが透ける)
-pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavideo_core::TextStyle, l: &Layer, unit: f64, w: u32, h: u32) -> Result<Vec<(String, Arc<RgbaImage>, Placement, f32, Option<[f32; 4]>, bool)>> {
+pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavideo_core::TextStyle, l: &Layer, unit: f64, w: u32, h: u32) -> Result<UnitDraws> {
     let k = l.transform.as_ref().map(|t| t.scale).filter(|s| *s > 0.0).unwrap_or(1.0);
     let (mut st, tf, xy) = text_unscaled(style, l.transform.as_ref(), unit);
     // 文字のパスは行の向きに沿って並べるので、縦書きでも横書きの並びで置く
     if l.fx.iter().any(|e| e.kind == lemonteavideo_core::effects::EffectKind::TextPath) {
         st.vertical = false;
     }
-    let Some(kind) = crate::textfx::unit_kind(&l.fx) else { return Ok(Vec::new()) };
+    let Some(kind) = crate::textfx::unit_kind(&l.fx) else { return Ok(Default::default()) };
     if xy[0] <= 0.0 || xy[1] <= 0.0 {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let units = src.text.units_xy(text, &st, kind, xy)?;
-    let draws = crate::textfx::layout(&units, &l.fx, unit * k);
+    let mut draws = crate::textfx::layout(&units, &l.fx, unit * k);
     // 動きの頭の色: 動いているまとまりの塗りを、動きの頭の色へ混ぜる（割合は 1/32 に丸めて画像を使い回す）
     let tint = crate::textfx::tint_color(&l.fx);
     // 色送り・グラデーション・2 重の縁取り: まとまりごとに、文字全体の中の位置で塗る
@@ -1603,8 +2016,10 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
         body = UnitPass { style: lemonteavideo_core::TextStyle { shadow: None, ..body.style }, paints: with(&body.paints, &|p| p.border = 0.0), fill: true };
     }
     // 下線は隣のまとまりへ続くので、縁取りも先に全部のまとまりに描き（塗りの形ごと縁取りの色）、塗りをあとから重ねる
-    // （後のまとまりの縁取りが前のまとまりの下線の端を切らない）
-    if underlined && st.outline_width > 0.0 {
+    // （後のまとまりの縁取りが前のまとまりの下線の端を切らない）。文字の出し方・消し方の途中も同じ
+    // （落ち着いたあとの、文字全体で描いた絵と同じ重なり方になる）
+    let state = crate::textshow::state(&l.fx);
+    if (underlined || state.is_some()) && st.outline_width > 0.0 {
         let edge = if crate::text::parse_color(&st.outline_color).is_some() { st.outline_color.clone() } else { "#000000".into() };
         let outer = lemonteavideo_core::TextStyle { color: edge, brightness: None, parts: Vec::new(), ..body.style.clone() };
         passes.push(UnitPass { style: outer, paints: with(&body.paints, &|p| {
@@ -1618,7 +2033,73 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
     // 曲面に沿って曲げる: 1 文字を縦の帯に分け、帯ごとに曲面の上の位置・縮み・奥の暗さで置く（帯の画像は文字の画像の一部）
     let bend = crate::textfx::bends(&l.fx);
     let placer = bend.then(|| crate::textfx::placer(&units, &l.fx, unit * k));
-    let mut out = Vec::with_capacity(draws.len() * passes.len());
+    let mut out: Vec<UnitItem> = Vec::with_capacity(draws.len() * passes.len());
+    // まとまりの中心と回転・拡大 → 画面の置き方
+    let put_at = |d: &crate::textfx::UnitDraw| -> Placement {
+        let cx = base.cx + d.dx * base.cos - d.dy * base.sin;
+        let cy = base.cy + d.dx * base.sin + d.dy * base.cos;
+        let mut rot = base.sin.atan2(base.cos).to_degrees() + d.rot;
+        // 左右の裏返しは 180 度の回転と上下の裏返しにする（`Placement` は横の倍率が正）
+        let (scale, ay) = if d.sx < 0.0 {
+            rot += 180.0;
+            (-d.sx, -d.sy / -d.sx)
+        } else {
+            (d.sx, d.sy / d.sx)
+        };
+        let r = rot.to_radians();
+        // 縦横の倍率が違う（円柱の横の端の文字など）ときは、縮める向きを多タップの平均で読む
+        Placement { scale, ay, cos: r.cos(), sin: r.sin(), cx, cy, aniso: (ay.abs() - 1.0).abs() > 0.05 }
+    };
+    // 文字の出し方・消し方（`crate::textshow`）: まとまりごとに置き方と字の画像を変え、前後に粒を重ねる
+    let tone = crate::decor::Tone::of(src.target);
+    let body = passes.last().expect("塗りを描く回");
+    let maps = match &state {
+        Some(_) => units.iter().enumerate().map(|(i, u)| src.glyph_map(&u.text, &body.style, xy, body.paints[i].as_ref())).collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    // 文字の大きさと、まとまりの形（位置は、アニメーション・パスのあと）
+    let size = (st.size * (xy[0] * xy[1]).sqrt()) as f32;
+    let mut at = vec![(0.0, 0.0); units.len()];
+    draws.iter().for_each(|d| at[d.index] = (d.dx as f32, d.dy as f32));
+    let glyphs: Vec<crate::textshow::Glyph> = units
+        .iter()
+        .zip(&maps)
+        .enumerate()
+        .map(|(i, (u, (_, map)))| {
+            let (along, across) = (u.len as f32, (st.size * if st.vertical { xy[0] } else { xy[1] }) as f32);
+            let (gw, gh, line) = if st.vertical { (across, along, 0) } else { (along, across, u.line) };
+            crate::textshow::Glyph { cx: at[i].0, cy: at[i].1, w: gw, h: gh, line, map }
+        })
+        .collect();
+    let show = state.as_ref().map(|s| {
+        // 文字ブロックの幅と高さ（中心から両側に同じだけ）
+        let (bw, bh) = glyphs.iter().fold((0f32, 0f32), |m, g| (m.0.max(g.cx.abs() + g.w * 0.5), m.1.max(g.cy.abs() + g.h * 0.5)));
+        crate::textshow::show(s, &glyphs, size, bw * 2.0, bh * 2.0)
+    });
+    if let Some(v) = &show {
+        // 輪郭・ぼかしは、初めて使うときにまとまりを並べて計算する
+        use rayon::prelude::*;
+        glyphs.par_iter().zip(&v.looks).for_each(|(g, k)| g.map.prepare(&k.ink));
+        for d in &mut draws {
+            let k = &v.looks[d.index];
+            let whole = d.opacity;
+            d.dx += k.dx as f64;
+            d.dy += k.dy as f64;
+            d.rot += k.rot.to_degrees() as f64;
+            d.sx *= k.sx as f64;
+            d.sy *= k.sy as f64;
+            d.opacity *= k.alpha as f64;
+            // まわりの光（全部の字の下に）
+            if k.glow > 0.005 && !bend {
+                let (key, map) = &maps[d.index];
+                let strong = k.glow_gain();
+                let (gkey, img, step) = src.glow_image(key, map, tone.rgb(k.glow_color), 1.25 * strong);
+                let g = crate::textfx::UnitDraw { sx: d.sx * step as f64, sy: d.sy * step as f64, ..d.clone() };
+                out.push((gkey, img, put_at(&g), ((k.glow / strong).min(1.0) as f64 * whole) as f32, l.region, true));
+            }
+        }
+    }
+    let last = passes.len() - 1;
     for (pi, UnitPass { style: pst, paints, fill }) in passes.iter().enumerate() {
         // まとまり `i` の書式と色の変え方
         let styled = |i: usize| match unit_parts.get(i).filter(|_| *fill) {
@@ -1632,6 +2113,7 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
             // 描き直す文字は 2048 画素くらいまで（それより先の拡大は置き方で引き伸ばす。際限なく大きく描くとメモリが足りなくなる）
             let most = (2048.0 / (st.size * xy[0].max(xy[1])).max(1.0)).max(1.0);
             let q = if big > 1.02 { 2f64.powf((big.log2() * 16.0).round() / 16.0).min(most) } else { 1.0 };
+            let q = show.as_ref().filter(|_| !bend).map_or(q, |v| q / v.looks[d.index].ink.coarse(&glyphs[d.index], size, q as f32) as f64);
             let Some(pl) = placer.as_ref().filter(|_| !d.text.trim().is_empty()) else {
                 parts.push((d, String::new(), Arc::new(RgbaImage { w: 0, h: 0, data: Vec::new(), deep: false }), q, None));
                 continue;
@@ -1650,7 +2132,14 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
                 }
                 // 帯の中心の、文字の中心からのずれ（出力の画素。q 倍で描いた画像なので q で割る）
                 let ds = ((x0 + x1) as f64 / 2.0 - img.w as f64 / 2.0) / q;
-                let sd = pl.place(d.index, ds);
+                let mut sd = pl.place(d.index, ds);
+                if let Some(v) = &show {
+                    // 曲げた文字では字の画像を変えられないので、動きと、およその見える割合だけを使う
+                    let k = &v.looks[d.index];
+                    sd.dx += k.dx as f64;
+                    sd.dy += k.dy as f64;
+                    sd.opacity *= (k.alpha * k.ink.share(&glyphs[d.index])) as f64;
+                }
                 // 帯の端は補間で半分透けるので、左右に 2 画素ずつ重ねて切り出す（透ける端が隣の帯の中に隠れて、継ぎ目が見えない）。
                 // 置く中心は重ねた分だけずらす
                 let (x0e, x1e) = (x0.saturating_sub(2), (x1 + 2).min(img.w as usize));
@@ -1679,20 +2168,34 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
             // まとまりの拡大（円柱の手前・円柱の中の近くの文字など）は、その大きさで文字を描き直す（引き伸ばしてにじませない）。
             // 大きさは 1/16 オクターブ刻みに丸めて描いた画像を使い回し、残り（±2% 以内）と縦横の違いだけを置き方で掛ける
             let (key, img) = if img0.w > 0 { (key0, img0) } else { text_image(src, &d.text, &styled(d.index), xy, q, painted(d.index, d.tint).as_ref())? };
-            let d = crate::textfx::UnitDraw { sx: d.sx / q, sy: d.sy / q, ..d };
-            let cx = base.cx + d.dx * base.cos - d.dy * base.sin;
-            let cy = base.cy + d.dx * base.sin + d.dy * base.cos;
-            let mut rot = base.sin.atan2(base.cos).to_degrees() + d.rot;
-            // 左右の裏返しは 180 度の回転と上下の裏返しにする（`Placement` は横の倍率が正）
-            let (scale, ay) = if d.sx < 0.0 {
-                rot += 180.0;
-                (-d.sx, -d.sy / -d.sx)
-            } else {
-                (d.sx, d.sy / d.sx)
+            // 文字の出し方・消し方の途中: 字の画像を変える（毎フレーム変わるので、使い回さない）
+            let (key, img) = match show.as_ref().filter(|_| !bend) {
+                Some(v) => {
+                    let ink = &v.looks[d.index].ink;
+                    // 開ききった折り紙のように、毎コマ同じになる画像は使い回す
+                    let still = ink.still().then(|| format!("paper\u{0}{key}\u{0}{ink:?}\u{0}{}", pi == 0));
+                    if let Some((k, i)) = still.as_ref().and_then(|k| Some((k.clone(), src.texts.get(k)?.clone()))) {
+                        (k, i)
+                    } else {
+                        match crate::textshow::apply(&img, ink, &glyphs[d.index], size, q as f32, &tone, pi == last, pi == 0) {
+                            crate::textshow::Inked::Nothing => continue,
+                            crate::textshow::Inked::Same => (key, img),
+                            crate::textshow::Inked::Changed(i) => {
+                                let i = Arc::new(i);
+                                match still {
+                                    Some(k) => {
+                                        src.texts.insert(k.clone(), i.clone());
+                                        (k, i)
+                                    }
+                                    None => (format!("{LIVE_TEXT}{key}\u{0}{ink:?}\u{0}{:?}\u{0}{pi}", at[d.index]), i),
+                                }
+                            }
+                        }
+                    }
+                }
+                None => (key, img),
             };
-            let r = rot.to_radians();
-            // 縦横の倍率が違う（円柱の横の端の文字など）ときは、縮める向きを多タップの平均で読む
-            let aniso = (ay.abs() - 1.0).abs() > 0.05;
+            let place = put_at(&crate::textfx::UnitDraw { sx: d.sx / q, sy: d.sy / q, ..d.clone() });
             let region = match clip {
                 None => l.region,
                 Some((a, b)) => {
@@ -1701,10 +2204,16 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
                     Some([x0.max(a), y0, x1.min(b), y1])
                 }
             };
-            out.push((key, img, Placement { scale, ay, cos: r.cos(), sin: r.sin(), cx, cy, aniso }, d.opacity as f32, region, pi > 0));
+            out.push((key, img, place, d.opacity as f32, region, pi > 0 || show.is_some()));
         }
     }
-    Ok(out)
+    let Some(v) = show else { return Ok(UnitDraws { items: out, ..Default::default() }) };
+    // 粒は文字ブロックの中心からの位置なので、クリップの位置と回転で画面に置く
+    let opacity = l.transform.as_ref().map_or(1.0, |t| t.opacity as f32) * l.weight;
+    let placed = |list: Vec<crate::decor::Sprite>| -> Vec<crate::decor::Sprite> {
+        list.iter().map(|p| crate::decor::Sprite { alpha: p.alpha * opacity, ..p.placed(base.cos as f32, base.sin as f32, base.cx as f32, base.cy as f32) }).collect()
+    };
+    Ok(UnitDraws { back: placed(v.back), items: out, front: placed(v.front) })
 }
 
 /// 文字のまとまりを全部描く 1 回分（`text_unit_draws`）
@@ -1809,9 +2318,13 @@ pub(crate) fn still_box(w: u32, h: u32, native: f64) -> (u32, u32) {
     ((w as f64 * n).ceil() as u32, (h as f64 * n).ceil() as u32)
 }
 
-/// ネストを合成する倍率（出力の画素 / ネストの画素）。`fit` は画面に収める枠（`fit_scale`）
-pub(crate) fn nested_scale(fit: (f64, f64), unit: f64, width: u32, height: u32) -> f64 {
+/// ネストを合成する倍率（出力の画素 / ネストの画素）。`fit` は画面に収める枠（`fit_scale`）、`t` は置き方
+pub(crate) fn nested_scale(fit: (f64, f64), unit: f64, width: u32, height: u32, t: Option<&Transform>) -> f64 {
     let f = (fit.0 / width.max(1) as f64).min(fit.1 / height.max(1) as f64);
+    // 画面より小さいグループを、元の大きさ（拡大 100%）以下で置くときは、元の大きさで合成する（画面に広げて合成してから縮めると、遅くてぼやける）
+    if f > unit && f * t.map_or(1.0, |t| t.scale * t.aspect_x.max(t.aspect_y)) <= unit * (1.0 + 1e-6) {
+        return unit;
+    }
     f.max(unit.min(f * 16.0))
 }
 
@@ -1845,6 +2358,21 @@ pub(crate) fn fast_yuv(src: &mut Sources, frames: &[TrackFrame], w: u32, h: u32,
         return Ok(false);
     }
     let frame_no = src.frame_no;
+    // GPU の合成: トランジションなどで開いたカーソルがこの続きを読んでいれば、それを使う（大きさと形式が出力と同じなら、そのまま。違えば合成
+    // する）。この経路のカーソルは別なので、合成する所としない所が替わるたびにシークすると、8K の録画の書き出しに 2 倍以上かかっていた
+    if src.continues(media_id, t) {
+        let hit = match src.video(media_id, t, w, h, w, h)?.2 {
+            Some(f) if f.gpu.is_none() && (f.width, f.height, f.format) == (w, h, fmt) && f.data.len() == fmt.frame_bytes(w, h) => {
+                out.extend_from_slice(&f.data);
+                true
+            }
+            _ => false,
+        };
+        if !hit {
+            src.release(media_id);
+        }
+        return Ok(hit);
+    }
     if !src.yuv.contains_key(media_id) {
         let dec = src.open(media_id, fmt, w, h)?;
         // 画面の大きさまで拡大できなかった素材（FFmpeg の 1 枚の上限。32K）も、拡大の残りがあるので合成する
@@ -1877,9 +2405,105 @@ enum Blend {
     Over,
 }
 
+/// 映像 `src`（プリマルチプライド）の (x, y) の色。画素の中心が (i + 0.5) の双線形で、外は端の色（GPU の `shard_pick` と同じ）
+fn pick(src: &[f32], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
+    let (u, v) = (x.clamp(0.5, w as f32 - 0.5) - 0.5, y.clamp(0.5, h as f32 - 0.5) - 0.5);
+    let (i, j) = (u as usize, v as usize);
+    let (tx, ty) = (u - i as f32, v - j as f32);
+    let (i1, j1) = ((i + 1).min(w as usize - 1), (j + 1).min(h as usize - 1));
+    let at = |i: usize, j: usize| &src[(j * w as usize + i) * 4..][..4];
+    let (a, b, c, d) = (at(i, j), at(i1, j), at(i, j1), at(i1, j1));
+    std::array::from_fn(|k| {
+        let (top, bot) = (a[k] + (b[k] - a[k]) * tx, c[k] + (d[k] - c[k]) * tx);
+        top + (bot - top) * ty
+    })
+}
+
+/// 前の映像 `src` を形にして、`dst` の上に重ねる（割れたガラス・めくれるページ・カーテンなど）
+fn draw_over(dst: &mut [f32], src: &[f32], w: u32, h: u32, o: crate::timeline::Over, target: crate::hdr::Target) {
+    if o.kind.is_shatter() {
+        return draw_shards(dst, src, w, h, o, target);
+    }
+    use crate::stage;
+    let s = stage::stage(o.kind, o.p, &crate::wide::Area::of(o.view, w, h), &crate::decor::Tone::of(target));
+    let parts = stage::parts(&s);
+    const ROWS: usize = 16;
+    let row = w as usize * 4;
+    dst.par_chunks_mut(row * ROWS).enumerate().for_each(|(i, band)| {
+        let (y0, y1) = ((i * ROWS) as u32, (i * ROWS + band.len() / row) as u32);
+        let at = |x: f32, y: f32| pick(src, w, h, x, y);
+        let mut lay = |x: u32, y: u32, c: [f32; 4]| {
+            if c[3] > 0.0 {
+                put(&mut band[(y - y0) as usize * row + x as usize * 4..][..4], c, Blend::Over);
+            }
+        };
+        for y in y0..y1 {
+            for x in 0..w {
+                lay(x, y, stage::stage_px(&s, x as f32 + 0.5, y as f32 + 0.5, at));
+            }
+        }
+        for t in &parts {
+            for y in t.bbox[1].max(y0)..t.bbox[3].min(y1) {
+                for x in t.bbox[0]..t.bbox[2] {
+                    lay(x, y, stage::part_px(&s, t, x as f32 + 0.5, y as f32 + 0.5, at));
+                }
+            }
+        }
+    });
+}
+
+/// VR の映像の絵（`iw` x `ih`。`texel` は画素の番号からプリマルチプライドの色）を読みながら描くもの（`Compositor::vr_picture`）
+trait PaintVr {
+    fn paint(&mut self, iw: u32, ih: u32, texel: impl Fn(usize) -> [f32; 4] + Sync);
+}
+
+/// 普通の画面に切り出す（`crate::vrview`）
+struct Reframe<'a> {
+    dst: &'a mut [f32],
+    w: u32,
+    h: u32,
+    view: &'a lemonteavideo_core::vr::VrView,
+    opacity: f32,
+}
+
+impl PaintVr for Reframe<'_> {
+    fn paint(&mut self, iw: u32, ih: u32, texel: impl Fn(usize) -> [f32; 4] + Sync) {
+        crate::vrview::draw(self.dst, self.w, self.h, iw, texel, &crate::vrview::Shot::of(self.view, self.w, self.h, iw, ih), self.opacity);
+    }
+}
+
+/// VR のタイムラインに、種類と向きを合わせて貼る（`crate::sphere`）
+struct Globe<'a> {
+    dst: &'a mut [f32],
+    /// 描く画面の横
+    w: u32,
+    /// 両目の分の画面の大きさ
+    full: (u32, u32),
+    /// 片目の分だけの画面に描くとき、右目か（None は両目の分を 1 枚に）
+    eye: Option<bool>,
+    view: &'a lemonteavideo_core::vr::VrView,
+    onto: lemonteavideo_core::vr::Vr,
+    opacity: f32,
+    add: bool,
+}
+
+impl PaintVr for Globe<'_> {
+    fn paint(&mut self, iw: u32, ih: u32, texel: impl Fn(usize) -> [f32; 4] + Sync) {
+        let ((w, h), map) = (self.full, crate::sphere::Map::Globe);
+        let shots = match self.eye {
+            None => crate::sphere::shots(map, self.view, self.onto, (iw, ih), w, h, iw, ih),
+            Some(right) => crate::sphere::eye_shots(right, map, self.view, self.onto, (iw, ih), w, h, iw, ih),
+        };
+        for s in shots {
+            crate::sphere::draw(self.dst, self.w, iw, &texel, &s, self.opacity, self.add);
+        }
+    }
+}
+
 /// 割れた破片を over で重ねる（`src` は割れる前の絵。出力と同じ大きさのプリマルチプライド）
-fn draw_shards(dst: &mut [f32], src: &[f32], w: u32, h: u32, p: f32) {
-    let f = crate::shatter::frame(p, w, h);
+fn draw_shards(dst: &mut [f32], src: &[f32], w: u32, h: u32, o: crate::timeline::Over, target: crate::hdr::Target) {
+    let f = crate::shatter::frame(o.p, &crate::wide::Area::of(o.view, w, h));
+    let paint = crate::shatter::Paint::of(target);
     let (wi, hi) = (w as i64, h as i64);
     let texel = |x: i64, y: i64| -> [f32; 4] {
         if x < 0 || y < 0 || x >= wi || y >= hi {
@@ -1903,23 +2527,23 @@ fn draw_shards(dst: &mut [f32], src: &[f32], w: u32, h: u32, p: f32) {
         }
         o
     };
-    let row_len = (w * 4) as usize;
-    for s in &f.shards {
-        let bx0 = s.bbox[0].floor().max(0.0) as usize;
-        let by0 = s.bbox[1].floor().max(0.0) as usize;
-        let bx1 = s.bbox[2].ceil().min(w as f32).max(0.0) as usize;
-        let by1 = s.bbox[3].ceil().min(h as f32).max(0.0) as usize;
-        if bx0 >= bx1 || by0 >= by1 {
-            continue;
-        }
-        dst.par_chunks_mut(row_len).enumerate().skip(by0).take(by1 - by0).for_each(|(y, row)| {
-            for x in bx0..bx1 {
-                if let Some(c) = crate::shatter::shade_px(&f, s, x as f32 + 0.5, y as f32 + 0.5, sample) {
-                    put(&mut row[x * 4..x * 4 + 4], c, Blend::Over);
+    let boxes: Vec<_> = f.shards.iter().filter_map(|s| Some((s, s.pixels(w, h)?))).collect();
+    // 行の帯ごとに、掛かる破片を順に重ねる（小さな破片がたくさんあるので、破片ごとに分けるより速い）
+    const ROWS: usize = 16;
+    let row = w as usize * 4;
+    dst.par_chunks_mut(row * ROWS).enumerate().for_each(|(i, band)| {
+        let (y0, y1) = ((i * ROWS) as u32, (i * ROWS + band.len() / row) as u32);
+        for (s, b) in &boxes {
+            for y in b[1].max(y0)..b[3].min(y1) {
+                let line = &mut band[(y - y0) as usize * row..][..row];
+                for x in b[0]..b[2] {
+                    if let Some(c) = crate::shatter::shade_px(&f, s, &paint, x as f32 + 0.5, y as f32 + 0.5, sample) {
+                        put(&mut line[x as usize * 4..][..4], c, Blend::Over);
+                    }
                 }
             }
-        });
-    }
+        }
+    });
 }
 
 /// プリマルチプライドの色 `s` を `d` に重ねる
@@ -2072,6 +2696,27 @@ impl Texels for F32<'_> {
     fn get(&self, i: usize) -> [f32; 4] {
         let s = &self.0[i * 4..i * 4 + 4];
         [s[0], s[1], s[2], s[3]]
+    }
+}
+
+/// 両目の絵が並んだ画像（横 `row` 画素）の、片目の分 `[左, 上, 幅, 高さ]` だけの画像（`crate::eyes::half`）
+struct Half<'a, T> {
+    src: &'a T,
+    row: usize,
+    at: usize,
+    w: usize,
+}
+
+impl<'a, T: Texels> Half<'a, T> {
+    fn new(src: &'a T, row: u32, [x, y, w, _]: [u32; 4]) -> Self {
+        Half { src, row: row as usize, at: (y * row + x) as usize, w: w as usize }
+    }
+}
+
+impl<T: Texels> Texels for Half<'_, T> {
+    #[inline(always)]
+    fn get(&self, i: usize) -> [f32; 4] {
+        self.src.get(self.at + i / self.w * self.row + i % self.w)
     }
 }
 
@@ -2247,7 +2892,7 @@ fn matte_factor(m: &[f32], mode: MatteMode, bp: [f32; 4]) -> f32 {
 }
 
 /// 不透明なキャンバス（RGB 0〜1）→ YUV420P / YUV422P / YUV444P（`fmt`。10 ビットの形式なら 16 ビットのリトルエンディアンに 0〜1023。
-/// リミテッドレンジ、行列は色空間に合わせる）。間引く色差は、まとめる画素（4:2:0 は 2x2、4:2:2 は横 2）の RGB の平均から
+/// リミテッドレンジ、行列は色空間に合わせる）。間引く色差は、左の画素を中心にした RGB の平均（4:2:0 は縦 2 行も）から
 pub(crate) fn canvas_to_yuv(c: &[f32], w: u32, h: u32, out: &mut Vec<u8>, m: Matrix, fmt: OutFormat) {
     let (dx, dy) = fmt.chroma_div();
     let (kr, kb) = match m {
@@ -2282,16 +2927,20 @@ pub(crate) fn canvas_to_yuv(c: &[f32], w: u32, h: u32, out: &mut Vec<u8>, m: Mat
             wr(row, x, k * (16.0 + 219.0 * luma(p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0))));
         }
     });
-    let n = (dx * dy) as f32;
+    // 横に間引く色差の位置は、動画の規格の「左の画素」（読むときと同じ）なので、左の画素を中心に、両どなりの画素も使う
+    // （重みは 1・2・1。画面の端では端の画素を延ばす）。縦は 2 行の間なので、2 行の平均。GPU の `fs_uv` と同じ式
+    let taps: &[(isize, f32)] = if dx == 2 { &[(-1, 1.0), (0, 2.0), (1, 1.0)] } else { &[(0, 1.0)] };
+    let n = taps.iter().map(|t| t.1).sum::<f32>() * dy as f32;
     u_plane.par_chunks_mut(cw * b).zip(v_plane.par_chunks_mut(cw * b)).enumerate().for_each(|(cy, (urow, vrow))| {
         for cx in 0..cw {
             let (mut r, mut g, mut bl) = (0.0f32, 0.0f32, 0.0f32);
             for sy in 0..dy {
-                for sx in 0..dx {
-                    let p = &c[((cy * dy + sy) * w + cx * dx + sx) * 4..];
-                    r += p[0].clamp(0.0, 1.0);
-                    g += p[1].clamp(0.0, 1.0);
-                    bl += p[2].clamp(0.0, 1.0);
+                for &(sx, k) in taps {
+                    let x = (cx * dx).saturating_add_signed(sx).min(w - 1);
+                    let p = &c[((cy * dy + sy) * w + x) * 4..];
+                    r += p[0].clamp(0.0, 1.0) * k;
+                    g += p[1].clamp(0.0, 1.0) * k;
+                    bl += p[2].clamp(0.0, 1.0) * k;
                 }
             }
             let (r, g, bl) = (r / n, g / n, bl / n);
@@ -2373,7 +3022,7 @@ fn zeroed(v: &mut Vec<f32>, n: usize) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lemonteavideo_core::TextStyle;
 
@@ -2382,7 +3031,7 @@ mod tests {
     }
 
     fn layer(content: LayerContent, weight: f32, transform: Option<Transform>) -> Layer {
-        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, shatter: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
+        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
     }
 
     #[test]
@@ -2624,10 +3273,13 @@ mod tests {
         assert_eq!(decode_box(960, 540, 2.0), (1920, 1080));
         // ネスト: 3840x2160 のグループを 1920x1080 の出力 (タイムラインも 1920x1080, unit 1) に置くと、収めた大きさ (0.5) より
         // 解像度どおり (1) の方が大きいので 1 で合成し、画面に収めるには 0.5 倍
-        assert_eq!(nested_scale((1920.0, 1080.0), 1.0, 3840, 2160), 1.0);
+        assert_eq!(nested_scale((1920.0, 1080.0), 1.0, 3840, 2160, None), 1.0);
         assert_eq!(fit_scale((1920.0, 1080.0), 3840, 2160, (3840, 2160)), (0.5, 1.0));
         // 小さいグループは収めた大きさで合成
-        assert_eq!(nested_scale((1920.0, 1080.0), 1.0, 960, 540), 2.0);
+        assert_eq!(nested_scale((1920.0, 1080.0), 1.0, 960, 540, None), 2.0);
+        // 元の大きさ以下に置くなら、元の大きさで
+        let at = |scale: f64| Transform { x: 0.0, y: 0.0, scale, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 };
+        assert_eq!([0.5, 0.2, 0.6, 1.0].map(|s| nested_scale((1920.0, 1080.0), 1.0, 960, 540, Some(&at(s)))), [1.0, 1.0, 2.0, 2.0]);
         // 文字は拡大を大きさ・縁取りに繰り入れて描く（引き伸ばさない）
         let style = TextStyle { size: 40.0, outline_width: 2.0, x: 7.0, ..Default::default() };
         let tf = Transform { x: 1.0, y: 2.0, scale: 3.0, rotation_deg: 5.0, opacity: 0.5, aspect_x: 1.0, aspect_y: 1.0 };
@@ -2910,7 +3562,7 @@ mod tests {
     }
 
     /// 試験用の OpenFX の反転（プラグインの testkit）を、仮の場所 `path` に登録したエフェクト
-    fn test_plugin(path: &str, key: &str) -> crate::timeline::PluginFx {
+    pub(crate) fn test_plugin(path: &str, key: &str) -> crate::timeline::PluginFx {
         let path = std::path::Path::new(path);
         unsafe {
             lemonteavideo_plugin::ofx::register_entry(
@@ -2931,13 +3583,39 @@ mod tests {
     fn changed_source_in_the_middle_of_a_frame() {
         let Some(v) = testmedia("Proxies/cam1_Proxy.mov") else { return };
         let mut s = Sources::new(false, Box::new(move |id: &str| (id == "v").then(|| v.clone())), false);
-        s.seen = Some(HashMap::new());
+        s.banded = true;
         s.begin_frame();
         let first = s.video("v", 0.5, 64, 36, 64, 36).unwrap().2.unwrap().data.clone();
         // ほかのスレッドが処理を変えたときと同じ状態
         s.fx_gen = s.fx_gen.wrapping_sub(1);
         let again = s.video("v", 0.5, 64, 36, 64, 36).unwrap().2.unwrap().data.clone();
         assert!(first == again, "開き直した絵が違う");
+    }
+
+    /// 同じ動画の離れた 2 か所をつないだクロスディゾルブ: カーソルは 2 つで、シークもそれぞれ 1 回ずつだけ（終わったあとは、続きを読んでいるほうを
+    /// 使う）。使わなくなったほうは閉じる。絵は、1 か所ずつ読んだものと同じ
+    #[test]
+    fn dissolve_in_one_video_seeks_once_each() {
+        let Some(v) = testmedia("Proxies/cam1_Proxy.mov") else { return };
+        let open = || Compositor::new(64, 36, 64, false, Box::new({ let v = v.clone(); move |id: &str| (id == "v").then(|| v.clone()) }));
+        let shot = |c: &mut Compositor, f: &[TrackFrame]| { let mut o = Vec::new(); c.render_rgba(f, &mut o).unwrap(); o };
+        let part = |time: f64, weight: f32| layer(LayerContent::Media { media_id: "v".into(), time, still: false, native: 1.0 }, weight, None);
+        let mut c = open();
+        let mut seeks = 0;
+        for n in 0..190u32 {
+            let t = 0.5 + n as f64 / 30.0;
+            let w = (n as f32 - 15.0) / 30.0;
+            let layers = if w <= 0.0 { vec![part(t, 1.0)] } else if w >= 1.0 { vec![part(t + 5.0, 1.0)] } else { vec![part(t, 1.0 - w), part(t + 5.0, w)] };
+            let got = shot(&mut c, &[TrackFrame { track_id: "t".into(), layers, matte: None }]);
+            let pool = &c.src.rgba["v"];
+            assert!(pool.cursors.len() <= 2);
+            seeks = seeks.max(pool.cursors.iter().map(|c| c.seeks).sum());
+            if n == 60 {
+                assert!(got == shot(&mut open(), &media_frames("v", t + 5.0, Vec::new())), "切り替わったあとの絵が違う");
+            }
+        }
+        assert_eq!(seeks, 2, "切り替わりのあとに読み直している");
+        assert_eq!(c.src.rgba["v"].cursors.len(), 1, "使わなくなったほうが開いたまま");
     }
 
     /// しばらく使わない素材のカーソルは休ませ（先読みを止める）、もっと使わなければ閉じる（A48）
@@ -3056,7 +3734,7 @@ mod tests {
             proxy: None,
             folder: None,
             fx: Some(lemonteavideo_core::SourceFx { deinterlace: lemonteavideo_core::Deinterlace::Bob, ..Default::default() }),
-            extra: Default::default(),
+            vr: None, extra: Default::default(),
         });
         let g = lemonteavideo_media::source_fx::generation();
         lemonteavideo_media::source_fx::sync_project(&other);

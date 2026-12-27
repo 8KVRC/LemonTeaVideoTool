@@ -65,8 +65,7 @@ fn hms_nanos(t: Rational) -> String {
 /// 時刻は、いちばん遅いチャプターの時刻に合わせて短くする（`YtWidth`）。
 /// 多くの動画サイトの条件（0:00 開始、3 個以上、各 10 秒以上）を満たさない場合は警告を返す。
 pub fn description(markers: &[Marker], duration: Rational) -> ChapterExport {
-    let cs = chapters(markers);
-    let mut warnings = Vec::new();
+    let (cs, mut warnings) = inside(markers, duration);
     let long = YtWidth::for_max(cs.last().map(|m| floor_secs(m.time)).unwrap_or(0));
     let mut lines = Vec::new();
     if cs.first().map(|m| m.time.as_f64() >= 1.0).unwrap_or(true) {
@@ -90,6 +89,17 @@ pub fn description(markers: &[Marker], duration: Rational) -> ChapterExport {
     ChapterExport { text: lines.join("\n") + "\n", warnings }
 }
 
+/// タイムラインの終わりより前のチャプターだけにする (終わりより後ろに残ったマーカーを書くと、終わりが始まりより前の
+/// チャプターになって、ファイルが読めない)。除いたら知らせる
+fn inside(markers: &[Marker], duration: Rational) -> (Vec<&Marker>, Vec<String>) {
+    let all = chapters(markers);
+    let n = all.len();
+    let cs: Vec<&Marker> = all.into_iter().filter(|m| m.time < duration).collect();
+    let out = n - cs.len();
+    let warnings = if out > 0 { vec![tf!("タイムラインの終わりより後ろにあるチャプター {out} 個は書きませんでした")] } else { Vec::new() };
+    (cs, warnings)
+}
+
 fn ffmeta_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -103,7 +113,7 @@ fn ffmeta_escape(s: &str) -> String {
 
 /// FFMETADATA 形式（`ffmpeg -i in -i chapters.txt -map_metadata 1 -map_chapters 1 ...` で使う）
 pub fn ffmetadata(markers: &[Marker], duration: Rational) -> ChapterExport {
-    let cs = chapters(markers);
+    let (cs, warnings) = inside(markers, duration);
     let ms = |t: Rational| (t.as_f64() * 1000.0).round() as i64;
     let mut out = String::from(";FFMETADATA1\n");
     for (i, m) in cs.iter().enumerate() {
@@ -115,7 +125,7 @@ pub fn ffmetadata(markers: &[Marker], duration: Rational) -> ChapterExport {
             ffmeta_escape(&m.name)
         ));
     }
-    ChapterExport { text: out, warnings: vec![] }
+    ChapterExport { text: out, warnings }
 }
 
 fn xml_escape(s: &str) -> String {
@@ -135,7 +145,7 @@ fn xml_escape(s: &str) -> String {
 
 /// Matroska のチャプター XML 形式（MKV の作成ツールにそのまま読み込める）
 pub fn matroska_xml(markers: &[Marker], duration: Rational) -> ChapterExport {
-    let cs = chapters(markers);
+    let (cs, warnings) = inside(markers, duration);
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE Chapters SYSTEM \"matroskachapters.dtd\">\n<Chapters>\n  <EditionEntry>\n");
     for (i, m) in cs.iter().enumerate() {
         let end = cs.get(i + 1).map(|n| n.time).unwrap_or(duration);
@@ -147,7 +157,7 @@ pub fn matroska_xml(markers: &[Marker], duration: Rational) -> ChapterExport {
         ));
     }
     out.push_str("  </EditionEntry>\n</Chapters>\n");
-    ChapterExport { text: out, warnings: vec![] }
+    ChapterExport { text: out, warnings }
 }
 
 fn all_sorted(markers: &[Marker]) -> Vec<&Marker> {

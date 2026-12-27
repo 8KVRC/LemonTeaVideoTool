@@ -434,7 +434,8 @@ impl VsSource {
 
     /// 素材の中の時刻 `secs` のフレームの番号
     fn frame_of(&self, secs: f64) -> u64 {
-        ((secs - self.origin).max(0.0) * self.fps).round() as u64
+        // コマの選び方は、ほかの読み方と同じ (`cursor::eps`: 始まりが少しだけ後ろのコマまで)
+        ((secs - self.origin).max(0.0) * self.fps + crate::cursor::eps(1.0 / self.fps) * self.fps).floor() as u64
     }
 
     pub fn seek(&mut self, secs: f64) {

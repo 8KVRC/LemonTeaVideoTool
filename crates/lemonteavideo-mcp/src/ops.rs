@@ -279,7 +279,12 @@ pub fn summary(editor: &Editor, location: &str) -> Result<String> {
     for m in &p.media {
         let info = m.info.as_ref();
         let dur = info.map(|i| hms(i.duration)).unwrap_or_default();
-        let v = info.and_then(|i| i.video.as_ref()).map(|v| format!("{}x{} {} {}", v.width, v.height, v.codec, v.pix_fmt)).unwrap_or_default();
+        // VR の映像の種類 (手で決めたもの、なければファイルのメタデータ。set_clip_vr の kind・タイムラインの設定の vr と同じ名前)
+        let vr = if m.vr_kind().is_vr() { format!(" VR {}", m.vr_kind().id()) } else { String::new() };
+        // 映像の処理（向き・クロップなど）をしたあとの大きさが違えば、それも（クリップの位置・大きさはこちらが基準）
+        let out = m.video_out().map(|o| (o.width, o.height));
+        let shown = |v: &lemonteavideo_core::VideoInfo| out.filter(|o| *o != (v.width, v.height)).map(|(w, h)| format!(" (見せる大きさ {w}x{h})")).unwrap_or_default();
+        let v = info.and_then(|i| i.video.as_ref()).map(|v| format!("{}x{}{} {} {}{vr}", v.width, v.height, shown(v), v.codec, v.pix_fmt)).unwrap_or_default();
         let au = info.map(|i| i.audio.len()).unwrap_or(0);
         writeln!(t, "  {} {} 長さ {} {} 音声 {} 本 プロキシ {}", m.id, m.path, dur, v, au, if m.proxy.is_some() { "あり" } else { "なし" })?;
         write!(t, "{}", media_streams(m))?;
@@ -517,6 +522,9 @@ pub fn get_timeline(p: &Project, a: &Value) -> Result<String> {
                     format!("解析 {:.0}% (残りは補正されない)", cov * 100.0)
                 };
                 extra += &format!(" 手ブレ補正 {} ({analysis})", serde_json::to_string(sb)?);
+            }
+            if let Some(v) = &c.vr {
+                extra += &format!(" {} {}", if v.kind.is_vr() { "VR の切り出し" } else { "VR の置き方" }, serde_json::to_string(v)?);
             }
             if let Some(g) = &c.color {
                 // 色補正は全体を JSON で (patch_clip_color で一部だけ変えるか、これを直して set_clip_color で送る)
@@ -1024,6 +1032,13 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
         }
         lemonteavideo_render::presets::drop_audio(&mut encoder_args);
     }
+    // マルチパス (画面の「マルチパス」と同じ)
+    if opt_bool(a, "multipass") {
+        if let Some(why) = lemonteavideo_media::passes::fit(&encoder_args).why_not() {
+            bail!("multipass: {why}");
+        }
+        lemonteavideo_media::passes::add(&mut encoder_args);
+    }
     let seq_id = s(a, "timeline_id")?;
     let seq_size = p.sequence(seq_id).map(|s| (s.settings.width, s.settings.height)).with_context(|| format!("タイムライン・グループ {seq_id} がありません"))?;
     let size = export_size(pr, opt_s(a, "size"), seq_size)?;
@@ -1278,6 +1293,7 @@ mod tests {
             color_space: None,
             scan: None,
             sample_aspect: None, hdr: None,
+            vr: Default::default(), turn: Default::default(),
         };
         MediaInfo { duration: r(100), video: Some(v), audio: vec![audio(1), audio(2)], video_tracks: vec![] }
     }
@@ -1531,7 +1547,7 @@ mod tests {
         let mut one = info();
         one.audio = vec![audio(2)];
         let m2 = t.ed.apply(Command::AddMedia { path: "b.mov".into(), info: Some(one), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-        let angle = |m: &str, o: i64| command::NewAngle { media_id: m.into(), name: None, offset: r(o) };
+        let angle = |m: &str, o: i64| command::NewAngle { media_id: m.into(), name: None, offset: r(o), vr: None };
         let mc = t.ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![angle(&m2, 5), angle(&t.m, 0)], settings: None }).unwrap().created[0].clone();
         let an = t.ed.project.sequence(&mc).unwrap().angles()[0].id.clone();
         t.edit(json!([{"op": "set_angle_audio", "timeline_id": mc, "angle_id": an, "audio": {"enabled": true, "gain_db": 0, "stream_index": 2}}])).unwrap();
@@ -1594,6 +1610,20 @@ mod tests {
         t.edit(json!([{"op": "set_clip_stabilize", "timeline_id": t.s, "clip_id": c, "stabilize": {"smooth_secs": 2}}])).unwrap();
         let g = t.get();
         assert!(g.contains("手ブレ補正 {\"smooth_secs\":2.0}") && g.contains("解析"), "{g}");
+    }
+
+    /// VR の切り出しを付けられ、get_timeline に出る
+    #[test]
+    fn vr_view_visible() {
+        let mut t = setup();
+        let c = t.media_clip(0, 10);
+        t.edit(json!([
+            {"op": "set_clip_vr", "timeline_id": t.s, "clip_id": c, "vr": {"kind": "360", "yaw": 30}},
+            {"op": "set_clip_keyframes", "timeline_id": t.s, "clip_id": c, "param": "vr_fov", "keyframes": [{"time": 0, "value": 90}, {"time": 5, "value": 60}]}
+        ]))
+        .unwrap();
+        let g = t.get();
+        assert!(g.contains("VR の切り出し {\"kind\":\"360\",\"yaw\":30.0") && g.contains("vr_fov"), "{g}");
     }
 
     /// A108: 後ろにクリップが接している所の out は次のクリップの in になり、種類は入力と同じ名前で出す

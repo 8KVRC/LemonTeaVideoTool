@@ -70,6 +70,8 @@ pub struct Bundle {
     pub ai_plugins: Vec<String>,
     /// 入れなかった AI が作ったプラグイン（理由。ソースコードがないなど）
     pub refused_plugins: Vec<String>,
+    /// プロキシが今の映像の設定と合わないので、代わりに素材そのものを入れた数（渡すときだけ）
+    pub stale_proxies: usize,
 }
 
 impl Bundle {
@@ -150,11 +152,23 @@ fn exists(p: &str) -> bool {
 
 /// 協力者に渡すものを組み立てる。
 /// - プロキシのある素材: プロキシを `Proxies/` に入れる。`include_originals` なら動画素材の本体も `Media/` に入れる
-/// - プロキシのない素材（音声・画像など）: 素材そのものを `Media/` に入れる（大きさの上限はない）
+/// - プロキシのない素材（音声・画像など）: 素材そのものを `Media/` に入れる（大きさの上限はない）。プロキシはあっても、
+///   今の映像の設定（クロップなど）と合わないもの（`Media::proxy_ready`）も同じ（渡しても、違う絵になる）
+/// - このプロジェクトも別の人から受け取ったものなら、その記録も持たせる（`Collaboration::received`）
 pub fn handover(p: &Project, include_originals: bool) -> Bundle {
     let mut q = p.clone();
     let mut pl = Placer::default();
     let mut skipped = Vec::new();
+    let mut stale_proxies = 0;
+    let received = p.collaboration.as_ref().map(|rec| {
+        let homes = |of: fn(&crate::project::Media) -> Option<&String>| p.media.iter().filter_map(|m| Some((m.id.clone(), of(m)?.clone()))).collect();
+        Box::new(crate::project::Received {
+            record: rec.clone(),
+            media: homes(|m| m.home_path.as_ref()),
+            proxies: homes(|m| m.proxy.as_ref()?.home_path.as_ref()),
+            luts: p.lut_files.iter().filter_map(|l| Some((l.path.clone(), l.home_path.clone()?))).collect(),
+        })
+    });
     // 前の置き場所 (プロジェクトを移す前の `home_path`) は渡さない。今ある場所が、協力者の PC で「元の場所」として記録される
     for m in &mut q.media {
         if exists(&m.path) {
@@ -165,8 +179,11 @@ pub fn handover(p: &Project, include_originals: bool) -> Bundle {
         }
     }
     for m in &mut q.media {
+        // 元のファイルがこの PC にもなければ、ここで見えている絵と同じになるように、前の設定のプロキシも入れる
+        let ready = m.proxy_ready(exists) || !exists(&m.path);
         let proxy = m.proxy.as_mut().filter(|px| exists(&px.path));
-        if let Some(px) = proxy {
+        stale_proxies += (proxy.is_some() && !ready) as usize;
+        if let Some(px) = proxy.filter(|_| ready) {
             px.relative_path = pl.place_proxy(px, "Proxies", FileKind::Proxy);
             // 本体を入れないときは相対パスを消す。協力者の PC でたまたま元の相対パスに何かあっても拾わないように
             m.relative_path = if include_originals { pl.place(Path::new(&m.path), "Media", FileKind::Media) } else { None };
@@ -201,12 +218,16 @@ pub fn handover(p: &Project, include_originals: bool) -> Bundle {
         plugins: used_plugins(p).into_keys().collect(),
         fonts: used_fonts(p).into_iter().collect(),
         luts,
+        received,
     });
-    Bundle { files: pl.files, project: q, notes: Vec::new(), skipped, added_plugins: Vec::new(), added_fonts: Vec::new(), ai_plugins: Vec::new(), refused_plugins: Vec::new() }
+    Bundle { files: pl.files, project: q, notes: Vec::new(), skipped, added_plugins: Vec::new(), added_fonts: Vec::new(), ai_plugins: Vec::new(), refused_plugins: Vec::new(), stale_proxies }
 }
 
+/// 受け取った素材を別のファイルに差し替えた印（素材の `extra`。返すものには入れない）
+pub const REPLACED: &str = "replaced";
+
 /// 協力依頼者に返すものを組み立てる。渡されたときの記録がないプロジェクトはエラー。
-/// - 渡された素材: 入れない。相対パスは消す（協力者の PC での場所なので。元の PC では `home_path` で元の場所に戻る）
+/// - 渡された素材: 入れない（別のファイルに差し替えたものは、足した素材と同じ）。相対パスは消す（協力者の PC での場所なので。元の PC では `home_path` で元の場所に戻る）
 /// - 足した素材: 素材そのものを `Added/`、プロキシがあれば `Added/Proxies/` に入れる
 /// - 足したプラグイン・フォント: 一覧を `NOTE_NAME` に書く
 pub fn give_back(p: &Project) -> Result<Bundle, String> {
@@ -216,7 +237,13 @@ pub fn give_back(p: &Project) -> Result<Bundle, String> {
     let mut pl = Placer::default();
     let mut skipped = Vec::new();
     for m in &mut q.media {
-        if handed.contains(m.id.as_str()) {
+        // 渡された素材でも、別のファイルに差し替えたものは、足した素材と同じに入れる
+        let replaced = m.extra.shift_remove(REPLACED).is_some();
+        // 受け取った人も別の人から受け取っていた素材なら、その人に返すときにも入れるように、印を残す
+        if replaced && rec.received.as_ref().is_some_and(|r| r.record.media.contains(&m.id)) {
+            m.extra.insert(REPLACED.into(), Value::Bool(true));
+        }
+        if handed.contains(m.id.as_str()) && !replaced {
             if m.home_path.is_some() {
                 m.relative_path = None;
             }
@@ -261,7 +288,7 @@ pub fn give_back(p: &Project) -> Result<Bundle, String> {
     if !added_plugins.is_empty() || !added_fonts.is_empty() {
         notes.push((lemonteavideo_i18n::tr(NOTE_NAME).to_string(), note_text(&added_plugins, &added_fonts)));
     }
-    Ok(Bundle { files: pl.files, project: q, notes, skipped, added_plugins, added_fonts, ai_plugins: Vec::new(), refused_plugins: Vec::new() })
+    Ok(Bundle { files: pl.files, project: q, notes, skipped, added_plugins, added_fonts, ai_plugins: Vec::new(), refused_plugins: Vec::new(), stale_proxies: 0 })
 }
 
 /// 足したプラグイン・フォントのメモ（メモ帳で読めるように CRLF）
@@ -568,8 +595,12 @@ pub fn dos_time(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8)
 
 /// 無圧縮 (stored) の ZIP に書く。プロジェクトとメモが一番上、素材はその下のフォルダ（`Bundle::files` の場所）。
 /// `dos` は中のファイルの日時（`dos_time`）。書き終わるまでは `.zip.part` に書き、終わったら名前を変える。
-/// キャンセル・失敗したときは作りかけを消す
-pub fn write_zip(b: &Bundle, project_name: &str, path: &Path, dos: (u16, u16), progress: &mut dyn FnMut(u64) -> bool) -> Result<(), String> {
+/// キャンセル・失敗したときは作りかけを消す。
+///
+/// 返すのは、できた ZIP の場所。同じ名前の ZIP をほかのソフトが開いていて置き換えられないときは、書き始める前に断る。
+/// 書いている間に開かれたときは、「名前 (2).zip」のように空いている名前で残す（大きなものを作り直さなくて済むように）
+pub fn write_zip(b: &Bundle, project_name: &str, path: &Path, dos: (u16, u16), progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf, String> {
+    crate::io::replaceable(path).map_err(|e| tf!("{} を置き換えられません。ほかのソフトで開いていれば閉じるか、別の名前にしてください ({e})", path.display()))?;
     let part = path.with_extension("zip.part");
     let mut cancelled = false;
     // 元の多くが同じ HDD にあれば、読むのと書くのを交互にする
@@ -593,7 +624,18 @@ pub fn write_zip(b: &Bundle, project_name: &str, path: &Path, dos: (u16, u16), p
         z.finish().map_err(|e| fail(&part, e))
     })();
     match r {
-        Ok(()) => std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(()) => {
+            let e = match std::fs::rename(&part, path) {
+                Ok(()) => return Ok(path.to_path_buf()),
+                Err(e) => e,
+            };
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let other = (2..100).map(|k| path.with_file_name(format!("{stem} ({k}).zip"))).find(|q| !q.exists() && std::fs::rename(&part, q).is_ok());
+            other.ok_or_else(|| {
+                let _ = std::fs::remove_file(&part);
+                format!("{}: {e}", path.display())
+            })
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&part);
             Err(if cancelled { tr!("キャンセルしました").into() } else { e })
@@ -623,6 +665,7 @@ mod tests {
             proxy: proxy.map(|px| ProxyRef { path: s(px), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None }),
             folder: None,
             fx: None,
+            vr: None,
             extra: Default::default(),
         }
     }
@@ -917,7 +960,7 @@ mod tests {
                     n += k;
                     true
                 };
-                if zipped { write_zip(b, "a.ltvproj", &zip, dos, &mut count) } else { write_folder(b, "a.ltvproj", &dir, &mut count) }.unwrap();
+                if zipped { write_zip(b, "a.ltvproj", &zip, dos, &mut count).map(|_| ()) } else { write_folder(b, "a.ltvproj", &dir, &mut count) }.unwrap();
                 assert_eq!(n, b.total_size(), "{name} {zipped}");
             }
             let files: Vec<Vec<u8>> = b.files.iter().map(|f| std::fs::read(dir.join(&f.rel)).unwrap()).collect();
@@ -1037,5 +1080,102 @@ mod tests {
         assert!(out.join("Plugins").join("fx").join("source").join("lib.rs").is_file());
         assert!(out.join("Plugins").join("fx").join("fx.ltvplugin").is_file());
         let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// 受け取った人 (B) がさらに別の人 (C) に渡し、返ってきたものを最初の人 (A) に返しても、元の素材は元の場所に戻り、
+    /// 途中の人が足した素材も入る
+    #[test]
+    fn relayed_projects_go_all_the_way_back() {
+        let root = root("relay");
+        let mv = |a: &str, b: &str| std::fs::rename(root.join(a), root.join(b)).unwrap();
+        for (d, f) in [("A", "bgm.wav"), ("A", "voice.wav"), ("B", "add.wav"), ("C", "new.wav")] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join(f), format!("{d}{f}")).unwrap();
+        }
+        let mut p = Project::new("x", SequenceSettings::default());
+        p.media = vec![media("m1", root.join("A/bgm.wav"), None), media("m2", root.join("A/voice.wav"), None)];
+        // A → B
+        write_folder(&handover(&p, false), "x.ltvproj", &root.join("toB"), &mut |_| true).unwrap();
+        mv("A", "A_away");
+        let mut b = load(&root.join("toB/x.ltvproj")).unwrap().0;
+        b.media.push(media("m3", root.join("B/add.wav"), None));
+        // B → C
+        write_folder(&handover(&b, false), "x.ltvproj", &root.join("toC"), &mut |_| true).unwrap();
+        mv("toB", "toB_away");
+        mv("B", "B_away");
+        let mut c = load(&root.join("toC/x.ltvproj")).unwrap().0;
+        assert!(c.media.iter().all(|m| Path::new(&m.path).starts_with(root.join("toC"))), "{:?}", c.media);
+        // C は voice.wav を別のファイルに差し替える (`relink` と同じ印)
+        c.media[1] = media("m2", root.join("C/new.wav"), None);
+        c.media[1].extra.insert(REPLACED.into(), Value::Bool(true));
+        // C → B
+        write_folder(&give_back(&c).unwrap(), "x.ltvproj", &root.join("back"), &mut |_| true).unwrap();
+        mv("toB_away", "toB");
+        mv("B_away", "B");
+        mv("toC", "toC_away");
+        mv("C", "C_away");
+        let b = load(&root.join("back/x.ltvproj")).unwrap().0;
+        assert_eq!(b.collaboration.as_ref().unwrap().media, ["m1", "m2"], "A から受け取ったときの記録に戻る");
+        assert!(b.collaboration.as_ref().unwrap().received.is_none());
+        // B → A
+        let bundle = give_back(&b).unwrap();
+        let names: Vec<&str> = bundle.files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(names, ["Added/new.wav", "Added/add.wav"]);
+        write_folder(&bundle, "x.ltvproj", &root.join("home"), &mut |_| true).unwrap();
+        for d in ["toB", "B", "back"] {
+            mv(d, &format!("{d}_gone"));
+        }
+        mv("A_away", "A");
+        let a = load(&root.join("home/x.ltvproj")).unwrap().0;
+        let read = |m: &Media| std::fs::read_to_string(&m.path).unwrap();
+        assert_eq!(a.media.iter().map(read).collect::<Vec<_>>(), ["Abgm.wav", "Cnew.wav", "Badd.wav"]);
+        assert_eq!(a.media[0].path, s(root.join("A/bgm.wav")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 今の映像の設定と合わないプロキシは渡さず、素材そのものを入れる
+    #[test]
+    fn stale_proxies_are_not_handed_over() {
+        let root = root("stale");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cam.mov"), b"movie").unwrap();
+        std::fs::write(root.join("cam_Proxy.mov"), b"proxy").unwrap();
+        let mut p = Project::new("x", SequenceSettings::default());
+        p.media = vec![media("m1", root.join("cam.mov"), Some(root.join("cam_Proxy.mov")))];
+        let names = |p: &Project| (handover(p, false).files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>(), handover(p, false).stale_proxies);
+        assert_eq!(names(&p), (vec!["Proxies/cam_Proxy.mov".to_string()], 0));
+        p.media[0].fx = Some(serde_json::from_value(serde_json::json!({ "crop": { "x": 0, "y": 0, "width": 640, "height": 360 } })).unwrap());
+        assert_eq!(names(&p), (vec!["Media/cam.mov".to_string()], 1));
+        // 元のファイルがこの PC にもないときは、ここで見えているのと同じ、前の設定のプロキシを入れる
+        std::fs::remove_file(root.join("cam.mov")).unwrap();
+        assert_eq!(names(&p), (vec!["Proxies/cam_Proxy.mov".to_string()], 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 置き換える ZIP をほかのソフトが開いていれば、書き始める前に断る。書いている間に開かれたら、別の名前で残す
+    #[cfg(windows)]
+    #[test]
+    fn a_zip_in_use_is_not_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = root("zip_in_use");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.wav"), vec![1u8; 100_000]).unwrap();
+        let mut p = Project::new("x", SequenceSettings::default());
+        p.media = vec![media("m1", root.join("a.wav"), None)];
+        let (b, zip) = (handover(&p, false), root.join("out.zip"));
+        std::fs::write(&zip, b"old").unwrap();
+        // 読み書きは許すが、消すのは許さない開き方
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(3).open(&zip).unwrap();
+        let held = hold();
+        let mut called = false;
+        assert!(write_zip(&b, "x.ltvproj", &zip, (0, 0), &mut |_| { called = true; true }).is_err());
+        assert!(!called, "書き始める前に断る");
+        drop(held);
+        let mut held = None;
+        let made = write_zip(&b, "x.ltvproj", &zip, (0, 0), &mut |_| { held.get_or_insert_with(hold); true }).unwrap();
+        assert_eq!(made, root.join("out (2).zip"));
+        assert!(made.is_file() && std::fs::read(&zip).unwrap() == b"old" && !root.join("out.zip.part").exists());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

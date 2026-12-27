@@ -105,6 +105,31 @@ fn failure_leaves_nothing_and_keeps_old_file() {
     assert!(std::fs::read_dir(&d.0).unwrap().flatten().all(|e| e.file_name() == "old.mkv"));
 }
 
+/// 元の素材がなく、プロキシで代えて書き出したときは、結果で知らせる（プロキシで書き出すと決めたときは知らせない）
+#[test]
+fn standing_in_with_a_proxy_is_reported() {
+    if !ready() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ltv_standin_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let px = dir.join("cam_Proxy.mov");
+    let o = std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg()).args("-v error -y -f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v mpeg4".split(' ')).arg(&px).stdin(std::process::Stdio::null()).output().unwrap();
+    assert!(o.status.success());
+    let (mut ed, s) = project(&px, TrackKind::Video);
+    let m = ed.project.media[0].id.clone();
+    let proxy = ProxyRef { path: px.to_string_lossy().into_owned(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None };
+    ed.apply(Command::SetProxy { media_id: m.clone(), proxy: Some(proxy) }).unwrap();
+    ed.project.media[0].path = dir.join("なくなった cam.mov").to_string_lossy().into_owned();
+    for (use_proxy, told) in [(false, true), (true, false)] {
+        let sp = ExportSpec { use_proxy, ..spec(&s, &dir.join("o.mkv"), "-c:v mpeg4 -an") };
+        let r = run(&ed, &sp).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w.contains("なくなった cam.mov")), told, "{:?}", r.warnings);
+        assert_eq!(r.summary(&sp.output, 1.0).contains("なくなった cam.mov"), told);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unreadable_audio_is_reported() {
     let Some(src) = testsupport::testmedia("quiet.wav") else { return };
@@ -121,7 +146,7 @@ fn unreadable_audio_is_reported() {
     // 音声として読めないファイルに置き換わった
     std::fs::write(&wav, b"not audio").unwrap();
     let r = run(&ed, &spec(&s, &out, FFV1)).unwrap();
-    assert!(!r.warnings.is_empty() && r.summary(&out, 1.0).contains("入っていないもの"), "{:?}", r.warnings);
+    assert!(!r.warnings.is_empty() && r.summary(&out, 1.0).contains("注意: 音声を開けません"), "{:?}", r.warnings);
 }
 
 /// 出力 1 枚目の (x, y) の明るさ

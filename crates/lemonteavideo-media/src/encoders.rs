@@ -169,6 +169,16 @@ pub fn sound_encoder(f: AudioFormat) -> &'static str {
 }
 
 /// 音声の推奨の引数（`-c:a` の後ろ）。非可逆の主な形式だけビットレートを決める。それ以外は空（エンコーダーの既定）
+/// 音声・映像のエンコーダー `enc` が作るコーデックの名前（`libmp3lame` → `mp3`。同梱の FFmpeg にないものは名前から）
+pub fn codec_of(enc: &str) -> String {
+    crate::init();
+    match ffmpeg_next::encoder::find_by_name(enc) {
+        Some(c) => c.id().name().to_string(),
+        None if enc.contains("aac") => "aac".into(),
+        None => enc.trim_start_matches("lib").split('_').next().unwrap_or(enc).into(),
+    }
+}
+
 pub fn recommended_audio_args(enc: &str) -> &'static str {
     match enc {
         "aac" => "-b:a 320k -aac_coder twoloop",

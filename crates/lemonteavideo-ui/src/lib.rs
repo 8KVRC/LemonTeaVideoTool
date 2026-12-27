@@ -21,8 +21,10 @@ pub mod gpu_recover;
 pub mod icons;
 pub mod labels;
 pub mod lang;
+pub mod look;
 pub mod scroll;
 pub mod theme;
+pub mod vr;
 
 use eframe::egui;
 
@@ -224,7 +226,7 @@ pub const UI_FONT_FILE: &str = "NotoSansCJK-Regular.ttc";
 fn ui_font_face() -> u32 {
     use lemonteavideo_i18n::Lang;
     match lemonteavideo_i18n::lang() {
-        Lang::Ja | Lang::En => 0,
+        Lang::Ja | Lang::JaEasy | Lang::En => 0,
         Lang::Ko => 1,
         Lang::ZhHans => 2,
         Lang::ZhHant => 3,

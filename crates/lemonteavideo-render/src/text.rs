@@ -63,7 +63,8 @@ pub struct TextRenderer {
 
 /// 覚えておく文字の形の画素数の合計と個数の上限
 const SHAPE_PX: usize = 24_000_000;
-const SHAPE_COUNT: usize = 16;
+/// 1 字ずつ描くときは、1 コマで字の種類の数だけ使う（少ないと、次のコマで使う前に全部捨てて、毎コマ描き直しになる）
+const SHAPE_COUNT: usize = 1024;
 
 /// 文字の形（画素ごとの濃さ。`TextRenderer::shape`）
 struct Shape {
@@ -908,6 +909,12 @@ impl TextRenderer {
             self.shapes.remove(0);
         }
         Ok((key, sh))
+    }
+
+    /// `render_painted` の画像の、塗りの濃さ（幅, 高さ, 画素ごとの 0〜1）。文字の出し方・消し方の輪郭・粒の行き先に使う（`textshow::GlyphMap`）
+    pub(crate) fn fill_of(&mut self, text: &str, style: &TextStyle, xy: [f64; 2], paint: Option<&TextPaint>) -> Result<(usize, usize, Vec<f32>)> {
+        let sh = self.shape(text, style, xy, paint.map_or(0.0, |p| p.border.max(0.0)), paint.is_some_and(|p| p.needs_lines()), paint.and_then(|p| p.join))?.1;
+        Ok((sh.w, sh.h, sh.fill.clone()))
     }
 
     /// 文字を描く。`paint` があれば、色送り・グラデーション・2 重の縁取りを付ける（`TextPaint`）

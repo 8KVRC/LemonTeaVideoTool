@@ -148,11 +148,11 @@ impl PackageUi {
             // 同じ HDD の中で写すものは、読むのと書くのを交互に (同時だと、ヘッドが行き来して半分の速さも出ない)
             let to = if d.to_folder { &dest } else { dest.parent().unwrap_or(&dest) };
             d.bundle.mark_same_hdd(&|f| lemonteavideo_media::drive_queue::same_hdd(f, to));
-            let r = if d.to_folder { collab::write_folder(&d.bundle, &d.project_name, &dest, &mut progress) } else { collab::write_zip(&d.bundle, &d.project_name, &dest, dos_now(), &mut progress) };
-            let r = r.map(|()| {
+            let r = if d.to_folder { collab::write_folder(&d.bundle, &d.project_name, &dest, &mut progress).map(|()| dest.clone()) } else { collab::write_zip(&d.bundle, &d.project_name, &dest, dos_now(), &mut progress) };
+            let r = r.map(|made| {
                 let b = &d.bundle;
                 let what = if d.to_folder { tr!("フォルダにコピーしました") } else { tr!("ZIP を作成しました") };
-                let mut msg = tf!("{}: {what}: {} (ファイル {} 個, {})", d.which.title(), dest.display(), b.files.len() + 1 + b.notes.len(), fmt_size(b.total_size()));
+                let mut msg = tf!("{}: {what}: {} (ファイル {} 個, {})", d.which.title(), made.display(), b.files.len() + 1 + b.notes.len(), fmt_size(b.total_size()));
                 if !b.notes.is_empty() {
                     msg += &tf!("\n追加したプラグイン {} 個・フォント {} 個のメモ ({}) を同封しました", b.added_plugins.len(), b.added_fonts.len(), lemonteavideo_i18n::tr(collab::NOTE_NAME));
                 }
@@ -284,6 +284,9 @@ impl PackageUi {
                         ui.label(tf!("フォント: {f}"));
                     }
                 });
+            }
+            if b.stale_proxies > 0 {
+                ui.label(RichText::new(tf!("プロキシが今の映像の設定と合わない素材 {} 個は、素材そのものを入れます (小さくしたいときは、プロキシを作り直してから渡してください)", b.stale_proxies)).small());
             }
             if !b.skipped.is_empty() {
                 ui.colored_label(ui.visuals().warn_fg_color, tf!("見つからない素材・LUT {} 個は入れません", b.skipped.len()));

@@ -152,11 +152,18 @@ mod tests {
         assert_eq!(resolution_label(1920, 1080), "2K");
         assert_eq!(resolution_label(1280, 720), "720");
         assert_eq!(resolution_label(854, 480), "480");
+        assert_eq!((resolution_label(10240, 5760).as_str(), resolution_label(12288, 6912).as_str(), resolution_detail(12288, 6912).as_str()), ("10K", "12K", "12K (12288x6912)"));
         // 縦長でも短い辺で判断
         assert_eq!(resolution_label(1080, 1920), "2K");
         assert_eq!(resolution_label(480, 270), "480x270");
         assert_eq!(resolution_detail(3840, 2160), "4K (3840x2160)");
         assert_eq!(resolution_detail(480, 270), "480x270");
+        // インターレースの素材だけは、走査線の数に「i」。1080 も K にしない
+        for (w, h, want) in [(720, 480, "480i"), (720, 486, "480i"), (720, 576, "576i"), (1440, 1080, "1080i"), (1920, 1080, "1080i"), (1920, 1035, "1035i"), (1920, 1036, "1035i"), (640, 400, "640x400i")] {
+            assert_eq!((footage_label(w, h, true).as_str(), footage_label(w, h, false)), (want, resolution_label(w, h)));
+        }
+        assert_eq!((footage_detail(720, 480, true).as_str(), footage_detail(720, 480, false).as_str()), ("480i (720x480)", "480 (720x480)"));
+        assert_eq!(footage_detail(640, 400, true), "640x400i");
     }
 }
 

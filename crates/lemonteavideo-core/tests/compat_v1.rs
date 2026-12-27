@@ -213,20 +213,7 @@ fn catalog() -> Value {
         })
         .collect();
     let keys: Vec<Value> = effects::KEYS.iter().map(|k| json!({ "name": k.name, "kind": kind_name(k.kind) })).collect();
-    let transitions = [
-        TransitionKind::CrossDissolve,
-        TransitionKind::DipToBlack,
-        TransitionKind::DipToWhite,
-        TransitionKind::WipeRight,
-        TransitionKind::WipeLeft,
-        TransitionKind::WipeDown,
-        TransitionKind::WipeUp,
-        TransitionKind::PushLeft,
-        TransitionKind::PushRight,
-        TransitionKind::GlassShatter,
-        TransitionKind::ConstantPower,
-        TransitionKind::ConstantGain,
-    ];
+    let transitions = TransitionKind::VIDEO.iter().chain(&TransitionKind::AUDIO).map(|(k, _)| *k);
     let spaces = [ColorSpace::Bt709, ColorSpace::Bt601, ColorSpace::Bt2020, ColorSpace::Bt2020Pq, ColorSpace::Bt2020Hlg];
     json!({
         "effect_kinds": kinds,
@@ -430,19 +417,8 @@ fn all_features(base: &Project) -> Project {
     let tr_tl = clone_timeline(&mut p, &main, "合成モードとトランジション");
     {
         let s = p.sequence_mut(&tr_tl).unwrap();
-        let video_kinds = [
-            TransitionKind::CrossDissolve,
-            TransitionKind::DipToBlack,
-            TransitionKind::DipToWhite,
-            TransitionKind::WipeRight,
-            TransitionKind::WipeLeft,
-            TransitionKind::WipeDown,
-            TransitionKind::WipeUp,
-            TransitionKind::PushLeft,
-            TransitionKind::PushRight,
-            TransitionKind::GlassShatter,
-        ];
-        let audio_kinds = [TransitionKind::ConstantPower, TransitionKind::ConstantGain];
+        let video_kinds = TransitionKind::VIDEO.map(|(k, _)| k);
+        let audio_kinds = TransitionKind::AUDIO.map(|(k, _)| k);
         let vi = s.tracks.iter().position(|t| t.kind == TrackKind::Video && !t.clips.is_empty()).unwrap();
         let proto = s.tracks[vi].clips[0].clone();
         let n = video_kinds.len().max(BlendMode::ALL.len());
@@ -575,7 +551,7 @@ fn every_struct() -> Value {
         "hdr_mastering": { "primaries": "bt2020", "max_nits": 1000.0, "min_nits": 0.01, "max_cll": 900, "max_fall": 300 },
         "color_groups": [{ "id": "g1", "name": "カメラ A", "pre": node, "post": node }],
         "edit_extended": true, "non_drop_frame": true, "loudness": { "target_lufs": -14.0, "peak_db": -1.0 }, "audio_processing": "float64", "audio_priority": "m1", "audio_layout": "5.1",
-        "audio_plugins": [plugin("clap:master")]
+        "audio_plugins": [plugin("clap:master")], "vr": "180_lr", "vr_ipd": 58.5
     });
     let transform = json!({ "x": 10.0, "y": -20.0, "scale": 1.5, "rotation_deg": 30.0, "opacity": 0.5, "aspect_x": 0.9, "aspect_y": 0.8 });
     let hdr = json!({ "primaries": "display_p3", "max_nits": 1000.0, "min_nits": 0.005, "max_cll": 800, "max_fall": 200 });
@@ -585,7 +561,8 @@ fn every_struct() -> Value {
         "view": { "open_timelines": ["s1"], "current": "s1", "selected_clips": ["c1"], "playheads": { "s1": "3/2", "s3": "601/60" } },
         "folders": [{ "id": "f1", "name": "素材" }, { "id": "f2", "name": "カメラ", "parent": "f1" }],
         "lut_files": [{ "path": "D:\\rec\\look.cube", "relative_path": "look.cube", "home_path": "E:\\look.cube" }],
-        "collaboration": { "media": ["m1"], "plugins": ["clap:master"], "fonts": ["YuGothB.ttc"], "luts": ["D:\\rec\\look.cube"] },
+        "collaboration": { "media": ["m1"], "plugins": ["clap:master"], "fonts": ["YuGothB.ttc"], "luts": ["D:\\rec\\look.cube"],
+            "received": { "record": { "media": ["m1"], "plugins": ["clap:master"], "fonts": ["YuGothB.ttc"], "luts": ["E:\\look.cube"] }, "media": { "m1": "F:\\cam1.mov" }, "proxies": { "m1": "F:\\Proxies\\cam1_Proxy.mov" }, "luts": { "D:\\rec\\look.cube": "F:\\look.cube" } } },
         "media": [
             {
                 "id": "m1", "path": "D:\\rec\\cam1.mov", "relative_path": "cam1.mov", "home_path": "E:\\cam1.mov", "folder": "f2",
@@ -594,7 +571,7 @@ fn every_struct() -> Value {
                     "duration": "20",
                     "video": {
                         "stream_index": 0, "audio_streams": [1, 2], "codec": "prores", "width": 1920, "height": 1080, "frame_rate": "30000/1001", "pix_fmt": "yuva444p10le",
-                        "vfr_suspected": true, "alpha": "premultiplied", "still": true, "color_space": "bt2020_hlg", "scan": { "interlaced": "tff" }, "sample_aspect": "4/3", "hdr": hdr
+                        "vfr_suspected": true, "alpha": "premultiplied", "still": true, "color_space": "bt2020_hlg", "scan": { "interlaced": "tff" }, "sample_aspect": "4/3", "hdr": hdr, "vr": "360_tb", "turn": { "degrees": 90, "mirror": true }
                     },
                     "audio": [{ "stream_index": 1, "codec": "pcm_s24le", "channels": 2, "sample_rate": 48000, "title": "マイク" }],
                     "video_tracks": [{ "stream_index": 3, "codec": "hevc", "width": 1280, "height": 720, "frame_rate": "25", "pix_fmt": "yuv420p", "scan": "progressive" }]
@@ -603,7 +580,7 @@ fn every_struct() -> Value {
                 "fx": {
                     "deinterlace": "bob", "field_order": "bff", "pixel_aspect": "10/11", "crop": { "x": 2, "y": 4, "width": 640, "height": 480 },
                     "plugins": [{ "id": "ltv:nr", "params": { "level": 2 }, "output": { "width": 640, "height": 480, "frame_rate": "60" } }],
-                    "video_stream": 3, "one_video_track": true, "quality_method": "bwdif"
+                    "video_stream": 3, "one_video_track": true, "quality_method": "bwdif", "tiles": { "cols": 2, "rows": 3, "down": true }, "turn": { "degrees": 270, "mirror": true }
                 },
                 "imported_from": { "files": ["D:\\rec\\game.bin"] }
             }
@@ -627,7 +604,7 @@ fn every_struct() -> Value {
                         "clips": [
                             {
                                 "id": "c1", "source": { "type": "media", "media_id": "m1", "stream_index": 3 }, "start": "0", "source_in": "1", "duration": "2", "speed": "2", "reverse": true, "change_pitch": true,
-                                "gain_db": -6.0, "muted": true, "disabled": true, "transform": transform, "stabilize": { "smooth_secs": 1.5, "zoom": 1.1, "strength": 80.0 },
+                                "gain_db": -6.0, "muted": true, "disabled": true, "transform": transform, "stabilize": { "smooth_secs": 1.5, "zoom": 1.1, "strength": 80.0 }, "vr": { "kind": "180_lr", "right_eye": true, "yaw": 30.0, "pitch": -10.0, "roll": 5.0, "fov": 75.0 },
                                 "color": color, "chroma_key": { "color": "#00FF00", "tolerance": 0.3, "softness": 0.2, "spill": 0.4 },
                                 "keyframes": { "opacity": [{ "time": "1", "value": 0.0, "interp": "bezier", "handles": handles }, { "time": "2", "value": 1.0 }] },
                                 "transition_in": { "kind": "cross_dissolve", "duration": "1/2" }, "transition_out": { "kind": "dip_to_black", "duration": "1/2" },
@@ -691,6 +668,7 @@ fn catalog_more() -> Value {
             "output_transform": enum_strings([OutputTransform::Filmic, OutputTransform::Clip]),
             "field_order": enum_strings([FieldOrder::Tff, FieldOrder::Bff]),
             "scan": enum_strings([Scan::Progressive, Scan::Interlaced(None), Scan::Interlaced(Some(FieldOrder::Bff))]),
+            "vr": enum_strings(lemonteavideo_core::vr::Vr::ALL),
         },
         "key_ranges": effects::KEYS.iter().map(|k| json!([k.name, k.lo, k.hi, k.unit])).collect::<Vec<_>>(),
         "param_ranges": Param::ALL.iter().map(|p| json!([p.key(), p.range().0, p.range().1])).collect::<Vec<_>>(),
@@ -733,6 +711,10 @@ fn check_catalog_more(want: &Value) {
     each::<OutputTransform>(want, &mut seen, "output_transform");
     each::<FieldOrder>(want, &mut seen, "field_order");
     each::<Scan>(want, &mut seen, "scan");
+    // 1.0.2 で足した一覧（それより前の版の控えにはない）
+    if want["enums"].get("vr").is_some() {
+        each::<lemonteavideo_core::vr::Vr>(want, &mut seen, "vr");
+    }
     assert_eq!(seen.len(), want["enums"].as_object().unwrap().len(), "見ていない一覧がある");
     for list in ["key_ranges", "param_ranges"] {
         for w in want[list].as_array().unwrap() {

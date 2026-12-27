@@ -95,6 +95,18 @@ pub fn sync_project(p: &Project) -> bool {
     true
 }
 
+/// ファイル `path` の処理を登録する（プロジェクトのない高速編集で、向きを直して見せるとき。None なら外す）
+pub fn register(path: &Path, fx: Option<SourceFx>) {
+    let mut r = REG.write().unwrap();
+    let map = r.get_or_insert_with(HashMap::new);
+    match fx.filter(|f| !f.is_identity()) {
+        Some(f) => map.insert(key(path), f),
+        None => map.remove(&key(path)),
+    };
+    drop(r);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 /// ファイルに登録した処理
 pub fn lookup(path: &Path) -> Option<SourceFx> {
     get(&key(path))
@@ -178,7 +190,7 @@ pub fn field_order(fx: &SourceFx, file: Option<Scan>) -> FieldOrder {
     .unwrap_or(FieldOrder::Tff)
 }
 
-/// 解除・クロップ・プラグインの FFmpeg のフィルタの文字列（要らなければ None）。画素の縦横比は含めない
+/// 解除・クロップ・プラグインの FFmpeg のフィルタの文字列（要らなければ None）。画素の縦横比と、絵の向き（`SourceFx::turn`。`turn`）は含めない
 pub fn lavfi_chain(fx: &SourceFx, src: StreamShape, file: Option<Scan>) -> Option<String> {
     let o = field_order(fx, file);
     let (tb, other) = match o {
@@ -310,7 +322,7 @@ pub struct Detection {
     pub flagged_tff: u32,
     /// idet の数え（トップファースト・ボトムファースト・プログレッシブ・分からない）
     pub idet: Option<[u32; 4]>,
-    /// ファイルに書かれた画素の縦横比（1:1 なら None）
+    /// ファイルに書かれた画素の縦横比（1:1 なら None）。1035i は 16:9 になる値（`source::hivision_aspect`）
     pub sample_aspect: Option<Rational>,
     /// 大きさ・フレームレート
     pub width: u32,
@@ -457,6 +469,8 @@ pub fn detect_stream(path: &Path, video_stream: Option<u32>, max_frames: u32, th
         }
     }
     d.idet = last;
+    // 走査の情報がファイルになく、フレームを調べてインターレースと分かった 1035i
+    d.sample_aspect = lemonteavideo_core::source::hivision_aspect(d.width, d.height, d.interlaced(), d.sample_aspect).or(d.sample_aspect);
     Ok(d)
 }
 

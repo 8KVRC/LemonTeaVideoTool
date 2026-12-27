@@ -1692,6 +1692,10 @@ fn split_into(input: &std::path::Path, mut octx: ffmpeg_next::format::context::O
             }
         }
     }
+    // 途中で読めなくなったのを (ドライブが外れた・不良セクターなど)、ファイルの終わりとみなさない
+    if let Some(e) = crate::read_error(&ictx) {
+        return Err(e);
+    }
     octx.write_trailer()?;
     progress(1.0);
     Ok(report)

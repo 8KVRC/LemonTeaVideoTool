@@ -70,6 +70,7 @@ mod tests {
                 alpha: None,
                 still: false,
                 color_space: None, scan: None, sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             audio: (0..audio)
                 .map(|i| lemonteavideo_core::AudioInfo { stream_index: i as u32 + 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None })

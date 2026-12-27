@@ -171,6 +171,64 @@ fn reorder_target(ui: &egui::Ui, r: &egui::Response, id: &str, ok: impl Fn(&str)
     None
 }
 
+/// フォルダを落とす所
+struct FolderDrop {
+    /// 運んでいるフォルダ
+    id: String,
+    /// 入れるフォルダ (None は一番上)
+    parent: Option<String>,
+    /// このフォルダの前 (true なら後ろ) に並べる。None は、入れる所のフォルダの最後
+    beside: Option<(String, bool)>,
+}
+
+/// フォルダの行 `r` の上・下の端に、運んでいるフォルダを落とすところか: その前・後ろに並べる。落とす所に線を出す。
+/// 開いていて中身が見えているフォルダの下の端は、中へ入れるのと見分けが付かないので使わない (中へ入れる)
+/// `free` が false（名前順）なら、行の間には置けないので、線も出さない
+fn folder_gap(ui: &egui::Ui, r: &egui::Response, p: &lemonteavideo_core::Project, id: &str, shows_inside: bool, indent: f32, free: bool) -> Option<FolderDrop> {
+    let d = r.dnd_hover_payload::<FolderDrag>().filter(|_| free)?;
+    // 自分と、自分の中のフォルダの隣へは動かせない
+    if p.folder_within(id, &d.id) {
+        return None;
+    }
+    let y = ui.input(|i| i.pointer.interact_pos())?.y;
+    let edge = r.rect.height() * 0.3;
+    let after = if y < r.rect.top() + edge {
+        false
+    } else if y > r.rect.bottom() - edge && !shows_inside {
+        true
+    } else {
+        return None;
+    };
+    drop_line(ui, r.rect.left() + indent, r.rect.right(), if after { r.rect.bottom() } else { r.rect.top() });
+    Some(FolderDrop { id: d.id.clone(), parent: p.folder(id).and_then(|f| f.parent.clone()), beside: Some((id.to_string(), after)) })
+}
+
+/// 落とす所の線
+fn drop_line(ui: &egui::Ui, x0: f32, x1: f32, y: f32) {
+    ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], egui::Stroke::new(3.0, Pal::of(ui).accent()));
+}
+
+/// フォルダを `d` の所へ動かすコマンド (もうそこにあれば空)
+fn folder_cmds(p: &lemonteavideo_core::Project, d: &FolderDrop) -> Vec<lemonteavideo_core::command::Command> {
+    use lemonteavideo_core::command::Command;
+    let Some(f) = p.folder(&d.id) else { return vec![] };
+    let mates: Vec<String> = p.folders.iter().filter(|f| f.parent == d.parent).map(|f| f.id.clone()).collect();
+    let ids = vec![d.id.clone()];
+    let before = d.beside.as_ref().and_then(|(t, after)| before_of(&mates, &ids, t, *after));
+    let mut c = vec![];
+    if f.parent != d.parent {
+        c.push(Command::MoveToFolder { media_ids: vec![], folder_ids: ids.clone(), folder: d.parent.clone() });
+    } else {
+        // 今の次のフォルダの前へ = 動かない
+        let next = mates.iter().position(|m| *m == d.id).and_then(|i| mates.get(i + 1));
+        if next == before.as_ref() || before.as_ref() == Some(&d.id) {
+            return vec![];
+        }
+    }
+    c.push(Command::ReorderFolders { folder_ids: ids, before });
+    c
+}
+
 /// `target` の前 (`after` なら後ろ) に入れるときの、`before` (この前に入れるもの。None は最後)。`order` は今の並び
 fn before_of(order: &[String], ids: &[String], target: &str, after: bool) -> Option<String> {
     if !after {
@@ -364,6 +422,8 @@ impl Thumbs {
                         // タイルの素材は、タイルを 1 枚ずつ読んでまとめて作る（全部のタイルを同時に開くと、プレビューとメモリ・CPU を取り合う）
                         let mut stills = VideoDecoder::tiled_stills(&path, 160, 90, Matrix::Bt709, &points);
                         let mut dec = if stills.is_none() { Some(VideoDecoder::open(&path, 160, 90).ok()?) } else { None };
+                        // 色はファイルのメタデータのとおりに
+                        dec.iter_mut().for_each(VideoDecoder::use_own_matrix);
                         let mut best: Option<(f32, (u32, u32, Vec<u8>))> = None;
                         for (i, at) in points.into_iter().enumerate() {
                             let f = match (&mut stills, &mut dec) {
@@ -421,6 +481,8 @@ pub struct MediaUi {
     marquee: Option<Marquee>,
     /// 前のフレームの行の位置（自己テスト用）
     pub last_rects: Vec<(String, Rect)>,
+    /// フォルダの行の位置 (自己テストのマウスの操作用)
+    pub folder_rects: Vec<(String, Rect)>,
     /// 並べ方（タイムライン・グループ・素材。環境設定に覚えておく）
     pub sort: [Sort; 3],
     /// 前のフレームの一覧の見えている範囲（自己テスト用）
@@ -442,6 +504,8 @@ pub enum MediaAction {
     None,
     /// プロキシを作る（None ならプロキシのない動画すべて）
     MakeProxies(Option<Vec<String>>),
+    /// 今あるプロキシを作り直す
+    RemakeProxies(Vec<String>),
     /// プロキシのファイルを選ぶ
     PickProxy(String),
     /// 素材に使うファイルを選び直す
@@ -452,6 +516,12 @@ pub enum MediaAction {
     MakeMulticam(Vec<String>),
     /// 選んだ素材でグループを作る（前から並べる）
     MakeGroup(Vec<String>),
+    /// VR の録画 1 本から、向きの違う何台ものカメラのマルチカメラを作る画面を開く
+    VrCameras(String),
+    /// 素材の VR の種類を決める（None はファイルのメタデータのとおり）
+    SetVr(Vec<String>, Option<lemonteavideo_core::vr::Vr>),
+    /// 素材の絵の向きを変える
+    Turn(Vec<String>, crate::turn_ui::Act),
     /// 素材の映像の設定（インターレース解除・比率・クロップ）の画面を開く
     SourceFx(String),
     /// 書き出しの画面を開く (タイムラインの一覧の「書き出し」)
@@ -589,6 +659,13 @@ impl MediaUi {
             .collect();
         // フォルダへの移動（素材とフォルダ, 行き先）
         let mut move_to: Option<(Vec<String>, Vec<String>, Option<String>)> = None;
+        // フォルダの並べ替え。名前順のときは、並びを変えても見た目が変わらないので使わない
+        let mut folder_to: Option<FolderDrop> = None;
+        let mut folder_step: Option<FolderDrop> = None;
+        self.folder_rects.clear();
+        let folders_free = sort[2].key != SortKey::Name;
+        // フォルダの中ごとの、最初の素材の行の上の端 (フォルダはどれもその上に並ぶ)
+        let mut folders_end: HashMap<Option<String>, f32> = HashMap::new();
         // 行の位置（ドラッグの枠に掛かる行を探す）
         let mut rects: Vec<(String, Rect)> = Vec::new();
         // 行の左の余白（フォルダの中の行は字下げの分も。乗せたときに色を付ける）
@@ -787,6 +864,7 @@ impl MediaUi {
                         let editing = self.renaming.as_ref().is_some_and(|r| &r.0 == id);
                         let (r, title) = folder_row(ui, *depth, open_now, name, *count, editing);
                         gutter.push(Rect::from_x_y_ranges(origin.x..=r.rect.left(), r.rect.y_range()));
+                        self.folder_rects.push((id.clone(), r.rect));
                         if let Some((rid, text)) = self.renaming.as_mut().filter(|_| editing) {
                             let e = name_edit(ui, title, 13.5, rid, text);
                             match rename_done(ui, &e, &mut self.rename_focus) {
@@ -799,7 +877,7 @@ impl MediaUi {
                             }
                             continue;
                         }
-                        let r = r.on_hover_text(tr!("クリックで開く・閉じる。素材やフォルダをここへドラッグすると中へ入れる。右クリックで名前の変更・削除"));
+                        let r = r.on_hover_text(tr!("クリックで開く・閉じる。素材やフォルダをここへドラッグすると中へ入れる。フォルダは、行の上か下の端へ落とすと、その前か後ろに並ぶ。右クリックで名前の変更・移動・削除"));
                         if r.clicked() {
                             if open_now {
                                 self.collapsed.insert(id.clone());
@@ -807,14 +885,32 @@ impl MediaUi {
                                 self.collapsed.remove(id);
                             }
                         }
-                        // フォルダのドラッグ（別のフォルダへ入れる）
+                        // フォルダのドラッグ（別のフォルダへ入れる・並べ替える）
                         let dr = r.interact(Sense::drag());
                         if dr.dragged() {
                             dr.dnd_set_drag_payload(FolderDrag { id: id.clone() });
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                         }
-                        drop_target(ui, &r, &self.selected, Some(id.clone()), &mut move_to);
+                        let shows_inside = open_now && (*count > 0 || p.folders.iter().any(|f| f.parent.as_ref() == Some(id)));
+                        match folder_gap(ui, &r, &p, id, shows_inside, 6.0 + *depth as f32 * INDENT, folders_free) {
+                            Some(d) => folder_to = Some(d),
+                            None => drop_target(ui, &r, &self.selected, Some(id.clone()), &mut move_to),
+                        }
                         r.context_menu(|ui| {
+                            if folders_free {
+                                // 同じ所に並んでいるフォルダの中で、1 つずつ動かす
+                                let parent = p.folder(id).and_then(|f| f.parent.clone());
+                                let mates: Vec<&String> = p.folders.iter().filter(|f| f.parent == parent).map(|f| &f.id).collect();
+                                let at = mates.iter().position(|m| *m == id).unwrap_or(0);
+                                for (label, to, after) in [(tr!("ひとつ上へ"), at.checked_sub(1), false), (tr!("ひとつ下へ"), Some(at + 1), true)] {
+                                    let to = to.and_then(|i| mates.get(i));
+                                    if ui.add_enabled(to.is_some(), egui::Button::new(label)).clicked() {
+                                        folder_step = to.map(|t| FolderDrop { id: id.clone(), parent: parent.clone(), beside: Some((t.to_string(), after)) });
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                            }
                             if ui.button(tr!("名前を変更")).clicked() {
                                 self.start_rename(id.clone(), name.clone());
                                 ui.close();
@@ -853,9 +949,16 @@ impl MediaUi {
                 };
                 let mut detail: Vec<String> = Vec::new();
                 if let Some(v) = video {
-                    // 映像の処理（インターレース解除など）のあとの大きさ・フレームレート
+                    // 映像の処理（インターレース解除など）のあとの大きさ・フレームレート。インターレースの素材は、元の走査線の数で「480i」と呼ぶ
                     let o = m.video_out().unwrap_or_else(|| v.clone());
-                    detail.push(if still { tf!("画像 {}x{}", v.width, v.height) } else { format!("{} {}", crate::labels::resolution_label(o.width, o.height), crate::labels::fps_label(o.frame_rate)) });
+                    detail.push(if still { tf!("画像 {}x{}", o.width, o.height) } else { {
+                        let size = if m.interlaced() { crate::labels::footage_label(v.width, v.height, true) } else { crate::labels::resolution_label(o.width, o.height) };
+                        format!("{size} {}", crate::labels::fps_label(o.frame_rate))
+                    } });
+                    if m.vr_kind().is_vr() {
+                        // 一覧の幅に入るように、立体の並びは省く（乗せたときの説明には全部を出す）
+                        detail.push(format!("VR {}", if m.vr_kind().half() { tr!("180 度") } else { tr!("360 度") }));
+                    }
                     if let Some(b) = crate::source_ui::badge(m) {
                         detail.push(b);
                     }
@@ -902,11 +1005,13 @@ impl MediaUi {
                     None => String::new(),
                 };
                 let r = r.on_hover_text(tf!(
-                    "{}{}\
-ダブルクリックで再生位置に置く。Ctrl で追加、Shift で範囲、左端の余白か空いた所からドラッグで枠の中を選べる (1 つ以上でグループ、2 つ以上でマルチカメラにできる)",
+                    "{}{}\nダブルクリックで再生位置に置く。Ctrl で追加、Shift で範囲、左端の余白か空いた所からドラッグで枠の中を選べる (1 つ以上でグループ、2 つ以上でマルチカメラにできる)",
                     format!("{}{lost}", m.path),
-                    video.map(|v| format!("\
-{}x{} {} {}{}", v.width, v.height, crate::labels::fps_label(v.frame_rate), v.pix_fmt, tiles)).unwrap_or_default()
+                    video.map(|v| {
+                        let size = if m.interlaced() { crate::labels::footage_detail(v.width, v.height, true) } else { format!("{}x{}", v.width, v.height) };
+                        let vr = if m.vr_kind().is_vr() { format!("\nVR: {}", m.vr_kind().label()) } else { String::new() };
+                        format!("\n{size} {} {}{vr}{tiles}", crate::labels::fps_label(v.frame_rate), v.pix_fmt)
+                    }).unwrap_or_default()
                 ));
                 rects.push((m.id.clone(), r.rect));
                 gutter.push(Rect::from_x_y_ranges(origin.x..=r.rect.left(), r.rect.y_range()));
@@ -952,7 +1057,22 @@ impl MediaUi {
                             action = MediaAction::MakeGroup(vec![m.id.clone()]);
                             ui.close();
                         }
+                        if is_video && ui.button(tr!("VR の録画からマルチカメラを作る...")).on_hover_text(tr!("VR の録画 (180 度・360 度) 1 本を、向きの違う何台ものカメラとして使います")).clicked() {
+                            action = MediaAction::VrCameras(m.id.clone());
+                            ui.close();
+                        }
                         ui.separator();
+                    }
+                    // VR の種類: 選んでいる素材すべて (この素材を選んでいなければこれだけ) に
+                    if video.is_some() {
+                        if let Some(vr) = crate::vr_space::kind_menu(ui, m) {
+                            action = MediaAction::SetVr(context_targets(&self.selected, &m.id, &order), vr);
+                            ui.close();
+                        }
+                        if let Some(act) = crate::turn_ui::menu(ui) {
+                            action = MediaAction::Turn(context_targets(&self.selected, &m.id, &order), act);
+                            ui.close();
+                        }
                     }
                     if is_video && ui.button(tr!("映像の設定 (インターレース・比率・クロップ)...")).on_hover_text(tr!("インターレース解除・フィールドをずらす・画素の縦横比・クロップ")).clicked() {
                         action = MediaAction::SourceFx(m.id.clone());
@@ -985,6 +1105,11 @@ impl MediaUi {
                     }
                     if is_video && ui.button(tr!("プロキシを選ぶ...")).on_hover_text(tr!("作成済みのプロキシのファイルを手動で指定する")).clicked() {
                         action = MediaAction::PickProxy(m.id.clone());
+                        ui.close();
+                    }
+                    let have: Vec<String> = context_targets(&self.selected, &m.id, &order).into_iter().filter(|id| p.media(id).is_some_and(|m| m.proxy.is_some() && crate::file_check::exists(&m.path))).collect();
+                    if !have.is_empty() && ui.button(tr!("プロキシを作り直す")).on_hover_text(tr!("同じ名前で録り直した・書き直した素材など、プロキシの中身が古いときに")).clicked() {
+                        action = MediaAction::RemakeProxies(have);
                         ui.close();
                     }
                     if m.proxy.is_some() && ui.button(tr!("プロキシを外す")).on_hover_text(tr!("ファイルは消さない")).clicked() {
@@ -1034,6 +1159,21 @@ impl MediaUi {
                 self.drag_row(ui, &r, &m.id, &p, &all_order, &doc.seq_id);
                 if sort[2].key == SortKey::Manual {
                     reorder = reorder_target(ui, &r, &m.id, |x| p.media(x).is_some()).or(reorder.take());
+                }
+                // フォルダを素材の行へ: 素材の入っている所の、フォルダの最後へ (フォルダは素材の上に並ぶので、線もそこに出す)
+                let parent = m.folder.clone().filter(|f| p.folder(f).is_some());
+                let end = *folders_end.entry(parent.clone()).or_insert(r.rect.top());
+                if let Some(d) = r.dnd_hover_payload::<FolderDrag>().filter(|d| parent.as_ref().is_none_or(|f| !p.folder_within(f, &d.id))) {
+                    drop_line(ui, r.rect.left() + 6.0 + depth as f32 * INDENT, r.rect.right(), end);
+                    folder_to = Some(FolderDrop { id: d.id.clone(), parent, beside: None });
+                }
+            }
+            // 一覧の下の空いた所へ: 一番上のフォルダの最後へ
+            let last = ui.cursor().top();
+            if let (Some(d), Some(at)) = (egui::DragAndDrop::payload::<FolderDrag>(ui.ctx()), ui.input(|i| i.pointer.interact_pos())) {
+                if at.y > last && ui.clip_rect().contains(at) {
+                    drop_line(ui, ui.max_rect().left() + GUTTER + 6.0, ui.max_rect().right(), folders_end.get(&None).copied().unwrap_or(last));
+                    folder_to = Some(FolderDrop { id: d.id.clone(), parent: None, beside: None });
                 }
             }
             // 一覧の下の空いた所も、見えている範囲の下端まで受け取る
@@ -1131,6 +1271,24 @@ impl MediaUi {
             };
             if let Err(e) = doc.apply_batch(cmds) {
                 *msg = Some(e);
+            }
+        }
+        // フォルダは、離したときに動かす (右クリックの「ひとつ上へ」などはすぐに)
+        let dropped = folder_to.filter(|_| ui.input(|i| i.pointer.any_released()));
+        if dropped.is_some() {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+        }
+        if let Some(d) = dropped.or(folder_step) {
+            let cmds = folder_cmds(&p, &d);
+            if !cmds.is_empty() {
+                match doc.apply_batch(cmds) {
+                    Ok(_) => {
+                        if let Some(f) = &d.parent {
+                            self.collapsed.remove(f);
+                        }
+                    }
+                    Err(e) => *msg = Some(e),
+                }
             }
         }
         if let Some((media_ids, folder_ids, folder)) = move_to {
@@ -1479,6 +1637,7 @@ mod tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             audio: Vec::new(),
         };
@@ -1574,6 +1733,83 @@ mod tests {
 
     fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// フォルダのドラッグ: 行の上の端・下の端なら前・後ろに並べ、真ん中なら中へ入れる。素材の行・一覧の下なら、フォルダの最後へ。
+    /// 1 回で元に戻る。名前順のときは並べ替えない。右クリックの「ひとつ下へ」でも動く
+    #[test]
+    fn folders_can_be_moved() {
+        use lemonteavideo_core::command::Command;
+        let mut p = Panel::new(2);
+        let f: Vec<String> = ["甲", "乙", "丙"].map(|n| p.doc.apply(Command::AddFolder { name: n.into(), parent: None }).unwrap().created[0].clone()).to_vec();
+        p.frames(3);
+        // 一覧の順の「名前」(中にあるものは「親/名前」)
+        let list = |p: &Panel| {
+            let pr = &p.doc.editor.project;
+            let name = |id: &str| pr.folder(id).map(|f| f.name.clone()).unwrap_or_default();
+            pr.folders.iter().map(|f| f.parent.as_ref().map_or(f.name.clone(), |q| format!("{}/{}", name(q), f.name))).collect::<Vec<_>>().join(" ")
+        };
+        // フォルダの行の、上から `k` の割合の所
+        let at = |p: &Panel, name: &str, k: f32| p.text(&format!("{name}  (0)")) + egui::vec2(60.0, 8.5 + FOLDER_H * (k - 0.5));
+        let go = |p: &mut Panel, name: &str, to: egui::Pos2| {
+            let from = at(p, name, 0.5);
+            p.press_and_drag(from, 0, to);
+            p.release(to);
+        };
+        assert_eq!(list(&p), "甲 乙 丙");
+        let to = at(&p, "甲", 0.1);
+        go(&mut p, "丙", to);
+        assert_eq!(list(&p), "丙 甲 乙");
+        let to = at(&p, "乙", 0.9);
+        go(&mut p, "丙", to);
+        assert_eq!(list(&p), "甲 乙 丙");
+        // すぐ隣の端は、今の所なので何も変えない (元に戻す履歴も足さない)
+        let to = at(&p, "乙", 0.1);
+        go(&mut p, "甲", to);
+        assert_eq!(list(&p), "甲 乙 丙");
+        p.doc.undo();
+        assert_eq!(list(&p), "丙 甲 乙");
+        p.frames(3);
+        // 真ん中は中へ。中から、外のフォルダの前へ (入っている所も並びも変わる)
+        let to = at(&p, "乙", 0.5);
+        go(&mut p, "丙", to);
+        assert_eq!(list(&p), "乙/丙 甲 乙");
+        let to = at(&p, "乙", 0.1);
+        go(&mut p, "丙", to);
+        assert_eq!(list(&p), "甲 丙 乙");
+        p.doc.undo();
+        assert_eq!(list(&p), "乙/丙 甲 乙");
+        p.doc.undo();
+        p.frames(3);
+        // 素材の行・一覧の下の空いた所: フォルダの最後へ
+        let ids = p.ids.clone();
+        let to = p.row(&ids[1]).center();
+        go(&mut p, "丙", to);
+        assert_eq!(list(&p), "甲 乙 丙");
+        let to = p.row(&ids[1]).center_bottom() + egui::vec2(0.0, 40.0);
+        go(&mut p, "甲", to);
+        assert_eq!(list(&p), "乙 丙 甲");
+        // 素材の並びと選択はそのまま
+        assert_eq!(p.doc.editor.project.media.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), ids);
+        // 右クリックの「ひとつ下へ」
+        let here = at(&p, "乙", 0.5);
+        let right = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        p.frame(vec![egui::Event::PointerMoved(here)]);
+        p.frame(vec![right(here, true)]);
+        p.frame(vec![right(here, false)]);
+        p.frames(3);
+        let down = p.text("ひとつ下へ") + egui::vec2(4.0, 4.0);
+        p.frame(vec![egui::Event::PointerMoved(down)]);
+        p.frame(vec![button(down, true)]);
+        p.release(down);
+        assert_eq!(list(&p), "丙 乙 甲");
+        // 名前順のときは、端に落としても中へ入れるだけ
+        p.ui.sort[2] = Sort { key: SortKey::Name, desc: false };
+        p.frames(3);
+        let to = at(&p, "乙", 0.1);
+        go(&mut p, "甲", to);
+        assert_eq!(list(&p), "丙 乙 乙/甲");
+        assert_eq!(f.len(), 3);
     }
 
     /// 行の上からのドラッグは、押したまま待った長さに関係なく素材を運ぶ (範囲選択にしない)。行と行の境目を掴んでも同じ。

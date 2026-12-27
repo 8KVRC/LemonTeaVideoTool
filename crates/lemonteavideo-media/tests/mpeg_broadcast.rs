@@ -176,7 +176,7 @@ fn multiple_video_tracks_can_be_chosen() {
     assert!((dec.fps - 15000.0 / 1001.0).abs() < 0.01, "{}", dec.fps);
     // 素材に登録すると、ほかの経路（プロキシ・サムネイル・書き出し）もそのトラックを読む
     let mut proj = lemonteavideo_core::Project::new("t", Default::default());
-    let mut m = lemonteavideo_core::Media { id: "m1".into(), path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, fingerprint: None, info: Some(lemonteavideo_media::probe::probe(&p).unwrap()), proxy: None, folder: None, fx: None, extra: Default::default() };
+    let mut m = lemonteavideo_core::Media { id: "m1".into(), path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, fingerprint: None, info: Some(lemonteavideo_media::probe::probe(&p).unwrap()), proxy: None, folder: None, fx: None, vr: None, extra: Default::default() };
     m.info.as_mut().unwrap().audio.clear();
     proj.media.push(m);
     lemonteavideo_core::command::apply(&mut proj, &lemonteavideo_core::Command::SetMediaFx { media_id: "m1".into(), fx: fx.clone(), video: info.video.clone() }).unwrap();
@@ -251,7 +251,7 @@ fn all_video_tracks_are_listed_and_read() {
     assert_eq!(info.video_tracks.iter().map(|v| (v.width, v.height)).collect::<Vec<_>>(), vec![(720, 480), (320, 180)]);
     let (main, second) = (info.video_tracks[0].stream_index, info.video_tracks[1].stream_index);
     assert_eq!(info.video.as_ref().unwrap().stream_index, main);
-    let mut m = lemonteavideo_core::Media { id: "m1".into(), path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, fingerprint: None, info: Some(info), proxy: None, folder: None, fx: None, extra: Default::default() };
+    let mut m = lemonteavideo_core::Media { id: "m1".into(), path: p.to_string_lossy().into_owned(), relative_path: None, home_path: None, fingerprint: None, info: Some(info), proxy: None, folder: None, fx: None, vr: None, extra: Default::default() };
     // 置くのはファイルの並びのとおり（映像 1 がいちばん下）
     assert_eq!(m.placed_video_streams(), vec![Some(main), Some(second)]);
     assert_eq!((m.other_video_stream(Some(main)), m.other_video_stream(Some(second)), m.other_video_stream(Some(99))), (None, Some(second), None));

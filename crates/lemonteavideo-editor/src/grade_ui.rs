@@ -93,12 +93,14 @@ pub struct GradeUi {
     pub drawn_frame: u64,
     /// ウィンドウの点をドラッグしている（ウィンドウの番号, 点の番号。中心は usize::MAX）
     drag: Option<(usize, usize)>,
+    /// 立体の VR: ウィンドウのつまみを右目の側に出す（`vr_space::eye_rect`）
+    right_eye: bool,
     pub hue_ch: usize,
 }
 
 impl Default for GradeUi {
     fn default() -> Self {
-        GradeUi { scope: Scope::Clip, node: 0, tab: Tab::Primary, bypass: false, split: false, split_pos: 0.5, show_key: false, wipe: None, wipe_pos: 0.5, clipboard: None, gallery: Vec::new(), gallery_loaded: false, target: None, drawn_frame: 0, drag: None, hue_ch: 0 }
+        GradeUi { scope: Scope::Clip, node: 0, tab: Tab::Primary, bypass: false, split: false, split_pos: 0.5, show_key: false, wipe: None, wipe_pos: 0.5, clipboard: None, gallery: Vec::new(), gallery_loaded: false, target: None, drawn_frame: 0, drag: None, right_eye: false, hue_ch: 0 }
     }
 }
 
@@ -280,7 +282,6 @@ impl GradeUi {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc, msg: &mut Option<String>) {
         self.drawn_frame = ui.ctx().cumulative_frame_nr();
-        doc.preview.set_readback(true);
         self.load_gallery();
         let extended = doc.seq().settings.color_extended;
         let Some(clip) = target_clip(doc) else {
@@ -577,13 +578,13 @@ impl GradeUi {
     }
 
     pub fn save_still(&mut self, doc: &Doc, clip: &Clip, name: &str) -> String {
-        let Some(f) = doc.preview.latest().filter(|f| !f.rgba.is_empty()) else { return tr!("プレビューの絵がまだありません (少し待ってからもう一度押してください)").into() };
+        let Some((f, all)) = doc.preview.latest().and_then(|f| doc.preview.pixels(&f).map(|p| (f, p))) else { return tr!("プレビューの絵がまだありません (少し待ってからもう一度押してください)").into() };
         let Some(dir) = gallery_dir() else { return tr!("ギャラリーのフォルダがありません").into() };
         let _ = std::fs::create_dir_all(&dir);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let png = dir.join(format!("{stamp}.png"));
         // ストレートにして保存
-        let mut rgba = f.rgba.to_vec();
+        let mut rgba = all.to_vec();
         for p in rgba.chunks_mut(4) {
             let a = p[3] as f32;
             if a > 0.0 && a < 255.0 {
@@ -643,9 +644,9 @@ impl GradeUi {
                             self.wipe = if on { None } else { Some(i) };
                         }
                         if ui.add_enabled(!view_only, egui::Button::new(tr!("ショットを合わせる"))).on_disabled_hover_text(lemonteavideo_i18n::tr(VIEW_ONLY)).on_hover_text(tr!("今のフレームの色の平均とばらつきを、この静止画に合わせるノードを足します")).clicked() {
-                            match (doc.preview.latest().filter(|f| !f.rgba.is_empty()), s.stats) {
-                                (Some(f), Some(st)) => {
-                                    let cur = lemonteavideo_core::grade::rgb_stats(&f.rgba, f.w as usize, f.h as usize);
+                            match (doc.preview.latest().and_then(|f| doc.preview.pixels(&f).map(|p| (f, p))), s.stats) {
+                                (Some((f, all)), Some(st)) => {
+                                    let cur = lemonteavideo_core::grade::rgb_stats(&all, f.w as usize, f.h as usize);
                                     let mut node = lemonteavideo_core::grade::match_node(cur, st);
                                     node.mode = NodeMode::Serial;
                                     if c.nodes.len() + 1 < lemonteavideo_core::COLOR_MAX_NODES {
@@ -703,6 +704,8 @@ impl GradeUi {
         }
         let mut c = before.clone();
         let wins = &mut node_mut(&mut c, self.node).windows;
+        // 立体の VR は、窓も片目ずつ（形はどちらの目にも描き、つまみはポインターのある側に）
+        let (pic, twin) = crate::vr_space::eye_rect(ui, pic, doc, &id, &mut self.right_eye);
         let to = |p: [f64; 2]| pos2(pic.left() + p[0] as f32 * pic.width(), pic.top() + p[1] as f32 * pic.height());
         let from = |q: Pos2| [((q.x - pic.left()) / pic.width()) as f64, ((q.y - pic.top()) / pic.height()) as f64];
         let col = Color32::from_rgb(255, 210, 80);
@@ -738,6 +741,9 @@ impl GradeUi {
             if outline.len() >= 2 {
                 let mut pts = outline.clone();
                 pts.push(outline[0]);
+                if let Some(d) = twin {
+                    painter.add(Shape::line(pts.iter().map(|p| *p + d).collect(), Stroke::new(1.0, col.gamma_multiply(0.6))));
+                }
                 painter.add(Shape::line(pts, Stroke::new(1.5, col)));
             }
             // つまみ: 中心（楕円・四角）・点（多角形）
@@ -850,7 +856,7 @@ fn log_ui(ui: &mut egui::Ui, n: &mut ColorCorrection) {
     ui.label(RichText::new(tr!("明るさで分けた範囲 (シャドウ / ミッドトーン / ハイライト) だけに、色の向きと明るさを足します")).small().weak());
     let size = ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x - 18.0) / 3.0).clamp(56.0, 120.0);
     ui.horizontal(|ui| {
-        crate::color_ui::wheel_widget(ui, &mut n.log.shadow, size, tr!("シャドウ"), tr!("暗い範囲 (下の境より暗い所)"));
+        crate::color_ui::wheel_widget(ui, &mut n.log.shadow, size, tr!("シャドウ" @ "色"), tr!("暗い範囲 (下の境より暗い所)"));
         crate::color_ui::wheel_widget(ui, &mut n.log.midtone, size, tr!("ミッドトーン"), tr!("中間の範囲"));
         crate::color_ui::wheel_widget(ui, &mut n.log.highlight, size, tr!("ハイライト"), tr!("明るい範囲 (上の境より明るい所)"));
     });
@@ -1216,7 +1222,7 @@ fn finish_ui(ui: &mut egui::Ui, c: &mut ColorCorrection) {
         });
     }
     ui.add_space(6.0);
-    ui.label(RichText::new(tr!("グロー・ハレーション・シャープ / ぼかし・ノイズ除去は次の段で足します")).small().weak());
+    ui.label(RichText::new(tr!("グロー・シャープ・ブラーは、エフェクトの一覧の映像のエフェクトから付けられます")).small().weak());
 }
 
 fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {

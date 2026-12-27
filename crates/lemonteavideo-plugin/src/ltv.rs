@@ -36,10 +36,10 @@ unsafe extern "C" fn host_enter_thread_placement(_h: *const ltv_host, placement:
 
 /// 1.8: 今の画面の言語
 unsafe extern "C" fn host_language(_h: *const ltv_host) -> *const c_char {
-    LANGUAGES[lemonteavideo_i18n::index()].as_ptr()
+    LANGUAGES[lemonteavideo_i18n::lang().base() as usize].as_ptr()
 }
 
-/// 言語の名前（並びは `lemonteavideo_i18n::Lang`）
+/// 言語の名前（並びは `lemonteavideo_i18n::Lang`。やさしい日本語は、プラグインには日本語と伝える）
 const LANGUAGES: [&std::ffi::CStr; 5] = [c"ja", c"en", c"zh-Hans", c"zh-Hant", c"ko"];
 
 struct HostBox(ltv_host);

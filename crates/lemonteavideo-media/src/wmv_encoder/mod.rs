@@ -76,8 +76,9 @@ pub struct Settings {
     pub rate: Rate,
     /// キーフレームの間隔の上限 (秒)
     pub key_seconds: f64,
-    /// 色の印 (MKV に書く)
+    /// 色の印 (MKV に書く): 行列と、原色・曲線
     pub color: ColorSpace,
+    pub primaries: ColorSpace,
 }
 
 /// 符号化した 1 コマ
@@ -92,7 +93,7 @@ pub struct Packet {
 /// この PC で使えるか (1 度確かめたら覚える)
 pub fn available(kind: Kind) -> bool {
     static FOUND: [OnceLock<bool>; 2] = [const { OnceLock::new() }; 2];
-    *FOUND[kind as usize].get_or_init(|| works(&Settings { kind, width: 320, height: 240, fps: Rational::integer(30), rate: Rate::Quality(80), key_seconds: 4.0, color: ColorSpace::Bt709 }))
+    *FOUND[kind as usize].get_or_init(|| works(&Settings { kind, width: 320, height: 240, fps: Rational::integer(30), rate: Rate::Quality(80), key_seconds: 4.0, color: ColorSpace::Bt709, primaries: ColorSpace::Bt709 }))
 }
 
 /// この設定で開けるか (大きすぎるものなどは開けない)
@@ -146,10 +147,11 @@ impl Mux {
         st.set_time_base(fps.invert());
         st.set_avg_frame_rate(fps);
         st.set_rate(fps);
-        let (primaries, trc, matrix) = match s.color {
-            ColorSpace::Bt601 => (ffi::AVColorPrimaries::AVCOL_PRI_SMPTE170M, ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE170M, ffi::AVColorSpace::AVCOL_SPC_SMPTE170M),
-            _ => (ffi::AVColorPrimaries::AVCOL_PRI_BT709, ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709, ffi::AVColorSpace::AVCOL_SPC_BT709),
+        let (primaries, trc) = match s.primaries {
+            ColorSpace::Bt601 => (ffi::AVColorPrimaries::AVCOL_PRI_SMPTE170M, ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE170M),
+            _ => (ffi::AVColorPrimaries::AVCOL_PRI_BT709, ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709),
         };
+        let matrix = if s.color == ColorSpace::Bt601 { ffi::AVColorSpace::AVCOL_SPC_SMPTE170M } else { ffi::AVColorSpace::AVCOL_SPC_BT709 };
         // SAFETY: 作ったばかりのストリームの codecpar を埋める (extradata は av_mallocz で取り、codecpar が解放する)
         unsafe {
             let p = &mut *(*st.as_mut_ptr()).codecpar;

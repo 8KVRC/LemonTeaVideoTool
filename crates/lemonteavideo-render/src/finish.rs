@@ -42,6 +42,16 @@ pub fn old_codec(args: &[String]) -> Option<Codec> {
     value(args, VIDEO).and_then(Codec::from_encoder).filter(|c| !c.deep() && *c != Codec::H264)
 }
 
+/// 引数 `args` で書くときの、色差とビット深度（`asked` は選んだもの）。古い形式は 4:2:0 の 8 bpc だけ。MPEG-2 は 4:2:2 も書ける
+/// （放送用の MXF など）ので、4:2:0 でないものは 4:2:2 にする
+pub fn colors(args: &[String], asked: (Chroma, BitDepth)) -> (Chroma, BitDepth) {
+    match old_codec(args) {
+        None => asked,
+        Some(Codec::H262) if asked.0 != Chroma::Yuv420 => (Chroma::Yuv422, BitDepth::Eight),
+        Some(_) => (Chroma::Yuv420, BitDepth::Eight),
+    }
+}
+
 /// 書き出しの引数 `args` で、大きさ `want`・1 秒 `fps` コマの映像を書くときの、仕上げ方。`sdr` は、HDR・広い色域のタイムラインを SDR にするか (legacy)。
 /// そのまま渡せばよいなら None
 pub fn plan(args: &[String], want: (u32, u32), fps: Rational, st: &SequenceSettings, sdr: bool) -> Option<Finish> {
@@ -51,6 +61,8 @@ pub fn plan(args: &[String], want: (u32, u32), fps: Rational, st: &SequenceSetti
     let to = match codec {
         Some(c) => c.color(from, out),
         None if sdr && from.is_bt2020() => ColorSpace::Bt709,
+        // 動画サイト向け: 書く色の印が BT.709 なら、BT.601 のタイムラインも直す
+        None if sdr && from != ColorSpace::Bt709 && value(args, &["-colorspace"]) == Some("bt709") => ColorSpace::Bt709,
         None => return None,
     };
     let rate = codec.map_or(fps, |c| c.rate(fps));
@@ -62,10 +74,12 @@ pub fn plan(args: &[String], want: (u32, u32), fps: Rational, st: &SequenceSetti
         fx: None,
         square: true,
         turned: false,
+        deep: false,
         tone: (from.is_hdr() && !to.is_hdr()).then_some(if from == ColorSpace::Bt2020Hlg { Trc::Hlg } else { Trc::Pq }),
         from,
         to,
         full_range: false,
+        rgb: false,
         tag: true,
         thin: None,
         source: canvas,

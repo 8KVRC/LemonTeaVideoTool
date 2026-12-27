@@ -251,7 +251,7 @@ fn same_bytes_when_joined() {
             for (k, (x, y)) in [(0.0, 1.3), (3.2, 4.9), (6.0, 60.0)].into_iter().enumerate() {
                 let p = f(&format!("part{k}.{ext}"));
                 let i = [CutInput { path: src.clone(), start: cut::keyframe_at_or_before(&keys, x), end: y, maps: vec![0, 1, 2] }];
-                cut::copy_segment(&i, &p, &AtomicBool::new(false), &mut |_| {}).unwrap();
+                cut::copy_segment(&i, &p, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
                 parts.push(p);
             }
             let (mine, theirs, list) = (f(&format!("mine.{ext}")), f(&format!("theirs.{ext}")), f("list.txt"));
@@ -492,7 +492,7 @@ fn check_all(dir: &Path, files: &HashMap<PathBuf, Loaded>, jobs: &[Job]) -> Vec<
             return Err("1 回で書けない".into());
         }
         let mut shown = Vec::new();
-        cut::join_at_once(&list, &out, &AtomicBool::new(false), &mut |p| shown.push(p)).map_err(|e| e.to_string())?;
+        cut::join_at_once(&list, &out, None, &AtomicBool::new(false), &mut |p| shown.push(p)).map_err(|e| e.to_string())?;
         // 進み具合: ほとんど戻らずに 1 まで。長ければ、途中も出る
         let long = pieces.iter().map(|p| p[0].end - p[0].start).sum::<f64>() > 1.0;
         if shown.last() != Some(&1.0) || long && !(1..10).all(|k| shown.iter().any(|p| (p - k as f64 / 10.0).abs() < 0.07)) || !shown.windows(2).all(|w| w[1] > w[0] - 0.05) {
@@ -630,7 +630,7 @@ fn joins_at_once() {
     no(b(), b(), "x.wav");
     assert!(!cut::joins_at_once(&[&[b()]], &f("x.avi")) && !cut::joins_at_once(&[], &f("x.mov")));
     // 中止
-    assert!(cut::join_at_once(&[&[b()], &[b()]], &f("x.mov"), &AtomicBool::new(true), &mut |_| {}).is_err());
+    assert!(cut::join_at_once(&[&[b()], &[b()]], &f("x.mov"), None, &AtomicBool::new(true), &mut |_| {}).is_err());
 }
 
 /// いろいろな形式の素材を、1 区間だけと、つないで。映像と音声の形式で、書き手の決まりや、パケットの長さ・時刻の付き方が違う
@@ -690,7 +690,7 @@ fn once_from_the_head_and_sound_only() {
     assert!(v[0].key && v[1..4].iter().any(|p| p.pts < v[0].pts), "頭に前のコマがない: {:?}", v[..4].iter().map(|p| p.pts).collect::<Vec<_>>());
     for ext in ["mkv", "mp4"] {
         let all = [CutInput { path: f("lead.mov"), start: 0.0, end: 60.0, maps: vec![0, 1] }];
-        cut::join_at_once(&[&all], &f(&format!("whole.{ext}")), &AtomicBool::new(false), &mut |_| {}).unwrap();
+        cut::join_at_once(&[&all], &f(&format!("whole.{ext}")), None, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let got = load(&f(&format!("whole.{ext}")), false);
         for k in 0..2 {
             let (a, b) = (&src.tracks[k].0, &got.tracks[k].0);
@@ -708,7 +708,7 @@ fn once_from_the_head_and_sound_only() {
             let out = f(&format!("sound.{ext}"));
             let part = [CutInput { path: f(name), start: 3.21, end: 5.43, maps: maps.clone() }];
             assert!(cut::joins_at_once(&[&part], &out), "{name} → {ext}");
-            cut::join_at_once(&[&part], &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            cut::join_at_once(&[&part], &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
             let got = &load(&out, false).tracks[0].0;
             let (first, last) = (&got[0], got.last().unwrap());
             if codec.starts_with("pcm") {
@@ -746,7 +746,7 @@ fn once_with_two_videos() {
     for ext in ["mp4", "mov", "mkv"] {
         let out = f(&format!("out.{ext}"));
         assert!(cut::joins_at_once(&[&parts], &out));
-        cut::join_at_once(&[&parts], &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        cut::join_at_once(&[&parts], &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let got = load(&out, false);
         let by: Vec<f64> = (0..4).map(|o| {
             // 中ほどのパケットの、出力の時刻と、元の範囲の頭からの時刻
@@ -798,7 +798,7 @@ fn once_with_timecode_and_chapters() {
                 let out = f(&format!("out.{ext}"));
                 let list: Vec<&[CutInput]> = pieces.iter().map(|p| &p[..]).collect();
                 assert!(cut::joins_at_once(&list, &out), "{name} → {ext} {what}");
-                cut::join_at_once(&list, &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+                cut::join_at_once(&list, &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
                 let i = ffmpeg_next::format::input(&out).unwrap();
                 let len = chapters.last().unwrap().2;
                 for s in i.streams() {
@@ -863,7 +863,7 @@ fn once_with_other_streams() {
                 let out = f(&format!("out.{ext}"));
                 let list: Vec<&[CutInput]> = pieces.iter().map(|p| &p[..]).collect();
                 assert!(cut::joins_at_once(&list, &out), "{name} → {ext} {what}");
-                cut::join_at_once(&list, &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+                cut::join_at_once(&list, &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
                 let got = load(&out, false);
                 assert_eq!(got.tracks.len(), maps.len(), "{name} → {ext} {what}");
                 // 範囲ごとに、終わりの B フレームの復号に要る 1 コマまで長くなる
@@ -902,7 +902,7 @@ fn joins_uneven_files() {
         for ext in ["mov", "mkv"] {
             let out = f(&format!("{name}_joined.{ext}"));
             assert!(cut::joins_at_once(&[&all, &all], &out));
-            cut::join_at_once(&[&all, &all], &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            cut::join_at_once(&[&all, &all], &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
             let (a, b) = (load(&src, true), load(&out, true));
             let (v, w) = (&a.tracks[0].0, &b.tracks[0].0);
             assert_eq!((v.len() * 2, [&a.pictures[..], &a.pictures[..]].concat()), (w.len(), b.pictures.clone()), "{name} {ext}: コマが減った");
@@ -959,7 +959,7 @@ fn joins_subtitles() {
         assert!(ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x176:r=30:d=6", "-f", "lavfi", "-i", "sine=r=48000:d=6", "-i", f("s.srt").to_str().unwrap(), "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-g", "15", "-c:a", "aac", "-c:s", codec, src.to_str().unwrap()]));
         let part = |start: f64, end: f64| [CutInput { path: src.clone(), start, end, maps: vec![0, 1, 2] }];
         let (a, b) = (part(0.0, 1.3), part(3.0, 4.0));
-        cut::join_at_once(&[&a, &b], &out, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        cut::join_at_once(&[&a, &b], &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
         // 字幕の文字と、出る時刻・消える時刻 (MP4 は、何も出ない間も空の字幕が入る)
         let text = |p: &Pkt| String::from_utf8_lossy(&p.data).chars().filter(|c| c.is_ascii_uppercase()).collect::<String>();
         let shown: Vec<(String, f64, f64)> = load(&out, false).tracks[2].0.iter().filter(|p| !text(p).is_empty()).map(|p| (text(p), p.pts, p.pts + p.len)).collect();
@@ -982,12 +982,12 @@ fn files_join_in_sync() {
     let go = AtomicBool::new(false);
     let parts: Vec<PathBuf> = [(0.0, 1.3), (2.1, 3.4), (4.2, 5.5), (6.0, 7.7)].iter().enumerate().map(|(k, (x, y))| {
         let p = f(&format!("part{k}.mov"));
-        cut::copy_segment(&[CutInput { path: src.clone(), start: cut::keyframe_at_or_before(&keys, *x), end: *y, maps: vec![0, 1] }], &p, &go, &mut |_| {}).unwrap();
+        cut::copy_segment(&[CutInput { path: src.clone(), start: cut::keyframe_at_or_before(&keys, *x), end: *y, maps: vec![0, 1] }], &p, None, &go, &mut |_| {}).unwrap();
         p
     }).collect();
     let (mine, theirs, list) = (f("mine.mov"), f("theirs.mov"), f("list.txt"));
     assert!(cut::join_in_app(&parts, &mine));
-    cut::join_files(&parts, &mine, &go, &mut |_| {}).unwrap();
+    cut::join_files(&parts, &mine, None, &go, &mut |_| {}).unwrap();
     std::fs::write(&list, cut::concat_list(&parts)).unwrap();
     assert!(ffmpeg(&cut::concat_args(&list, &theirs).iter().map(String::as_str).collect::<Vec<_>>()));
     let (mine, theirs) = (sound_shift(&mine, &parts), sound_shift(&theirs, &parts));
@@ -1011,7 +1011,7 @@ fn joins_real_files() {
         let maps: Vec<usize> = streams.iter().filter(|s| matches!(s.kind, cut::StreamKind::Video | cut::StreamKind::Audio)).map(|s| s.index).collect();
         let keys = cut::keyframes(&from).unwrap();
         let src = f("source");
-        cut::copy_segment(&[CutInput { path: from.clone(), start: cut::keyframe_at_or_before(&keys, range.start), end: range.end, maps }], &src, &go, &mut |_| {}).unwrap();
+        cut::copy_segment(&[CutInput { path: from.clone(), start: cut::keyframe_at_or_before(&keys, range.start), end: range.end, maps }], &src, None, &go, &mut |_| {}).unwrap();
         let files = HashMap::from([(src.clone(), load(&src, true))]);
         let keys = cut::keyframes(&src).unwrap();
         let len = range.end - range.start;
@@ -1022,7 +1022,7 @@ fn joins_real_files() {
         let try_one = |what: &str, pieces: &[Vec<CutInput>], bad: &mut Vec<String>| {
             let list: Vec<&[CutInput]> = pieces.iter().map(Vec::as_slice).collect();
             let r = if cut::joins_at_once(&list, &out) {
-                cut::join_at_once(&list, &out, &go, &mut |_| {}).unwrap();
+                cut::join_at_once(&list, &out, None, &go, &mut |_| {}).unwrap();
                 check_join(&out, pieces, &files, ext == "mkv")
             } else {
                 Err("1 回で書けない".into())
@@ -1040,13 +1040,13 @@ fn joins_real_files() {
             let keys = cut::keyframes(&from).unwrap();
             let start = cut::keyframe_at_or_before(&keys, range.start + 0.5 * len);
             let maps: Vec<usize> = streams.iter().filter(|s| matches!(s.kind, cut::StreamKind::Video | cut::StreamKind::Audio)).map(|s| s.index).collect();
-            cut::join_at_once(&[&[CutInput { path: from.clone(), start, end: start + 1.234, maps }]], &whole, &go, &mut |_| {}).unwrap();
+            cut::join_at_once(&[&[CutInput { path: from.clone(), start, end: start + 1.234, maps }]], &whole, None, &go, &mut |_| {}).unwrap();
             let a = load(&whole, false);
             let s = &files[&src];
             // 動きのない録画では、中身の同じキーフレームがいくつもあるので、時刻の近いもの
             let near = start - cut::keyframe_at_or_before(&keys, range.start);
             let at = s.tracks[all[0]].0.iter().filter(|p| p.data == a.tracks[0].0[0].data).map(|p| p.pts - s.start).min_by(|a, b| (a - near).abs().total_cmp(&(b - near).abs())).ok_or("同じキーフレームがない")?;
-            cut::join_at_once(&[&[CutInput { path: src.clone(), start: at, end: at + 1.234, maps: all.clone() }]], &small, &go, &mut |_| {}).unwrap();
+            cut::join_at_once(&[&[CutInput { path: src.clone(), start: at, end: at + 1.234, maps: all.clone() }]], &small, None, &go, &mut |_| {}).unwrap();
             let b = load(&small, false);
             for (k, (a, b)) in a.tracks.iter().zip(&b.tracks).enumerate() {
                 let whole = |t: &[Pkt]| t.iter().flat_map(|p| p.data.iter().copied()).collect::<Vec<u8>>();
@@ -1152,12 +1152,12 @@ fn remux_speed() {
             let go = AtomicBool::new(false);
             let t = std::time::Instant::now();
             if way == "once" {
-                cut::join_at_once(&pieces.iter().map(|p| &p[..]).collect::<Vec<_>>(), &out, &go, &mut |_| {}).unwrap();
+                cut::join_at_once(&pieces.iter().map(|p| &p[..]).collect::<Vec<_>>(), &out, None, &go, &mut |_| {}).unwrap();
             } else {
                 let parts: Vec<PathBuf> = (0..pieces.len()).map(|k| dir.join(format!("ltv_speed_part{k}.{ext}"))).collect();
                 if way == "twice" {
-                    pieces.iter().zip(&parts).for_each(|(p, o)| cut::copy_segment(p, o, &go, &mut |_| {}).unwrap());
-                    cut::join_files(&parts, &out, &go, &mut |_| {}).unwrap();
+                    pieces.iter().zip(&parts).for_each(|(p, o)| cut::copy_segment(p, o, None, &go, &mut |_| {}).unwrap());
+                    cut::join_files(&parts, &out, None, &go, &mut |_| {}).unwrap();
                 } else {
                     let run = |args: Vec<String>| assert!(ffmpeg(&args.iter().map(String::as_str).collect::<Vec<_>>()));
                     pieces.iter().zip(&parts).for_each(|(p, o)| run(cut::multi_segment_args(p, o)));
@@ -1191,7 +1191,7 @@ fn remux_speed() {
                     copied = std::time::Instant::now();
                 }
             };
-            cut::copy_segment(&input, &out, &AtomicBool::new(false), on).unwrap();
+            cut::copy_segment(&input, &out, None, &AtomicBool::new(false), on).unwrap();
             println!("写し終えてから、ディスクまで書き終えるのを待った時間 {:.1} 秒", copied.elapsed().as_secs_f64());
         } else {
             assert!(ffmpeg(&cut::multi_segment_args(&input, &out).iter().map(String::as_str).collect::<Vec<_>>()));
@@ -1222,7 +1222,7 @@ fn fails_when_unreadable() {
         }
         let out = t.0.join(format!("out.{ext}"));
         let part = [CutInput { path: parts[1].clone(), start: 0.0, end: 60.0, maps: vec![0, 1] }];
-        let both = || (cut::copy_segment(&part, &out, &go, &mut |_| {}).map_err(|e| e.to_string()), remux::concat(&parts, &out, Default::default(), &go, &mut |_| {}).map_err(|e| e.to_string()));
+        let both = || (cut::copy_segment(&part, &out, None, &go, &mut |_| {}).map_err(|e| e.to_string()), remux::concat(&parts, &out, Default::default(), &go, &mut |_| {}).map_err(|e| e.to_string()));
         assert_eq!(both(), (Ok(()), Ok(())));
         let (at, size) = {
             let mut i = ffmpeg_next::format::input(&parts[1]).unwrap();
@@ -1248,5 +1248,5 @@ fn stops_when_asked() {
     assert!(ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=160x90:d=2", "-c:v", "mpeg4", &src.to_string_lossy()]));
     assert!(remux::big_video(&src).is_none(), "普通の大きさは、大きすぎる映像ではない");
     let part = [CutInput { path: src, start: 0.0, end: 4.0, maps: vec![0] }];
-    assert!(cut::copy_segment(&part, &t.0.join("x.mkv"), &AtomicBool::new(true), &mut |_| {}).is_err());
+    assert!(cut::copy_segment(&part, &t.0.join("x.mkv"), None, &AtomicBool::new(true), &mut |_| {}).is_err());
 }

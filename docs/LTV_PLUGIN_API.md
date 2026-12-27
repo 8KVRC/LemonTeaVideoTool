@@ -310,7 +310,7 @@ typedef struct ltv_media_import {
 | `add_file(ctx, path, streams, offset)` | FFmpeg で読めるファイル (元のファイル、または `source->work_dir` に書いたもの) の映像・音声 (`LTV_IMPORT_VIDEO` / `LTV_IMPORT_AUDIO`) をそのまま使う。`offset` 秒遅らせる。静止画は、映像も音声も解いて渡さずに PNG を 1 つだけ `LTV_IMPORT_VIDEO` で渡すと、まとめずに `.png` の中間ファイルになる (動画にしない) |
 
 - `source->work_dir` は一時ファイルの置き場所 (ホストが作り、変換のあとに消す)。`source->ffmpeg_path` はホストの ffmpeg.exe (NULL 可)
-- ホストは渡されたものを ffmpeg.exe で 1 つにまとめる (`-c copy`。MKV に入らない音声は float の PCM にし直す)
+- ホストは渡されたものを ffmpeg.exe で 1 つにまとめる (`-c copy`。MKV に入らない音声は float の PCM に、入らない映像 (圧縮していない RGB など) は FFV1 に、失わずに作り直す)
 - 中間ファイルの置き場所: `%LOCALAPPDATA%\lemonteavideo\imported\<鍵>\<元の名前>.mkv`。鍵は元のファイルの中身 (大きさ・先頭と末尾の 1 MiB)・
   プラグインの ID と版・値から作るので、同じものは作り直さない (プラグインの版を上げると作り直す)。隣の `.ltvimport.json` に元のファイルと
   プラグインを残す

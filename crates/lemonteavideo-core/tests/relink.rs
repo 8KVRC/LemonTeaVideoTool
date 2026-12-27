@@ -74,6 +74,29 @@ fn finds_by_content_and_name() {
     assert!(find(&w, &t.0.join("ない")).is_empty());
 }
 
+/// 中身の印が同じになる別々の音声（長さが同じで頭と終わりが無音のステムなど）の名前が変わっていたら、「中身も同じ」とは言わない。
+/// 何本もの素材に、同じファイルを当てない
+#[test]
+fn look_alikes_are_not_called_the_same() {
+    let t = Tmp::new("stems");
+    let stem = |v: u8| {
+        let mut d = vec![0u8; 5 << 20];
+        d[5 << 19] = v;
+        d
+    };
+    let (vocal, chorus) = (stem(1), stem(2));
+    let a = t.put("stems/01_chorus.wav", &chorus);
+    let b = t.put("stems/02_vocal.wav", &vocal);
+    let w = [wanted(&t, "m1", r"D:\mix\vocal.wav", Some(&vocal)), wanted(&t, "m2", r"D:\mix\chorus.wav", Some(&chorus))];
+    let mut r = find(&w, &t.0);
+    assert!(r.iter().all(|x| !x.2), "{r:?}");
+    r.sort_by(|x, y| x.1.cmp(&y.1));
+    assert_eq!(r.iter().map(|x| x.1.clone()).collect::<Vec<_>>(), [a, b]);
+    // 名前が同じなら、そのファイル
+    let c = t.put("stems/vocal.wav", &vocal);
+    assert_eq!(find(&w[..1], &t.0), [("m1".to_string(), c, true)]);
+}
+
 /// 同じ中身のファイルがいくつもあれば、名前 → 前の場所と近い並び → 浅いもの。カメラが付ける同じ名前のファイルを取り違えない
 #[test]
 fn picks_the_closest_copy() {
@@ -132,6 +155,7 @@ fn video(stream: u32) -> VideoInfo {
         scan: None,
         sample_aspect: None,
         hdr: None,
+        vr: Default::default(), turn: Default::default(),
     }
 }
 
@@ -229,12 +253,55 @@ fn stays_after_reopening() {
 
     ed.project.collaboration = Some(Default::default());
     let home = |ed: &Editor| ed.project.media(&m).unwrap().home_path.clone();
+    // 前のファイルがまだあるのに変えたものは、残さない（残すと、開き直したときに前のファイルへ戻る）
+    let mut again = Editor::new(ed.project.clone());
+    let next = t.put("new/b.wav", b"b");
+    again.apply(relink(&m, &s(&next), None)).unwrap();
+    assert_eq!(home(&again), None);
+    let file = t.0.join("q.ltvproj");
+    io::save(&mut again.project.clone(), &file).unwrap();
+    assert_eq!(io::load(&file).unwrap().0.media[0].path, s(&next));
+    // 移したとき（前のファイルがない）
+    std::fs::remove_file(&new).unwrap();
     ed.apply(relink(&m, r"X:\1\a.wav", None)).unwrap();
     // 何度変えても、残すのは最初の場所。そこへ戻したら消す
     ed.apply(relink(&m, r"X:\2\a.wav", None)).unwrap();
     assert_eq!(home(&ed), Some(s(&new)));
     ed.apply(relink(&m, &s(&new), None)).unwrap();
     assert_eq!(home(&ed), None);
+}
+
+/// 協力者が、渡された素材を中身の違うファイルに差し替えて返すと、差し替えたファイルが入る（元の素材に戻らない）。移しただけの素材は入れない
+#[test]
+fn replaced_media_are_given_back() {
+    let t = Tmp::new("replace");
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
+    let mut ids = Vec::new();
+    for n in ["a.wav", "b.wav"] {
+        let p = t.put(&format!("home/{n}"), n.as_bytes());
+        ids.push(ed.apply(Command::AddMedia { path: s(&p), info: Some(info(None, &[0])), proxy: None, fingerprint: io::fingerprint(&p).ok() }).unwrap().created[0].clone());
+    }
+    let mut q = ed.project.clone();
+    q.collaboration = Some(lemonteavideo_core::Collaboration { media: ids.clone(), ..Default::default() });
+    for (k, n) in ["a.wav", "b.wav"].iter().enumerate() {
+        q.media[k].home_path = Some(format!(r"H:\素材\{n}"));
+    }
+    let mut c = Editor::new(q);
+    // a は別の中身に差し替え、b は同じ中身のまま別の場所へ
+    let better = t.put("work/a_整音.wav", b"mastered");
+    let moved = t.put("work/b.wav", b"b.wav");
+    let to = |id: &str, p: &Path, info: Option<MediaInfo>| match relink(id, &s(p), info) {
+        Command::RelinkMedia { media_id, path, info, proxy, clear_proxy, .. } => Command::RelinkMedia { media_id, path, info, proxy, clear_proxy, fingerprint: io::fingerprint(p).ok() },
+        x => x,
+    };
+    c.apply(to(&ids[0], &better, Some(info(None, &[0])))).unwrap();
+    c.apply(to(&ids[1], &moved, None)).unwrap();
+    assert_eq!((c.project.media[0].home_path.as_deref(), c.project.media[1].home_path.as_deref()), (None, Some(r"H:\素材\b.wav")));
+    let b = lemonteavideo_core::collab::give_back(&c.project).unwrap();
+    let names: Vec<String> = b.files.iter().map(|f| f.src.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["a_整音.wav"]);
+    assert!(b.project.media[0].relative_path.as_deref().is_some_and(|p| p.starts_with("Added/")) && b.project.media[0].extra.is_empty());
 }
 
 /// 開いたときに知らせる素材: 元のファイルが見つからないもの。協力者に渡した、素材本体のない環境（渡された場所のプロキシで編集する）のものは除く

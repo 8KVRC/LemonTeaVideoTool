@@ -106,6 +106,12 @@ fn usable_proxy(f: &Path, info: &lemonteavideo_core::MediaInfo, warnings: &mut V
     }
 }
 
+/// 自動同期で音を聞くファイル: プロキシ（軽い）。元の素材に音があるのに、音のないプロキシ（ほかのソフトで作ったものなど）なら、元の素材
+fn sync_source(original: &Path, has_audio: bool, proxy: Option<PathBuf>) -> PathBuf {
+    let sounds = |p: &PathBuf| !has_audio || !original.is_file() || crate::probe::probe(p).is_ok_and(|i| !i.audio.is_empty());
+    proxy.filter(sounds).unwrap_or_else(|| original.to_path_buf())
+}
+
 /// 自動同期の中止と進み具合の通知つき。中止した場合は全アングルを 0 秒に揃えて作る。
 pub fn build_multicam_with(
     files: &[PathBuf],
@@ -133,7 +139,7 @@ pub fn build_multicam_with(
     let offsets: Vec<f64> = if !sync || files.len() < 2 {
         vec![0.0; files.len()]
     } else {
-        let srcs: Vec<PathBuf> = files.iter().zip(&proxies).map(|(f, p)| p.clone().unwrap_or_else(|| f.clone())).collect();
+        let srcs: Vec<PathBuf> = files.iter().zip(&proxies).zip(&infos).map(|((f, p), info)| sync_source(f, !info.audio.is_empty(), p.clone())).collect();
         match crate::autosync::sync_files_with(&srcs, 0, cancel, progress) {
             Ok(r) => {
                 let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
@@ -162,6 +168,7 @@ pub fn build_multicam_with(
             name: Some(f.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
             // サンプル精度（1/48000 秒）で保存
             offset: Rational::from_seconds_f64(off, 48000),
+            vr: None,
         });
     }
     let multicam_id = ed.apply(Command::CreateMulticam { name: name.to_string(), angles, settings: Some(settings) }).map_err(ce)?.created[0].clone();
@@ -203,10 +210,10 @@ pub fn plan_multicam(
     for id in media_ids {
         let m = project.media(id).ok_or_else(|| MediaError::Other(tf!("素材 {id} がありません")))?;
         let px = m.proxy.as_ref().map(|p| PathBuf::from(&p.path)).filter(|p| p.exists());
-        paths.push(px.unwrap_or_else(|| PathBuf::from(&m.path)));
+        paths.push(sync_source(Path::new(&m.path), m.info.as_ref().is_none_or(|i| !i.audio.is_empty()), px));
         names.push(std::path::Path::new(&m.path).file_stem().unwrap_or_default().to_string_lossy().into_owned());
     }
-    let settings = media_ids.iter().find_map(|id| project.media(id)?.video_out().as_ref().map(settings_for)).unwrap_or_default();
+    let settings = media_ids.iter().find_map(|id| settings_for_media(project.media(id)?)).unwrap_or_default();
     let mut warnings = Vec::new();
     let mut sync_cancelled = false;
     let mut low_confidence = false;
@@ -225,9 +232,15 @@ pub fn plan_multicam(
     };
     let mut angles = Vec::new();
     for (i, id) in media_ids.iter().enumerate() {
-        angles.push(NewAngle { media_id: id.clone(), name: Some(names[i].clone()), offset: Rational::from_seconds_f64(offsets[i], 48000) });
+        angles.push(NewAngle { media_id: id.clone(), name: Some(names[i].clone()), offset: Rational::from_seconds_f64(offsets[i], 48000), vr: None });
     }
     Ok(MulticamPlan { angles, settings, warnings, sync_cancelled, low_confidence })
+}
+
+/// 素材に合わせた設定（`settings_for`）。VR の種類は、手で決めたものも（`Media::vr_kind`）。映像がなければ None
+pub fn settings_for_media(m: &lemonteavideo_core::Media) -> Option<SequenceSettings> {
+    let v = m.video_out()?;
+    Some(SequenceSettings { vr: m.vr_kind(), ..settings_for(&v) })
 }
 
 /// 映像素材に合わせたシーケンス設定（解像度・フレームレート・色空間）
@@ -238,7 +251,9 @@ pub fn settings_for(v: &lemonteavideo_core::VideoInfo) -> SequenceSettings {
         // NTSC に近い値 (2997/100 など、素材によっては丸めて記録されている) は正しい分数に
         frame_rate: lemonteavideo_core::time::near_ntsc(v.frame_rate).unwrap_or(v.frame_rate),
         sample_rate: 48000,
-        color_space: v.color_space.unwrap_or_default(),
+        // 印のない小さな映像（DV・DVD・古い AVI など）は BT.601（`codecs::untagged`。「変換」・ほかの再生ソフトと同じ見方）
+        // RGB で記録したものは、プロキシ（BT.709 で作る）と合うように BT.709
+        color_space: v.color_space.unwrap_or_else(|| if crate::probe::is_rgb(&v.pix_fmt) { Default::default() } else { crate::codecs::untagged(v.width, v.height) }),
         chroma: lemonteavideo_core::Chroma::from_pix_fmt(&v.pix_fmt),
         bit_depth: lemonteavideo_core::BitDepth::from_pix_fmt(&v.pix_fmt),
         color_extended: false,
@@ -249,6 +264,7 @@ pub fn settings_for(v: &lemonteavideo_core::VideoInfo) -> SequenceSettings {
         audio_layout: Default::default(),
         // HDR のマスタリングの情報は素材のものを受け継ぐ (A87)
         hdr_mastering: v.hdr,
+        vr: v.vr,
         ..Default::default()
     }
 }

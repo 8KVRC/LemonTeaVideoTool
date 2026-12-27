@@ -323,6 +323,7 @@ pub fn nominal_fps(fps: Rational) -> i64 {
 }
 
 /// 何フレーム目かを `HH:MM:SS:FF` (ドロップフレームなら `HH:MM:SS;FF`) に。
+/// 100 fps を超えるとフレームの番号は 3 桁 (120 fps なら 000〜119)。どのフレームでも同じ桁数にして、再生中に表示の幅が変わらないように
 /// ドロップフレームは 10 の倍数でない分の頭で、30/1.001 は 2 つ、60/1.001 は 4 つの番号を飛ばす
 /// (実際のフレームは飛ばさず、時計の時刻とずれないように番号だけを飛ばす)。`drop` は `drop_frame_rate` のときだけ効く
 pub fn timecode(frames: i64, fps: Rational, drop: bool) -> String {
@@ -340,7 +341,8 @@ pub fn timecode(frames: i64, fps: Rational, drop: bool) -> String {
         frames
     };
     let s = label / n;
-    format!("{:02}:{:02}:{:02}{}{:02}", s / 3600, s / 60 % 60, s % 60, if drop { ';' } else { ':' }, label % n)
+    let digits = (n - 1).max(1).ilog10().max(1) as usize + 1;
+    format!("{:02}:{:02}:{:02}{}{:0digits$}", s / 3600, s / 60 % 60, s % 60, if drop { ';' } else { ':' }, label % n)
 }
 
 /// タイムコードの各部分 (時・分・秒・フレーム) から何フレーム目か。`timecode` の逆。
@@ -488,6 +490,21 @@ mod tests {
         }
         // 飛ばした番号は次のフレーム
         assert_eq!(timecode_frames(0, 1, 0, 0, df, true), 1800);
+    }
+
+    /// フレームの番号の桁数は、フレームレートごとにいつも同じ (100 fps までは 2 桁、120 fps は 3 桁)。読み戻しても同じフレーム
+    #[test]
+    fn timecode_has_a_fixed_width() {
+        let tc = |f: i64, fps: Rational| timecode(f, fps, false);
+        let f120 = Rational::integer(120);
+        assert_eq!((tc(32 * 120 + 5, f120), tc(32 * 120 + 112, f120)), ("00:00:32:005".to_string(), "00:00:32:112".to_string()));
+        for (fps, len) in [(1, 11), (24, 11), (60, 11), (100, 11), (101, 12), (120, 12), (240, 12), (1000, 12)].map(|(n, l)| (Rational::integer(n), l)).into_iter().chain([(Rational::new(120000, 1001), 12)]) {
+            for f in 0..nominal_fps(fps) * 2 {
+                let t = tc(f, fps);
+                let p: Vec<i64> = t.split(':').map(|x| x.parse().unwrap()).collect();
+                assert_eq!((t.len(), timecode_frames(p[0], p[1], p[2], p[3], fps, false)), (len, f), "{fps:?} {t}");
+            }
+        }
     }
 
     #[test]

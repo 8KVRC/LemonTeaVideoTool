@@ -425,11 +425,13 @@ pub fn wavpack_ext_ok(ext: &str) -> bool {
 
 /// 書き出しの音声のエンコーダーの指定を、ビットパーフェクトに合わせて直す: FLAC（16 / 24 ビットだけ）・
 /// WavPack（16 / 24 / 32 ビット・32 ビット浮動小数点。MKV / MKA / WV だけ）はそのまま、それ以外は素材と同じ深度の PCM。
-/// 音質・ビットレートなどの指定は外す。入れられない形式（MP4 の PCM・WebM・MKV 以外の WavPack）は Err
+/// 音質・ビットレートなどの指定は外す。入れられない形式（MP4 の PCM・WebM・MKV 以外の WavPack）は Err。
+/// 圧縮する形式のまま（AAC・Opus など。プリセットの既定）なら、MP4 では FLAC にする（画面の「自動」と同じ。MP4 には PCM を入れられない）
 pub fn fix_encoder_args(args: &mut Vec<String>, sample: PcmSample, output: &Path) -> Result<&'static str> {
     let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let asked = |c: &str| args.windows(2).any(|w| w[0] == "-c:a" && w[1] == c);
-    let codec: &'static str = if asked("flac") && sample.flac_ok() {
+    let chosen = args.windows(2).any(|w| w[0] == "-c:a" && (w[1].starts_with("pcm_") || w[1] == "flac" || w[1] == "wavpack"));
+    let codec: &'static str = if (asked("flac") || !chosen && matches!(ext.as_str(), "mp4" | "m4v")) && sample.flac_ok() {
         "flac"
     } else if asked("wavpack") && sample.wavpack_ok() {
         if !wavpack_ext_ok(&ext) {
@@ -705,9 +707,12 @@ pub(crate) mod tests {
             let got = read_out(&out, PcmSample::S24, r * 2);
             assert!(got == want, "{codec}: 書き出した音声が素材と違う");
         }
-        // MP4 に PCM は入れられない（はっきり止める）
-        let e = export_with(&tl.ed.project, &tl.seq, &d.join("x.mp4"), "aac").unwrap_err();
+        // MP4 に PCM は入れられない（はっきり止める）。エンコーダーを選んでいない (プリセットの AAC のまま) なら、FLAC にする
+        let e = export_with(&tl.ed.project, &tl.seq, &d.join("x.mp4"), "pcm_s24le").unwrap_err();
         assert!(format!("{e}").contains("MP4"), "{e}");
+        let out = d.join("auto.mp4");
+        export_with(&tl.ed.project, &tl.seq, &out, "aac").unwrap();
+        assert!(read_out(&out, PcmSample::S24, r * 2) == want, "MP4 の自動の FLAC");
         // 違反があれば書き出さない
         let c = tl.ed.project.sequence(&tl.seq).unwrap().tracks.iter().flat_map(|t| t.clips.iter()).next().unwrap().id.clone();
         tl.ed.apply(Command::SetClipGain { timeline_id: tl.seq.clone(), clip_id: c, gain_db: 1.0 }).unwrap();

@@ -58,7 +58,8 @@ type Shared = Arc<(Mutex<Queue>, Condvar)>;
 enum Slot {
     /// テクスチャと、最後に使ったフレームの番号
     Ready(egui::TextureHandle, u64),
-    Failed,
+    /// 作れなかった（そのときの `file_check::changes`。ドライブが戻るなど、変わったら作り直す）
+    Failed(u64),
 }
 
 pub struct Thumbs {
@@ -137,7 +138,7 @@ impl Thumbs {
                     let tex = ctx.load_texture(format!("tl-thumb-{}-{ms}", path.display()), egui::ColorImage::from_rgba_unmultiplied([img.w as usize, img.h as usize], &img.rgba), egui::TextureOptions::LINEAR);
                     Slot::Ready(tex, self.frame)
                 }
-                None => Slot::Failed,
+                None => Slot::Failed(crate::file_check::changes()),
             };
             if self.mem.entry(path).or_default().insert(ms, slot).is_none() {
                 self.count += 1;
@@ -147,14 +148,13 @@ impl Thumbs {
 
     /// その時刻のサムネイル。まだなら頼んで None（`end` で裏のスレッドへ渡す）。作れなかったものも None
     fn get(&mut self, path: &Path, ms: i64) -> Option<egui::TextureHandle> {
-        if let Some(s) = self.mem.get_mut(path).and_then(|m| m.get_mut(&ms)) {
-            return match s {
-                Slot::Ready(t, used) => {
-                    *used = self.frame;
-                    Some(t.clone())
-                }
-                Slot::Failed => None,
-            };
+        match self.mem.get_mut(path).and_then(|m| m.get_mut(&ms)) {
+            Some(Slot::Ready(t, used)) => {
+                *used = self.frame;
+                return Some(t.clone());
+            }
+            Some(Slot::Failed(at)) if *at == crate::file_check::changes() => return None,
+            _ => {}
         }
         let key = (path.to_path_buf(), ms);
         if self.wanted_set.insert(key.clone()) {
@@ -956,7 +956,7 @@ mod tests {
         use lemonteavideo_core::command::{Command, Editor};
         use lemonteavideo_core::{MediaInfo, Rational, SequenceSettings, VideoInfo};
         let r = Rational::integer;
-        let info = MediaInfo { video_tracks: Vec::new(), duration: r(100), video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None }), audio: vec![] };
+        let info = MediaInfo { video_tracks: Vec::new(), duration: r(100), video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }), audio: vec![] };
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let add_media = |ed: &mut Editor, path: &str| ed.apply(Command::AddMedia { path: path.into(), info: Some(info.clone()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let (m1, m2) = (add_media(&mut ed, "a.mov"), add_media(&mut ed, "b.mov"));

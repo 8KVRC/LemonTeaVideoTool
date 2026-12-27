@@ -297,6 +297,8 @@ pub struct Doc {
     pub open_seqs: Vec<String>,
     /// シーケンスごとの表示（左端の時刻, 1 秒あたりのピクセル数, 再生位置, イン点, アウト点）
     seq_views: std::collections::HashMap<String, SeqView>,
+    /// 直前に見ていたタイムライン（今のものが取り消しで消えたときに戻る先）
+    last_seq: Option<String>,
     /// 保存されていた再生位置（タイムラインの ID → 秒）。開いてからまだ見ていないタイムラインの分に使う
     saved_pos: std::collections::HashMap<String, f64>,
     /// シーケンスを切り替えた回数（プレビューの作り直し用）
@@ -601,6 +603,7 @@ impl Doc {
             use_proxy: true,
             open_seqs,
             seq_views: Default::default(),
+            last_seq: None,
             saved_pos: view.playheads.into_iter().map(|(id, t)| (id, t.as_f64())).collect(),
             seq_gen: 0,
         };
@@ -830,15 +833,16 @@ impl Doc {
     /// 書き出し中のタイムライン（`export_lock`）を変えないか見ながら編集する。変えてしまったら取り消して断る
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Editor) -> Result<T, String>) -> Result<T, String> {
         let before = self.locked_snapshot();
-        // 書き出し中: 断って取り消すとき、前に続けて動かした分（1 回の「元に戻す」にまとめたもの）まで戻さない
-        if !before.0.is_empty() {
-            self.editor.end_merge();
-        }
+        // 書き出し中: 断るときに、編集の前に戻す（前に続けて動かした分（1 回の「元に戻す」にまとめたもの）までは戻さない）
+        let whole = (!before.0.is_empty()).then(|| (self.editor.project.clone(), self.editor.undo_len()));
         let bp_before = self.bp_before();
         let r = f(&mut self.editor);
         if r.is_ok() && !before.0.is_empty() {
             if self.locked_changed(&before) {
-                self.editor.rollback();
+                match whole {
+                    Some((p, n)) => self.editor.cancel_to(p, n),
+                    None => drop(self.editor.rollback()),
+                }
                 self.sync();
                 self.lock_notice = Some(lemonteavideo_i18n::tr(EXPORT_LOCK_MSG).to_string());
                 return Err(lemonteavideo_i18n::tr(EXPORT_LOCK_MSG).to_string());
@@ -1397,13 +1401,19 @@ impl Doc {
             return;
         }
         self.arc_rev = self.editor.revision;
+        let mut back = None;
         // 消えたシーケンスのタブを閉じる
         let p = &self.editor.project;
         self.open_seqs.retain(|id| p.sequence(id).is_some());
         if p.sequence(&self.seq_id).is_none() {
-            if let Some(s) = self.open_seqs.first().cloned().or_else(|| p.sequences.first().map(|s| s.id.clone())) {
+            // 新しく作ったタイムラインを取り消したなど: 直前に見ていたタブへ戻り、再生位置・表示・イン点とアウト点も戻す
+            let last = self.last_seq.take().filter(|id| p.sequence(id).is_some());
+            if let Some(s) = last.or_else(|| self.open_seqs.first().cloned()).or_else(|| p.sequences.first().map(|s| s.id.clone())) {
                 self.seq_id = s;
                 self.seq_gen += 1;
+                self.selected_markers.clear();
+                self.selected_transitions.clear();
+                back = self.seq_views.get(&self.seq_id).copied();
             }
         }
         if !self.open_seqs.contains(&self.seq_id) {
@@ -1417,6 +1427,13 @@ impl Doc {
         self.arc = Arc::new(self.editor.project.clone());
         if let Some(a) = &self.audio {
             a.set_project(self.arc.clone(), &self.seq_id);
+        }
+        if let Some(v) = back {
+            self.view_start = v.view_start;
+            self.px_per_sec = v.px_per_sec;
+            self.in_point = v.in_point;
+            self.out_point = v.out_point;
+            self.seek(v.pos);
         }
     }
 
@@ -1435,7 +1452,7 @@ impl Doc {
         self.set_playing(false);
         let cur = SeqView { view_start: self.view_start, px_per_sec: self.px_per_sec, pos: self.position(), in_point: self.in_point, out_point: self.out_point };
         self.seq_views.insert(self.seq_id.clone(), cur);
-        self.seq_id = id.to_string();
+        self.last_seq = Some(std::mem::replace(&mut self.seq_id, id.to_string()));
         if !self.open_seqs.iter().any(|s| s == id) {
             self.open_seqs.push(id.to_string());
         }
@@ -1515,7 +1532,7 @@ impl Doc {
         let name = tf!("グループ {n}");
         let o = self.apply(Command::GroupClips { timeline_id: self.seq_id.clone(), clip_ids: ids.clone(), name: name.clone() })?;
         // 映像と音声のグループのクリップ (リンクしている) を両方選ぶ
-        self.selected = self.linked_with(&o.created[1]);
+        self.select_clips(self.linked_with(&o.created[1]));
         Ok(tf!("{} 個のクリップをグループ「{name}」にまとめました (「プロジェクト」パネルのグループをダブルクリックで中を開く)", ids.len()))
     }
 
@@ -1539,6 +1556,18 @@ impl Doc {
             selected_clips: self.selected.clone(),
             playheads: playheads.collect(),
             extra: self.editor.project.view.as_ref().map(|v| v.extra.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// ファイルの日時（最後に開いた・保存したとき）
+    pub fn saved_at(&self) -> Option<SystemTime> {
+        self.file_mtime
+    }
+
+    /// 自動保存 (日時 `at`) から復元した。その後に保存されたファイルなら、上書きの前に確かめる
+    pub fn restored_from(&mut self, at: Option<SystemTime>) {
+        if at.is_some() {
+            self.file_mtime = at;
         }
     }
 
@@ -1807,7 +1836,7 @@ impl Doc {
         if had_video {
             return None;
         }
-        let v = probed.iter().find_map(|(_, i)| i.video.clone().filter(|v| !v.still))?;
+        let v = probed.iter().find_map(|(_, i)| i.video.as_ref().filter(|v| !v.still))?.upright();
         let cur = &self.seq().settings;
         // 素材から決まる項目 (解像度・フレームレート・色空間・色差・深度) だけを合わせる。色の管理・グループのグレード・音声・拡張機能などは今のまま
         let s = cur.with_source(&lemonteavideo_media::builder::settings_for(&v));
@@ -1875,7 +1904,7 @@ impl Doc {
             for m in &mismatched {
                 eprintln!("プロキシが元素材と合っていません: {m}");
             }
-            let note = tf!("{}{more}。プロキシはそのまま使います (合わなければ右クリックの「プロキシを作成」で作り直せます)", mismatched[0]);
+            let note = tf!("{}{more}。プロキシはそのまま使います (合わなければ右クリックの「プロキシを作り直す」で作り直せます)", mismatched[0]);
             self.last_notice = Some(match self.last_notice.take() {
                 Some(prev) => format!("{prev} / {note}"),
                 None => note,
@@ -1932,9 +1961,15 @@ impl Doc {
         }
         let placed = plan.items.len();
         let outs = self.apply_batch(cmds)?;
-        self.selected = outs.iter().flat_map(|o| o.created.clone()).filter(|id| id.starts_with('c')).collect();
-        self.selected_markers.clear();
+        self.select_clips(outs.iter().flat_map(|o| o.created.clone()).filter(|id| id.starts_with('c')).collect());
         Ok((placed, skipped))
+    }
+
+    /// クリップだけを選ぶ。選んでいたトランジション・マーカーは外す（残すと、インスペクターにはそちらが出たままで、Delete でもそちらが消える）
+    pub fn select_clips(&mut self, ids: Vec<String>) {
+        self.selected = ids;
+        self.selected_markers.clear();
+        self.selected_transitions.clear();
     }
 
     /// 置く素材・グループを、置くもの 1 つずつ (映像・音声のクリップの数と長さ `PlaceItem`、映像のクリップの中身 (下のトラックから)、
@@ -2577,7 +2612,7 @@ impl Doc {
         let duration = Rational::from_frames(Rational::integer(FREEZE_SECS).to_frames_round(fps), fps);
         let out = self.apply(Command::InsertFreezeFrame { timeline_id: self.seq_id.clone(), clip_id: clip_id.into(), at, duration, placement })?;
         let id = out.created.first().cloned().ok_or(tr!("静止画を作れませんでした"))?;
-        self.selected = vec![id.clone()];
+        self.select_clips(vec![id.clone()]);
         Ok(id)
     }
 
@@ -2939,14 +2974,34 @@ impl Doc {
         self.select_transitions(v);
     }
 
-    /// クリップの頭か末尾にトランジションを足して選択する（カットとカットの間は 0.5 秒、フェードイン・フェードアウトは 1 秒。
-    /// クリップが短ければ短く）。
+    /// トランジションを新しく置くときの長さ: カットとカットの間は 0.5 秒、フェードイン・フェードアウトは 1 秒、飾りのあるもの（流れ星・猫など）と
+    /// ガラスが割れるは、動きが見えるように 2 秒。クリップが短ければ短く。1 フレームも入らなければ None
+    pub fn new_transition_length(&self, s: &TrSel, kind: TransitionKind) -> Option<Rational> {
+        let fps = self.fps();
+        let frame = 1.0 / fps.as_f64();
+        let limit = self.transition_limit(s);
+        if limit < frame {
+            return None;
+        }
+        let at_cut = s.head && self.seq().find_clip(&s.clip).is_some_and(|(ti, ci)| ci > 0 && self.seq().tracks[ti].clips[ci - 1].end() == self.seq().tracks[ti].clips[ci].start);
+        let length = kind.own_secs().unwrap_or(if at_cut { CUT_TRANSITION_SECS } else { FADE_SECS });
+        Some(Rational::from_seconds_f64((limit - frame * 0.5).min(length), 1000).snap_to_frame(fps).max(Rational::new(fps.den(), fps.num())))
+    }
+
+    /// `s` にあるトランジション `cur` の種類を変えたもの。長さはそのまま。ただし、動きを見せるもの（飾り・ガラス）とほかのものの間で変えるとき、
+    /// 長さが置いたときのままなら、新しい種類の長さにする（0.5 秒のままの猫は、何が起きたか分からない）
+    pub fn with_kind(&self, s: &TrSel, cur: Transition, kind: TransitionKind) -> Transition {
+        let untouched = kind.own_secs() != cur.kind.own_secs() && self.new_transition_length(s, cur.kind) == Some(cur.duration);
+        Transition { kind, duration: self.new_transition_length(s, kind).filter(|_| untouched).unwrap_or(cur.duration) }
+    }
+
+    /// クリップの頭か末尾にトランジションを足して選択する（長さは `new_transition_length`）。
     /// 末尾の先に接しているクリップがあれば、その切れ目（次のクリップの頭）に足す
     pub fn add_transition(&mut self, clip_id: &str, audio: bool, head: bool) -> Result<(), String> {
         self.place_transition(clip_id, audio, head, None)
     }
 
-    /// `add_transition` の種類を指定する版（None は既定）。その場所にもうトランジションがあれば種類だけ変える
+    /// `add_transition` の種類を指定する版（None は既定）。その場所にもうトランジションがあれば種類を変える（`with_kind`）
     pub fn place_transition(&mut self, clip_id: &str, audio: bool, head: bool, kind: Option<TransitionKind>) -> Result<(), String> {
         let (ti, ci) = self.seq().find_clip(clip_id).ok_or(tr!("クリップがありません"))?;
         let t = &self.seq().tracks[ti];
@@ -2958,21 +3013,13 @@ impl Doc {
         let kind = kind.unwrap_or(if audio { self.default_audio_tr } else { self.default_video_tr });
         if let Some(cur) = self.transition_of(&s) {
             if cur.kind != kind {
-                self.set_transition(&s, Some(Transition { kind, duration: cur.duration }), None)?;
+                self.set_transition(&s, Some(self.with_kind(&s, cur, kind)), None)?;
             }
             self.select_transition(s);
             return Ok(());
         }
-        let fps = self.fps();
-        let frame = 1.0 / fps.as_f64();
-        let limit = self.transition_limit(&s);
-        if limit < frame {
-            return Err(tr!("クリップが短すぎてトランジションを付けられません").into());
-        }
-        let at_cut = s.head && self.seq().find_clip(&s.clip).is_some_and(|(ti, ci)| ci > 0 && self.seq().tracks[ti].clips[ci - 1].end() == self.seq().tracks[ti].clips[ci].start);
-        let length = if at_cut { CUT_TRANSITION_SECS } else { FADE_SECS };
-        let d = Rational::from_seconds_f64((limit - frame * 0.5).min(length), 1000).snap_to_frame(fps).max(Rational::new(fps.den(), fps.num()));
-        self.set_transition(&s, Some(Transition { kind, duration: d }), None)?;
+        let duration = self.new_transition_length(&s, kind).ok_or(tr!("クリップが短すぎてトランジションを付けられません"))?;
+        self.set_transition(&s, Some(Transition { kind, duration }), None)?;
         self.select_transition(s);
         Ok(())
     }
@@ -3046,7 +3093,8 @@ impl Doc {
         let (video_track, clip) = self.multicam_clip_at(start_t).ok_or(tr!("その位置にマルチカメラのクリップがありません"))?;
         let ClipSource::Sequence { timeline_id: mc_id, .. } = &clip.source else { unreachable!() };
         // 音声トラックに同じグループのクリップがあれば、音声はそちらで変える
-        let at_r = Rational::from_seconds_f64(start_t, 1_000_000);
+        // (フレームの区切りにそろえる。丸めでクリップの頭より手前になると、音声トラックのクリップが見つからない)
+        let at_r = Rational::from_seconds_on_grid(start_t, self.fps());
         let track_id = self
             .seq()
             .tracks
@@ -3642,9 +3690,54 @@ pub(crate) mod roll_tests {
                 alpha: None,
                 still: false,
                 color_space: None, scan: None, sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
         }
+    }
+
+    /// 書き出している間も、続けて動かした分は 1 回の「元に戻す」にまとまる。書き出し中のタイムラインの編集は断り、前に続けて動かした分は残る
+    #[test]
+    fn edits_during_an_export_stay_grouped() {
+        let (mut doc, [a, ..]) = setup();
+        let first = doc.seq_id.clone();
+        let other = doc.apply(Command::CreateTimeline { name: "書き出すもの".into(), settings: None }).unwrap().created[0].clone();
+        doc.export_lock = vec![other.clone()];
+        let n = doc.editor.undo_len();
+        let mv = |tl: &str, x: i64| Command::MoveClip { timeline_id: tl.into(), clip_id: a.clone(), start: Rational::integer(x), track_id: None };
+        for x in 9..20 {
+            doc.apply_merged(mv(&first, x), "drag").unwrap();
+        }
+        assert_eq!(doc.editor.undo_len(), n + 1);
+        let refused = doc.apply_merged(Command::RenameTimeline { timeline_id: other, name: "x".into() }, "drag");
+        assert!(refused.is_err());
+        let start = |doc: &Doc| doc.seq().find_clip(&a).map(|(t, c)| doc.seq().tracks[t].clips[c].start).unwrap();
+        assert_eq!((start(&doc), doc.editor.undo_len()), (Rational::integer(19), n + 1));
+        assert!(doc.undo());
+        assert_eq!(start(&doc), Rational::ZERO);
+    }
+
+    /// 新しく作ったタイムラインを取り消すと、直前に見ていたタブに、再生位置・イン点・アウト点ごと戻る
+    #[test]
+    fn undoing_a_new_timeline_returns_to_the_last_tab() {
+        let (mut doc, [a, b, ..]) = setup();
+        let first = doc.seq_id.clone();
+        let second = doc.apply(Command::CreateTimeline { name: "2".into(), settings: None }).unwrap().created[0].clone();
+        doc.switch_seq(&second);
+        doc.switch_seq(&first);
+        doc.seek(3.0);
+        (doc.in_point, doc.out_point) = (Some(1.0), Some(2.0));
+        let made = doc.apply(Command::CreateTimeline { name: "3".into(), settings: None }).unwrap().created[0].clone();
+        doc.open_seqs = vec![second, first.clone()];
+        doc.switch_seq(&made);
+        assert!(doc.undo());
+        assert_eq!((doc.seq_id.as_str(), doc.in_point, doc.out_point), (first.as_str(), Some(1.0), Some(2.0)));
+        assert!((doc.position() - 3.0).abs() < 0.05, "{}", doc.position());
+        // クリップを選ぶと、選んでいたトランジションとマーカーは外れる
+        doc.selected_markers = vec!["mk1".into()];
+        doc.selected_transitions = vec![TrSel { clip: a, audio: false, head: true }];
+        doc.select_clips(vec![b.clone()]);
+        assert!(doc.selected == [b] && doc.selected_markers.is_empty() && doc.selected_transitions.is_empty());
     }
 
     /// A [0, 4) と B [4, 8)（B は素材の 5 秒から）を映像と音声に置く（映像と音声はリンク）。素材は 20 秒。
@@ -4023,7 +4116,7 @@ pub(crate) mod roll_tests {
     fn group_trim_shifts_every_multicam_cut() {
         let mut doc = Doc::new_empty();
         let ms: Vec<String> = (0..2).map(|i| doc.apply(Command::AddMedia { path: format!("c{i}.mov"), info: Some(info(20)), proxy: None, fingerprint: None }).unwrap().created[0].clone()).collect();
-        let angles = ms.iter().map(|m| lemonteavideo_core::command::NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO }).collect();
+        let angles = ms.iter().map(|m| lemonteavideo_core::command::NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None }).collect();
         let mc = doc.apply(Command::CreateMulticam { name: "mc".into(), angles, settings: None }).unwrap().created[0].clone();
         let out = doc.apply(Command::CreateMulticamTimeline { name: "tl".into(), multicam_id: mc.clone(), audio_mode: Default::default() }).unwrap();
         doc.switch_seq(&out.created[0]);
@@ -4321,7 +4414,7 @@ pub(crate) mod roll_tests {
         for i in 0..2 {
             ms.push(doc.apply(Command::AddMedia { path: format!("c{i}.mov"), info: Some(info(20)), proxy: None, fingerprint: None }).unwrap().created[0].clone());
         }
-        let angles = ms.iter().map(|m| lemonteavideo_core::command::NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO }).collect();
+        let angles = ms.iter().map(|m| lemonteavideo_core::command::NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None }).collect();
         let mc = doc.apply(Command::CreateMulticam { name: "mc".into(), angles, settings: None }).unwrap().created[0].clone();
         let out = doc.apply(Command::CreateMulticamTimeline { name: "tl".into(), multicam_id: mc.clone(), audio_mode: Default::default() }).unwrap();
         doc.switch_seq(&out.created[0]);
@@ -4435,6 +4528,43 @@ pub(crate) mod roll_tests {
         assert_eq!(span(&doc, &au), (r(0), r(0), r(8)));
         let (ti, ci) = doc.seq().find_clip(&m2).unwrap();
         assert_eq!(doc.seq().tracks[ti].clips[ci].transition_in, Some(tr));
+    }
+
+    /// 飾りのあるトランジション（猫など）とガラスが割れるは、動きが見えるように 2 秒で置く。長さを変えていなければ、ほかの種類との間で変えたときに
+    /// それぞれの長さになる。変えてあれば、そのまま
+    #[test]
+    fn decor_transitions_get_their_own_length() {
+        let mut doc = Doc::new_empty();
+        let sid = doc.seq_id.clone();
+        let v = doc.seq().tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap().id.clone();
+        let mut add = |t: i64, d: i64| {
+            let source = ClipSource::Text { text: "a".into(), style: Default::default() };
+            doc.apply(Command::AddClip { timeline_id: sid.clone(), track_id: v.clone(), source, start: r(t), source_in: r(0), duration: r(d), link: None }).unwrap().created[0].clone()
+        };
+        let (_a, b, c) = (add(0, 5), add(5, 5), add(10, 1));
+        let s = |id: &str, head: bool| TrSel { clip: id.into(), audio: false, head };
+        let len = |doc: &Doc, s: &TrSel| doc.transition_of(s).map(|t| (t.kind, t.duration));
+        doc.place_transition(&b, false, true, Some(TransitionKind::Cat)).unwrap();
+        assert_eq!(len(&doc, &s(&b, true)), Some((TransitionKind::Cat, r(2))));
+        // 置いたときの長さのまま → 種類に合わせて変わる
+        doc.place_transition(&b, false, true, Some(TransitionKind::WipeLeft)).unwrap();
+        assert_eq!(len(&doc, &s(&b, true)), Some((TransitionKind::WipeLeft, Rational::new(1, 2))));
+        // ガラスが割れるも、動きが見えるように 2 秒
+        doc.place_transition(&b, false, true, Some(TransitionKind::GlassShatter)).unwrap();
+        assert_eq!(len(&doc, &s(&b, true)), Some((TransitionKind::GlassShatter, r(2))));
+        doc.place_transition(&b, false, true, Some(TransitionKind::Hearts)).unwrap();
+        doc.place_transition(&b, false, true, Some(TransitionKind::Sakura)).unwrap();
+        assert_eq!(len(&doc, &s(&b, true)), Some((TransitionKind::Sakura, r(2))));
+        // 長さを変えてあれば、そのまま
+        doc.set_transition(&s(&b, true), Some(Transition { kind: TransitionKind::Sakura, duration: r(3) }), None).unwrap();
+        doc.place_transition(&b, false, true, Some(TransitionKind::CrossDissolve)).unwrap();
+        assert_eq!(len(&doc, &s(&b, true)), Some((TransitionKind::CrossDissolve, r(3))));
+        // クリップが短ければ、入る長さまで（1 秒のクリップの切れ目と末尾）
+        for head in [true, false] {
+            doc.place_transition(&c, false, head, Some(TransitionKind::Rainbow)).unwrap();
+            let (k, d) = len(&doc, &s(&c, head)).unwrap();
+            assert!(k == TransitionKind::Rainbow && d <= r(1) && d.as_f64() > 0.9, "{head} {d:?}");
+        }
     }
 
     /// リンクが有効でも、リンクした組の片方をクリックしたらインスペクターにはそのクリップ。
@@ -5246,7 +5376,7 @@ mod edit_fix_tests {
     }
 
     fn media(d: &mut Doc, secs: i64) -> String {
-        let v = VideoInfo { stream_index: 0, audio_streams: vec![], codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None };
+        let v = VideoInfo { stream_index: 0, audio_streams: vec![], codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() };
         let info = MediaInfo { video_tracks: vec![], duration: Rational::integer(secs), video: Some(v), audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }] };
         add(d, Command::AddMedia { path: "a.mp4".into(), info: Some(info), proxy: None, fingerprint: None })[0].clone()
     }
@@ -5422,7 +5552,7 @@ mod edit_fix_tests {
     /// マルチカメラ (2 アングル) を 1 本と、その上に重ねたふつうのグループ
     fn multicam(d: &mut Doc) -> String {
         let (a, b) = (media(d, 20), media(d, 20));
-        let angle = |m: &str| lemonteavideo_core::command::NewAngle { media_id: m.into(), name: Some(m.into()), offset: Rational::ZERO };
+        let angle = |m: &str| lemonteavideo_core::command::NewAngle { media_id: m.into(), name: Some(m.into()), offset: Rational::ZERO, vr: None };
         add(d, Command::CreateMulticam { name: "mc".into(), settings: None, angles: vec![angle(&a), angle(&b)] })[0].clone()
     }
 

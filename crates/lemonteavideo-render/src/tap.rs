@@ -27,8 +27,8 @@ pub struct Tapped {
 
 #[derive(Default)]
 struct State {
-    /// 素材の ID → タイルが読むファイル
-    wanted: HashMap<String, PathBuf>,
+    /// 素材の ID → タイルが読むファイルと、タイルの大きさ
+    wanted: HashMap<String, (PathBuf, (u32, u32))>,
     got: HashMap<String, Tapped>,
     /// 最後に頼まれた・取り出された時刻（マルチカメラの画面が閉じて取りに来なくなったら、写すのをやめる）
     touched: Option<std::time::Instant>,
@@ -48,15 +48,16 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(Default::default)
 }
 
-/// 渡してほしい素材を決める（前の頼みは置き換える。空なら何も渡さない）。頼まなくなった素材のフレームは捨てる
-pub fn want(list: &[(String, PathBuf)]) {
+/// 渡してほしい素材（ID・ファイル・タイルの大きさ）を決める（前の頼みは置き換える。空なら何も渡さない）。頼まなくなった素材のフレームは
+/// 捨てる
+pub fn want(list: &[(String, PathBuf, (u32, u32))]) {
     let mut s = state().lock().unwrap();
     s.touched = Some(std::time::Instant::now());
-    let same = s.wanted.len() == list.len() && list.iter().all(|(id, p)| s.wanted.get(id) == Some(p));
+    let same = s.wanted.len() == list.len() && list.iter().all(|(id, p, z)| s.wanted.get(id).is_some_and(|w| (&w.0, &w.1) == (p, z)));
     if same {
         return;
     }
-    s.wanted = list.iter().cloned().collect();
+    s.wanted = list.iter().map(|(id, p, z)| (id.clone(), (p.clone(), *z))).collect();
     let keep: Vec<String> = s.wanted.keys().cloned().collect();
     s.got.retain(|k, _| keep.contains(k));
     ANY.store(!s.wanted.is_empty(), Ordering::Release);
@@ -70,7 +71,7 @@ pub fn take(media_id: &str, t: f64, frame_dur: f64) -> (Option<RgbaFrame>, bool,
     // `AngleStream::take_frame_for` と同じ: t (`FRAME_EPS` の余裕) までのうちいちばん新しいもの。古いものは捨てる
     let mut best = None;
     while let Some(f) = g.frames.front() {
-        if f.pts_secs <= t + frame_dur * lemonteavideo_media::cursor::FRAME_EPS {
+        if f.pts_secs <= t + lemonteavideo_media::cursor::eps(frame_dur) {
             best = g.frames.pop_front();
         } else {
             break;
@@ -88,20 +89,22 @@ pub(crate) fn active() -> bool {
     ANY.load(Ordering::Acquire)
 }
 
-/// 素材 `media_id` を、このファイル `path` で頼まれているか（GPU の上だけのフレームを読み戻す前に確かめる）
-pub(crate) fn wants(media_id: &str, path: Option<&Path>) -> bool {
+/// 素材 `media_id` を、このファイル `path` で頼まれていれば、タイルの大きさ（GPU の上だけのフレームを、縮めて読み戻すため）
+pub(crate) fn wants(media_id: &str, path: Option<&Path>) -> Option<(u32, u32)> {
+    let media_id = lemonteavideo_core::plain_key(media_id);
     let s = state().lock().unwrap();
-    !s.touched.is_none_or(|t| t.elapsed() > IDLE) && s.wanted.get(media_id).is_some_and(|w| path == Some(w.as_path()))
+    s.wanted.get(media_id).filter(|w| s.touched.is_some_and(|t| t.elapsed() <= IDLE) && path == Some(w.0.as_path())).map(|w| w.1)
 }
 
 /// プレビューの合成がデコードしたフレームを置く（頼まれた素材で、同じファイルを読んでいるときだけ）
 pub(crate) fn offer(media_id: &str, path: Option<&Path>, f: &RgbaFrame) {
+    let media_id = lemonteavideo_core::plain_key(media_id);
     let mut s = state().lock().unwrap();
     if s.touched.is_none_or(|t| t.elapsed() > IDLE) {
         return;
     }
     let Some(want) = s.wanted.get(media_id) else { return };
-    if path != Some(want.as_path()) {
+    if path != Some(want.0.as_path()) {
         return;
     }
     let g = s.got.entry(media_id.to_string()).or_insert_with(|| Tapped { frames: VecDeque::new(), gpu_only: false, count: 0 });
@@ -139,7 +142,8 @@ mod tests {
     fn offer_and_take() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = PathBuf::from("a.mov");
-        want(&[("m1".into(), p.clone())]);
+        want(&[("m1".into(), p.clone(), (640, 360))]);
+        assert_eq!((wants("m1", Some(&p)), wants("m1", None), wants("m2", Some(&p))), (Some((640, 360)), None, None));
         offer("m2", Some(&p), &fr(1.0));
         offer("m1", Some(Path::new("other.mov")), &fr(1.0));
         assert!(take("m1", 1.0, 0.04).0.is_none());

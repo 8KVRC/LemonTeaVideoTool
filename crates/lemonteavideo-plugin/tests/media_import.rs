@@ -79,6 +79,10 @@ unsafe extern "C" fn convert(_h: *const ltv_host, src: *const ltv_import_source,
             let c = std::ffi::CString::new(png).unwrap();
             return (sink.add_file.unwrap())(sink.ctx, c.as_ptr(), LTV_IMPORT_VIDEO, 0.0);
         }
+        if body.starts_with(b"FAKERAW") {
+            let c = std::ffi::CString::new(format!("{path}.avi")).unwrap();
+            return (sink.add_file.unwrap())(sink.ctx, c.as_ptr(), LTV_IMPORT_VIDEO | LTV_IMPORT_AUDIO, 0.0);
+        }
         if body.starts_with(b"FAKEFILE") {
             let wav = format!("{path}.wav");
             let c = std::ffi::CString::new(wav).unwrap();
@@ -200,6 +204,23 @@ fn media_import_builds_intermediate() {
     assert_eq!(out3.extension().unwrap(), "mka");
     let s = probe_streams(&fp, &out3);
     assert!(s.contains("pcm_s16le,audio,22050,1"), "{s}");
+
+    // add_file: MKV にそのまま入らない映像 (圧縮していない RGB の AVI) → 1 画素も変えずに FFV1 に。音声はそのまま
+    let src5 = dir.join("d.fake");
+    std::fs::write(&src5, b"FAKERAW").unwrap();
+    let raw = dir.join("d.fake.avi");
+    let st = std::process::Command::new(&ff)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=34x26:r=10:d=1", "-f", "lavfi", "-i", "sine=f=440:r=22050:d=1", "-c:v", "rawvideo", "-pix_fmt", "bgr24", "-c:a", "pcm_s16le"])
+        .arg(&raw)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let out5 = import::convert_in(&cache, &src5, &p, &ff, &mut import::NoProgress).unwrap();
+    let s = probe_streams(&fp, &out5);
+    assert!(s.contains("ffv1,video,34,26") && s.contains("pcm_s16le,audio,22050,1"), "{s}");
+    let pixels = |f: &Path| std::process::Command::new(&ff).args(["-v", "error", "-i"]).arg(f).args(["-map", "0:v", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).output().unwrap().stdout;
+    let (a, b) = (pixels(&raw), pixels(&out5));
+    assert_eq!((a.len(), a == b), (34 * 26 * 3 * 10, true));
 
     // 静止画: PNG を 1 つだけ映像として add_file → そのまま .png の中間ファイル (動画にしない)
     let src4 = dir.join("c.fake");

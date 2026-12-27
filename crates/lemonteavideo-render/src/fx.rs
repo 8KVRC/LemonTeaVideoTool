@@ -240,20 +240,10 @@ pub(crate) fn for_timeline(p: FxProgram, t: crate::hdr::Target) -> FxProgram {
     if t.sdr_passthrough() || p.passes.is_empty() {
         return p;
     }
-    use lemonteavideo_media::still::{Primaries, Trc};
-    let trc = match t.trc {
-        Trc::Pq => 1.0,
-        Trc::Hlg => 2.0,
-        _ => 0.0,
-    };
+    use lemonteavideo_media::still::Primaries;
     let pass = |op: u32, a: u8, out: u8, m: [[f64; 3]; 3]| {
         let mut q = [0f32; lemonteavideo_core::effects::PASS_VALUES];
-        q[0] = trc;
-        for (r, row) in m.iter().enumerate() {
-            for (k, v) in row.iter().enumerate() {
-                q[4 + r * 4 + k] = *v as f32;
-            }
-        }
+        q[..16].copy_from_slice(&color_values(t, m));
         Pass { op, a, b: a, out, p: q }
     };
     // 作業の画像の番号を 1 つずらし、0 番の絵を 1 番に直してから元の段を描き、結果を 0 番に戻す
@@ -263,8 +253,31 @@ pub(crate) fn for_timeline(p: FxProgram, t: crate::hdr::Target) -> FxProgram {
     FxProgram { passes, result: 0, buffers: p.buffers.max(1) + 1 }
 }
 
+/// 色を直す段の値: 0 番 = 伝達関数（0 = SDR、1 = PQ、2 = HLG）、4 番から = 原色の行列の行（4 つおき）
+fn color_values(t: crate::hdr::Target, m: [[f64; 3]; 3]) -> [f32; 16] {
+    use lemonteavideo_media::still::Trc;
+    let mut q = [0f32; 16];
+    q[0] = match t.trc {
+        Trc::Pq => 1.0,
+        Trc::Hlg => 2.0,
+        _ => 0.0,
+    };
+    for (r, row) in m.iter().enumerate() {
+        for (k, v) in row.iter().enumerate() {
+            q[4 + r * 4 + k] = *v as f32;
+        }
+    }
+    q
+}
+
+/// SDR の色を `t` の色に直すときの値（`timeline_color` の `OP_FROM_SDR`）。直さなくてよければ None
+pub(crate) fn from_sdr(t: crate::hdr::Target) -> Option<[f32; 16]> {
+    use lemonteavideo_media::still::Primaries;
+    (!t.sdr_passthrough()).then(|| color_values(t, crate::hdr::primaries_matrix(Primaries::Bt709, t.primaries)))
+}
+
 /// `OP_TO_SDR` / `OP_FROM_SDR` の 1 つの色（ストレート）。GPU の `fs_fxcolor` と同じ式
-fn timeline_color(op: u32, p: &[f32], c: [f32; 3]) -> [f32; 3] {
+pub(crate) fn timeline_color(op: u32, p: &[f32], c: [f32; 3]) -> [f32; 3] {
     use crate::hdr::{SDR_WHITE_NITS, hlg_decode, hlg_encode, linear_to_srgb, pq_decode, pq_encode, srgb_to_linear};
     let m = |l: [f64; 3]| [0, 1, 2].map(|r| (0..3).map(|k| p[4 + r * 4 + k] as f64 * l[k]).sum::<f64>());
     let c = c.map(|v| v as f64);

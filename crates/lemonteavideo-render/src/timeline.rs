@@ -59,6 +59,42 @@ pub enum LayerContent {
     Solid([u8; 4]),
     /// ネストしたシーケンスの内容（合成してから 1 枚の画像として重ねる）。width / height はネストしたシーケンスの解像度
     Nested { frames: Vec<TrackFrame>, width: u32, height: u32 },
+    /// 飾りのあるトランジション（流れ星・ハートなど）の、映像の上に重ねる光と粒。`p` は進み具合（0→1）、`view` は場面を動かす所（`Over::view`）。
+    /// 画面いっぱいに over で重ねる（`crate::festive`）。クリップではないので、レイヤーの `clip_id` は空（マットには入れない）
+    Decor { kind: TransitionKind, p: f32, view: Option<crate::wide::View> },
+    /// VR の映像を、普通の画面に写したもの（クリップの `vr`）。画面いっぱいに描く: クリップのタイムラインと同じ大きさの `Nested` の中に、
+    /// これ 1 枚だけを置く（`TimelineView::vr_screen`）。`inner` は写す映像（素材・グループ）、`size` はその元の大きさ（分からなければ (0, 0)）。
+    /// レイヤーの `plugins` は、写す前の素材に掛ける
+    Vr { inner: Box<LayerContent>, view: lemonteavideo_core::vr::VrView, size: (u32, u32) },
+    /// VR のタイムライン（種類 `onto`）に、絵を貼ったもの（`crate::sphere`）。画面いっぱいに描く。`map` が `Screen` なら、`inner` は平らな絵を
+    /// 合成する `Nested`。`Globe` なら、`inner` は VR の映像（素材・グループ）、`size` はその元の大きさ（分からなければ (0, 0)）で、レイヤーの
+    /// `plugins` は貼る前の素材に掛ける
+    Sphere { inner: Box<LayerContent>, map: crate::sphere::Map, view: lemonteavideo_core::vr::VrView, onto: lemonteavideo_core::vr::Vr, size: (u32, u32) },
+    /// 立体の VR のタイムラインで片目ずつ合成するときの（`crate::eyes`）、両目の絵が並んだ `inner`（素材・グループ・`Sphere`）の、`right` の目の分。
+    /// 片目の大きさの画面いっぱいに描く
+    Eye { inner: Box<LayerContent>, eyes: lemonteavideo_core::vr::Eyes, right: bool },
+}
+
+/// 前の映像を形にして上に重ねるトランジションの、種類と進み具合（0→1）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Over {
+    pub kind: TransitionKind,
+    pub p: f32,
+    /// 場面を動かす所。VR の映像では正面の見える範囲（`crate::eyes`）、None なら絵の全体
+    pub view: Option<crate::wide::View>,
+}
+
+/// 飾りのあるトランジションの途中で、映像を窓（ハートの形など）で切り分ける（`crate::festive`）。前の映像は窓の外、次の映像は窓の中だけにして、
+/// 足し合わせる（割合の合計が 1 なので、透明な所のあるクリップでも正しく入れ替わる）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reveal {
+    pub kind: TransitionKind,
+    /// 進み具合（0→1）
+    pub p: f32,
+    /// 次の映像か（false は前の映像）
+    pub incoming: bool,
+    /// 場面を動かす所（`Over::view`）
+    pub view: Option<crate::wide::View>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,8 +109,11 @@ pub struct Layer {
     /// プッシュのずらし（横。タイムラインの画素）。変形のあと、映像のエフェクトを掛けた結果をずらす（ワイプの見える範囲・ガラスの破片と同じく、
     /// エフェクトの後に掛ける。A106）。エフェクトのないレイヤーでは変形の x に足すのと同じ
     pub push: f64,
-    /// ガラスが割れるトランジションの進み具合（0→1）。破片にして over で重ねる（`crate::shatter`）
-    pub shatter: Option<f32>,
+    /// 前の映像を形にして、次の映像の上に重ねるトランジションの途中（ガラスが割れる・ページめくりなど。`TransitionKind::is_over`）
+    pub over: Option<Over>,
+    /// 飾りのあるトランジションの切り分け（色補正・エフェクトを掛けた結果に掛ける）。ふつうは 1 つまで。短いクリップの頭と末尾の
+    /// 両方に掛かる所だけ 2 つ
+    pub reveal: Vec<Reveal>,
     /// 色補正（クリップの `color`。何もしない値なら None）
     pub color: Option<lemonteavideo_core::ColorCorrection>,
     /// クロマキー（クリップの `chroma_key`）。色補正より先に掛ける
@@ -126,17 +165,21 @@ pub struct TrackFrame {
 
 /// フレームの合成に使う素材の ID (ネスト・トラックマットの中も含む。重複は除く)
 pub fn frame_media_ids(frames: &[TrackFrame]) -> Vec<String> {
+    fn one(c: &LayerContent, out: &mut Vec<String>) {
+        match c {
+            LayerContent::Media { media_id, .. } => {
+                if !out.contains(media_id) {
+                    out.push(media_id.clone());
+                }
+            }
+            LayerContent::Nested { frames, .. } => walk_frames(frames, out),
+            LayerContent::Vr { inner, .. } | LayerContent::Sphere { inner, .. } | LayerContent::Eye { inner, .. } => one(inner, out),
+            _ => {}
+        }
+    }
     fn walk(layers: &[Layer], out: &mut Vec<String>) {
         for l in layers {
-            match &l.content {
-                LayerContent::Media { media_id, .. } => {
-                    if !out.contains(media_id) {
-                        out.push(media_id.clone());
-                    }
-                }
-                LayerContent::Nested { frames, .. } => walk_frames(frames, out),
-                _ => {}
-            }
+            one(&l.content, out);
         }
     }
     fn walk_frames(frames: &[TrackFrame], out: &mut Vec<String>) {
@@ -446,9 +489,9 @@ fn identity_transform(t: &Transform) -> bool {
 /// 入ってくる側の重み（p: 0→1）
 fn curve_in(kind: TransitionKind, p: f32, cross: bool) -> f32 {
     match kind {
-        _ if kind.is_geometric() => 1.0,
+        _ if kind.is_geometric() || kind.is_decor() => 1.0,
         // 次の映像は破片の後ろにそのまま出ている
-        TransitionKind::GlassShatter => 1.0,
+        _ if kind.is_over() => 1.0,
         TransitionKind::CrossDissolve | TransitionKind::ConstantGain => p,
         TransitionKind::DipToBlack | TransitionKind::DipToWhite => {
             if cross {
@@ -491,6 +534,46 @@ fn clip_phase(track: &Track, i: usize, t: Rational, pick: fn(TransitionKind) -> 
     None
 }
 
+/// 飾りのあるトランジションの途中なら、その切り分け（`Layer::reveal`）。接するクリップのない端の最後の 1 フレーム（長さ `frame`）では、
+/// 進み具合を 1 にして消しきる（`clip_weight` と同じ）
+fn clip_reveals(track: &Track, i: usize, t: Rational, frame: Rational) -> Vec<Reveal> {
+    let c = &track.clips[i];
+    let prev_adj = i > 0 && track.clips[i - 1].end() == c.start;
+    let next = track.clips.get(i + 1).filter(|n| n.start == c.end());
+    let half = |tr: &Transition| Rational::new(tr.duration.num(), tr.duration.den() * 2);
+    let tf = t.as_f64();
+    let mut out = Vec::new();
+    let mut push = |tr: Transition, a: f64, incoming: bool, edge: bool| {
+        let d = tr.duration.as_f64();
+        let mut p = ((tf - a) / d) as f32;
+        if !tr.kind.is_decor() || !(0.0..1.0).contains(&p) {
+            return;
+        }
+        if edge && !incoming {
+            p = if t + frame >= c.end() { 1.0 } else { (p + (frame.as_f64() / d) as f32).min(1.0) };
+        } else if edge && t < c.start + frame {
+            p = 0.0;
+        }
+        out.push(Reveal { kind: tr.kind, p, incoming, view: None });
+    };
+    if let Some(tr) = c.transition_in {
+        push(tr, if prev_adj { (c.start - half(&tr)).as_f64() } else { c.start.as_f64() }, true, !prev_adj);
+    }
+    match next {
+        Some(n) => {
+            if let Some(tr) = n.transition_in {
+                push(tr, (c.end() - half(&tr)).as_f64(), false, false);
+            }
+        }
+        None => {
+            if let Some(tr) = c.transition_out {
+                push(tr, (c.end() - tr.duration).as_f64(), false, true);
+            }
+        }
+    }
+    out
+}
+
 /// ワイプの見える範囲（入ってくる側は p の分、出ていく側は残り）
 fn wipe_region(kind: TransitionKind, p: f32, incoming: bool) -> Option<[f32; 4]> {
     // 入ってくる側が見える範囲
@@ -516,7 +599,7 @@ fn wipe_region(kind: TransitionKind, p: f32, incoming: bool) -> Option<[f32; 4]>
 /// 出ていく側の重み（p: 0→1）
 fn curve_out(kind: TransitionKind, p: f32, cross: bool) -> f32 {
     match kind {
-        _ if kind.is_geometric() || kind.is_shatter() => 1.0,
+        _ if kind.is_geometric() || kind.is_over() || kind.is_decor() => 1.0,
         TransitionKind::CrossDissolve | TransitionKind::ConstantGain => 1.0 - p,
         TransitionKind::DipToBlack | TransitionKind::DipToWhite => {
             if cross {
@@ -535,7 +618,11 @@ fn set_grade_frame(frames: &mut [TrackFrame], n: u64) {
     for f in frames {
         for l in f.layers.iter_mut().chain(f.matte.iter_mut().flat_map(|(m, _)| m)) {
             l.grade_ctx.frame = n;
-            if let LayerContent::Nested { frames, .. } = &mut l.content {
+            let mut c = &mut l.content;
+            while let LayerContent::Vr { inner, .. } | LayerContent::Sphere { inner, .. } | LayerContent::Eye { inner, .. } = c {
+                c = inner;
+            }
+            if let LayerContent::Nested { frames, .. } = c {
                 set_grade_frame(frames, n);
             }
         }
@@ -580,11 +667,11 @@ impl<'a> TimelineView<'a> {
 
     /// 素材が静止画か、と拡大 100% が画面に収めた大きさの何倍か（`LayerContent::Media` の `native`）
     /// `stream` はクリップの映像トラック（`ClipSource::Media::stream_index`。None なら素材の映像トラック）
-    fn media_fit(&self, media_id: &str, stream: Option<u32>) -> (bool, f64) {
+    /// `(sw, sh)` は画面の大きさ（VR のタイムラインに置く平らな絵では、置く枠 `vr::canvas`）
+    fn media_fit(&self, media_id: &str, stream: Option<u32>, (sw, sh): (u32, u32)) -> (bool, f64) {
         // 映像の処理（インターレース解除・クロップ・画素の縦横比）のあとの大きさで
         let v = self.project.media(media_id).and_then(|m| m.stream_out(stream));
         let v = v.as_ref();
-        let (sw, sh) = (self.seq.settings.width, self.seq.settings.height);
         (v.is_some_and(|v| v.still), v.map(|v| lemonteavideo_core::native_ratio(v.width, v.height, sw, sh)).unwrap_or(1.0))
     }
 
@@ -598,12 +685,16 @@ impl<'a> TimelineView<'a> {
     /// クリップの映像レイヤー（素材時刻の計算とマルチカメラの解決）
     fn clip_layer(&self, c: &Clip, t: Rational, weight: f32) -> Option<Layer> {
         let local = c.local_time(t);
+        // VR のタイムラインでは、VR の映像でないものを、空間に浮かぶ画面として置く。中身は枠（`vr::canvas`）の中で評価し、`onto_sphere` で貼る
+        let sphere = self.seq.settings.vr;
+        let screen = self.is_screen(c);
+        let view = if screen { lemonteavideo_core::vr::canvas(self.seq.settings.width, self.seq.settings.height) } else { (self.seq.settings.width, self.seq.settings.height) };
         // 中を合成するアングルなら Some((マルチカメラ, 畳める素材 1 枚 `AngleContent::Corrected::single`))
         let mut angle_nested: Option<(&Sequence, Option<(String, f64)>)> = None;
         let content = match &c.source {
             // 映像が何本もあるファイルの別の映像トラックは、その番号を付けた鍵（`video_key`）で読む
             ClipSource::Media { media_id, stream_index } => {
-                let (still, native) = self.media_fit(media_id, *stream_index);
+                let (still, native) = self.media_fit(media_id, *stream_index, view);
                 // 逆再生なら素材の範囲を後ろから読む（`Clip::media_time_f64`）
                 let mut time = if c.reverse { c.media_time_f64(t.as_f64(), self.seq.settings.frame_secs()) } else { local.as_f64() };
                 // クリップの外（切れ目のトランジションで延ばした所）が素材の終わりを越えたら、最後のフレームで止めて出す
@@ -632,7 +723,7 @@ impl<'a> TimelineView<'a> {
                     AngleContent::Plain { key, time } => {
                         // 映像が何本もあるファイルの別の映像トラックは、その番号を付けた鍵（`video_key`）で読む
                         let (id, stream) = lemonteavideo_core::split_video_key(&key);
-                        let (still, native) = self.media_fit(id, stream);
+                        let (still, native) = self.media_fit(id, stream, view);
                         LayerContent::Media { media_id: key, time, still, native }
                     }
                     AngleContent::Corrected { frames, single } => {
@@ -656,9 +747,33 @@ impl<'a> TimelineView<'a> {
             // 文字の値（大きさ・色・縁取り・影など）のキーフレームは、この時刻の値
             ClipSource::Text { text, style } => LayerContent::Text { text: text.clone(), style: c.text_look_at(local.as_f64()).unwrap_or_else(|| style.clone()) },
         };
+        // VR の映像: 普通のタイムラインでは、このタイムラインの大きさの画面に切り出したもの（クリップの `vr`）、VR のタイムラインでは、
+        // 種類・縦横比・向きを合わせて貼ったものを中身にする（下の補正はその画面に掛かる）
+        let own = c.vr_at(local.as_f64()).filter(|v| v.kind.is_vr());
+        // 貼り直したとき、拡大の基準に使う元の絵の倍率（切り出しを付けていないクリップの拡大は、素材の画素が基準）
+        let mut globe = None;
+        let content = match content {
+            content @ (LayerContent::Media { .. } | LayerContent::Nested { .. }) if !screen && (own.is_some() || sphere.is_vr()) => {
+                let known = self.project.content_vr(&c.source);
+                let v = own.unwrap_or(lemonteavideo_core::vr::VrView::front(known));
+                let v = lemonteavideo_core::vr::VrView { kind: if known.is_vr() { known } else { v.kind }, ..v };
+                let native = self.shape_of(&content).map_or(1.0, |(w, h)| lemonteavideo_core::native_ratio(w, h, view.0, view.1));
+                if sphere.is_vr() && self.fits_globe(&content, &v, own.is_some()) {
+                    content
+                } else {
+                    angle_nested = None;
+                    globe = Some(if own.is_some() { 1.0 } else { native });
+                    self.vr_screen(c, content, v, local.as_f64())
+                }
+            }
+            content => content,
+        };
         // 拡大率: クリップの拡大は素材の解像度が基準（1 = 素材の 1 画素がタイムラインの 1 画素）。
         // 合成は「画面に収めた大きさ」が基準なので、ここで換算する
         let native = match &content {
+            // 空間に置く平らな絵は、枠に収めた大きさが 100%（枠の見える大きさを `VrView::fov` で決める）
+            _ if screen => 1.0,
+            _ if globe.is_some() => globe.unwrap_or(1.0),
             LayerContent::Media { native, .. } => *native,
             LayerContent::Nested { width, height, .. } => lemonteavideo_core::native_ratio(*width, *height, self.seq.settings.width, self.seq.settings.height),
             _ => 1.0,
@@ -670,15 +785,17 @@ impl<'a> TimelineView<'a> {
             animated
         } else {
             let mut tf = animated.unwrap_or(Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
-            tf.scale *= native;
+            // VR の映像を貼り直すときは、拡大を変えていなければ（100% か、画面に収めた大きさなら）ぴったり重ねる
+            if globe.is_none() || (tf.scale - 1.0).abs() > 1e-6 {
+                tf.scale *= native;
+            }
             Some(tf)
         };
         // 手ブレ補正（素材の映像のときだけ。マルチカメラはその時刻のアングルの素材に掛ける。中を合成するアングルは下で中の素材に）
         let transform = match (&c.stabilize_at(lf), &content) {
             // 別の映像トラック（鍵に番号が付いたもの）は、解析が素材の映像トラックのものなので掛けない
             (Some(st), LayerContent::Media { media_id, time, still: false, .. }) if lemonteavideo_core::split_video_key(media_id).1.is_none() => {
-                let st_ = &self.seq.settings;
-                crate::stabilize::apply(self.project, media_id, *time, st, user.as_ref(), st_.width as f64, st_.height as f64).or(user)
+                crate::stabilize::apply(self.project, media_id, *time, st, user.as_ref(), view.0 as f64, view.1 as f64).or(user)
             }
             _ => user,
         };
@@ -705,7 +822,7 @@ impl<'a> TimelineView<'a> {
         // (グループ化で中に写したグループも、外側で変えた補正が効く)、なければこのクリップのタイムラインのもの
         let grade_ctx = lemonteavideo_core::grade::GradeContext { frame: (lf * fps).round().max(0.0) as u64, ..lemonteavideo_core::grade::GradeContext::of(self.outer) };
         let groups = |g: &lemonteavideo_core::ColorCorrection| if self.outer.color_groups.iter().any(|x| x.id == g.group) { &self.outer.color_groups } else { &self.seq.settings.color_groups };
-        let layer = Layer { content, transform, weight, clip_id: c.id.clone(), region: None, push: 0.0, shatter: None, color: c.color_at(lf).map(|g| lemonteavideo_core::grade::with_group(&g, groups(&g))).filter(|g| !g.is_identity()), key: c.chroma_key_at(lf).map(|k| k.params()), grade_ctx, plugins,
+        let layer = Layer { content, transform, weight, clip_id: c.id.clone(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: c.color_at(lf).map(|g| lemonteavideo_core::grade::with_group(&g, groups(&g))).filter(|g| !g.is_identity()), key: c.chroma_key_at(lf).map(|k| k.params()), grade_ctx, plugins,
             fx: c.effects_at(lf),
             blend: c.blend,
             local: lf,
@@ -717,10 +834,10 @@ impl<'a> TimelineView<'a> {
         // 中のクリップの補正を付けた素材 1 枚にする (同じ絵。色補正のウィンドウ・粒子も同じ位置。CPU の合成で中の画面を作る分が要らない)
         let st = &self.seq.settings;
         let outer_plain = layer.color.is_none() && layer.key.is_none() && layer.fx.is_empty() && c.stabilize.is_none() && c.transform_at(lf).is_none_or(|t| identity_transform(&t));
-        if let (Some((key, time)), true, true) = (single, outer_plain, (width, height) == (st.width, st.height)) {
+        if let (Some((key, time)), true, true) = (single, outer_plain && !screen, (width, height) == (st.width, st.height)) {
             let inner = frames.pop().and_then(|mut f| f.layers.pop())?;
             let (id, stream) = lemonteavideo_core::split_video_key(&key);
-            let (still, native) = self.media_fit(id, stream);
+            let (still, native) = self.media_fit(id, stream, view);
             return Some(Layer { content: LayerContent::Media { media_id: key, time, still, native }, transform: inner.transform, color: inner.color, key: inner.key, grade_ctx: inner.grade_ctx, plugins: inner.plugins, fx: inner.fx, local: inner.local, ..layer });
         }
         // 外のクリップの手ブレ補正: 中の素材に、中のクリップの変形と合わせて掛ける (中の拡大・回転があっても揺れの分だけ打ち消す)。
@@ -737,7 +854,117 @@ impl<'a> TimelineView<'a> {
                 }
             }
         }
+        // マルチカメラが立体の VR なら、中の補正も片目ずつ
+        let frames = frames.into_iter().map(|f| crate::eyes::split(f, &mc.settings)).collect();
         Some(Layer { content: LayerContent::Nested { frames, width, height }, ..layer })
+    }
+
+    /// VR のタイムラインで、空間に浮かぶ平らな画面として置くクリップか（VR の映像でないもの。文字・画像・普通の動画）
+    fn is_screen(&self, c: &Clip) -> bool {
+        self.project.floats(self.seq, c)
+    }
+
+    /// 映像の元の大きさ（素材・グループ。分からなければ None）
+    fn shape_of(&self, content: &LayerContent) -> Option<(u32, u32)> {
+        match content {
+            LayerContent::Media { media_id, .. } => {
+                let (id, stream) = lemonteavideo_core::split_video_key(media_id);
+                self.project.media(id).and_then(|m| m.stream_out(stream)).map(|v| (v.width, v.height))
+            }
+            LayerContent::Nested { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        }
+    }
+
+    /// VR の映像を、そのまま画面いっぱいに置けば向きの合うものか（種類と縦横比がタイムラインと同じで、正面も直さない）。
+    /// `turned`: クリップに向きが付いている（拡大の基準が素材の画素でなくなるので、大きさも同じときだけ）
+    fn fits_globe(&self, content: &LayerContent, v: &lemonteavideo_core::vr::VrView, turned: bool) -> bool {
+        let st = &self.seq.settings;
+        let same = self.shape_of(content).is_none_or(|(w, h)| {
+            let (a, b) = (w as f64 * st.height as f64, h as f64 * st.width as f64);
+            (a - b).abs() <= a.max(b) * 0.002 && (!turned || (w, h) == (st.width, st.height))
+        });
+        v.kind == st.vr && same && v.yaw % 360.0 == 0.0 && v.pitch == 0.0 && v.roll % 360.0 == 0.0
+    }
+
+    /// VR のタイムラインで、平らな絵のレイヤーを空間に置く（`crate::sphere`）。クリップのない単色・飾りは、まわりの絵が全部平らなら同じ画面の中に。
+    /// `clips` はレイヤーの元のクリップを含む範囲
+    fn onto_sphere(&self, clips: &[Clip], layers: Vec<Layer>) -> Vec<Layer> {
+        use lemonteavideo_core::vr::VrView;
+        let views: Vec<Option<VrView>> = layers
+            .iter()
+            .map(|l| {
+                let c = clips.iter().find(|c| c.id == l.clip_id)?;
+                self.is_screen(c).then(|| c.vr_at(l.local).filter(|v| v.kind.is_flat()).unwrap_or(VrView::screen()))
+            })
+            .collect();
+        let flat = layers.iter().zip(&views).all(|(l, v)| l.clip_id.is_empty() || v.is_some());
+        let Some(shared) = views.iter().flatten().next().copied() else { return layers };
+        let st = &self.seq.settings;
+        let canvas = lemonteavideo_core::vr::canvas(st.width, st.height);
+        // 窓の形で切り分けるトランジションがずれないように、同じトラックの絵は同じ広さで合成する
+        let m = layers.iter().zip(&views).filter(|(l, v)| v.is_some() || (flat && l.clip_id.is_empty())).map(|(l, v)| crate::sphere::reach(l, canvas, v.unwrap_or(shared).fov)).fold(1.0, f64::max);
+        let even = |v: u32| (((v as f64 * m / 2.0).round() as u32) * 2).max(2);
+        let size = (even(canvas.0), even(canvas.1));
+        layers
+            .into_iter()
+            .zip(views)
+            .map(|(mut l, v)| {
+                let Some(view) = v.or(Some(shared).filter(|_| flat && l.clip_id.is_empty())) else { return l };
+                if m != 1.0 {
+                    if !matches!(l.content, LayerContent::Text { .. } | LayerContent::Solid(_) | LayerContent::Decor { .. }) {
+                        l.transform.get_or_insert(Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 }).scale /= m;
+                    }
+                    if let LayerContent::Media { native, .. } = &mut l.content {
+                        *native /= m;
+                    }
+                    l.region = l.region.map(|r| r.map(|v| ((v as f64 - 0.5) / m + 0.5) as f32));
+                }
+                let (weight, blend) = (std::mem::replace(&mut l.weight, 1.0), std::mem::take(&mut l.blend));
+                // 下の映像を読む文字は、貼ったあとの絵で、下のトラックを読む
+                let (below, fx) = std::mem::take(&mut l.fx).into_iter().partition(|e| e.kind == lemonteavideo_core::effects::EffectKind::TextBackdrop);
+                l.fx = fx;
+                let outer = Layer { content: LayerContent::Solid([0; 4]), transform: None, weight, clip_id: l.clip_id.clone(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: l.grade_ctx.clone(), plugins: Vec::new(), fx: below, blend, local: l.local };
+                let inner = LayerContent::Nested { frames: vec![TrackFrame { track_id: String::new(), layers: vec![l], matte: None }], width: size.0, height: size.1 };
+                Layer { content: LayerContent::Sphere { inner: Box::new(inner), map: crate::sphere::Map::Screen { canvas: canvas.0, ipd: st.vr_ipd }, view, onto: st.vr, size }, ..outer }
+            })
+            .collect()
+    }
+
+    /// クリップ `c` の中身（素材・グループの VR の映像）を、このタイムラインと同じ大きさの画面に写したもの: 普通のタイムラインでは、向き `view` で
+    /// 切り出した画面、VR のタイムラインでは、種類と向きを合わせて貼り直した絵
+    fn vr_screen(&self, c: &Clip, content: LayerContent, view: lemonteavideo_core::vr::VrView, local: f64) -> LayerContent {
+        let st = &self.seq.settings;
+        let (inner, size, plugins) = match content {
+            LayerContent::Media { media_id, time, still, .. } => {
+                let (id, stream) = lemonteavideo_core::split_video_key(&media_id);
+                let size = self.project.media(id).and_then(|m| m.stream_out(stream)).map_or((0, 0), |v| (v.width, v.height));
+                let fps = st.frame_rate.as_f64().max(1.0);
+                let plugins = plugin_fx(c, &c.video_plugins, local, "v").into_iter().map(|f| PluginFx { fps, seq: (st.width, st.height), ..f }).collect();
+                (LayerContent::Media { media_id: lemonteavideo_core::vr_key(&media_id), time, still, native: 1.0 }, size, plugins)
+            }
+            LayerContent::Nested { width, height, .. } => (content, (width, height), Vec::new()),
+            other => (other, (0, 0), Vec::new()),
+        };
+        let inner = Box::new(inner);
+        let layer = Layer {
+            content: if st.vr.is_vr() { LayerContent::Sphere { inner, map: crate::sphere::Map::Globe, view, onto: st.vr, size } } else { LayerContent::Vr { inner, view, size } },
+            transform: None,
+            weight: 1.0,
+            clip_id: c.id.clone(),
+            region: None,
+            push: 0.0,
+            over: None,
+            reveal: Vec::new(),
+            color: None,
+            key: None,
+            grade_ctx: lemonteavideo_core::grade::GradeContext::of(self.outer),
+            plugins,
+            fx: Vec::new(),
+            blend: Default::default(),
+            local,
+        };
+        LayerContent::Nested { frames: vec![TrackFrame { track_id: String::new(), layers: vec![layer], matte: None }], width: st.width, height: st.height }
     }
 
     /// マルチカメラ `mc` のアングル `angle` の、ネスト内の時刻 `local` の映像。アングルのトラックだけを、
@@ -768,7 +995,8 @@ impl<'a> TimelineView<'a> {
                     && l.weight >= 1.0
                     && l.region.is_none()
                     && l.push == 0.0
-                    && l.shatter.is_none()
+                    && l.over.is_none()
+                    && l.reveal.is_empty()
                     && l.blend.is_normal()
                     && l.fx.is_empty()
                     && l.transform.as_ref().is_none_or(|t| t.x == 0.0 && t.y == 0.0 && t.rotation_deg == 0.0 && t.opacity == 1.0 && !t.has_aspect())
@@ -800,6 +1028,8 @@ impl<'a> TimelineView<'a> {
         let mut dip: Option<TransitionKind> = None;
         // 割れた破片（入ってくる側の上に over で重ねるので最後に足す）
         let mut shards: Vec<Layer> = Vec::new();
+        // 飾りのあるトランジションの光と粒（切り分けた映像の上に重ねるので、いちばん最後に足す）
+        let mut decor: Vec<Reveal> = Vec::new();
         for i in lo..hi {
             // 無効のクリップは映さない（置いてある場所は空きと同じ。前後のクリップのトランジションは何もないところへのフェードになる）
             if track.clips[i].disabled {
@@ -832,19 +1062,27 @@ impl<'a> TimelineView<'a> {
                         // ずらしは合成で、エフェクトを掛けた結果に掛ける (A106)
                         l.push = dx;
                     }
-                    // ガラスが割れる: 出ていく側は破片に、入ってくる側は何もせずそのまま (破片の後ろに見える)。
+                    // ガラスが割れる・ページめくりなど: 出ていく側は破片やページに、入ってくる側は何もせずそのまま (破片の後ろに見える)。
                     // 前に接するクリップがないとき (フェードイン) は、黒い画面が割れて現れる
-                    if let Some((_, p, incoming)) = clip_phase(track, i, t, TransitionKind::is_shatter) {
+                    if let Some((kind, p, incoming)) = clip_phase(track, i, t, TransitionKind::is_over) {
+                        let over = Some(Over { kind, p, view: None });
                         if incoming {
                             let prev_adj = i > 0 && track.clips[i - 1].end() == c.start;
                             if !prev_adj {
                                 // 合成モードはクリップのもの (トラックの合成モードは重みの一番大きいレイヤーのものなので、通常にすると途中で切り替わる)
-                                shards.push(Layer { content: LayerContent::Solid([0, 0, 0, 255]), transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, shatter: Some(p), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: c.blend, local: 0.0 });
+                                shards.push(Layer { content: LayerContent::Solid([0, 0, 0, 255]), transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: c.blend, local: 0.0 });
                             }
                         } else {
-                            l.shatter = Some(p);
+                            l.over = over;
                             shards.push(l);
                             continue;
+                        }
+                    }
+                    // 流れ星・ハートなど: 前後の映像を窓の形で切り分け、上に光と粒を重ねる
+                    l.reveal = clip_reveals(track, i, t, self.frame);
+                    for r in &l.reveal {
+                        if !decor.iter().any(|d| (d.kind, d.p) == (r.kind, r.p)) {
+                            decor.push(*r);
                         }
                     }
                     layers.push(l);
@@ -854,7 +1092,7 @@ impl<'a> TimelineView<'a> {
         // クリップの端 (接するクリップがない側) の黒 / 白を経由: フェードで足りない分をその色で埋める
         if black_gap < 1.0 && layers.len() <= 1 {
             if let Some((col, blend)) = edge_dip(track, t) {
-                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, shatter: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
+                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
                 dip = None;
             }
         }
@@ -870,10 +1108,16 @@ impl<'a> TimelineView<'a> {
             if let (Some(w), Some(col)) = (cut, kind.dip_color()) {
                 // 合成モードは今見えている側のクリップのもの (トラックの合成モードが途中で通常に切り替わらないように)
                 let blend = if t < w[1].start { w[0].blend } else { w[1].blend };
-                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, shatter: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
+                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
             }
         }
         layers.extend(shards);
+        for r in decor {
+            layers.push(Layer { content: LayerContent::Decor { kind: r.kind, p: r.p, view: r.view }, transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 });
+        }
+        if self.seq.settings.vr.is_vr() && !layers.is_empty() {
+            layers = self.onto_sphere(&track.clips[lo..hi], layers);
+        }
         layers
     }
 
@@ -899,13 +1143,22 @@ impl<'a> TimelineView<'a> {
                 let mut layers: Vec<Layer> = self.track_layers(mt, tr).into_iter().filter(|l| !l.clip_id.is_empty()).collect();
                 // マットの素材が本体より少し短いとき（録画の最後の 1 フレームなど。`CreateGroup` が本体の長さに延ばす）は、最後のマットを続ける
                 for l in &mut layers {
-                    if let LayerContent::Media { media_id, time, still: false, .. } = &mut l.content {
+                    let content = match &mut l.content {
+                        // VR のタイムラインの空間に置いた平らな絵
+                        LayerContent::Sphere { inner, map: crate::sphere::Map::Screen { .. }, .. } => match &mut **inner {
+                            LayerContent::Nested { frames, .. } => &mut frames[0].layers[0].content,
+                            c => c,
+                        },
+                        c => c,
+                    };
+                    if let LayerContent::Media { media_id, time, still: false, .. } = content {
                         *time = time.min(self.last_frame(lemonteavideo_core::split_video_key(media_id).0).unwrap_or(f64::MAX)).max(0.0);
                     }
                 }
                 Some((layers, m.mode))
             });
-            out.push(TrackFrame { track_id: track.id.clone(), layers, matte });
+            // 立体の VR: エフェクト・トランジションなどは片目ずつ掛ける
+            out.push(crate::eyes::split(TrackFrame { track_id: track.id.clone(), layers, matte }, &self.seq.settings));
         }
         // 粒子の模様はいちばん外側のタイムラインのフレームの番号で変える（クリップの中の時刻だと、逆再生・停止・同じ素材の
         // 切れ目で同じ模様が出たり、止まったりした）
@@ -1254,6 +1507,7 @@ mod tests {
                 alpha: None,
                 still: false,
                 color_space: None, scan: None, sample_aspect: None, hdr: None,
+                vr: Default::default(), turn: Default::default(),
             }),
             audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
         }
@@ -1334,6 +1588,135 @@ mod tests {
         assert!(v.audio_at_sample(4 * 48000 + 5, 48000).is_empty());
     }
 
+    /// VR の切り出し: 素材を、タイムラインの大きさの画面に写したものになる。向きはその時刻のキーフレームの値。位置・大きさ・エフェクトは
+    /// 写した画面に掛かり、手ブレ補正は掛からない。マルチカメラの中のクリップでも、外のクリップでも効く
+    #[test]
+    fn vr_clip_is_a_screen() {
+        use lemonteavideo_core::keyframe::{Keyframe, Param};
+        use lemonteavideo_core::vr::{Vr, VrView};
+        let hd = SequenceSettings { width: 1920, height: 1080, edit_extended: true, ..Default::default() };
+        let mut ed = Editor::new(Project::new("t", hd.clone()));
+        let m = ed.apply(Command::AddMedia { path: "a".into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+        let na = |yaw: Option<f64>| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: yaw.map(|yaw| VrView { yaw, ..VrView::front(Vr::Full) }) };
+        let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(Some(0.0)), na(Some(120.0)), na(None)], settings: Some(hd) }).unwrap().created[0].clone();
+        let o = ed.apply(Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc.clone(), audio_mode: Default::default() }).unwrap();
+        let (seq, vt) = (o.created[0].clone(), o.created[1].clone());
+        let an: Vec<String> = ed.project.sequence(&mc).unwrap().angles().iter().map(|a| a.id.clone()).collect();
+        for (t, a) in [(20, 1), (40, 2)] {
+            ed.apply(Command::SwitchAngleAt { timeline_id: seq.clone(), track_id: vt.clone(), at: Rational::integer(t), angle_id: an[a].clone() }).unwrap();
+        }
+        // いちばん中の VR の画面: (素材の鍵, 時刻, 向き, 画面の大きさ)
+        fn screen(l: &Layer) -> Option<(String, f64, VrView, (u32, u32))> {
+            let LayerContent::Nested { frames, width, height } = &l.content else { return None };
+            let inner = &frames[0].layers[0];
+            match &inner.content {
+                LayerContent::Vr { inner: c, view, .. } => match &**c {
+                    LayerContent::Media { media_id, time, .. } => Some((media_id.clone(), *time, *view, (*width, *height))),
+                    other => panic!("{other:?}"),
+                },
+                _ => screen(inner),
+            }
+        }
+        let at = |ed: &Editor, t: f64| TimelineView::new(&ed.project, &seq).unwrap().frame_at(t);
+        let key = lemonteavideo_core::vr_key(&m);
+        let (k, t, v, size) = screen(&at(&ed, 10.0)[0].layers[0]).expect("1 台目");
+        assert_eq!((k.as_str(), t, v.yaw, size), (key.as_str(), 10.0, 0.0, (1920, 1080)));
+        assert_eq!(screen(&at(&ed, 30.0)[0].layers[0]).map(|s| (s.1, s.2.yaw)), Some((30.0, 120.0)));
+        // 切り出さないアングルは、素材のまま
+        assert!(matches!(&at(&ed, 50.0)[0].layers[0].content, LayerContent::Media { media_id, .. } if *media_id == m));
+        assert_eq!(frame_media_ids(&at(&ed, 10.0)), [key.clone()]);
+        assert_eq!(crate::media_path(&ed.project, &key, false), Some("a".into()));
+        // 中のクリップの向きを、キーフレームで動かす
+        let inner = ed.project.sequence(&mc).unwrap().tracks[0].clips[0].id.clone();
+        let keys = vec![Keyframe::new(Rational::ZERO, 0.0), Keyframe::new(Rational::integer(20), 90.0)];
+        ed.apply(Command::SetClipKeyframes { timeline_id: mc.clone(), clip_id: inner, param: Param::VrYaw, keyframes: keys }).unwrap();
+        assert_eq!(screen(&at(&ed, 10.0)[0].layers[0]).map(|s| s.2.yaw), Some(45.0));
+        // 外のクリップで切り出す: 中のアングル (ここでは素材のまま) を写し、変形は写した画面に掛かる。手ブレ補正は掛からない
+        let c = ed.project.sequence(&seq).unwrap().tracks[0].clips[2].id.clone();
+        ed.apply(Command::SetClipVr { timeline_id: seq.clone(), clip_id: c.clone(), vr: Some(VrView { pitch: 10.0, ..VrView::front(Vr::Full) }) }).unwrap();
+        ed.apply(Command::SetClipStabilize { timeline_id: seq.clone(), clip_id: c.clone(), stabilize: Some(Default::default()) }).unwrap();
+        ed.apply(Command::SetClipTransform { timeline_id: seq.clone(), clip_id: c, transform: Some(Transform { x: 100.0, y: 0.0, scale: 0.5, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 }) }).unwrap();
+        let f = at(&ed, 50.0);
+        let l = &f[0].layers[0];
+        assert_eq!(screen(l).map(|s| (s.0, s.2.pitch, s.3)), Some((key, 10.0, (1920, 1080))));
+        assert_eq!(l.transform.as_ref().map(|t| (t.x, t.scale)), Some((100.0, 0.5)));
+    }
+
+    /// VR のタイムライン: VR の素材はそのまま（種類・大きさが違えば貼り直す）、ほかは空間に浮かぶ画面。拡大は枠に収めた大きさが基準
+    #[test]
+    fn vr_timeline_layers() {
+        use crate::sphere::Map;
+        use lemonteavideo_core::vr::{Vr, VrView};
+        let mut ed = Editor::new(Project::new("t", SequenceSettings { width: 640, height: 360, vr: Vr::HalfLeftRight, color_extended: true, ..Default::default() }));
+        let add = |ed: &mut Editor, w: u32, h: u32, vr: Option<Vr>| {
+            let mut i = info();
+            (i.video.as_mut().unwrap().width, i.video.as_mut().unwrap().height) = (w, h);
+            let m = ed.apply(Command::AddMedia { path: "a".into(), info: Some(i), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+            if vr.is_some() {
+                ed.apply(Command::SetMediaVr { media_id: m.clone(), vr }).unwrap();
+            }
+            m
+        };
+        let (own, other, wide, flat) = (add(&mut ed, 640, 360, Some(Vr::HalfLeftRight)), add(&mut ed, 640, 360, Some(Vr::Full)), add(&mut ed, 800, 400, Some(Vr::HalfLeftRight)), add(&mut ed, 1920, 1080, None));
+        let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
+        let t = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V".into() }).unwrap().created[0].clone();
+        let mut at = 0;
+        let mut put = |ed: &mut Editor, source: ClipSource| {
+            at += 10;
+            ed.apply(Command::AddClip { timeline_id: s.clone(), track_id: t.clone(), source, start: Rational::integer(at - 10), source_in: Rational::ZERO, duration: Rational::integer(10), link: None }).unwrap().created[0].clone()
+        };
+        let media = |id: &String| ClipSource::Media { media_id: id.clone(), stream_index: None };
+        let c: Vec<String> = [media(&own), media(&other), media(&wide), media(&flat), ClipSource::Text { text: "a".into(), style: Default::default() }].into_iter().map(|x| put(&mut ed, x)).collect();
+        let one = |ed: &Editor, t: f64| {
+            let f = TimelineView::new(&ed.project, &s).unwrap().frame_at(t);
+            assert_eq!(f[0].layers.len(), 1);
+            f[0].layers[0].clone()
+        };
+        // 貼り直す・置くもの: (貼り方, 向き, 中の 1 枚)
+        let sphere = |l: &Layer| -> Option<(Map, VrView, Option<Layer>)> {
+            let c = match &l.content {
+                LayerContent::Nested { frames, .. } => &frames[0].layers[0].content,
+                c => c,
+            };
+            let LayerContent::Sphere { inner, map, view, onto, .. } = c else { return None };
+            assert_eq!(*onto, Vr::HalfLeftRight);
+            Some((*map, *view, if let LayerContent::Nested { frames, .. } = &**inner { Some(frames[0].layers[0].clone()) } else { None }))
+        };
+        assert!(matches!(one(&ed, 5.0).content, LayerContent::Media { .. }));
+        for (t, kind) in [(15.0, Vr::Full), (25.0, Vr::HalfLeftRight)] {
+            let l = one(&ed, t);
+            let (map, view, _) = sphere(&l).unwrap();
+            assert_eq!((map, view), (Map::Globe, VrView::front(kind)));
+            assert!(l.transform.is_none_or(|t| t.scale == 1.0));
+        }
+        let (map, view, inner) = sphere(&one(&ed, 35.0)).unwrap();
+        let inner = inner.unwrap();
+        assert_eq!((map, view), (Map::Screen { canvas: 640, ipd: 64.0 }, VrView::screen()));
+        assert!(inner.transform.is_none() && matches!(inner.content, LayerContent::Media { native: 3.0, .. }) && inner.weight == 1.0, "{inner:?}");
+        assert!(matches!(sphere(&one(&ed, 45.0)).unwrap().2.unwrap().content, LayerContent::Text { .. }));
+        // 枠からはみ出す大きさなら、広い範囲で合成する。置き方・フェードは外側に
+        ed.apply(Command::SetClipTransform { timeline_id: s.clone(), clip_id: c[3].clone(), transform: Some(Transform { x: 0.0, y: 0.0, scale: 1.8, rotation_deg: 0.0, opacity: 0.5, aspect_x: 1.0, aspect_y: 1.0 }) }).unwrap();
+        ed.apply(Command::SetClipVr { timeline_id: s.clone(), clip_id: c[3].clone(), vr: Some(VrView { yaw: 40.0, distance: 1.0, ..VrView::screen() }) }).unwrap();
+        ed.apply(Command::SetClipTransition { timeline_id: s.clone(), clip_id: c[4].clone(), edge: TransitionEdge::Out, audio: false, transition: Some(Transition { kind: TransitionKind::DipToBlack, duration: Rational::integer(2) }) }).unwrap();
+        let (_, view, inner) = sphere(&one(&ed, 35.0)).unwrap();
+        let inner = inner.unwrap();
+        assert!(view.yaw == 40.0 && inner.transform.as_ref().is_some_and(|t| (t.scale - 0.9).abs() < 1e-9 && t.opacity == 0.5) && matches!(inner.content, LayerContent::Media { native: 1.5, .. }), "{view:?} {inner:?}");
+        let f = TimelineView::new(&ed.project, &s).unwrap().frame_at(49.0);
+        assert!(f[0].layers.len() == 2 && f[0].layers.iter().all(|l| sphere(l).is_some_and(|x| x.0 == Map::Screen { canvas: 640, ipd: 64.0 })) && (f[0].layers.iter().map(|l| l.weight).sum::<f32>() - 1.0).abs() < 1e-6, "{:?}", f[0].layers);
+        // 下の映像を読む文字は、貼ったあとの絵に付ける（枠の中には、読む下の絵がない）
+        let below = lemonteavideo_core::effects::VideoEffect::new(lemonteavideo_core::effects::EffectKind::TextBackdrop, 1);
+        ed.apply(Command::SetClipEffects { timeline_id: s.clone(), clip_id: c[4].clone(), effects: vec![below] }).unwrap();
+        let l = one(&ed, 45.0);
+        assert!(l.fx.len() == 1 && sphere(&l).unwrap().2.unwrap().fx.is_empty(), "{l:?}");
+        // 正面を直した VR の素材。タイムラインを普通に戻すと、平らな絵の置き方は効かない
+        ed.apply(Command::SetClipVr { timeline_id: s.clone(), clip_id: c[0].clone(), vr: Some(VrView { yaw: 10.0, ..VrView::front(Vr::Full) }) }).unwrap();
+        assert_eq!(sphere(&one(&ed, 5.0)).map(|x| (x.0, x.1.kind, x.1.yaw)), Some((Map::Globe, Vr::HalfLeftRight, 10.0)));
+        let st = SequenceSettings { vr: Vr::Flat, ..ed.project.sequences[0].settings.clone() };
+        ed.apply(Command::SetTimelineSettings { timeline_id: s.clone(), settings: st, adjust: None }).unwrap();
+        assert!(matches!(one(&ed, 35.0).content, LayerContent::Media { native: 3.0, .. }) && matches!(one(&ed, 45.0).content, LayerContent::Text { .. }));
+        assert!(matches!(&one(&ed, 5.0).content, LayerContent::Nested { frames, .. } if matches!(frames[0].layers[0].content, LayerContent::Vr { .. })));
+    }
+
     #[test]
     fn multicam_eval() {
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
@@ -1343,8 +1726,8 @@ mod tests {
             .apply(Command::CreateMulticam {
                 name: "mc".into(),
                 angles: vec![
-                    NewAngle { media_id: m1.clone(), name: None, offset: Rational::integer(0) },
-                    NewAngle { media_id: m2.clone(), name: None, offset: Rational::integer(5) },
+                    NewAngle { media_id: m1.clone(), name: None, offset: Rational::integer(0), vr: None },
+                    NewAngle { media_id: m2.clone(), name: None, offset: Rational::integer(5), vr: None },
                 ],
                 settings: None,
             })
@@ -1385,8 +1768,8 @@ mod tests {
         assert_eq!(v.video_at(61.0), Some((m2.clone(), 54.0)));
         assert_eq!(v.audio_at(61.0)[0].media_time, 54.0);
         assert!(v.boundaries().contains(&60.0), "音声を読み直す切れ目");
-        // クリップの位置と長さはそのまま（中の素材だけずれる）
-        assert_eq!(ed.project.sequence_duration(ed.project.sequence(&mc).unwrap()), Rational::integer(105));
+        // クリップの頭はそのまま（中の素材だけずれる）。素材の終わりまで使っている最後のクリップの終わりは、素材の終わりに付いて動く
+        assert_eq!(ed.project.sequence_duration(ed.project.sequence(&mc).unwrap()), Rational::integer(107));
         // つなげ直すと元の同期位置（5 秒）に戻る
         let right = ed.project.sequence(&mc).unwrap().angle_at(&a2, Rational::integer(61)).unwrap().clip_id;
         ed.apply(Command::JoinClips { timeline_id: mc.clone(), clip_id: right }).unwrap();
@@ -1404,7 +1787,7 @@ mod tests {
         let mc = ed
             .apply(Command::CreateMulticam {
                 name: "mc".into(),
-                angles: vec![NewAngle { media_id: m1.clone(), name: None, offset: Rational::integer(0) }, NewAngle { media_id: m2.clone(), name: None, offset: Rational::integer(5) }],
+                angles: vec![NewAngle { media_id: m1.clone(), name: None, offset: Rational::integer(0), vr: None }, NewAngle { media_id: m2.clone(), name: None, offset: Rational::integer(5), vr: None }],
                 settings: None,
             })
             .unwrap()
@@ -1440,7 +1823,7 @@ mod tests {
         two.audio.push(AudioInfo { stream_index: 2, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None });
         let m1 = ed.apply(Command::AddMedia { path: "a".into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let m2 = ed.apply(Command::AddMedia { path: "b".into(), info: Some(two), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-        let na = |m: &String| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO };
+        let na = |m: &String| NewAngle { media_id: m.clone(), name: None, offset: Rational::ZERO, vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(&m1), na(&m2)], settings: None }).unwrap().created[0].clone();
         let a2 = ed.project.sequence(&mc).unwrap().angles()[1].id.clone();
         let seq = ed.apply(Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc.clone(), audio_mode: MulticamAudioMode::Angle(a2.clone()) }).unwrap().created[0].clone();
@@ -1461,7 +1844,7 @@ mod tests {
         let add = |ed: &mut Editor, p: &str| ed.apply(Command::AddMedia { path: p.into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let (m1, m2) = (add(&mut ed, "a"), add(&mut ed, "b"));
         // 音声の同期で、1 台目が 1/48000 秒だけ後ろ
-        let na = |m: &String, o: Rational| NewAngle { media_id: m.clone(), name: None, offset: o };
+        let na = |m: &String, o: Rational| NewAngle { media_id: m.clone(), name: None, offset: o, vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(&m1, Rational::new(1, 48000)), na(&m2, Rational::ZERO)], settings: None }).unwrap().created[0].clone();
         let a1 = ed.project.sequence(&mc).unwrap().angles()[0].id.clone();
         let seq = ed.apply(Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc.clone(), audio_mode: MulticamAudioMode::Angle(a1) }).unwrap().created[0].clone();
@@ -1483,7 +1866,7 @@ mod tests {
         let mut ao = info();
         ao.video = None;
         let m3 = add(&mut ed, "c", ao);
-        let na = |m: &String, o: i64| NewAngle { media_id: m.clone(), name: None, offset: Rational::integer(o) };
+        let na = |m: &String, o: i64| NewAngle { media_id: m.clone(), name: None, offset: Rational::integer(o), vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(&m1, 0), na(&m2, 0), na(&m3, 2)], settings: None }).unwrap().created[0].clone();
         let a = ed.project.sequence(&mc).unwrap().angles();
         assert_eq!(a.iter().map(|x| (x.has_video, x.audio.enabled)).collect::<Vec<_>>(), vec![(true, true), (true, false), (false, false)]);
@@ -1550,7 +1933,7 @@ mod tests {
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m1 = ed.apply(Command::AddMedia { path: "a".into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let m2 = ed.apply(Command::AddMedia { path: "b".into(), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
-        let na = |m: &String| NewAngle { media_id: m.clone(), name: None, offset: Rational::integer(0) };
+        let na = |m: &String| NewAngle { media_id: m.clone(), name: None, offset: Rational::integer(0), vr: None };
         let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles: vec![na(&m1), na(&m2)], settings: None }).unwrap().created[0].clone();
         let o = ed.apply(Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc.clone(), audio_mode: MulticamAudioMode::FollowVideo }).unwrap();
         let (seq, vt) = (o.created[0].clone(), o.created[1].clone());
@@ -1812,6 +2195,40 @@ mod tests {
 
     /// ガラスが割れる: 切れ目では前のクリップが破片 (最後に重ねる)、次のクリップはそのまま。
     /// 前に接するクリップがないときは黒い画面が割れる
+    /// 流れ星・ハートなど: 前後の映像に切り分け（同じ進み具合）が付き、いちばん上に光と粒が 1 枚乗る。端では片方だけで、最後のコマは消えきる
+    #[test]
+    fn festive_transition() {
+        let (mut ed, seq, vt, _) = two_clips();
+        let [c1, c2] = [0, 1].map(|i| ed.project.sequence(&seq).unwrap().track(&vt).unwrap().clips[i].id.clone());
+        let kind = TransitionKind::Hearts;
+        let tr = |d: i64| Some(Transition { kind, duration: Rational::integer(d) });
+        ed.apply(Command::SetClipTransition { timeline_id: seq.clone(), clip_id: c2.clone(), edge: TransitionEdge::In, audio: false, transition: tr(2) }).unwrap();
+        let v = TimelineView::new(&ed.project, &seq).unwrap();
+        let cut = v.project.sequence(&seq).unwrap().tracks[0].clips[1].start.as_f64();
+        let ls = v.frame_at(cut - 0.5)[0].layers.clone();
+        assert_eq!(ls.len(), 3, "{ls:?}");
+        assert_eq!((ls[0].clip_id.as_str(), ls[0].reveal.clone()), (c1.as_str(), vec![Reveal { kind, p: 0.25, incoming: false, view: None }]));
+        assert_eq!((ls[1].clip_id.as_str(), ls[1].reveal.clone()), (c2.as_str(), vec![Reveal { kind, p: 0.25, incoming: true, view: None }]));
+        assert_eq!((ls[2].content.clone(), ls[2].clip_id.as_str()), (LayerContent::Decor { kind, p: 0.25, view: None }, ""));
+        assert!(ls.iter().all(|l| l.weight == 1.0));
+        // トランジションの外では何も付かない
+        assert!(v.frame_at(cut - 1.1)[0].layers.iter().all(|l| l.reveal.is_empty() && !matches!(l.content, LayerContent::Decor { .. })));
+        // 接するクリップのない末尾: 前の映像だけが切り分けられ、最後のコマで消えきる
+        ed.apply(Command::SetClipTransition { timeline_id: seq.clone(), clip_id: c2.clone(), edge: TransitionEdge::Out, audio: false, transition: tr(1) }).unwrap();
+        let v = TimelineView::new(&ed.project, &seq).unwrap();
+        let end = v.project.sequence(&seq).unwrap().tracks[0].clips[1].end();
+        let fps = v.sequence().settings.frame_rate;
+        let ls = v.frame_at_r(end - Rational::from_frames(1, fps))[0].layers.clone();
+        assert_eq!((ls.len(), ls[0].reveal.clone()), (2, vec![Reveal { kind, p: 1.0, incoming: false, view: None }]), "{ls:?}");
+        // 重ね方は、前半は前の映像、後半は次の映像のもの
+        for (at, want) in [(-0.5, 0), (0.5, 1)] {
+            ed.apply(Command::SetClipBlend { timeline_id: seq.clone(), clip_id: c1.clone(), blend: lemonteavideo_core::BlendMode::Screen }).unwrap();
+            let v = TimelineView::new(&ed.project, &seq).unwrap();
+            let f = v.frame_at(cut + at);
+            assert_eq!(crate::compose::track_blend(&f[0]), if want == 0 { lemonteavideo_core::BlendMode::Screen.code() } else { 0 }, "{at}");
+        }
+    }
+
     #[test]
     fn shatter_transition() {
         let (mut ed, seq, vt, _) = two_clips();
@@ -1822,19 +2239,19 @@ mod tests {
         let f = v.frame_at(10.0);
         let ls = &f[0].layers;
         assert_eq!(ls.len(), 2);
-        assert_eq!((ls[0].clip_id.as_str(), ls[0].shatter), (c2.as_str(), None));
-        assert_eq!(ls[1].shatter, Some(0.5));
+        assert_eq!((ls[0].clip_id.as_str(), ls[0].over), (c2.as_str(), None));
+        assert_eq!(ls[1].over, Some(Over { kind: TransitionKind::GlassShatter, p: 0.5, view: None }));
         assert_eq!(ls[1].weight, 1.0);
         // 次のクリップはそのまま (重み 1、変形はトランジションの外と同じ)
         assert_eq!(ls[0].weight, 1.0);
         assert_eq!(ls[0].transform, v.frame_at(11.5)[0].layers[0].transform);
-        assert!(v.frame_at(8.9)[0].layers.iter().all(|l| l.shatter.is_none()));
+        assert!(v.frame_at(8.9)[0].layers.iter().all(|l| l.over.is_none()));
         // フェードイン (前のクリップを消す)
         let c1 = ed.project.sequence(&seq).unwrap().track(&vt).unwrap().clips[0].id.clone();
         ed.apply(Command::DeleteClip { timeline_id: seq.clone(), clip_id: c1 }).unwrap();
         let v = TimelineView::new(&ed.project, &seq).unwrap();
         let ls = &v.frame_at(10.5)[0].layers;
-        assert!(matches!(ls.last().unwrap().content, LayerContent::Solid([0, 0, 0, 255])) && ls.last().unwrap().shatter == Some(0.25), "{ls:?}");
+        assert!(matches!(ls.last().unwrap().content, LayerContent::Solid([0, 0, 0, 255])) && ls.last().unwrap().over == Some(Over { kind: TransitionKind::GlassShatter, p: 0.25, view: None }), "{ls:?}");
     }
 
     #[test]

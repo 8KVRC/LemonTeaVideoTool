@@ -105,7 +105,7 @@ pub fn zoom(project: &Project, media_id: &str, media_time: f64, st: &Stabilize) 
 
 /// 素材の時刻のフレームの番号（合成が映すフレームと同じ選び方。`FRAME_EPS`）
 fn frame_index(media_time: f64, fps: f64) -> usize {
-    (media_time * fps + lemonteavideo_media::cursor::FRAME_EPS).floor().max(0.0) as usize
+    ((media_time + lemonteavideo_media::cursor::eps(1.0 / fps.max(1e-6))) * fps).floor().max(0.0) as usize
 }
 
 /// 素材 `media_id` の時刻 `media_time` に手ブレ補正を掛けた変形。`seq_w` / `seq_h` はシーケンスの大きさ。
@@ -251,7 +251,7 @@ mod tests {
         use lemonteavideo_core::command::{Command, Editor};
         use lemonteavideo_core::{Deinterlace, MediaInfo, SequenceSettings, SourceFx, TrackKind, VideoInfo};
         let r = Rational::integer;
-        let vi = |idx: u32| VideoInfo { stream_index: idx, audio_streams: Vec::new(), codec: "h264".into(), width: 1440, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None };
+        let vi = |idx: u32| VideoInfo { stream_index: idx, audio_streams: Vec::new(), codec: "h264".into(), width: 1440, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() };
         let info = MediaInfo { video_tracks: vec![vi(0), vi(1)], duration: r(100), video: Some(vi(0)), audio: vec![] };
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m = ed.apply(Command::AddMedia { path: "rec.ts".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
@@ -284,7 +284,7 @@ mod tests {
         use lemonteavideo_core::command::{Command, Editor};
         use lemonteavideo_core::{MediaInfo, SequenceSettings, VideoInfo};
         let r = Rational::integer;
-        let vi = VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None };
+        let vi = VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() };
         let path = format!("zoom-test-{}-{:?}.mov", std::process::id(), std::time::SystemTime::now());
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m = ed.apply(Command::AddMedia { path, info: Some(MediaInfo { video_tracks: vec![], duration: r(10), video: Some(vi), audio: vec![] }), proxy: None, fingerprint: None }).unwrap().created[0].clone();

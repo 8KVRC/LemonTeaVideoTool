@@ -59,9 +59,13 @@ impl ScopesUi {
         });
         let f = doc.preview.latest();
         let key = f.as_ref().map(|f| (f.serial, f.t.to_bits(), f.w, f.h)).unwrap_or_default();
-        if let Some(f) = f.as_ref().filter(|f| !f.rgba.is_empty() && f.rgba.len() >= (f.w * f.h * 4) as usize) {
-            if self.sample.as_ref().is_none_or(|(k, _)| *k != key) {
-                self.sample = Some((key, Sample::new(&f.rgba, f.w as usize, f.h as usize)));
+        if let Some(f) = f.as_ref().filter(|_| self.sample.as_ref().is_none_or(|(k, _)| *k != key)) {
+            let s = match &f.scope {
+                Some(s) => Some(Sample::new(&s.2, s.0 as usize, s.1 as usize)),
+                None => (!f.rgba.is_empty() && f.rgba.len() >= (f.w * f.h * 4) as usize).then(|| Sample::new(&f.rgba, f.w as usize, f.h as usize)),
+            };
+            if let Some(s) = s {
+                self.sample = Some((key, s));
             }
         }
         let area = ui.available_rect_before_wrap();

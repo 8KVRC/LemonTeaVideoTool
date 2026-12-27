@@ -18,6 +18,9 @@ mod bands;
 pub mod bitperfect;
 pub mod compose;
 pub mod custom;
+pub mod decor;
+pub mod festive;
+mod fruit;
 
 /// rayon の全体のプール（合成・文字の縁取り）のスレッドの数を決める（`cpu::compose_threads`。既定は rayon のまま）。
 /// プラグインが作るスレッド・子プロセスを載せ分けに合わせる関数も渡す（`lemonteavideo_plugin::threads`）。
@@ -47,6 +50,7 @@ pub fn init_threads() {
         }
     });
 }
+mod eyes;
 pub mod fonts;
 pub mod fx;
 pub mod finish;
@@ -57,10 +61,15 @@ pub mod loudness;
 pub mod mixer;
 pub mod presets;
 pub mod tile_pipes;
+pub mod sphere;
+mod vrview;
+pub mod wide;
 pub mod scopes;
 #[cfg(windows)]
 pub mod share;
 pub mod shatter;
+pub mod stage;
+mod strokes;
 pub mod silence;
 pub mod sites;
 pub mod stabilize;
@@ -68,6 +77,7 @@ pub mod svg;
 pub mod tap;
 pub mod text;
 pub mod textfx;
+pub mod textshow;
 pub mod timeline;
 
 use anyhow::{Context, Result, bail};
@@ -192,7 +202,7 @@ impl ExportReport {
         } else {
             tf!("合成: {}", self.compositor)
         };
-        let warn = (!self.warnings.is_empty()).then(|| tf!("注意: 書き出したファイルに入っていないものがあります ({})", self.warnings.join(tr!("、"))));
+        let warn = (!self.warnings.is_empty()).then(|| tf!("注意: {}", self.warnings.join(tr!("、"))));
         let notes: Vec<&str> = [warn.as_deref(), self.encoder_note.as_deref(), self.decode.as_deref()].into_iter().flatten().collect();
         tf!("書き出しました: {} ({secs:.0} 秒、{how}){}", output.display(), notes.iter().map(|n| tf!("。{n}")).collect::<String>())
     }
@@ -463,6 +473,8 @@ fn check_output(project: &Project, output: &Path) -> Result<()> {
         if out.is_dir() {
             bail!(tf!("出力先と同じ名前のフォルダがあります: {}", output.display()));
         }
+        // ほかのソフトで開いていると、作り終えてから置き換えられない
+        lemonteavideo_core::io::replaceable(&out).map_err(|e| anyhow::anyhow!(tf!("{} を置き換えられません。ほかのソフトで開いていれば閉じるか、別の名前にしてください ({e})", output.display())))?;
         let used = project.media.iter().flat_map(|m| m.proxy_files().into_iter().chain([m.path.clone()])).chain(project.lut_paths());
         for p in used {
             let p = PathBuf::from(p);
@@ -498,8 +510,26 @@ fn file_state(p: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
 /// まだ触っていなければ残す
 pub fn export(project: &Project, spec: &ExportSpec, progress: impl FnMut(&Progress)) -> Result<ExportReport> {
     check_output(project, &spec.output)?;
+    let _awake = lemonteavideo_media::awake::Awake::new();
+    // 前からあるファイルに重ねるとき: 同じフォルダの別の名前で書いて、できてから置き換える (失敗・中止しても、前のものが残る)
+    if spec.output.is_file() {
+        let name = spec.output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let tmp = spec.output.with_file_name(format!("~{}-{name}", std::process::id()));
+        let made = ExportSpec { output: tmp.clone(), ..spec.clone_light() };
+        let r = export_passes(project, &made, progress).and_then(|r| mark_vr(project, &made, r));
+        return match r {
+            Ok(r) => {
+                std::fs::rename(&tmp, &spec.output).with_context(|| tf!("{} に置き換えられません。書き出したものは {} にあります", spec.output.display(), tmp.display()))?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
+    }
     let before = file_state(&spec.output);
-    let r = export_inner(project, spec, progress);
+    let r = export_passes(project, spec, progress).and_then(|r| mark_vr(project, spec, r));
     if r.is_err() {
         let now = file_state(&spec.output);
         if now.is_some() && now != before {
@@ -509,7 +539,65 @@ pub fn export(project: &Project, spec: &ExportSpec, progress: impl FnMut(&Progre
     r
 }
 
-fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&Progress)) -> Result<ExportReport> {
+/// `export_inner` を 1 回、マルチパス（`passes::wanted`）なら 2 回通す。1 回目にも合成が要る（ffmpeg に同じ絵を 2 回渡す）
+fn export_passes(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&Progress)) -> Result<ExportReport> {
+    use lemonteavideo_media::passes;
+    if !passes::wanted(&spec.encoder_args) {
+        return export_inner(project, spec, None, progress);
+    }
+    let once = || ExportSpec { encoder_args: passes::strip(&spec.encoder_args), ..spec.clone_light() };
+    if passes::fit(&spec.encoder_args) != passes::Fit::Yes {
+        let mut r = export_inner(project, &once(), None, progress)?;
+        r.warnings.push(tr!("このエンコーダーと設定はマルチパスに対応していないので、1 回で作りました").into());
+        return Ok(r);
+    }
+    let log = passes::Log::new("lemonteavideo-export-").context(tr!("マルチパスの記録を置けません"))?;
+    // 1 回目は映像を調べるだけなので、音声は作らない
+    let mut first = spec.clone_light();
+    presets::drop_audio(&mut first.encoder_args);
+    let mut spent = 0.0;
+    let looked = export_inner(project, &first, Some((0, &log)), |p| {
+        spent = p.elapsed;
+        progress(&Progress { total_frames: p.total_frames * 2, phase: tr!("映像 (マルチパス 1 回目)"), ..*p });
+    });
+    match looked {
+        Err(e) if !spec.is_cancelled() => {
+            let mut r = export_inner(project, &once(), None, progress)?;
+            r.warnings.push(tf!("マルチパスの 1 回目に失敗したので、1 回で作りました ({e:#})"));
+            Ok(r)
+        }
+        Err(e) => Err(e),
+        Ok(_) => export_inner(project, spec, Some((1, &log)), |p| {
+            if p.phase == tr!("映像") {
+                progress(&Progress { frame: p.total_frames + p.frame, total_frames: p.total_frames * 2, elapsed: spent + p.elapsed, phase: tr!("映像 (マルチパス 2 回目)") });
+            } else {
+                progress(p);
+            }
+        }),
+    }
+}
+
+/// タイムラインが VR の動画なら、書き終えた動画にメタデータを付ける
+fn mark_vr(project: &Project, spec: &ExportSpec, mut r: ExportReport) -> Result<ExportReport> {
+    let vr = project.sequence(&spec.timeline_id).map(|s| s.settings.vr).unwrap_or_default();
+    if vr.is_vr() && !r.audio_only && spec.output.is_file() {
+        if lemonteavideo_media::vr::can_hold(&spec.output.extension().unwrap_or_default().to_string_lossy()) {
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let cancel = spec.cancel.as_deref().unwrap_or(&never);
+            // 空きが足りないなどで付けられなくても、書き上がった動画は残す（メタデータは、あとから「変換」でも付けられる）
+            match lemonteavideo_media::vr::set(&spec.output, vr, cancel) {
+                Err(e) if !cancel.load(std::sync::atomic::Ordering::Relaxed) => r.warnings.push(tf!("VR のメタデータを付けられませんでした。動画は書き出せています ({e})")),
+                x => drop(x?),
+            }
+        } else {
+            r.warnings.push(tr!("この形式には、VR のメタデータを付けられません (再生すると、平らな絵のままになります)").into());
+        }
+    }
+    Ok(r)
+}
+
+/// `pass`: マルチパスの何回目か（0 か 1）と、その記録の置き場
+fn export_inner(project: &Project, spec: &ExportSpec, pass: Option<(usize, &lemonteavideo_media::passes::Log)>, mut progress: impl FnMut(&Progress)) -> Result<ExportReport> {
     // 素材の映像の処理（インターレース解除など）をデコーダーに登録する（コマンドライン版から書き出すときも）
     lemonteavideo_media::source_fx::sync_project(project);
     let view = TimelineView::new(project, &spec.timeline_id)?;
@@ -528,14 +616,20 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
     let view = view.with_frame_rate(fps);
     let dur = project.sequence_duration(seq).as_f64();
     let (t0, t1) = spec.range.unwrap_or((0.0, dur));
-    let t0 = Rational::from_seconds_on_grid(t0.max(0.0), fps).snap_to_frame(fps);
-    let t1 = Rational::from_seconds_on_grid(t1.min(dur), fps).snap_to_frame(fps);
+    // 範囲はタイムラインのコマの境目で (フレームレートを下げるとき、下げた間隔に合わせると、頭に前のカットのコマが入ることがある)
+    let grid = if fps < seq.settings.frame_rate { seq.settings.frame_rate } else { fps };
+    let t0 = Rational::from_seconds_on_grid(t0.max(0.0), grid).snap_to_frame(grid);
+    let t1 = Rational::from_seconds_on_grid(t1.min(dur), grid).snap_to_frame(grid);
+    // 音声も、書くコマの数の長さに
+    let t1 = if grid == fps { t1 } else { t0 + Rational::from_frames((t1 - t0).to_frames_floor(fps), fps) };
     if t1 <= t0 {
         bail!(tr!("書き出し範囲が空です"));
     }
     let start_frame = t0.to_frames_floor(fps);
-    let total_frames = (t1.to_frames_floor(fps) - start_frame) as u64;
+    let total_frames = (t1 - t0).to_frames_floor(fps) as u64;
     let mut report = ExportReport::default();
+    // 元の素材が見つからず、プロキシで代えた素材の ID
+    let stand_in: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> = Default::default();
 
     let began = Instant::now();
     // ---- 1. 音声 ----
@@ -592,9 +686,8 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
     // 色差の間引き。4:2:2 / 4:4:4 に対応しないエンコーダーは止め、H.264 は High 4:2:2 / High 4:4:4 のプロファイルにする
     // （NVENC の 4:2:2 は RTX 50 シリーズ以降。使えなければ下で同じコーデックのほかのエンコーダーを探す）
     let asked = (spec.chroma.unwrap_or(seq.settings.chroma), spec.bit_depth.unwrap_or(seq.settings.bit_depth));
-    // 古い形式は 4:2:0 の 8 bpc だけ
-    let old = finish.as_ref().is_some_and(|f| f.codec.is_some());
-    let (chroma, depth) = if old { (lemonteavideo_core::Chroma::Yuv420, lemonteavideo_core::BitDepth::Eight) } else { asked };
+    // 古い形式は、書ける色差・ビット深度が決まっている
+    let (chroma, depth) = finish::colors(&spec.encoder_args, asked);
     let pix_fmt = chroma.pix_fmt_depth(depth);
     let deep = depth == lemonteavideo_core::BitDepth::Ten;
     let mut spec_args = spec.encoder_args.clone();
@@ -686,7 +779,7 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
         // 32 / 64-bit float から 16 ビット以下の整数にするときはディザを掛ける
         add_dither(&mut spec_owned.encoder_args);
         // 3ch 以上: CoreAudio AAC は FFmpeg の AAC に、ビットレートはチャンネル数に合わせて増やす
-        if let Some(n) = adapt_audio_for_channels(&mut spec_owned.encoder_args, audio_in.channels as usize) {
+        if let Some(n) = adapt_audio_for_channels(&mut spec_owned.encoder_args, audio_in.channels as usize).or_else(|| adapt_audio_for_rate(&mut spec_owned.encoder_args, audio_in.rate)) {
             eprintln!("{n}");
             report.encoder_note = Some(match report.encoder_note.take() {
                 Some(v) => tf!("{v}。{n}"),
@@ -794,7 +887,12 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
         }
     }
     let output = args.pop().unwrap();
-    args.extend(tags(finish.as_ref().map_or(of_timeline, |f| f.tags())));
+    // MJPEG は BT.601 のフルレンジが決まり (リミテッドのまま渡すと、エンコーダーが断る)
+    if finish.is_none() && args.windows(2).any(|a| a[0] == "-c:v" && a[1] == "mjpeg") && !args.iter().any(|a| a == "-vf" || a == "-filter:v") {
+        args.extend(["-vf", "scale=out_range=pc:out_color_matrix=bt601", "-color_primaries", of_timeline.0, "-color_trc", of_timeline.1, "-colorspace", "smpte170m", "-color_range", "pc"].map(String::from));
+    } else {
+        args.extend(tags(finish.as_ref().map_or(of_timeline, |f| f.tags())));
+    }
     args.push(output);
     // タイルに分けて書くとき: タイルごとの名前付きパイプで送る（FFmpeg が開く前にパイプを作る）
     let (to_main, recycled) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -816,6 +914,15 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
         _ => None,
     };
     presets::add_device_args(&spec.ffmpeg, &mut args);
+    if let Some((n, log)) = pass {
+        args = lemonteavideo_media::passes::split(&args, log)[n].clone();
+    }
+    // NVENC で 4:4:4 の 10 ビット: 任せると、ffmpeg はエンコーダーの断る並び (p410le) を選んで失敗する
+    let inputs = args.iter().rposition(|a| a == "-i").unwrap_or(0);
+    if pix_fmt == "yuv444p10le" && args.windows(2).any(|a| a[0] == "-c:v" && a[1].ends_with("_nvenc")) && !args[inputs..].iter().any(|a| a == "-pix_fmt") {
+        let at = args.len() - 1;
+        args.splice(at..at, ["-pix_fmt", "yuv444p16le"].map(String::from));
+    }
     // ffmpeg に任せない形式 (OS に入っているエンコーダーの WMV・VC-1 と、区切って同時に作る Cinepak・Sorenson Video): ffmpeg にはコマを整える
     // ところまでを任せ、それを受け取って映像だけのファイルにし、最後に音声とまとめる
     let fed = lemonteavideo_media::own_video::Fed::new(&args).map(std::sync::Arc::new);
@@ -909,8 +1016,13 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
         }));
         let (pp, use_proxy) = (std::sync::Arc::new(project_paths(project)), spec.use_proxy);
         let resolver = || -> compose::Resolver {
-            let pp = pp.clone();
-            Box::new(move |id: &str| media_path(&pp, id, use_proxy))
+            let (pp, stand_in) = (pp.clone(), stand_in.clone());
+            Box::new(move |id: &str| {
+                if !use_proxy && media_uses_proxy(&pp, id, false) {
+                    stand_in.lock().unwrap_or_else(|e| e.into_inner()).insert(lemonteavideo_core::plain_key(id).to_string());
+                }
+                media_path(&pp, id, use_proxy)
+            })
         };
         let (cs, seq_w, seq_h) = (seq.settings.color_space, seq.settings.width, seq.settings.height);
         // 色拡張（色補正を使っているときも）: 合成の途中を 32-bit float に（CPU は常に 32-bit float）
@@ -992,7 +1104,7 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
         // 書き込みのスレッドが読み戻せなかったフレームを、CPU で作り直して渡す
         macro_rules! redo {
             ($n:expr, $why:expr) => {{
-                let t = Rational::from_frames(start_frame + $n as i64, fps).as_f64();
+                let t = (t0 + Rational::from_frames($n as i64, fps)).as_f64();
                 if matches!(comp, Comp::Gpu(_)) {
                     to_cpu!(Some($why), t);
                 }
@@ -1008,7 +1120,7 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
             while let Ok((n, why)) = asked.try_recv() {
                 redo!(n, why);
             }
-            let t = Rational::from_frames(start_frame + i as i64, fps).as_f64();
+            let t = (t0 + Rational::from_frames(i as i64, fps)).as_f64();
             let frames = view.frame_at(t);
             if let Some(bands) = &band_workers {
                 let simple = compose::Compositor::simple(&frames).and_then(|(id, st)| {
@@ -1234,6 +1346,10 @@ fn export_inner(project: &Project, spec: &ExportSpec, mut progress: impl FnMut(&
             }
         }
         report.decode = policy.summary();
+        let names: Vec<String> = stand_in.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|id| project.media(id)).map(|m| Path::new(&m.path).file_name().map_or_else(|| m.path.clone(), |n| n.to_string_lossy().into_owned())).collect();
+        if !names.is_empty() {
+            report.warnings.push(tf!("元の素材が見つからないので、プロキシの画質で書き出しました: {}", names.join(tr!("、"))));
+        }
         Ok(())
     })();
     // タイルごとの NVENC の残り（途中で止めたとき）を終えて、ffmpeg の標準入力を閉じてから待つ
@@ -1324,7 +1440,7 @@ impl OwnPicture {
             }
         }
         progress(self.frames());
-        (self.file, self.thread.join().unwrap_or_else(|_| Err("映像を作るスレッドが異常終了しました".into())))
+        (self.file, self.thread.join().unwrap_or_else(|_| Err(tr!("映像を作るスレッドが異常終了しました").into())))
     }
 }
 
@@ -1638,7 +1754,9 @@ pub fn split_video_encoder_args(args: &[String]) -> Option<(Vec<(String, String)
     // 入れ物・メタデータなど、ffmpeg に残すもの（映像の指定があっても）
     const KEEP: &[&str] = &["tag", "vtag", "bsf", "metadata", "disposition", "map", "map_metadata", "map_chapters", "timecode", "movflags", "f", "fflags", "max_muxing_queue_size", "write_tmcd", "brand"];
     // 本体の中では扱えない映像の処理
-    const UNSUPPORTED: &[&str] = &["vf", "filter", "filter_complex", "lavfi", "s", "r", "aspect", "vframes", "frames", "fps_mode", "vsync", "top", "field_order"];
+    const UNSUPPORTED: &[&str] = &[
+        "vf", "filter", "filter_complex", "lavfi", "s", "r", "aspect", "vframes", "frames", "fps_mode", "vsync", "top", "field_order", "force_key_frames", "pass", "passlogfile", "enc_time_base", "rc_override",
+    ];
     let (mut opts, mut rest, mut codec) = (Vec::new(), Vec::new(), None);
     let mut i = 0;
     while i < args.len() {
@@ -1791,7 +1909,7 @@ fn export_audio_only(
         bitperfect::fix_encoder_args(&mut args, sample, &spec.output)?;
     } else {
         add_dither(&mut args);
-        if let Some(n) = adapt_audio_for_channels(&mut args, audio_in.channels as usize) {
+        if let Some(n) = adapt_audio_for_channels(&mut args, audio_in.channels as usize).or_else(|| adapt_audio_for_rate(&mut args, audio_in.rate)) {
             eprintln!("{n}");
             report.encoder_note = Some(match report.encoder_note.take() {
                 Some(v) => tf!("{v}。{n}"),
@@ -2085,6 +2203,40 @@ pub fn check_audio_layout(args: &[String], layout: lemonteavideo_core::AudioLayo
     }
 }
 
+/// CoreAudio AAC の指定を、FFmpeg の AAC に替える。CoreAudio AAC でなければ false
+fn to_ffmpeg_aac(args: &mut Vec<String>) -> bool {
+    let Some(i) = args.windows(2).position(|w| w[0] == "-c:a" && w[1] == "aac_at") else { return false };
+    args[i + 1] = "aac".to_string();
+    // CoreAudio AAC だけの指定（モード・品質・VBR の品質 -q:a）は外し、「FFmpeg AAC 320kbps (twoloop)」と同じ符号化に
+    // （CoreAudio AAC の引数には -aac_coder を付けていない。VBR ではビットレートもないので 320k）
+    let mut j = 0;
+    while j < args.len() {
+        if (lemonteavideo_media::coreaudio_aac::is_aac_at_option(&args[j]) || args[j] == "-q:a") && j + 1 < args.len() {
+            args.drain(j..j + 2);
+        } else {
+            j += 1;
+        }
+    }
+    if !args.iter().any(|a| a == "-b:a") {
+        args.extend(["-b:a".to_string(), "320k".to_string()]);
+    }
+    if !args.iter().any(|a| a == "-aac_coder") {
+        args.extend(["-aac_coder".to_string(), "twoloop".to_string()]);
+    }
+    true
+}
+
+/// 48 kHz より高いタイムライン: CoreAudio AAC は対応していないので、FFmpeg の AAC で 48 kHz にする。直したときの説明を返す
+pub fn adapt_audio_for_rate(args: &mut Vec<String>, rate: u32) -> Option<String> {
+    if rate <= 48000 || !to_ffmpeg_aac(args) {
+        return None;
+    }
+    if !args.iter().any(|a| a == "-ar") {
+        args.extend(["-ar".to_string(), "48000".to_string()]);
+    }
+    Some(tf!("CoreAudio AAC は {rate} Hz に対応していないので、FFmpeg の AAC (48000 Hz) で書き出しました"))
+}
+
 /// 3ch 以上のとき、音声のエンコーダーの指定を直す: CoreAudio AAC（2ch までにしている）は FFmpeg の AAC に、
 /// 非可逆の形式のビットレートはチャンネル数に合わせて増やす（2ch での指定 × チャンネル数 / 2）。直したらその知らせ
 pub fn adapt_audio_for_channels(args: &mut Vec<String>, channels: usize) -> Option<String> {
@@ -2092,24 +2244,7 @@ pub fn adapt_audio_for_channels(args: &mut Vec<String>, channels: usize) -> Opti
         return None;
     }
     let mut note = None;
-    if let Some(i) = args.windows(2).position(|w| w[0] == "-c:a" && w[1] == "aac_at") {
-        args[i + 1] = "aac".to_string();
-        // CoreAudio AAC だけの指定（モード・品質・VBR の品質 -q:a）は外し、「FFmpeg AAC 320kbps (twoloop)」と同じ符号化に
-        // （CoreAudio AAC の引数には -aac_coder を付けていない。VBR ではビットレートもないので 320k）
-        let mut j = 0;
-        while j < args.len() {
-            if (lemonteavideo_media::coreaudio_aac::is_aac_at_option(&args[j]) || args[j] == "-q:a") && j + 1 < args.len() {
-                args.drain(j..j + 2);
-            } else {
-                j += 1;
-            }
-        }
-        if !args.iter().any(|a| a == "-b:a") {
-            args.extend(["-b:a".to_string(), "320k".to_string()]);
-        }
-        if !args.iter().any(|a| a == "-aac_coder") {
-            args.extend(["-aac_coder".to_string(), "twoloop".to_string()]);
-        }
+    if to_ffmpeg_aac(args) {
         note = Some(tf!("音声が {channels}ch のため、CoreAudio AAC の代わりに FFmpeg の AAC で書き出しました"));
     }
     let lossy = args.windows(2).any(|w| w[0] == "-c:a" && matches!(w[1].as_str(), "aac" | "libopus"));
@@ -2174,11 +2309,17 @@ fn began_nanos() -> String {
 /// `media_id` は素材の映像トラックの鍵でもよい（`lemonteavideo_core::video_key`）。素材の映像トラック以外の
 /// 映像トラックはプロキシにないので、いつも元素材
 pub fn media_path(project: &Project, media_id: &str, use_proxy: bool) -> Option<PathBuf> {
+    media_path_with(project, media_id, use_proxy, |p| Path::new(p).exists())
+}
+
+/// `media_path` の、ファイルがあるかの調べ方を渡すもの（画面を描くスレッドでは、つながらない共有フォルダで止まらないように、覚えた結果を使う）
+pub fn media_path_with(project: &Project, media_id: &str, use_proxy: bool, exists: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let media_id = lemonteavideo_core::plain_key(media_id);
     if let (id, Some(_)) = lemonteavideo_core::split_video_key(media_id) {
         return project.media(id).map(|m| PathBuf::from(&m.path));
     }
     let m = project.media(media_id)?;
-    if media_uses_proxy(project, media_id, use_proxy) {
+    if media_uses_proxy_with(project, media_id, use_proxy, exists) {
         return m.proxy.as_ref().map(|px| PathBuf::from(&px.path));
     }
     Some(PathBuf::from(&m.path))
@@ -2221,7 +2362,7 @@ pub fn media_uses_proxy(project: &Project, media_id: &str, use_proxy: bool) -> b
 /// `media_uses_proxy` の、ファイルの有無の調べ方 `exists` を渡すもの（画面では覚えておいた有無を使い、遅いドライブで止まらないように）
 pub fn media_uses_proxy_with(project: &Project, media_id: &str, use_proxy: bool, exists: impl Fn(&str) -> bool) -> bool {
     // 素材の ID でないもの（別の映像トラックの鍵）は見つからないので false（元素材）
-    let Some(m) = project.media(media_id) else { return false };
+    let Some(m) = project.media(lemonteavideo_core::plain_key(media_id)) else { return false };
     m.proxy.as_ref().is_some_and(|px| exists(&px.path)) && ((use_proxy && m.proxy_ready(&exists)) || !exists(&m.path))
 }
 
@@ -2568,6 +2709,80 @@ mod tests {
         let info = lemonteavideo_media::probe::probe(&out).unwrap();
         assert_eq!(info.video.unwrap().frame_rate, Rational::integer(30));
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// マルチパス: 同じ絵を 2 回通して書き出す。1 回だけより、決めたビットレートに近い大きさになり、進み具合は 0 から終わりまで戻らず、
+    /// 音声も入り、1 回目の記録は残らない。対応していないエンコーダーなら 1 回で作って知らせる
+    #[test]
+    fn export_in_two_passes() {
+        use lemonteavideo_core::command::Command;
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        if !ff.exists() {
+            eprintln!("ffmpeg がないので飛ばす");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lemonteavideo-test-passes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.mkv");
+        let made = std::process::Command::new(&ff)
+            .args("-v error -y -f lavfi -i color=gray:s=320x180:r=30:d=2 -f lavfi -i mandelbrot=s=320x180:r=30:start_scale=2:end_scale=0.01 -f lavfi -i sine=440:r=48000 -filter_complex [1:v]trim=0:2[m];[0:v][m]concat=n=2:v=1[o] -map [o] -map 2:a -t 4 -c:v ffv1 -pix_fmt yuv420p -c:a pcm_s16le".split(' '))
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let st = lemonteavideo_core::SequenceSettings { width: 320, height: 180, frame_rate: Rational::integer(30), ..Default::default() };
+        let mut ed = lemonteavideo_core::Editor::new(Project::new("t", st.clone()));
+        let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: Some(st) }).unwrap().created[0].clone();
+        let info = lemonteavideo_media::probe::probe(&src).unwrap();
+        let m = ed.apply(Command::AddMedia { path: src.to_string_lossy().into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+        for kind in [lemonteavideo_core::TrackKind::Video, lemonteavideo_core::TrackKind::Audio] {
+            let t = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind, name: "T".into() }).unwrap().created[0].clone();
+            let source = lemonteavideo_core::ClipSource::Media { media_id: m.clone(), stream_index: None };
+            ed.apply(Command::AddClip { timeline_id: s.clone(), track_id: t, source, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::integer(4), link: None }).unwrap();
+        }
+        let go = |name: &str, args: &str| {
+            let out = dir.join(name);
+            let spec = ExportSpec {
+                timeline_id: s.clone(),
+                output: out.clone(),
+                ffmpeg: ff.clone(),
+                encoder_args: args.split(' ').map(String::from).collect(),
+                range: None,
+                size: None,
+                use_proxy: false,
+                decode: lemonteavideo_media::vram::DecodeMode::Cpu,
+                cancel: None,
+                chroma: None,
+                bit_depth: None,
+                chapters: false,
+                gpu: None,
+                frame_rate: None,
+                sdr: false,
+            };
+            let mut seen: Vec<(String, f64)> = Vec::new();
+            let r = export(&ed.project, &spec, |p| seen.push((p.phase.to_string(), p.frame as f64 / p.total_frames.max(1) as f64))).unwrap();
+            let i = lemonteavideo_media::probe::probe(&out).unwrap();
+            assert!(i.video.is_some() && !i.audio.is_empty(), "{name}: {i:?}");
+            assert!((i.duration.as_f64() - 4.0).abs() < 0.1, "{name}: {}", i.duration);
+            (std::fs::metadata(&out).unwrap().len(), r, seen)
+        };
+        let (one, r, _) = go("one.mkv", "-c:v mpeg2video -b:v 400k -c:a libopus -b:a 64k");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let (two, r, seen) = go("two.mkv", "-c:v mpeg2video -b:v 400k -c:a libopus -b:a 64k -pass 2");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // 映像 400 kbps + 音声 64 kbps で 4 秒 = 232 KB
+        let off = |n: u64| (n as f64 / 232_000.0 - 1.0).abs();
+        println!("1 回 {one} → 2 回 {two} バイト");
+        assert!(off(two) < 0.1 && off(two) <= off(one), "1 回 {one} → 2 回 {two}");
+        let video: Vec<f64> = seen.iter().filter(|p| p.0.contains("マルチパス")).map(|p| p.1).collect();
+        assert!(video.windows(2).all(|w| w[0] <= w[1]) && video.first().is_some_and(|p| *p <= 0.5) && video.last() == Some(&1.0), "{seen:?}");
+        assert!(seen.iter().any(|p| p.0.contains("1 回目")) && seen.iter().any(|p| p.0.contains("2 回目")), "{seen:?}");
+        let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("lemonteavideo-export-{}-pass", std::process::id()))).count();
+        assert_eq!(left, 0, "1 回目の記録が残っている");
+        // 対応していないもの
+        let (_, r, _) = go("no.mkv", "-c:v libopenh264 -b:v 400k -c:a libopus -pass 2");
+        assert!(r.warnings.iter().any(|w| w.contains("マルチパス")), "{:?}", r.warnings);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A87: PQ の書き出しにマスタリングの情報 (タイムラインの設定、決めていなければ HDR のピーク) を付け、読み込むと素材の情報になる。

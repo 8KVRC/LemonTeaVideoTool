@@ -6,7 +6,7 @@
 use crate::state::Doc;
 use eframe::egui::{self, Color32, RichText};
 use lemonteavideo_core::command::Command;
-use lemonteavideo_core::effects::{BlendMode, EffectKind, KINDS, ValueKind, VideoEffect, key_index, key_spec, next_id};
+use lemonteavideo_core::effects::{BlendMode, EffectKind, KINDS, TEXT_SHOWS, ValueKind, VideoEffect, key_index, key_spec, next_id};
 use lemonteavideo_core::keyframe::{Param, pack_rgba, unpack_rgba};
 use lemonteavideo_core::{Clip, ClipSource};
 
@@ -24,6 +24,37 @@ pub fn add(doc: &mut Doc, clip_id: &str, kind: EffectKind) -> Result<String, Str
     list.push(VideoEffect::new_for_ui(kind, next_id(&list), doc.seq().settings.edit_extended));
     doc.apply(Command::SetClipEffects { timeline_id: doc.seq_id.clone(), clip_id: clip_id.into(), effects: list })?;
     Ok(tf!("「{}」を付けました (インスペクターの「エフェクト」で調整できます)", kind.label()))
+}
+
+/// 文字のクリップに、文字の出し方・消し方の `show` 番目（`TEXT_SHOWS`）を、登場と退場の両方に付ける。もう付いていれば種類と長さだけを
+/// 入れ替える（強さ・色・まとまりなどは残す）。None なら外す。知らせる文を返す
+pub fn set_show(doc: &mut Doc, clip_id: &str, show: Option<usize>) -> Result<String, String> {
+    let Some((ti, ci)) = doc.seq().find_clip(clip_id) else { return Err(tr!("クリップがありません").into()) };
+    let c = &doc.seq().tracks[ti].clips[ci];
+    let name = show.and_then(|i| TEXT_SHOWS.get(i)).map_or(EffectKind::TextShow.label(), |s| lemonteavideo_i18n::tr(s.label));
+    if !matches!(c.source, ClipSource::Text { .. }) {
+        return Err(tf!("「{name}」は文字のクリップに付けてください"));
+    }
+    let mut list = c.effects.clone();
+    let msg = match show {
+        None => {
+            list.retain(|e| e.kind != EffectKind::TextShow);
+            tf!("「{name}」を外しました")
+        }
+        Some(i) => {
+            let new = VideoEffect::text_show(i, next_id(&list));
+            match list.iter_mut().find(|e| e.kind == EffectKind::TextShow) {
+                Some(e) => {
+                    ["show_in", "show_out", "in_secs", "out_secs"].iter().for_each(|n| e.set(n, new.get(n)));
+                    e.off = false;
+                }
+                None => list.push(new),
+            }
+            tf!("「{name}」を登場と退場に付けました (種類・長さ・色は、インスペクターの「エフェクト」で変えられます)")
+        }
+    };
+    doc.apply(Command::SetClipEffects { timeline_id: doc.seq_id.clone(), clip_id: clip_id.into(), effects: list })?;
+    Ok(msg)
 }
 
 /// 文字のクリップに歌詞のスタイルを当てる（`lemonteavideo_core::text_looks`。1 回の取り消しで戻る）
@@ -90,7 +121,7 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
     let mut look = None;
     if is_text {
         ui.menu_button(tr!("歌詞のスタイル"), |ui| {
-            ui.label(RichText::new(tr!("文字の色・縁取り・影と、文字のアニメーション・色送り・グラデーション・2 重の縁取りを入れ替えます (フォント・大きさ・位置はそのまま)。キーフレームなしでクリップの長さに合わせて動きます")).small().weak());
+            ui.label(RichText::new(tr!("文字の色・縁取り・影と、文字のアニメーション・出し方と消し方・色送り・グラデーション・2 重の縁取りを入れ替えます (フォント・大きさ・位置はそのまま)。キーフレームなしでクリップの長さに合わせて動きます")).small().weak());
             for l in lemonteavideo_core::text_looks::LOOKS {
                 if ui.button(lemonteavideo_i18n::tr(l.label)).on_hover_text(lemonteavideo_i18n::tr(l.hint)).clicked() {
                     look = Some(l.id);
@@ -99,8 +130,32 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
             }
         });
     }
+    // 文字の出し方・消し方（文字のクリップだけ）: 登場と退場に 1 回で付ける
+    let mut show = None;
+    if is_text {
+        ui.menu_button(tr!("文字の出し方・消し方"), |ui| {
+            ui.label(RichText::new(tr!("登場と退場の動きを、まとめて付けます (もう付いていれば入れ替えます)。種類と長さは、付けたあとに別々に変えられます")).small().weak());
+            for (i, s) in TEXT_SHOWS.iter().enumerate() {
+                if i == crate::fx_ui::FRUIT_SHOWS {
+                    ui.separator();
+                }
+                if ui.button(lemonteavideo_i18n::tr(s.label)).on_hover_text(crate::fx_ui::show_hint(i)).clicked() {
+                    show = Some(Some(i));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.add_enabled(clip.effects.iter().any(|e| e.kind == EffectKind::TextShow), egui::Button::new(tr!("外す"))).clicked() {
+                show = Some(None);
+                ui.close();
+            }
+        });
+    }
     if let Some(k) = add_kind {
         r = r.and(add(doc, &clip.id, k).map(|_| ()));
+    }
+    if let Some(s) = show {
+        r = r.and(set_show(doc, &clip.id, s).map(|_| ()));
     }
     if let Some(id) = look {
         r = r.and(apply_look(doc, &clip.id, id));
@@ -269,7 +324,8 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
 /// 一番上に単語ごとに出る文字（3D 回転のキーフレーム・乗算）を足して撮る。
 /// _1: 映像のクリップのインスペクター・プレビュー（ポスタリゼーション・グラデーションマップ・走査線・グロー）、
 /// _2: 文字のインスペクター・プレビュー（単語が入って来る途中）、_3: ブラウン管のタイル（レンズ・角丸のマスク・セピア）と円柱に巻き付く文字、
-/// _4: 文字の表示比率、_5: 歌詞の文字の色送り（半分まで）・グラデーション・2 重の縁取り、_6: 歌詞のスタイル「ポップ」で弾んで出る途中。
+/// _4: 文字の表示比率、_5: 歌詞の文字の色送り（半分まで）・グラデーション・2 重の縁取り、_6: 歌詞のスタイル「ポップ」で弾んで出る途中、
+/// _7〜: 文字の出し方・消し方（種類ごとに登場の途中を 1 枚ずつ）。
 /// 終わったら true
 #[allow(clippy::too_many_arguments)]
 pub fn autotest_step(ctx: &egui::Context, doc: &mut Doc, stage: &mut u32, memo: &mut Vec<f64>, names: &mut Vec<String>, el: f64, at: f64, out: &std::path::Path, done: &std::sync::Arc<std::sync::atomic::AtomicBool>, focus: &mut Option<crate::layout::Panel>) -> bool {
@@ -492,9 +548,120 @@ pub fn autotest_step(ctx: &egui::Context, doc: &mut Doc, stage: &mut u32, memo: 
             shot(6);
             *stage = 12;
         }
-        12 if is_done => return true,
+        // 文字の出し方・消し方: 種類ごとに登場の途中を 1 枚ずつ (`stage` 12 + 2i で付け、13 + 2i で撮る)
+        s if s >= 12 && s % 2 == 0 && is_done => {
+            let i = (s as usize - 12) / 2;
+            let (Some(k), Some(t)) = (TEXT_SHOWS.get(i), names.get(1).cloned()) else { return true };
+            if i == 0 {
+                // 曲名らしい書式に
+                let h = doc.seq().settings.height as f64;
+                let _ = doc.apply(Command::SetClipEffects { timeline_id: sid.clone(), clip_id: t.clone(), effects: Vec::new() });
+                let style = lemonteavideo_core::TextStyle { size: (h * 0.17).round(), outline_width: (h / 270.0).round(), outline_color: "#2A2350".into(), ..Default::default() };
+                let _ = doc.apply(Command::SetClipText { timeline_id: sid.clone(), clip_id: t.clone(), text: Some("星降る夜に".into()), style: Some(style) });
+                let _ = doc.apply(Command::SetClipTransform { timeline_id: sid.clone(), clip_id: t.clone(), transform: None });
+            }
+            println!("autotest: [エフェクト] 文字の出し方 {} → {:?}", k.id, set_show(doc, &t, Some(i)));
+            if let Some((ti, ci)) = doc.seq().find_clip(&t) {
+                doc.seek(doc.seq().tracks[ti].clips[ci].start.as_f64() + k.in_secs * 0.6);
+            }
+            *memo = vec![el];
+            *stage += 1;
+        }
+        s if s >= 13 && s % 2 == 1 && el > memo[0] + 1.5 => {
+            log(doc, "文字の出し方");
+            shot(7 + (s - 13) / 2);
+            *stage += 1;
+        }
         _ => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemonteavideo_core::{Rational, TrackKind};
+
+    /// 文字の出し方・消し方: 1 回の操作で登場と退場に付き、もう 1 回で種類と長さだけが入れ替わる（強さ・色は残る）。外せる。
+    /// 文字でないクリップには付かない。どれも 1 回の取り消しで戻る
+    #[test]
+    fn text_show_in_one_step() {
+        let mut doc = Doc::new_empty();
+        let sid = doc.seq_id.clone();
+        let v = doc.seq().tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap().id.clone();
+        let src = ClipSource::Text { text: "曲名".into(), style: Default::default() };
+        let c = doc.apply(Command::AddClip { timeline_id: sid.clone(), track_id: v, source: src, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::integer(5), link: None }).unwrap().created[0].clone();
+        let list = |doc: &Doc| doc.seq().find_clip(&c).map(|(t, i)| doc.seq().tracks[t].clips[i].effects.clone()).unwrap();
+        assert!(set_show(&mut doc, &c, Some(0)).unwrap().contains("星くず"));
+        assert_eq!(list(&doc), [VideoEffect::text_show(0, 1)]);
+        // 変えた値は、種類を入れ替えても残る
+        let mut e = list(&doc);
+        e[0].set("intensity", 150.0);
+        e[0].set("in_secs", 3.0);
+        e[0].off = true;
+        doc.apply(Command::SetClipEffects { timeline_id: sid.clone(), clip_id: c.clone(), effects: e }).unwrap();
+        set_show(&mut doc, &c, Some(9)).unwrap();
+        let e = list(&doc);
+        assert_eq!((e.len(), e[0].get("show_in"), e[0].get("show_out"), e[0].get("in_secs"), e[0].get("out_secs"), e[0].get("intensity"), e[0].off), (1, 10.0, 10.0, TEXT_SHOWS[9].in_secs, TEXT_SHOWS[9].out_secs, 150.0, false));
+        assert!(doc.undo());
+        assert_eq!(list(&doc)[0].get("show_in"), 1.0);
+        assert!(doc.redo());
+        set_show(&mut doc, &c, None).unwrap();
+        assert!(list(&doc).is_empty());
+        assert!(set_show(&mut doc, "nothing", Some(0)).is_err());
+        // 歌詞のスタイルを当てると、登場の動きが重ならないように外れる
+        set_show(&mut doc, &c, Some(3)).unwrap();
+        apply_look(&mut doc, &c, "pop").unwrap();
+        assert!(list(&doc).iter().all(|e| e.kind != EffectKind::TextShow));
+    }
+
+    /// インスペクターの「文字の出し方・消し方」: 押すと種類が並び、選ぶと登場と退場に付く。もう 1 度選ぶと入れ替わり、「外す」で外れる
+    #[test]
+    fn text_show_menu() {
+        let mut doc = Doc::new_empty();
+        let sid = doc.seq_id.clone();
+        let v = doc.seq().tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap().id.clone();
+        let src = ClipSource::Text { text: "曲名".into(), style: Default::default() };
+        let id = doc.apply(Command::AddClip { timeline_id: sid, track_id: v, source: src, start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::integer(5), link: None }).unwrap().created[0].clone();
+        let clip = |doc: &Doc| doc.seq().find_clip(&id).map(|(t, i)| doc.seq().tracks[t].clips[i].clone()).unwrap();
+        let ctx = egui::Context::default();
+        let mut now = 0.0;
+        let mut frame = |doc: &mut Doc, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+            now += 1.0 / 60.0;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 1200.0));
+            let c = clip(doc);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |u| section(u, doc, &c).unwrap());
+            let v = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            }).collect();
+            out.drop_without_applying_deltas();
+            v
+        };
+        // 名前の文字を押す（同じ名前が 2 つあれば `last` で下のもの）
+        let mut press = |doc: &mut Doc, name: &str, last: bool| {
+            let v = frame(doc, vec![]);
+            let hit: Vec<_> = v.iter().filter(|t| t.0 == name).collect();
+            let at = if last { hit.last() } else { hit.first() }.unwrap_or_else(|| panic!("{name}: {v:?}")).1.center();
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            for e in [egui::Event::PointerMoved(at), button(true), button(false)] {
+                frame(doc, vec![e]);
+            }
+            frame(doc, vec![])
+        };
+        let kinds = |doc: &Doc| clip(doc).effects.iter().map(|e| (e.kind, e.get("show_in"), e.get("show_out"))).collect::<Vec<_>>();
+        let v = press(&mut doc, "文字の出し方・消し方", false);
+        assert!(TEXT_SHOWS.iter().all(|s| v.iter().any(|t| t.0 == s.label)), "{v:?}");
+        press(&mut doc, "ネオン", false);
+        assert_eq!(kinds(&doc), [(EffectKind::TextShow, 8.0, 8.0)]);
+        // 付けたあとは、種類・長さの欄が出る
+        let v = press(&mut doc, "文字の出し方・消し方", false);
+        assert!(["登場", "登場の長さ", "退場", "退場の長さ", "飾りの色"].iter().all(|n| v.iter().any(|t| t.0 == *n)), "{v:?}");
+        press(&mut doc, "花びら", false);
+        assert_eq!(kinds(&doc), [(EffectKind::TextShow, 5.0, 5.0)]);
+        press(&mut doc, "文字の出し方・消し方", false);
+        press(&mut doc, "外す", true);
+        assert_eq!(kinds(&doc), []);
+    }
 }

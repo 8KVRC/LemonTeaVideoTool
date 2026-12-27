@@ -76,7 +76,7 @@ const RATIOS: [(f64, &str); 26] = [
     (20.0 / 9.0, "20:9"),
     (2.35, "2.35:1"),
     (64.0 / 27.0, "21:9"),
-    (2048.0 / 858.0, "2.39:1"),
+    (2048.0 / 858.0, "2.387:1"),
     (2.4, "2.40:1"),
     (2.55, "2.55:1"),
     (2.76, "2.76:1"),
@@ -95,7 +95,7 @@ fn standard(r: f64, near: f64) -> Option<(f64, &'static str)> {
     RATIOS.into_iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).filter(|x| off(x.0) <= near)
 }
 
-/// 縦横比 `r` (横 / 縦) の呼び名 (「2.39:1」「16:9」。縦長は「9:16」)
+/// 縦横比 `r` (横 / 縦) の呼び名 (「2.387:1」「16:9」。縦長は「9:16」)
 pub fn ratio_name(r: f64) -> String {
     let name = standard(r, 0.004).map_or_else(|| format!("{:.2}:1", r.max(1.0 / r)), |x| x.1.to_string());
     if r < 1.0 { name.split_once(':').map(|(a, b)| format!("{b}:{a}")).unwrap_or(name) } else { name }
@@ -143,7 +143,8 @@ pub fn trim(b: Bars, (w, h): (u32, u32), pixel: f64, step: u32) -> Option<Trim> 
 
 /// 画素を 8 ビットの 3 つの値 (YUV か RGB) で読むもの
 struct Pixels<'a> {
-    planes: Vec<(&'a [u8], usize)>,
+    /// 面ごとの中身・1 行のバイト数・下の行から並ぶときの、最後の行の番号 (圧縮しない RGB の AVI など)
+    planes: Vec<(&'a [u8], usize, Option<usize>)>,
     /// 値ごとの (面, 1 画素のバイト数, 位置, 右へずらす数, 16 ビットか, 横・縦の間引き)
     parts: Vec<(usize, usize, usize, u32, bool, u32, u32)>,
     width: u32,
@@ -171,7 +172,20 @@ impl<'a> Pixels<'a> {
             let sub = if rgb || i == 0 { (0, 0) } else { (d.log2_chroma_w as u32, d.log2_chroma_h as u32) };
             parts.push((c.plane as usize, c.step as usize, c.offset as usize, c.shift as u32 + c.depth as u32 - 8, c.depth > 8, sub.0, sub.1));
         }
-        let planes = (0..f.planes()).map(|p| (f.data(p), f.stride(p))).collect::<Vec<_>>();
+        let planes = (0..f.planes())
+            .map(|p| {
+                let rows = if rgb || p == 0 || p == 3 { f.height() } else { f.height().div_ceil(1 << d.log2_chroma_h) } as usize;
+                // SAFETY: コマの面の場所と 1 行の幅を読むだけ。幅が負なら、先頭の行がいちばん後ろにあり、面の頭はその `rows - 1` 行分手前
+                unsafe {
+                    let (data, line) = ((*f.as_ptr()).data[p], (*f.as_ptr()).linesize[p] as isize);
+                    if data.is_null() || line == 0 || rows == 0 {
+                        return None;
+                    }
+                    let first = if line < 0 { data.offset(line * (rows as isize - 1)) } else { data };
+                    Some((std::slice::from_raw_parts(first, line.unsigned_abs() * rows), line.unsigned_abs(), (line < 0).then_some(rows - 1)))
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
         if parts.iter().any(|p| p.0 >= planes.len()) {
             return None;
         }
@@ -180,8 +194,9 @@ impl<'a> Pixels<'a> {
 
     fn one(&self, k: usize, x: u32, y: u32) -> i32 {
         let (plane, step, offset, shift, wide, sx, sy) = self.parts[k];
-        let (data, stride) = self.planes[plane];
-        let at = (y >> sy) as usize * stride + (x >> sx) as usize * step + offset;
+        let (data, stride, up) = self.planes[plane];
+        let row = (y >> sy) as usize;
+        let at = up.map_or(row, |last| last - row) * stride + (x >> sx) as usize * step + offset;
         let v = if wide { u16::from_le_bytes([data[at], data[at + 1]]) as u32 } else { data[at] as u32 };
         (v >> shift) as i32
     }
@@ -243,8 +258,8 @@ fn edges(p: &Pixels) -> Option<[Edge; 4]> {
         _ => p.at(along, h - 1 - depth),
     };
     let size = |side: usize| if side < 2 { (h, w) } else { (w, h) };
-    // 端の数本は、古い録画で信号のくずが入っていることがあるので見ない
-    let from = |deep: u32| (deep / 500).max(1);
+    // 端の数本は、古い録画で信号のくずが入っていることがあり、圧縮で 1〜2 本だけ明るさの違うこともあるので見ない
+    let from = |deep: u32| (deep / 500).max(2);
     // 帯に沿って、500〜1000 か所を見る
     let points = |long: u32| { let step = (long / 640).max(1); (0..long / step).map(move |i| i * step + step / 2) };
     // 境目の、ぼけ・傾きを許す幅
@@ -341,7 +356,11 @@ fn edges(p: &Pixels) -> Option<[Edge; 4]> {
             }
         }
         // 境目から 1 ブロックほど離れた所まで
-        let end = at[side].saturating_sub((deep / 100).max(8));
+        // 境目で一度に明るくなるなら、圧縮のにじみはもっと内側まで届く (小さい映像では、色の 1 ブロックが 16 画素分ある)。なだらかに
+        // 明るくなる背景を帯と間違えないように、はっきりした境目のときだけ。細い帯でも、半分は見る
+        let jump = level((at[side] + 2).min(deep / 2)) / inside.len().max(1) as i64;
+        let bleed = if jump >= 3 * DIFFERENT[0] as i64 { BLOCK.min(at[side] / 2) } else { 0 };
+        let end = at[side].saturating_sub((deep / 100).max(8).max(bleed));
         let (mut n, mut rough, mut even) = (0u32, 0u32, true);
         for d in (from(deep)..end).step_by((end.saturating_sub(from(deep)) / 12).max(1) as usize) {
             let mut sum = [0i32; 3];
@@ -406,6 +425,10 @@ fn decide(frames: &[[Edge; 4]], (w, h): (u32, u32), rgb: bool) -> Option<Bars> {
             return false;
         }
         let pair = least[other] >= thin(other) && least[s].abs_diff(least[other]) <= (deep(s) * 12 / 1000).max(4) && steady(other);
+        // 両側にあるものは、一緒に決める (片側だけ削ると、絵がかたよる)
+        if pair && !mostly(other, |e| e.even) {
+            return false;
+        }
         if pair && dark(s) && dark(other) {
             let n = agree(s, 0.5).min(agree(other, 0.5));
             let wide = if sure { 0.25 } else { 0.4 };
@@ -475,7 +498,8 @@ impl Reader {
         if keys {
             // SAFETY: 開いたデコーダーの設定を変えるだけ
             unsafe {
-                (*decoder.as_mut_ptr()).skip_frame = ff::ffi::AVDiscard::AVDISCARD_NONKEY;
+                // (渡すのはキーフレームのパケットだけなので、ほかのコマを飛ばす設定はしない。すると、フィールドごとに書かれた MPEG-2 の
+                // 2 枚目のフィールドまで飛ばされて、1 行おきの縞になる)
                 // 開いた GOP の頭 (前のコマがないと完全でない) も出す
                 (*decoder.as_mut_ptr()).flags |= ff::ffi::AV_CODEC_FLAG_OUTPUT_CORRUPT as i32;
             }
@@ -509,14 +533,17 @@ impl Reader {
         None
     }
 
-    /// 頭から順に、`step` 秒おきのコマを `see` に渡す (`see` が false を返したら終わり)
-    fn every(&mut self, step: f64, see: &mut dyn FnMut(&ff::frame::Video) -> bool) {
+    /// 頭から順に、`step` 秒おきのコマを `see` に渡す (`see` が false を返したら終わり。`until` になっても終わる: 大きい映像では、
+    /// 次に見るコマまでのデコードだけで何分もかかることがある)。返すのは、どこまで見たか (秒。終わりまでなら無限大)
+    fn every(&mut self, step: f64, until: Instant, see: &mut dyn FnMut(&ff::frame::Video) -> bool) -> f64 {
         let mut frame = ff::frame::Video::empty();
         let (stream, rate, start) = (self.stream, self.rate, self.start);
         let mut next = 0.0;
-        let mut take = |decoder: &mut ff::decoder::Video| {
+        let mut at = 0.0f64;
+        let mut take = |decoder: &mut ff::decoder::Video, at: &mut f64| {
             while decoder.receive_frame(&mut frame).is_ok() {
                 let t = frame.timestamp().map_or(next, |t| t as f64 / rate - start);
+                *at = at.max(t);
                 if t + 1e-6 >= next {
                     next = t + step;
                     if !see(&frame) {
@@ -527,13 +554,17 @@ impl Reader {
             true
         };
         for (s, packet) in self.input.packets() {
-            if s.index() == stream && self.decoder.send_packet(&packet).is_ok() && !take(&mut self.decoder) {
-                return;
+            if s.index() == stream && self.decoder.send_packet(&packet).is_ok() && !take(&mut self.decoder, &mut at) {
+                return at;
+            }
+            if Instant::now() > until {
+                return at;
             }
         }
         if self.decoder.send_eof().is_ok() {
-            take(&mut self.decoder);
+            take(&mut self.decoder, &mut at);
         }
+        f64::INFINITY
     }
 }
 
@@ -545,8 +576,8 @@ const SOON: Duration = Duration::from_secs(6);
 
 /// `path` の映像 (`stream` はファイルの中の番号) に、帯があるか調べる。`seconds` は長さ
 pub fn detect(path: &Path, stream: Option<u32>, seconds: f64) -> Result<Option<Letterbox>> {
-    let Seen { frames, size, rgb, best } = watch(path, stream, seconds)?;
-    Ok(decide(&frames, size, rgb).zip(best).map(|(bars, (_, sample))| Letterbox { bars, sample }))
+    let Seen { frames, size, rgb, best, unsure } = watch(path, stream, seconds)?;
+    Ok(decide(&frames, size, rgb).filter(|_| !unsure).zip(best).map(|(bars, (_, sample))| Letterbox { bars, sample }))
 }
 
 /// 調べたコマ
@@ -557,6 +588,8 @@ struct Seen {
     rgb: bool,
     /// いちばん絵が端まであるコマと、その度合い (確かめるための絵にする)
     best: Option<(f32, Sample)>,
+    /// 時間が足りず、動画の一部しか見ていない (見ていない所には、帯がないかもしれない)
+    unsure: bool,
 }
 
 impl Seen {
@@ -639,10 +672,12 @@ fn watch(path: &Path, stream: Option<u32>, seconds: f64) -> Result<Seen> {
     if keys < 12 && more {
         let began = Instant::now();
         let _cpu = crate::cpu::enter(crate::cpu::Work::Background);
-        Reader::open(path, stream, false)?.every((seconds / 40.0).max(0.04), &mut |f| {
+        let to = Reader::open(path, stream, false)?.every((seconds / 40.0).max(0.04), began + SOON, &mut |f| {
             Seen::add(&seen, f);
-            began.elapsed() < SOON && !seen.lock().unwrap().none_left()
+            !seen.lock().unwrap().none_left()
         });
+        // 散らばったキーフレームも、頭からの続きも、動画の半分に足りなければ、決めない (削るのは、確かなときだけ)
+        seen.lock().unwrap().unsure = keys < 6 && to < seconds * 0.5;
     } else if seen.lock().unwrap().found() {
         // 帯がありそう: もっと細かく見て、そこに何も映らないことを確かめる。端から順でなく、全体に散らばるように (途中でやめても、かたよらない)
         let places: Vec<f64> = (0..MORE).map(|i| place((i as f64 * 0.618_033_988_749_895).fract())).collect();
@@ -677,20 +712,20 @@ mod tests {
         };
         let hd = (1920, 1080);
         // 映画の上下の帯・4:3 の左右の帯・四方の帯 (額縁)
-        assert_eq!(go(0, 0, 138, 138, hd, 1.0), ((0, 138, 1920, 804), "2.39:1".into()));
+        assert_eq!(go(0, 0, 138, 138, hd, 1.0), ((0, 138, 1920, 804), "2.387:1".into()));
         assert_eq!(go(240, 240, 0, 0, hd, 1.0), ((240, 0, 1440, 1080), "4:3".into()));
         assert_eq!(go(240, 240, 135, 135, hd, 1.0), ((242, 136, 1436, 808), "16:9".into()));
         assert_eq!(go(420, 420, 0, 0, hd, 1.0), ((420, 0, 1080, 1080), "1:1".into()));
         assert_eq!(go(64, 64, 0, 0, hd, 1.0), ((64, 0, 1792, 1080), "1.66:1".into()));
         assert_eq!(go(656, 656, 0, 0, hd, 1.0), ((656, 0, 608, 1080), "9:16".into()));
         // もうほとんど合っているものは、削らない (7680x3216 は 2.388)
-        assert_eq!(go(0, 0, 552, 552, (7680, 4320), 1.0), ((0, 552, 7680, 3216), "2.39:1".into()));
+        assert_eq!(go(0, 0, 552, 552, (7680, 4320), 1.0), ((0, 552, 7680, 3216), "2.387:1".into()));
         assert_eq!(go(25, 25, 0, 0, (2048, 1080), 1.0), ((26, 0, 1996, 1080), "1.85:1".into()));
         // DCP の Scope (4096x1716) が、Full (4096x2160) の中にあるもの。2K では帯が奇数の 111 なので、内側の偶数の位置から
-        assert_eq!(go(0, 0, 222, 222, (4096, 2160), 1.0), ((0, 222, 4096, 1716), "2.39:1".into()));
-        assert_eq!(go(0, 0, 111, 111, (2048, 1080), 1.0), ((2, 112, 2044, 856), "2.39:1".into()));
+        assert_eq!(go(0, 0, 222, 222, (4096, 2160), 1.0), ((0, 222, 4096, 1716), "2.387:1".into()));
+        assert_eq!(go(0, 0, 111, 111, (2048, 1080), 1.0), ((2, 112, 2044, 856), "2.387:1".into()));
         assert_eq!(go(50, 50, 0, 0, (4096, 2160), 1.0), ((50, 0, 3996, 2160), "1.85:1".into()));
-        assert_eq!((ratio_name(4096.0 / 2160.0), ratio_name(3840.0 / 1608.0), ratio_name(1920.0 / 800.0)), ("1.90:1".into(), "2.39:1".into(), "2.40:1".into()));
+        assert_eq!((ratio_name(4096.0 / 2160.0), ratio_name(3840.0 / 1608.0), ratio_name(1920.0 / 800.0)), ("1.90:1".into(), "2.387:1".into(), "2.40:1".into()));
         // 縦に撮ったスマートフォンの画面 (1170x2532 を高さ 1080 にすると、幅は 499)
         assert_eq!(go(710, 711, 0, 0, hd, 1.0), ((710, 0, 498, 1080), "9:19.5".into()));
         // 少しずれているもの: 左右 (上下) から同じだけ削る
@@ -739,6 +774,10 @@ mod tests {
             ("one_key.avi", format!("{} -vf pad=640:360:0:46 -t 8 -c:v mpeg4 -b:v 500k -g 1000 -pix_fmt yuv420p", picture(640, 268)), bars(0, 0, 46, 46)),
             ("deep.mkv", format!("{} -vf pad=640:360:80:0 -t 3 -c:v ffv1 -g 15 -pix_fmt yuv422p10le", picture(480, 360)), bars(80, 80, 0, 0)),
             ("rgb.mkv", format!("{} -vf pad=640:360:0:46 -t 3 -c:v ffv1 -g 15 -pix_fmt gbrp", picture(640, 268)), bars(0, 0, 46, 46)),
+            // 小さくて画質の低いもの (圧縮のにじみが、帯の中まで入る): 片側だけにしない
+            ("small_a.mp4", "-f lavfi -i testsrc2=s=480x270:r=30 -vf pad=480:360:0:45 -t 8 -c:v libopenh264 -b:v 500k -g 15 -pix_fmt yuv420p".into(), bars(0, 0, 45, 45)),
+            ("small_b.avi", format!("{} -vf pad=320:240:0:30 -t 8 -c:v mpeg4 -b:v 400k -g 15 -pix_fmt yuv420p", picture(320, 180)), bars(0, 0, 30, 30)),
+            ("small_c.mpg", format!("{} -vf pad=320:240:0:30 -t 8 -c:v mpeg2video -b:v 400k -g 15 -pix_fmt yuv420p", picture(320, 180)), bars(0, 0, 30, 30)),
             // --- 削らないもの
             ("full.mp4", format!("{} {h264}", picture(1280, 720)), None),
             ("thin.mp4", format!("{} -vf pad=1280:720:0:2 {h264}", picture(1280, 716)), None),
@@ -763,12 +802,30 @@ mod tests {
                     let near = |a: Bars, b: Bars| [(a.left, b.left), (a.right, b.right), (a.top, b.top), (a.bottom, b.bottom)].iter().all(|(x, y)| x.abs_diff(*y) <= 2);
                     assert!(match (got.as_ref(), want) { (Some(g), Some(w)) => near(g.bars, *w), (None, None) => true, _ => false }, "{name}: {got:?} ({want:?} のはず)");
                     if let Some(g) = got {
-                        assert!(g.sample.width.max(g.sample.height) == 480 && g.sample.rgb.len() == (g.sample.width * g.sample.height * 3) as usize, "{name}: {:?}", g.sample);
+                        let v = i.video.as_ref().unwrap();
+                        assert!(g.sample.width.max(g.sample.height) == v.width.max(v.height).min(480) && g.sample.rgb.len() == (g.sample.width * g.sample.height * 3) as usize, "{name}: {:?}", g.sample);
                     }
                 });
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 下の行から並ぶ、圧縮しない RGB の AVI (Windows の標準の並び) でも、帯が見つかる
+    #[test]
+    fn bottom_up_avi() {
+        let f = std::env::temp_dir().join(format!("ltv-letterbox-up-{}.avi", std::process::id()));
+        let a = "-v error -y -f lavfi -i mandelbrot=s=640x268:r=10:start_scale=2:end_scale=0.01 -vf pad=640:360:0:60 -t 2 -c:v rawvideo -pix_fmt bgr24";
+        assert!(std::process::Command::new(crate::builder::find_ffmpeg()).args(a.split(' ')).arg(&f).stdin(std::process::Stdio::null()).status().unwrap().success());
+        // 高さを正にすると、同じ中身が下の行から並ぶものとして読まれる (上下が逆の絵になる)
+        let mut b = std::fs::read(&f).unwrap();
+        let at = b.windows(4).position(|w| w == b"strf").unwrap() + 8 + 8;
+        assert_eq!(i32::from_le_bytes(b[at..at + 4].try_into().unwrap()), -360);
+        b[at..at + 4].copy_from_slice(&360i32.to_le_bytes());
+        std::fs::write(&f, b).unwrap();
+        let got = detect(&f, None, 2.0).unwrap().unwrap().bars;
+        assert!(got.top.abs_diff(32) <= 2 && got.bottom.abs_diff(60) <= 2 && got.left + got.right == 0, "{got:?}");
+        let _ = std::fs::remove_file(&f);
     }
 
     /// 実際のファイルを調べる: `LTV_LETTERBOX_FILES` (改行区切り) のもの
@@ -805,5 +862,19 @@ mod tests {
             }
             println!("{took:5.2} 秒 {}x{} {:.0} 秒 {}: {:?} {:?}", v.width, v.height, i.duration.as_f64(), p.file_name().unwrap().to_string_lossy(), r.map(|r| r.map(|l| l.bars)), trim);
         }
+    }
+
+    /// 時間切れになったら、次に見るコマまでデコードし終えるのを待たずに戻る
+    #[test]
+    fn looking_through_stops_on_time() {
+        let p = std::env::temp_dir().join(format!("ltv-every-{}.mkv", std::process::id()));
+        let a = "-v error -y -f lavfi -i testsrc2=s=320x180:r=30:d=20 -c:v mpeg4 -g 600 -q:v 5";
+        assert!(std::process::Command::new(crate::builder::find_ffmpeg()).args(a.split(' ')).arg(&p).status().unwrap().success());
+        let mut seen = 0;
+        let to = Reader::open(&p, None, false).unwrap().every(10.0, Instant::now(), &mut |_| { seen += 1; true });
+        assert!(to < 2.0 && seen <= 1, "{to} {seen}");
+        let to = Reader::open(&p, None, false).unwrap().every(10.0, Instant::now() + Duration::from_secs(60), &mut |_| true);
+        assert_eq!(to, f64::INFINITY);
+        let _ = std::fs::remove_file(&p);
     }
 }

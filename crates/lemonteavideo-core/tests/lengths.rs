@@ -312,7 +312,7 @@ fn multicam_cuts_roll_by_default() {
     let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
     let info = || MediaInfo { video_tracks: Vec::new(), duration: r(60), video: None, audio: vec![] };
     let ids: Vec<String> = (0..2).map(|i| ed.apply(Command::AddMedia { path: format!("cam{i}.mov"), info: Some(info()), proxy: None, fingerprint: None }).unwrap().created[0].clone()).collect();
-    let angles = ids.iter().map(|m| command::NewAngle { media_id: m.clone(), name: None, offset: r(0) }).collect();
+    let angles = ids.iter().map(|m| command::NewAngle { media_id: m.clone(), name: None, offset: r(0), vr: None }).collect();
     let mc = ed.apply(Command::CreateMulticam { name: "mc".into(), angles, settings: None }).unwrap().created[0].clone();
     let tl = ed.apply(Command::CreateMulticamTimeline { name: "edit".into(), multicam_id: mc.clone(), audio_mode: MulticamAudioMode::Mixed }).unwrap();
     let (s, track) = (tl.created[0].clone(), tl.created[1].clone());
@@ -378,6 +378,33 @@ fn reversed_clips_keep_their_head() {
         assert!((head(&t) - before).abs() < 1e-9 && t.clip(&a).duration == r(len), "{want}: {} {before}", head(&t));
     }
     assert_eq!(t.clip(&a).source_in, r(0));
+}
+
+/// 前のクリップと一緒に長さを変えて後ろのクリップがずれても、逆再生のクリップのキーフレームは、中身と一緒に動く
+#[test]
+fn reversed_clips_keep_their_keyframes_when_shifted() {
+    use lemonteavideo_core::keyframe::{Keyframe, Param};
+    let at = |alone: bool| {
+        let mut t = T::new();
+        let v1 = t.v[0].clone();
+        let m = t.media.clone();
+        let a = t.put(&v1, m.clone(), r(0), r(0), r(5), None);
+        let b = t.put(&v1, m, r(5), r(6), r(4), None);
+        t.ed.apply(Command::SetClipReverse { timeline_id: t.s.clone(), clip_ids: vec![b.clone()], reverse: true }).unwrap();
+        t.ed.project.sequences.iter_mut().for_each(|s| s.settings.edit_extended = true);
+        // 頭から 1 秒の所のキーフレーム（素材の時刻）
+        let c = t.clip(&b).clone();
+        let key = c.local_time(c.start + r(1));
+        t.ed.apply(Command::SetClipKeyframes { timeline_id: t.s.clone(), clip_id: b.clone(), param: Param::Opacity, keyframes: vec![Keyframe::new(key, 0.5)] }).unwrap();
+        let ids: Vec<&String> = if alone { vec![&b] } else { vec![&a, &b] };
+        t.set(&ids, to(2), LengthFollow::Ripple);
+        let c = t.clip(&b);
+        assert_eq!((c.start, c.duration), (r(if alone { 5 } else { 2 }), r(2)));
+        let k = c.keyframes[&Param::Opacity][0].time;
+        // 頭からの時刻
+        (c.local_time(c.start) - k).as_f64().abs()
+    };
+    assert!((at(true) - 1.0).abs() < 1e-9 && (at(false) - 1.0).abs() < 1e-9, "{} {}", at(true), at(false));
 }
 
 /// ロックしたトラック: 選んだクリップがあれば断り、リンクした相手がロックしたトラックにあれば相手は変えない
@@ -608,5 +635,110 @@ fn fitting_never_overlaps_or_drifts() {
             assert!(track.clips.windows(2).all(|w| w[0].end() <= w[1].start), "{case}");
         }
         assert!(plan.targets.iter().all(|x| t.clip(&x.clip_id).duration == x.after));
+    }
+}
+
+/// 差し込んだ映像 (音なし) の上に、前の音の続きと、次の早く始まる音がかかっているとき: 音どうしが当たる所までしか短くならず、
+/// 後ろのリンクした組はそろったまま。速度を変えるときは、頼んだ速度のまま、隙間を残す
+#[test]
+fn later_pairs_stay_in_sync_when_the_sound_collides() {
+    let build = || {
+        let mut t = T::new();
+        let (v, a) = (t.v[0].clone(), t.a[0].clone());
+        let ids = [
+            t.synced(&v, 0, 10, Some("a")),
+            t.synced(&a, 0, 13, Some("a")),
+            t.synced(&v, 10, 20, None),
+            t.synced(&v, 20, 30, Some("c")),
+            t.synced(&a, 17, 30, Some("c")),
+            t.synced(&v, 30, 40, Some("d")),
+            t.synced(&a, 30, 40, Some("d")),
+        ];
+        (t, ids)
+    };
+    let even = |t: &T, ids: &[String; 7]| {
+        for (v, a) in [(3, 4), (5, 6)] {
+            let (v, a) = (t.clip(&ids[v]), t.clip(&ids[a]));
+            assert_eq!(v.start - v.source_in, a.start - a.source_in, "映像と音声がずれた");
+        }
+    };
+    let (mut t, ids) = build();
+    let plan = t.set(&[&ids[2]], to(5), LengthFollow::Ripple);
+    assert_eq!((plan.targets[0].after, stops(&plan)), (r(6), vec![Some(LengthStop::Neighbor)]));
+    even(&t, &ids);
+    assert_eq!(t.clip(&ids[3]).start, r(16));
+    // 空いている分より少なく短くするなら、そのまま
+    let (mut t, ids) = build();
+    let plan = t.set(&[&ids[2]], to(7), LengthFollow::Ripple);
+    assert_eq!((plan.targets[0].after, stops(&plan)), (r(7), vec![None]));
+    even(&t, &ids);
+    // 速度: 2 倍で 5 秒。後ろは 4 秒だけ詰めて、1 秒の隙間が残る
+    let (mut t, ids) = build();
+    let plan = lengths::speed_plan(&t.ed.project, &t.s, &[ids[2].clone()], r(2), true, true).unwrap();
+    assert_eq!(plan.gaps, 1);
+    t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: vec![ids[2].clone()], speed: r(2), change_pitch: false, ripple: true, keep_duration: false, linked: true }).unwrap();
+    assert_eq!((t.clip(&ids[2]).end(), t.clip(&ids[3]).start), (r(15), r(16)));
+    even(&t, &ids);
+    // 速度を変えて長さを合わせる
+    let (mut t, ids) = build();
+    let plan = t.fit(&[&ids[2]], to(5), LengthFollow::Ripple);
+    assert_eq!(plan.targets[0].after, r(6));
+    even(&t, &ids);
+}
+
+/// 1 つの映像に、同じトラックの 2 つの音声がリンクしているとき: 途中の切れ目は動かず、最後の音声だけが一緒に伸び縮みする
+#[test]
+fn only_the_last_piece_of_split_audio_follows() {
+    for new in [8, 12] {
+        let mut t = T::new();
+        let (v, a) = (t.v[0].clone(), t.a[0].clone());
+        let video = t.synced(&v, 0, 10, Some("x"));
+        t.synced(&a, 0, 6, Some("x"));
+        t.synced(&a, 6, 12, Some("x"));
+        t.set(&[&video], to(new), LengthFollow::Ripple);
+        assert_eq!(t.spans(&a), vec![(0.0, 6.0), (6.0, new as f64 + 2.0)]);
+    }
+}
+
+/// 前後の音にすべて隠れてしまう音声があるときは、わけを知らせて断る（見込みでも分かる）
+#[test]
+fn fully_covered_audio_is_refused_with_a_reason() {
+    let mut t = T::new();
+    let (v, a) = (t.v[0].clone(), t.a[0].clone());
+    t.synced(&v, 0, 5, Some("a"));
+    t.synced(&a, 0, 8, Some("a"));
+    let ids = [t.synced(&v, 5, 15, Some("b")), t.synced(&a, 8, 15, Some("b"))];
+    let before = t.ed.project.clone();
+    let plan = lengths::speed_plan(&t.ed.project, &t.s, &ids, r(4), false, true).unwrap();
+    assert_eq!(plan.hidden, vec![ids[1].clone()]);
+    let e = t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: ids.to_vec(), speed: r(4), change_pitch: false, ripple: false, keep_duration: false, linked: true }).unwrap_err();
+    assert!(e.to_string().contains("隠れて"), "{e}");
+    assert_eq!(t.ed.project, before);
+}
+
+/// 映像と頭がずれた音声の速度を変えても、トラックのエフェクトのキーフレームは音と一緒に動き、時刻の順も変わらない
+#[test]
+fn track_automation_follows_loose_audio() {
+    use lemonteavideo_core::keyframe::Keyframe;
+    use lemonteavideo_core::plugin::PluginEffect;
+    for (from, to_, keys) in [(8, 20, [9, 12, 19]), (12, 14, [12, 13, 18])] {
+        let mut t = T::new();
+        let (v, a) = (t.v[0].clone(), t.a[0].clone());
+        let ids = [t.synced(&v, 10, 20, Some("x")), t.synced(&a, from, to_, Some("x"))];
+        let mut fx = PluginEffect { id: "clap:x".into(), ..Default::default() };
+        fx.keyframes.insert("gain".into(), keys.iter().map(|&k| Keyframe::new(r(k), k as f64)).collect());
+        let mut p = t.ed.project.clone();
+        let s = p.sequence_mut(&t.s).unwrap();
+        s.settings.edit_extended = true;
+        s.tracks.iter_mut().find(|t| t.id == a).unwrap().audio_plugins = vec![fx];
+        t.ed = Editor::new(p);
+        t.ed.apply(Command::SetClipSpeed { timeline_id: t.s.clone(), clip_ids: ids.to_vec(), speed: r(2), change_pitch: false, ripple: true, keep_duration: false, linked: true }).unwrap();
+        let got = &t.ed.project.sequence(&t.s).unwrap().track(&a).unwrap().audio_plugins[0].keyframes["gain"];
+        assert!(got.windows(2).all(|w| w[0].time < w[1].time), "{got:?}");
+        let audio = t.clip(&ids[1]);
+        for k in got.iter().filter(|k| (k.value as i64) < to_) {
+            // 素材の同じ時刻の音の上にある (素材の時刻 = 変える前のタイムラインの時刻)
+            assert_eq!(audio.timeline_time(Rational::integer(k.value as i64)), k.time);
+        }
     }
 }

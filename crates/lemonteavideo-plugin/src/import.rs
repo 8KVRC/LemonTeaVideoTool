@@ -293,7 +293,25 @@ pub fn prepare_with(file: &Path, ffmpeg: &Path, ffmpeg_reads: &dyn Fn(&Path) -> 
 /// 素材 `m` の代わりに使うと決めたファイル `file` を、素材として使うファイルにする（`prepare`。プラグインで読む形式は中間ファイル）。
 /// 曲が何本もあるものは、前の中間ファイルと同じ名前の曲
 pub fn prepare_for(m: &lemonteavideo_core::Media, file: &Path, ffmpeg: &Path, ffmpeg_reads: &dyn Fn(&Path) -> bool) -> Result<PathBuf> {
-    let files = prepare(file, ffmpeg, ffmpeg_reads)?.files;
+    prepare_for_with(m, file, ffmpeg, ffmpeg_reads, &mut NoProgress)
+}
+
+/// `prepare_for` で、`file` を変換することになりそうか（時間がかかるので、画面では別のスレッドで）
+pub fn converts(file: &Path, ffmpeg_reads: &dyn Fn(&Path) -> bool) -> bool {
+    claim(file).is_some_and(|(_, c)| c != Claim::Fallback || !ffmpeg_reads(file))
+}
+
+/// `prepare_for` の、進み具合を知らせて途中で止められるもの
+pub fn prepare_for_with(m: &lemonteavideo_core::Media, file: &Path, ffmpeg: &Path, ffmpeg_reads: &dyn Fn(&Path) -> bool, progress: &mut dyn Progress) -> Result<PathBuf> {
+    // 前に読み込んだときの記録があれば、同じプラグイン・ファイルごとの値・曲で（最後に使った値で変換すると、中身が違うことがある）
+    let rec: Option<Origin> = m.extra.get(lemonteavideo_core::io::IMPORTED_FROM).and_then(|v| serde_json::from_value(v.clone()).ok());
+    if let Some(o) = rec.filter(|_| !is_converted(file)) {
+        let plugin = crate::registry::loadable(&o.plugin).ok().filter(|p| p.kind == Kind::MediaImport && ext_matches(p, file));
+        if let (Some(p), Some(dir)) = (plugin, cache_dir()) {
+            return convert_one(&dir, file, &p, &o.values.unwrap_or_default(), o.item.as_ref(), ffmpeg, progress);
+        }
+    }
+    let files = prepare_with(file, ffmpeg, ffmpeg_reads, None, progress)?.files;
     let name = Path::new(&m.path).file_name();
     let at = files.iter().position(|f| f.file_name() == name).unwrap_or(0);
     files.into_iter().nth(at).ok_or_else(|| tf!("{} を読めません: {e}", file.display(), e = tr!("見つかりません")))
@@ -540,14 +558,24 @@ impl Builder {
             return Err(tr!("プラグインが映像も音声も渡しませんでした").into());
         }
         self.ffmpeg_ok()?;
-        // まずはそのまま写す。MKV に入らない音声 (左右が分かれた PCM など) なら、音声だけ float の PCM にし直す (失わない)
-        match self.mux(&inputs, out, false) {
-            Ok(()) => Ok(()),
-            Err(e) => self.mux(&inputs, out, true).map_err(|e2| format!("{e} / {e2}")),
+        // まずはそのまま写す。MKV に入らないものは、失わずに作り直す: 音声 (左右が分かれた PCM など) は float の PCM、
+        // 映像 (圧縮していない RGB の AVI など) は FFV1
+        let has = |kind: u32| inputs.iter().any(|i| i.1 & kind != 0);
+        let mut errors = Vec::new();
+        for (ffv1, pcm) in [(false, false), (false, true), (true, false), (true, true)] {
+            if (ffv1 && !has(LTV_IMPORT_VIDEO)) || (pcm && !has(LTV_IMPORT_AUDIO)) {
+                continue;
+            }
+            match self.mux(&inputs, out, ffv1, pcm) {
+                Ok(()) => return Ok(()),
+                Err(e) if !errors.contains(&e) => errors.push(e),
+                Err(_) => {}
+            }
         }
+        Err(errors.join(" / "))
     }
 
-    fn mux(&self, inputs: &[(PathBuf, u32, f64)], out: &Path, pcm: bool) -> Result<()> {
+    fn mux(&self, inputs: &[(PathBuf, u32, f64)], out: &Path, ffv1: bool, pcm: bool) -> Result<()> {
         let mut c = Command::new(&self.ffmpeg);
         c.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
         for (p, _, off) in inputs {
@@ -566,6 +594,9 @@ impl Builder {
             }
         }
         c.args(["-c", "copy"]);
+        if ffv1 {
+            c.args(["-c:v", "ffv1", "-level", "3"]);
+        }
         if pcm {
             c.args(["-c:a", "pcm_f32le"]);
         }

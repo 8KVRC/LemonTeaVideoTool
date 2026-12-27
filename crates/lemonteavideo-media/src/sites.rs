@@ -330,6 +330,8 @@ pub struct Source {
     pub sample_rate: u32,
     pub bit_depth: BitDepth,
     pub color_space: ColorSpace,
+    /// VR の動画 (立体では 1 枚に両目が入るので、YouTube には、上限の 8K より大きい 8192x4096 などもそのまま)
+    pub vr: bool,
     /// 音声の内部処理がビットパーフェクトなら、素材の音声の形式（書き出せない箇所があれば、その理由）
     pub bit_perfect: Option<Result<PcmSample, String>>,
 }
@@ -384,6 +386,8 @@ pub struct Plan {
     pub color_out: ColorSpace,
     /// タイムラインのサンプリングレート（AAC は 48 kHz より高ければ 48 kHz にする）
     pub sample_rate: u32,
+    /// PCM で書くとき、このレートに変える (None なら `sample_rate` のまま)
+    pub pcm_rate: Option<u32>,
     /// 大きさの上限（バイト）
     pub limit_bytes: u64,
     /// 尺の上限（秒）
@@ -533,7 +537,8 @@ pub fn plan(p: &Profile, o: &Options, s: &Source) -> Result<Plan, Refusal> {
     if s.seconds > max_seconds + 1e-6 {
         return Err(Refusal::TooLong { short, max: max_seconds, seconds: s.seconds });
     }
-    let (size, scaled) = fit_size(p.max_size, s.width, s.height);
+    let max = if s.vr && p.site == Site::YouTube { (8192, 8192) } else { p.max_size };
+    let (size, scaled) = fit_size(max, s.width, s.height);
     let over = overhead(s.seconds, s.fps);
     let enough = enough_bps(size.0, size.1, s.fps);
     // PCM の候補: サイトの形式 (24-bit など) → 16-bit。映像に十分なビットレートが残る最初のもの (いつも PCM のサイトは形式を変えない)
@@ -541,7 +546,9 @@ pub fn plan(p: &Profile, o: &Options, s: &Source) -> Result<Plan, Refusal> {
     if p.pcm != "pcm_s16le" && p.audio != AudioRule::Pcm {
         pcms.push("pcm_s16le");
     }
-    let rate_of = |c: &'static str| pcm_bps(c, s.sample_rate, s.channels);
+    // X は、96 kHz より高い PCM を受け取らない: 半分のレートにする (176.4・192 kHz)
+    let pcm_rate = (p.site == Site::X && bit_perfect.is_none() && s.sample_rate > X_BIT_PERFECT_MAX_RATE).then_some(if s.sample_rate % 44100 == 0 { 88200 } else { 96000 });
+    let rate_of = |c: &'static str| pcm_bps(c, pcm_rate.unwrap_or(s.sample_rate), s.channels);
     let fits = pcms.iter().copied().find(|c| video_max(p.max_bytes, s.seconds, over, rate_of(c)) >= enough);
     let (audio, audio_bps) = match (p.audio, fits) {
         _ if o.no_audio => (Audio::None, 0),
@@ -586,6 +593,7 @@ pub fn plan(p: &Profile, o: &Options, s: &Source) -> Result<Plan, Refusal> {
         color_in: s.color_space,
         color_out,
         sample_rate: s.sample_rate,
+        pcm_rate,
         limit_bytes: p.max_bytes,
         max_seconds,
         seconds: s.seconds,
@@ -649,7 +657,12 @@ pub fn encoder_args(e: Encoder, plan: &Plan, cq: u32) -> Vec<String> {
     a.extend(color_args(plan));
     match plan.audio {
         Audio::None => a.push("-an".to_string()),
-        Audio::Pcm(c) => a.extend(["-c:a".to_string(), c.to_string()]),
+        Audio::Pcm(c) => {
+            a.extend(["-c:a".to_string(), c.to_string()]);
+            if let Some(r) = plan.pcm_rate {
+                a.extend(["-ar".to_string(), r.to_string()]);
+            }
+        }
         // CoreAudio AAC があればそれ (固定ビットレート)、なければ FFmpeg の AAC (twoloop)。
         // 48 kHz より高いレート (176.4・192 kHz など) は AAC にできないので、FFmpeg の AAC で 48 kHz にする
         Audio::Aac(k) if plan.sample_rate <= 48000 && crate::coreaudio_aac::available() => a.extend(["-c:a".to_string(), "aac_at".to_string(), "-b:a".to_string(), format!("{k}k")]),
@@ -663,8 +676,7 @@ pub fn encoder_args(e: Encoder, plan: &Plan, cq: u32) -> Vec<String> {
     a
 }
 
-/// 書き出す色の情報 (色の情報のタグ)。色の変換は合成でする (`export_profile`。タイムラインの色空間を
-/// 書き出す色空間にした写しを書き出すので、書き出しがタイムラインから付けるタグとも同じ値になる)
+/// 書き出す色の情報 (色の情報のタグ)。色の変換は、合成したあとの仕上げでする (render の `finish`)
 pub fn color_args(plan: &Plan) -> Vec<String> {
     let mut a = Vec::new();
     let (pri, trc, mat) = plan.color_out.ffmpeg_tags();
@@ -684,13 +696,20 @@ pub fn color_label(plan: &Plan) -> String {
     }
 }
 
+/// `encoder_args` に、そのエンコーダーで開ける大きさにするフィルターを足したもの（Kvazaar は 8 の倍数だけ。サイトの上限を超えないように
+/// 小さいほうへ）
+pub fn fitted_args(e: Encoder, plan: &Plan, cq: u32) -> Vec<String> {
+    let a = encoder_args(e, plan, cq);
+    crate::presets::kvazaar_fit(&a, plan.size.0, plan.size.1, false).map_or(a, |f| f.0)
+}
+
 /// この PC で使える H.265 のエンコーダー（`Encoder::ORDER` の順に、書き出す大きさで 2 フレームを実際に符号化して確かめる）
 pub fn pick_encoder(ffmpeg: &std::path::Path, plan: &Plan, cq: u32) -> Option<Encoder> {
     let pix_fmt = Chroma::Yuv420.pix_fmt_depth(plan.bit_depth);
     // AMF の画質の段階を下げれば使えるときも含める（書き出しの `ensure_encoder` が同じように下げる）
     Encoder::ORDER.into_iter().find(|e| {
         let works = |a: &[String]| crate::presets::encoder_works(ffmpeg, a, plan.size.0, plan.size.1, pix_fmt);
-        crate::presets::working_args(encoder_args(*e, plan, cq), works).is_some()
+        crate::presets::working_args(fitted_args(*e, plan, cq), works).is_some()
     })
 }
 
@@ -724,7 +743,7 @@ mod tests {
     }
 
     fn src(w: u32, h: u32, fps: f64, seconds: f64) -> Source {
-        Source { width: w, height: h, fps, seconds, channels: 2, sample_rate: 48000, bit_depth: BitDepth::Ten, color_space: ColorSpace::Bt709, bit_perfect: None }
+        Source { width: w, height: h, fps, seconds, channels: 2, sample_rate: 48000, bit_depth: BitDepth::Ten, color_space: ColorSpace::Bt709, vr: false, bit_perfect: None }
     }
 
     fn opts(site: Site, account: Account) -> Options {

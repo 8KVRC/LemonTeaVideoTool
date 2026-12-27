@@ -122,6 +122,8 @@ const fn key(guid: u128, pid: u32) -> PROPERTYKEY {
 // エンコーダーの性質 (Windows SDK の wmcodecdsp.h)
 const VBR_ENABLED: PROPERTYKEY = key(0xe48d9459_6abe_4eb5_9211_60080c1ab984, 0x14);
 const VBR_QUALITY: PROPERTYKEY = key(0xf97b3f3a_9eff_4ac9_8247_35b30eb925f4, 0x15);
+/// なめらかさ (0) と細かさ (100) のどちらを優先するか (MFPKEY_CRISP)
+const CRISP: PROPERTYKEY = key(0x2985f772_3af2_4d15_8cfa_8a962ff32040, 0x0b);
 const VIDEO_WINDOW: PROPERTYKEY = key(0xc1c96060_76f0_47d4_a875_5bdda90df5e9, 0x0d);
 const KEY_DISTANCE: PROPERTYKEY = key(0x18d6f8c5_2416_4d7b_90d7_9f3f21e752b4, 0x0a);
 const COMPLEXITY: PROPERTYKEY = key(0xd6e48f93_fd47_47a3_9262_8aefb5530332, 0x11);
@@ -167,6 +169,8 @@ impl Encoder {
                 Rate::Average { bps, buffer_ms } => {
                     set(&VBR_ENABLED, false.into(), "VBR")?;
                     set(&VIDEO_WINDOW, (buffer_ms as i32).into(), "ならす長さ")?;
+                    // ビットレートが足りないとき、絵を細かく保つためにコマを捨てるのではなく、絵を粗くしてコマを残す
+                    set(&CRISP, 0i32.into(), "なめらかさ")?;
                     bps
                 }
             };
@@ -194,8 +198,8 @@ impl Encoder {
             let info = mft.GetOutputStreamInfo(0).map_err(text("出力の形"))?;
             let size = s.width as usize * s.height as usize * 3 / 2;
             let out = api.sample_of(info.cbSize.max(size as u32)).map_err(text("メモリ"))?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(text("始められません"))?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(text("始められません"))?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(text(tr!("始められません")))?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(text(tr!("始められません")))?;
             Ok(Encoder { mft, header, size, fps: (s.fps.num() as i128, s.fps.den() as i128), fed: 0, out, session })
         }
     }
@@ -209,7 +213,7 @@ impl Encoder {
             return Err(format!("コマの大きさが違います ({} / {})", frame.len(), self.size));
         }
         let time = |n: i64| (n as i128 * UNITS * self.fps.1 / self.fps.0) as i64;
-        let fail = text("コマを渡せません");
+        let fail = text(tr!("コマを渡せません"));
         // SAFETY: 入れ物の中に、その大きさの分だけ写す
         unsafe {
             let (s, b) = self.session.0.sample_of(self.size as u32).map_err(&fail)?;
@@ -224,7 +228,7 @@ impl Encoder {
                     // 先に、できたものを受け取る
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
                         if self.take(packets)? == 0 {
-                            return Err("エンコーダーが止まりました".into());
+                            return Err(tr!("エンコーダーが止まりました").into());
                         }
                     }
                     Err(e) => return Err(fail(e)),
@@ -238,15 +242,15 @@ impl Encoder {
     pub fn finish(mut self, packets: &mut Vec<Packet>) -> Result<(), String> {
         // SAFETY: 終わりを知らせて、残りを全部受け取る
         unsafe {
-            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0).map_err(text("終われません"))?;
-            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0).map_err(text("終われません"))?;
+            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0).map_err(text(tr!("終われません")))?;
+            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0).map_err(text(tr!("終われません")))?;
         }
         self.take(packets).map(|_| ())
     }
 
     /// できたものを、あるだけ受け取る。返すのは、受け取った数
     fn take(&mut self, packets: &mut Vec<Packet>) -> Result<usize, String> {
-        let fail = text("できたコマを受け取れません");
+        let fail = text(tr!("できたコマを受け取れません"));
         let mut n = 0;
         loop {
             // SAFETY: 受け取る入れ物はこちらで用意し、渡したサンプルの参照は、終わったらこちらで解放する

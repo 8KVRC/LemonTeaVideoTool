@@ -203,8 +203,20 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
             doc.focus_text = false;
         }
         let mut st: TextStyle = shown.clone();
-        // 文字を打ち替えたら、要素の範囲も新しい文字に合わせてずらす
-        st.parts = text_parts::follow(&st.parts, text, &t);
+        // 文字を打ち替えたら、要素の範囲も新しい文字に合わせてずらす。欄の中の Ctrl+Z・Ctrl+Y は文章だけを戻すので、
+        // その文章だったときの要素の範囲も一緒に戻す
+        let hist = text_box_id(clip_id).with("parts");
+        let mut past: Vec<(String, Vec<TextPart>)> = ui.data(|d| d.get_temp(hist)).unwrap_or_default();
+        if past.last().is_none_or(|h| h.0 != *text || h.1 != st.parts) {
+            past.push((text.clone(), st.parts.clone()));
+            if past.len() > 200 {
+                past.remove(0);
+            }
+            ui.data_mut(|d| d.insert_temp(hist, past.clone()));
+        }
+        let undoing = te.has_focus() && ui.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::Y)));
+        let was = past.iter().rev().find(|h| undoing && t != *text && h.0 == t).map(|h| h.1.clone());
+        st.parts = was.unwrap_or_else(|| text_parts::follow(&st.parts, text, &t));
         let mut kcmds: Vec<Command> = Vec::new();
         // HDR のタイムライン（PQ・HLG）では、文字の明るさ（白の nits）を決められる
         let hdr = matches!(doc.seq().settings.color_space, lemonteavideo_core::ColorSpace::Bt2020Pq | lemonteavideo_core::ColorSpace::Bt2020Hlg);
@@ -346,6 +358,15 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
         ui.separator();
     }
 
+    // ---- VR: VR のタイムラインでは、空間に置く向き・大きさ（VR の映像では、正面と水平）、普通のタイムラインでは VR の切り出し
+    // （VR の映像のクリップだけに出る）。向きがいちばんよく使うものなので、先頭に ----
+    if track.kind == TrackKind::Video {
+        r = r.and(match crate::vr_space::section(ui, doc, &clip) {
+            Some(v) => v,
+            None => crate::vr_ui::section(ui, doc, &clip),
+        });
+    }
+
     // ---- 位置・サイズ（映像トラック） ----
     if track.kind == TrackKind::Video {
         ui.label(RichText::new(tr!("位置・サイズ")).strong());
@@ -438,7 +459,7 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
             lemonteavideo_ui::icons::label(ui, lemonteavideo_ui::icons::Icon::Keyframe, Some(weak), RichText::new(tr!("の付いた値は、再生位置の値です。変えると再生位置にキーフレームを置きます")).small().weak());
         }
         // 拡大は素材の解像度が基準（100% = 素材の 1 画素がタイムラインの 1 画素）。画面に合わせる大きさをボタンで
-        let at = Rational::from_seconds_f64(doc.position(), 1_000_000).max(clip.start).min(clip.end());
+        let at = Rational::from_seconds_on_grid(doc.position(), doc.fps()).max(clip.start).min(clip.end());
         let size = crate::transform_ui::source_size(&doc.editor.project, &clip, at);
         let mut fit: Option<f64> = None;
         ui.horizontal_wrapped(|ui| {
@@ -465,6 +486,10 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
         let is_svg = matches!(&clip.source, ClipSource::Media { media_id, .. } if doc.editor.project.media(media_id).is_some_and(crate::state::is_vector_image));
         if is_svg {
             ui.label(RichText::new(tr!("SVG は表示する大きさで描き直すので、大きくしても粗くなりません")).small().weak());
+        } else if doc.editor.project.floats(doc.seq(), &clip) {
+            ui.label(RichText::new(tr!("拡大 100% で、上の「VR の置き方」の大きさになります。位置は、その画面の中でのずれです")).small().weak());
+        } else if clip.reframed() {
+            ui.label(RichText::new(tr!("拡大 100% で、VR から切り出した画面がちょうど画面いっぱいになります")).small().weak());
         } else if size.is_some() {
             ui.label(RichText::new(tr!("拡大は素材の解像度が基準 (100% = 素材の 1 画素がタイムラインの 1 画素)")).small().weak());
         }
@@ -599,11 +624,14 @@ fn transition_ui(ui: &mut egui::Ui, doc: &mut Doc, s: &TrSel) -> Result<(), Stri
         let mut kind = tr.kind;
         egui::ComboBox::from_id_salt("tr-kind").width(180.0).selected_text(kind.label()).show_ui(ui, |ui| {
             for (k, name) in list {
+                if [TransitionKind::DECOR[0], TransitionKind::STAGE[0], TransitionKind::FRUIT[0]].contains(k) {
+                    ui.separator();
+                }
                 ui.selectable_value(&mut kind, *k, lemonteavideo_i18n::tr(name));
             }
         });
         if kind != tr.kind {
-            r = doc.set_transition(s, Some(Transition { kind, duration: tr.duration }), None);
+            r = doc.set_transition(s, Some(doc.with_kind(s, tr, kind)), None);
         }
     });
     ui.label(RichText::new(tr!("エフェクトの一覧からトランジションをドラッグして置き換えることもできます")).small().weak());
@@ -620,6 +648,9 @@ fn transition_ui(ui: &mut egui::Ui, doc: &mut Doc, s: &TrSel) -> Result<(), Stri
         }
     });
     ui.label(RichText::new(tr!("タイムラインで箱の端をドラッグしても変えられます")).small().weak());
+    if !s.audio {
+        r = r.and(crate::vr_space::transition_section(ui, doc, tr.kind));
+    }
     ui.separator();
     if ui.button(tr!("削除")).clicked() {
         r = r.and(doc.set_transition(s, None, None));
@@ -654,8 +685,12 @@ fn transitions_ui(ui: &mut egui::Ui, doc: &mut Doc, sels: &[TrSel]) -> Result<()
             let list: &[(TransitionKind, &str)] = if audio { &TransitionKind::AUDIO } else { &TransitionKind::VIDEO };
             egui::ComboBox::from_id_salt(("tr-kinds", audio)).width(180.0).selected_text(cur.map(|k| k.label()).unwrap_or(tr!("混在"))).show_ui(ui, |ui| {
                 for (k, name) in list {
+                    if [TransitionKind::DECOR[0], TransitionKind::STAGE[0], TransitionKind::FRUIT[0]].contains(k) {
+                        ui.separator();
+                    }
                     if ui.selectable_label(cur == Some(*k), lemonteavideo_i18n::tr(name)).clicked() {
-                        r = doc.edit_transitions(sels, |s, t| Some(if s.audio == audio { Transition { kind: *k, ..t } } else { t }), None).map(|_| ());
+                        let new: Vec<(TrSel, Transition)> = now.iter().filter(|(s, _)| s.audio == audio).map(|(s, t)| ((*s).clone(), doc.with_kind(s, *t, *k))).collect();
+                        r = doc.edit_transitions(sels, |s, t| Some(new.iter().find(|n| n.0 == *s).map_or(t, |n| n.1)), None).map(|_| ());
                     }
                 }
             });
@@ -845,7 +880,7 @@ fn track_ui(ui: &mut egui::Ui, doc: &mut Doc, track_id: &str) -> Result<(), Stri
                 ui.selectable_value(&mut mode, MatteMode::AlphaInverted, tr!("アルファ (反転)"));
                 ui.selectable_value(&mut mode, MatteMode::Luma, tr!("輝度"));
                 ui.selectable_value(&mut mode, MatteMode::LumaInverted, tr!("輝度 (反転)"));
-                ui.selectable_value(&mut mode, MatteMode::LumaOnBlack, tr!("輝度 (黒背景の録画)")).on_hover_text(tr!("黒い背景で録画した映像 (OBS の録画など) に使います。半透明の縁が暗くならないように、黒と混ざる前の色に戻します"));
+                ui.selectable_value(&mut mode, MatteMode::LumaOnBlack, tr!("輝度 (黒背景の録画)")).on_hover_text(tr!("黒い背景で録画した映像 (録画・配信ソフトの録画など) に使います。半透明の縁が暗くならないように、黒と混ざる前の色に戻します"));
             });
         }
         let new = sel.map(|track_id| TrackMatte { track_id, mode });
@@ -1017,14 +1052,14 @@ pub fn part_title(text: &str, style: &TextStyle, id: u16) -> String {
     tf!("要素 {id}: {what}")
 }
 
-/// 文字を打つ欄の id（どの文字のクリップでも同じ）
-fn text_box_id() -> egui::Id {
-    egui::Id::unique("text-edit")
+/// 文字を打つ欄の id。クリップごとに分ける（同じにすると、欄の「元に戻す」で、前に編集した別のクリップの文字に置き換わる）
+fn text_box_id(clip_id: &str) -> egui::Id {
+    egui::Id::unique(("text-edit", clip_id))
 }
 
 /// 文字を打つ欄。要素の字には、その色の線を下に引いて見せる。選んだ範囲は、欄の外（色のボタンなど）を押しても覚えておく
 fn text_box(ui: &mut egui::Ui, clip_id: &str, text: &str, style: &TextStyle, t: &mut String) -> egui::Response {
-    let id = text_box_id();
+    let id = text_box_id(clip_id);
     let focused = ui.memory(|m| m.has_focus(id));
     let picked = picked_chars(ui.ctx(), clip_id, text.chars().count()).filter(|_| !focused);
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
@@ -1073,7 +1108,7 @@ fn text_box(ui: &mut egui::Ui, clip_id: &str, text: &str, style: &TextStyle, t: 
 
 /// 文字の欄で選んでいる範囲 [始まり, 終わり)（クリップ `clip_id` の `len` 文字の中の番号。選んでいなければ None）
 fn picked_chars(ctx: &egui::Context, clip_id: &str, len: usize) -> Option<(usize, usize)> {
-    let (c, (a, b)) = ctx.data(|d| d.get_temp::<(String, (usize, usize))>(text_box_id().with("picked")))?;
+    let (c, (a, b)) = ctx.data(|d| d.get_temp::<(String, (usize, usize))>(text_box_id(clip_id).with("picked")))?;
     (c == clip_id && a < b.min(len)).then_some((a, b.min(len)))
 }
 

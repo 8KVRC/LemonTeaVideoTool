@@ -256,7 +256,55 @@ pub fn compose_threads() -> Option<usize> {
 /// CPU でデコードするとき、デコーダー 1 本あたりのフレームスレッドの数: min(8, 論理数 + 1)。0 = FFmpeg の自動（論理数 + 1、最大 16）。
 /// `LEMONTEAVIDEO_DECODE_THREADS` で上書き
 pub fn decode_threads() -> usize {
-    env_count("LEMONTEAVIDEO_DECODE_THREADS").unwrap_or_else(|| DECODE_THREADS_DEFAULT.min(Topology::get().logical_count() + 1))
+    let most = DECODE_LIMIT.with(|l| l.get());
+    env_count("LEMONTEAVIDEO_DECODE_THREADS").unwrap_or_else(|| DECODE_THREADS_DEFAULT.min(Topology::get().logical_count() + 1).min(most))
+}
+
+thread_local! {
+    /// このスレッドで開くデコーダーの、フレームスレッドの上限（`with_decode_limit`）
+    static DECODE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// `f` の間にこのスレッドで開くデコーダーのフレームスレッドを `n` 本までにする（マルチカメラのタイルのように、何十本も同時に開くとき。
+/// スレッドの数だけ、途中のフレームのメモリも要る）
+pub fn with_decode_limit<T>(n: usize, f: impl FnOnce() -> T) -> T {
+    let prev = DECODE_LIMIT.with(|l| l.replace(n.max(1)));
+    let r = f();
+    DECODE_LIMIT.with(|l| l.set(prev));
+    r
+}
+
+/// 同時に動いてよい数を決めて、何十本ものタイルのデコードが CPU を使い切らないようにする（画面・音声・プレビューの合成に、論理数の
+/// 4 分の 1 を残す）。`f` の間だけ 1 つ分を取り、空いていなければ待つ
+pub fn with_tile_slot<T>(f: impl FnOnce() -> T) -> T {
+    static USED: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *USED.0.lock().unwrap() -= 1;
+            USED.1.notify_one();
+        }
+    }
+    let n = Topology::get().logical_count();
+    let most = n.saturating_sub((n / 4).max(2)).max(1);
+    let mut used = USED.0.lock().unwrap();
+    while *used >= most {
+        used = USED.1.wait(used).unwrap();
+    }
+    *used += 1;
+    drop(used);
+    let _slot = Slot;
+    f()
+}
+
+/// このスレッドを、画面・音声・プレビューの合成に譲る（何十本ものタイルを読んで CPU を使い切っても、操作と音が止まらないように）
+pub fn yield_to_ui() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: 今のスレッドの優先度を変えるだけ
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
 }
 
 /// FFmpeg のフィルタのグラフ 1 つが使うスレッドの数（`AVFilterGraph::nb_threads`。0 = FFmpeg の自動 = 論理数 + 1）。

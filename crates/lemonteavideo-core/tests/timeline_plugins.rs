@@ -23,6 +23,7 @@ fn info() -> MediaInfo {
         color_space: None,
         scan: None,
         sample_aspect: None, hdr: None,
+        vr: Default::default(), turn: Default::default(),
     };
     MediaInfo { video_tracks: Vec::new(), duration: r(100), video: Some(video), audio: vec![AudioInfo { stream_index: 1, codec: "pcm_s16le".into(), channels: 2, sample_rate: 48000, title: None }] }
 }

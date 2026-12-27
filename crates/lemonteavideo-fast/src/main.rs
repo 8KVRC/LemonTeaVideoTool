@@ -16,8 +16,11 @@
 extern crate lemonteavideo_i18n;
 
 use eframe::egui;
+use lemonteavideo_core::SourceFx;
+use lemonteavideo_core::vr::Vr;
 use lemonteavideo_media::cut::{self, Segment, StreamKind};
 use lemonteavideo_playback::{audio, video};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -46,6 +49,7 @@ fn main() -> eframe::Result<()> {
     let mut autotest = None;
     let mut autotest_mode = None;
     let mut autotest_proxy = false;
+    let mut look = lemonteavideo_ui::look::Look::default();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -53,6 +57,8 @@ fn main() -> eframe::Result<()> {
             "--autotest-mode" => autotest_mode = it.next().cloned(),
             // 自己テストでプロキシ ON のままにする（既定は途中で OFF にする）
             "--autotest-proxy-on" => autotest_proxy = true,
+            // 右,上,画角[,left|right|both]: 見回す表示で始める (VR のメタデータのある動画だけ。表示の確認用)
+            "--look" => look = it.next().map(|l| lemonteavideo_ui::look::Look::from_arg(l)).unwrap_or_default(),
             s if s.starts_with("--") => {}
             s => files.push(PathBuf::from(s)),
         }
@@ -82,7 +88,7 @@ fn main() -> eframe::Result<()> {
                 lemonteavideo_media::crash::set_context(tr!("画面の描画"), tf!("{} ({:?}、ドライバー {})", info.name, info.backend, info.driver_info));
             }
             lemonteavideo_media::hw::warm_up_cuda();
-            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), frames: 0, rev_from: 0.0 }), ..Default::default() };
+            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), play: autotest_mode.as_deref() == Some("play"), frames: 0, rev_from: 0.0 }), look, ..Default::default() };
             match (autotest_mode.as_deref(), files.len()) {
                 (Some("concat"), _) => app.apply_open(files, OpenMode::Concat),
                 (Some("track"), _) | (Some("audio"), 2..) => app.apply_open(files, OpenMode::Tracks),
@@ -92,6 +98,8 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
+
+mod still;
 
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::{fmt_hms_ms as fmt_time, install_ui_font, theme::Pal};
@@ -114,9 +122,11 @@ struct AutoTest {
     reverse: bool,
     /// 音声が複数あるファイルで、音声ごとに鳴っているかを確かめる（`--autotest-mode audio`）
     audio: bool,
-    /// 表示したフレームの数（巻き戻しの確認用）
+    /// 再生して、届いたフレームの数を数える（`--autotest-mode play`）
+    play: bool,
+    /// 表示したフレームの数（再生・巻き戻しの確認用）
     frames: u32,
-    /// 巻き戻しを始めた位置
+    /// 巻き戻しを始めた位置・数え始めた時刻
     rev_from: f64,
 }
 
@@ -127,6 +137,9 @@ struct Source {
     fps: f64,
     /// キーフレーム（このファイルの中の時刻）
     keyframes: Vec<f64>,
+    /// 切り出しの始まるキーフレームを、ファイルを読んで探す（`cut::unsure`）。見つかったものを覚える
+    unsure: bool,
+    starts: Arc<Starts>,
     /// プロキシのファイル（あれば）
     proxy: Option<PathBuf>,
     /// 元素材が見つからず、プロキシで代わりに読み込んだ（書き出しはできない）
@@ -134,6 +147,8 @@ struct Source {
     /// 元素材の解像度（元素材の表示はこれが上限）。映像がなければ None
     src_size: Option<(u32, u32)>,
     streams: Vec<cut::StreamInfo>,
+    /// VR の動画のメタデータ
+    vr: Vr,
     /// プロキシの中の音声ストリームの番号（並びは元素材と同じ。プロキシが無ければ空）
     proxy_audio: Vec<usize>,
     /// 書き出しに残すストリーム（streams と同じ並び）
@@ -149,21 +164,34 @@ impl Source {
         let info = lemonteavideo_media::probe::probe(read)?;
         lemonteavideo_media::large::check_media(read, &info).map_err(|e| anyhow::anyhow!("{e}"))?;
         let streams = cut::streams(read).unwrap_or_default();
+        let vr = lemonteavideo_media::vr::of(read, &streams.iter().filter(|s| s.kind == StreamKind::Video).map(|s| s.index).collect::<Vec<_>>()).unwrap_or_default();
         let proxy_audio = match &proxy {
             Some(p) => cut::streams(p).unwrap_or_default().into_iter().filter(|s| s.kind == StreamKind::Audio).map(|s| s.index).collect(),
             None => Vec::new(),
         };
+        let keyframes = if info.video.is_some() { cut::keyframes(read).unwrap_or_default() } else { vec![] };
+        // スマートフォンの縦の動画など: ファイルに書かれた向きで見せる（切り出したファイルにも、同じメタデータが残る）
+        let turn = info.video.as_ref().map(|v| v.turn).unwrap_or_default();
+        lemonteavideo_media::source_fx::register(read, Some(SourceFx { turn, ..Default::default() }));
+        let size = |v: &lemonteavideo_core::VideoInfo| (v.width, v.height);
+        if let Some(p) = proxy.as_ref().filter(|_| !missing) {
+            // プロキシも、そのファイルのメタデータのとおりに（回さずに作ったものには、元のメタデータが残っている）
+            lemonteavideo_media::source_fx::register(p, Some(SourceFx { turn: lemonteavideo_media::turn::of_file(p), ..Default::default() }));
+        }
         Ok(Source {
             path: path.to_path_buf(),
+            unsure: !missing && cut::unsure(read, &keyframes),
+            starts: Default::default(),
             duration: info.duration.as_f64(),
             fps: info.video.as_ref().map(|v| v.frame_rate.as_f64()).unwrap_or(30.0),
-            keyframes: if info.video.is_some() { cut::keyframes(read).unwrap_or_default() } else { vec![] },
+            keyframes,
             proxy,
             missing,
-            src_size: info.video.as_ref().map(|v| (v.width, v.height)),
+            src_size: info.video.as_ref().map(|v| turn.size(size(v))),
             proxy_audio,
             // カバー画像などと、どの入れ物にも書けないデータ (カメラの記録など。書き手が印を知らない) は、選ばれたときだけ
             keep: streams.iter().map(|s| s.kind != StreamKind::Other && (s.kind != StreamKind::Data || s.codec != "none")).collect(),
+            vr,
             streams,
         })
     }
@@ -212,8 +240,74 @@ impl Source {
 
     /// 開始点を、この位置で見えているフレーム以前のキーフレームに丸める（キーフレームが分からなければそのまま）。
     /// 位置はフレームの区切りに丸めてあり、キーフレームの時刻より少し手前のことがあるので、半フレーム後ろまで見る
+    /// ファイルを読まないと分からないもの（TS など）は、裏で探す（見つかるまでは見込みの値）
     fn snap(&self, t: f64) -> f64 {
-        if self.keyframes.is_empty() { t } else { cut::keyframe_at_or_before(&self.keyframes, t + 0.5 / self.fps.max(1.0)) }
+        let at = t + 0.5 / self.fps.max(1.0);
+        let listed = if self.keyframes.is_empty() { t } else { cut::keyframe_at_or_before(&self.keyframes, at) };
+        if self.unsure { self.starts.get(&self.path, &self.keyframes, at).unwrap_or(listed) } else { listed }
+    }
+
+    /// `snap` の、見つかるまで待つもの（書き出すとき）
+    fn exact(&self, t: f64) -> f64 {
+        if self.unsure { self.starts.wait(&self.path, &self.keyframes, t + 0.5 / self.fps.max(1.0)) } else { self.snap(t) }
+    }
+}
+
+/// 切り出しの始まるキーフレームを、ファイルを読んで探した結果（`cut::real_start`）
+#[derive(Default)]
+struct Starts(Mutex<Searching>);
+
+#[derive(Default)]
+struct Searching {
+    /// 位置（1/10000 秒）ごとの、見つかったキーフレーム
+    found: HashMap<i64, f64>,
+    /// 次に探す位置（あとから頼まれたものだけ）と、探しているか
+    want: Option<f64>,
+    busy: bool,
+}
+
+impl Starts {
+    fn key(t: f64) -> i64 {
+        (t * 1e4).round() as i64
+    }
+
+    /// 見つかっていれば、それを。なければ裏で探し始めて None
+    fn get(self: &Arc<Self>, path: &Path, kfs: &[f64], t: f64) -> Option<f64> {
+        let mut s = self.0.lock().unwrap();
+        if let Some(k) = s.found.get(&Self::key(t)) {
+            return Some(*k);
+        }
+        s.want = Some(t);
+        if !std::mem::replace(&mut s.busy, true) {
+            let (me, path, kfs) = (self.clone(), path.to_path_buf(), kfs.to_vec());
+            std::thread::spawn(move || {
+                loop {
+                    let next = {
+                        let mut s = me.0.lock().unwrap();
+                        let next = s.want.take();
+                        s.busy = next.is_some();
+                        next
+                    };
+                    let Some(t) = next else { return };
+                    let k = cut::real_start(&path, &kfs, t);
+                    me.0.lock().unwrap().found.insert(Self::key(t), k);
+                }
+            });
+        }
+        None
+    }
+
+    fn wait(&self, path: &Path, kfs: &[f64], t: f64) -> f64 {
+        if let Some(k) = self.0.lock().unwrap().found.get(&Self::key(t)) {
+            return *k;
+        }
+        let k = cut::real_start(path, kfs, t);
+        self.0.lock().unwrap().found.insert(Self::key(t), k);
+        k
+    }
+
+    fn busy(&self) -> bool {
+        self.0.lock().unwrap().busy
     }
 }
 
@@ -273,6 +367,8 @@ struct Doc {
     /// 今表示している main の番号
     cur: usize,
     stream: Option<video::AngleStream>,
+    /// 画面に出しているコマの時刻（全体の時刻）
+    shown: Option<f64>,
     /// 映像を開けなかった理由
     video_error: Option<String>,
     /// 映像を読み込んでいる大きさ
@@ -333,6 +429,7 @@ impl Doc {
             reverse: false,
             rev_seek: None,
             paused_pos: 0.0,
+            shown: None,
             wall: None,
             pending_in: keep.pending_in,
             segments: keep.segments,
@@ -605,7 +702,11 @@ impl Doc {
 
     /// 終了点: 今見えているフレームまで (そのフレームを含む) を区間にする
     fn mark_out(&mut self) -> Result<(), String> {
-        let end = (self.position() + 1.0 / self.fps).min(self.duration);
+        // 画面に出しているコマの頭から 1 コマ分。コマの時刻が区切りに合っていない動画 (結合した 2 本目以降など) では、再生位置から数えると、
+        // 次のコマまで入る
+        let at = self.position();
+        let shown = self.shown.filter(|s| (at - s).abs() < 1.5 / self.fps).unwrap_or(at);
+        let end = (shown + 1.0 / self.fps).min(self.duration);
         let start = self.pending_in.ok_or(tr!("先に I で開始点を設定してください"))?;
         if end <= start {
             return Err(tr!("終了点は開始点より後にしてください").into());
@@ -678,6 +779,11 @@ fn last_frame(duration: f64, fps: f64) -> f64 {
 fn export_plan(main: &[Source], offsets: &[f64], extras: &[Source], segments: &[Segment]) -> Result<Vec<Vec<Vec<cut::CutInput>>>, String> {
     {
         let main_maps = main.first().map(|s| s.maps()).unwrap_or_default();
+        // 残すトラックは、1 つ目のファイルの一覧の何番目か、で選ぶ（タイムコードなどの一覧に出さないトラックの位置が違うと、番号はずれる）
+        let maps_of = |s: &Source| match main.first() {
+            Some(m) if m.streams.len() == s.streams.len() => s.streams.iter().zip(&m.keep).filter(|(_, k)| **k).map(|(st, _)| st.index).collect(),
+            _ => main_maps.clone(),
+        };
         let mut extras: Vec<&Source> = extras.iter().filter(|e| !e.maps().is_empty()).collect();
         if main_maps.is_empty() && extras.is_empty() {
             return Err(tr!("書き出すトラックがありません (右の「ファイルとトラック」でチェックしてください)").into());
@@ -688,6 +794,11 @@ fn export_plan(main: &[Source], offsets: &[f64], extras: &[Source], segments: &[
         }
         let mut segs = segments.to_vec();
         segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+        // 開始点をファイルを読んで探す素材 (TS など) は、区間の分を何本か同時に探しておく
+        let asked: Vec<(&Source, f64)> = segs.iter().flat_map(|seg| main.iter().zip(offsets).map(move |(s, o)| (s, seg.start.max(*o) - o))).filter(|(s, a)| s.unsure && *a > 0.0 && *a < s.duration).collect();
+        for few in asked.chunks(8) {
+            std::thread::scope(|sc| few.iter().for_each(|&(s, a)| drop(sc.spawn(move || s.exact(a)))));
+        }
         let mut plan = Vec::new();
         for seg in segs {
             let mut pieces = Vec::new();
@@ -697,10 +808,10 @@ fn export_plan(main: &[Source], offsets: &[f64], extras: &[Source], segments: &[
                 if b - a < 1e-3 {
                     continue;
                 }
-                let a = s.snap(a);
+                let a = s.exact(a);
                 let mut inputs = Vec::new();
                 if !main_maps.is_empty() {
-                    inputs.push(cut::CutInput { path: s.path.clone(), start: a, end: b, maps: main_maps.clone() });
+                    inputs.push(cut::CutInput { path: s.path.clone(), start: a, end: b, maps: maps_of(s) });
                 }
                 for e in &extras {
                     let m = e.maps();
@@ -783,6 +894,12 @@ struct App {
     use_proxy: bool,
     /// 書き出す形式（拡張子）。None は元のファイルと同じ。入れられないトラックがあるときは使わない
     container: Option<String>,
+    /// VR の動画のメタデータ (None は元のまま)。ファイルごとに違うので、開き直したら元に戻す
+    vr: Option<Vr>,
+    /// VR の動画を、プレビューで見回す表示 (表示だけ)
+    look: lemonteavideo_ui::look::Look,
+    /// 見回す表示で、止めている間の細かい絵
+    still: still::Still,
     /// 区間と開始点の取り消し・やり直し (Ctrl+Z / Ctrl+Y)
     hist: History,
 }
@@ -893,6 +1010,7 @@ impl App {
         if new.is_empty() {
             return;
         }
+        let fresh = self.doc.is_none() || mode == OpenMode::New;
         let (mut main, mut extras, keep) = match self.doc.take() {
             Some(d) if mode != OpenMode::New => d.into_parts(),
             _ => {
@@ -903,10 +1021,11 @@ impl App {
         let mut warn = String::new();
         // 前後に結合できないファイル（形式が違う。結合すると再生できない動画になるので、加えない）
         let mut refused: Vec<(String, Vec<String>)> = Vec::new();
-        let mut new = new.into_iter();
+        let mut new = new;
         if main.is_empty() {
-            // 最初のファイル（映像のあるもの）が基準
-            main.push(new.next().unwrap());
+            // 最初のファイルが基準。トラックを重ねるときは、映像のある最初のもの（別録りの音声の名前が先に並んでも、映像が出るように）
+            let i = new.iter().position(|s| s.src_size.is_some()).filter(|_| mode == OpenMode::Tracks).unwrap_or(0);
+            main.push(new.remove(i));
         }
         for s in new {
             match mode {
@@ -933,6 +1052,11 @@ impl App {
         }
         let n = main.len() + extras.len();
         let d = Doc::new(main, extras, keep, self.use_proxy);
+        if fresh {
+            // 前のファイルのために選んだメタデータを、違うファイルに付けない
+            self.vr = None;
+            self.look.front();
+        }
         let what = match mode {
             OpenMode::New if n == 1 => tr!("開きました").to_string(),
             OpenMode::Tracks => tf!("トラックを増やしました ({} ファイル)", n),
@@ -1034,6 +1158,11 @@ impl App {
                 return;
             }
         }
+        // 上書きする先をほかのソフトが開いていると、書き終えてから置き換えられずに失敗するので、始める前に確かめる
+        if let Some((p, e)) = outputs.iter().find_map(|p| Some((p, lemonteavideo_core::io::replaceable(p).err()?))) {
+            self.message = tf!("{} を置き換えられません。ほかのソフトで開いていれば閉じるか、別の名前にしてください ({e})", p.display());
+            return;
+        }
         let len_of = |inputs: &Vec<cut::CutInput>| inputs.first().map(|i| i.end - i.start).unwrap_or(0.0);
         let mut total = 0.0;
         let ends: Vec<f64> = plan.iter().map(|p| {
@@ -1046,16 +1175,27 @@ impl App {
         let progress = Arc::new(Mutex::new(ExportProgress { ends, ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (pr, can) = (progress.clone(), cancel.clone());
+        // メタデータを書けない入れ物では、何もしない
+        // (映像を残さないときも)
+        let vr = self.vr.or(Some(d.main[0].vr).filter(|v| v.is_vr())).filter(|_| d.kept().iter().any(|k| k.0 == StreamKind::Video)).filter(|_| lemonteavideo_media::vr::can_hold(&output.extension().unwrap_or_default().to_string_lossy()));
         std::thread::spawn(move || {
+            let _awake = lemonteavideo_media::awake::Awake::new();
             let ff = lemonteavideo_media::builder::find_ffmpeg();
             // 進み具合を標準出力に出す。中止・失敗したら、途中まで書いたファイルを消す (完成品と同じ名前で残さない)
             // 別の名前に書いて、できてから置き換える（上書きを選んだファイルを、中止・失敗で壊さない）
+            let stuck = AtomicBool::new(false);
             let replace = |out: &Path, write: &mut dyn FnMut(&Path) -> Result<(), String>| -> Result<(), String> {
                 if can.load(Ordering::Relaxed) {
                     return Err(tr!("中止しました").into());
                 }
                 let tmp = out.with_file_name(format!("~{}-{}", std::process::id(), out.file_name().unwrap_or_default().to_string_lossy()));
-                let r = write(&tmp).and_then(|_| std::fs::rename(&tmp, out).map_err(|e| tf!("{}: 置き換えられません: {e}", out.display())));
+                let r = write(&tmp).and_then(|_| {
+                    std::fs::rename(&tmp, out).map_err(|e| {
+                        // 写し方を変えてやり直しても同じ
+                        stuck.store(true, Ordering::Relaxed);
+                        tf!("{}: 置き換えられません: {e}", out.display())
+                    })
+                });
                 if r.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -1068,7 +1208,7 @@ impl App {
             };
             // できたか。思わぬ形式でつまずいたら false (ffmpeg.exe でやり直す)
             let app_done = |r: Option<Result<(), String>>, only: bool| match r {
-                Some(Err(e)) if only || can.load(Ordering::Relaxed) => Err(e),
+                Some(Err(e)) if only || stuck.load(Ordering::Relaxed) || can.load(Ordering::Relaxed) => Err(e),
                 Some(Err(e)) => {
                     eprintln!("アプリの中で写せないので、ffmpeg.exe で写します: {e}");
                     Ok(false)
@@ -1086,6 +1226,11 @@ impl App {
                     lemonteavideo_media::proxy::run(&ff, &a, len, &can, on)
                 })
             };
+            // できたファイルに、VR のメタデータを (アプリの中で写すときは写しながら付くので、ffmpeg.exe で写したときだけ効く)
+            let mark = |out: &Path| match vr {
+                Some(v) => lemonteavideo_media::vr::set(out, v, &can).map_err(|e| tf!("VR のメタデータを付けられませんでした: {e}")),
+                None => Ok(()),
+            };
             let result = (|| -> Result<String, String> {
                 let ext = output.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "mov".into());
                 let mut done = 0.0;
@@ -1095,7 +1240,7 @@ impl App {
                     let list: Vec<&[cut::CutInput]> = pieces.iter().map(Vec::as_slice).collect();
                     let mut only = false;
                     let on = &mut |f: f64| pr.lock().unwrap().done = done + f * whole;
-                    let app = cut::joins_at_once(&list, out).then(|| replace(out, &mut |tmp| cut::join_at_once(&list, tmp, &can, on).map_err(|e| why(e, &mut only))));
+                    let app = cut::joins_at_once(&list, out).then(|| replace(out, &mut |tmp| cut::join_at_once(&list, tmp, vr, &can, on).map_err(|e| why(e, &mut only))));
                     if app_done(app, only)? {
                         done += whole;
                         continue;
@@ -1108,8 +1253,11 @@ impl App {
                         let len = len_of(inputs);
                         let on = &mut |f: f64| pr.lock().unwrap().done = done + f * len;
                         let mut only = cut::needs_in_app(inputs);
-                        let app = cut::in_app(inputs, &o).then(|| replace(&o, &mut |tmp| cut::copy_segment(inputs, tmp, &can, on).map_err(|e| why(e, &mut only))));
+                        let app = cut::in_app(inputs, &o).then(|| replace(&o, &mut |tmp| cut::copy_segment(inputs, tmp, vr, &can, on).map_err(|e| why(e, &mut only))));
                         if !app_done(app, only)? {
+                            if let Some(why) = cut::refuse(inputs) {
+                                return Err(why);
+                            }
                             run(cut::multi_segment_args(inputs, &o), &o, len, on)?;
                         }
                         done += len;
@@ -1123,7 +1271,7 @@ impl App {
                         };
                         on(0.0);
                         let mut only = cut::needs_join_in_app(&files);
-                        let app = cut::join_in_app(&files, out).then(|| replace(out, &mut |tmp| cut::join_files(&files, tmp, &can, on).map_err(|e| why(e, &mut only))));
+                        let app = cut::join_in_app(&files, out).then(|| replace(out, &mut |tmp| cut::join_files(&files, tmp, vr, &can, on).map_err(|e| why(e, &mut only))));
                         if !app_done(app, only)? {
                             let list = work.file("concat.txt");
                             std::fs::write(&list, cut::concat_list(&files)).map_err(|e| e.to_string())?;
@@ -1131,9 +1279,13 @@ impl App {
                         }
                         on(1.0);
                     }
+                    mark(out)?;
                 }
                 if joined {
-                    return Ok(tf!("結合して書き出しました: {}", output.display()));
+                    let done = tf!("結合して書き出しました: {}", output.display());
+                    // AVI の音声には時刻がないので、区間ごとの映像との長さの差が、つなぎ目のたびに積み重なる
+                    let drifts = jobs.iter().any(|(o, p)| p.len() > 1 && p.iter().any(|i| cut::join_drifts(i, o)));
+                    return Ok(if drifts { format!("{done}\n{}", tr!("AVI では、つなぎ目のたびに音が少しずつずれることがあります。MKV か MOV で書き出すと、ずれません")) } else { done });
                 }
                 Ok(tf!("{} ファイルを書き出しました: {}", jobs.len(), jobs[0].0.display()))
             })();
@@ -1240,6 +1392,32 @@ impl App {
                     }
                 }
                 at.stage += 1;
+            }
+            if at.done.load(std::sync::atomic::Ordering::Acquire) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if at.play {
+            // 1 秒たってから 4 秒の間に届いたフレームの数（読み込む大きさごとの滑らかさの確認用）
+            if at.stage == 0 && el > 1.0 {
+                (at.stage, at.frames, at.rev_from) = (1, 0, el);
+            }
+            if at.stage == 1 && el > at.rev_from + 4.0 {
+                println!("autotest: [再生] {:?} を {:.1} fps", d.stream_size, at.frames as f64 / (el - at.rev_from));
+                d.set_playing(false);
+                (at.stage, at.rev_from) = (2, el);
+            }
+            // 止めたあとの細かい絵が届くまで待って撮る
+            if at.stage == 2 && (self.still.size().is_some() || el > at.rev_from + 4.0) {
+                at.stage = 3;
+                println!("autotest: [再生] 止めたあとの細かい絵 {:?} ({:.2} 秒)", self.still.size(), el - at.rev_from);
+                let (out, done) = (at.out.clone(), at.done.clone());
+                ctx.request_screenshot(move |img| {
+                    let _ = save_png(&out, &img);
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
             }
             if at.done.load(std::sync::atomic::Ordering::Acquire) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1529,7 +1707,17 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
 
 /// 時刻の入力欄（「時:分:秒.ミリ秒」で表示、秒や「分:秒」でも入力できる。ドラッグで 1 フレームずつ）
 fn time_edit(ui: &mut egui::Ui, v: &mut f64, max: f64, fps: f64) -> egui::Response {
-    let now = *v;
+    // 「+10」などは、打ち始めたときの値から。確定すると、欄は続けて 2 回読まれるので、今の値から数えると 2 回足される
+    let id = ui.next_auto_id();
+    let editing = ui.memory(|m| m.has_focus(id)) || ui.ctx().read_response(id).is_some_and(|r| r.lost_focus());
+    let base = id.with("before");
+    let now = ui.data_mut(|d| match d.get_temp::<f64>(base).filter(|_| editing) {
+        Some(t) => t,
+        None => {
+            d.insert_temp(base, *v);
+            *v
+        }
+    });
     ui.add(
         egui::DragValue::new(v)
             .speed(1.0 / fps.max(1.0))
@@ -1761,6 +1949,7 @@ impl eframe::App for App {
                 if let Some(r) = &mut d.rev_seek {
                     r.1 = true;
                 }
+                d.shown = Some(d.offsets.get(d.cur).copied().unwrap_or(0.0) + f.pts_secs);
                 if let Some(at) = &mut self.autotest {
                     at.frames += 1;
                 }
@@ -1819,6 +2008,14 @@ impl eframe::App for App {
             .response
             .on_hover_text(tr!("書き出すファイルの形式 (拡張子)。チェックしたトラックを入れられる形式だけを選べます
 例えば PCM の音声を 1 つだけ残すと .wav を選べます"));
+            // VR の動画のメタデータ: 元のメタデータを残す・付ける・外す
+            ui.horizontal(|ui| {
+                ui.label(tr!("VR のメタデータ"));
+                ui.add_enabled_ui(!busy && lemonteavideo_media::vr::can_hold(&eff), |ui| lemonteavideo_ui::vr::combo(ui, "vr", &mut self.vr)).inner.on_hover_text(lemonteavideo_ui::vr::about()).on_disabled_hover_text(tr!("この形式には、VR のメタデータを付けられません (再生すると、平らな絵のままになります)"));
+            });
+            if let Some(v) = d.main.first().map(|s| s.vr).filter(|v| v.is_vr()) {
+                ui.label(egui::RichText::new(tf!("元のメタデータ: {}", v.label())).small().weak());
+            }
             if let Some(c) = self.container.as_deref().filter(|c| *c != eff) {
                 let why = d.container_check(c).err().unwrap_or_default();
                 ui.label(egui::RichText::new(tf!(".{c} は使えないため .{eff} で書き出します ({why})")).small().color(Pal::of(ui).warn()));
@@ -1894,6 +2091,10 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 let snap = d.snapped(d.pending_in.unwrap_or(pos));
+                // 裏で探しているキーフレームが見つかったら、描き直す
+                if d.main.iter().any(|s| s.starts.busy()) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
                 ui.label(tf!("実際の開始 (キーフレーム): {}", fmt_time(snap))).on_hover_text(tr!("無劣化の切り出しは、指定した位置の直前のキーフレームから始まります"));
                 ui.separator();
                 // プロキシの切り替え: 上の段に (下の段のボタンの近く)
@@ -2073,7 +2274,8 @@ impl eframe::App for App {
                                 if a.dragged() || a.changed() {
                                     seek_to = Some(s.start);
                                 } else if b.dragged() || b.changed() {
-                                    seek_to = Some(s.end);
+                                    // 終わりの時刻は「入らない最初のコマの頭」なので、入る最後のコマを見せる
+                                    seek_to = Some((s.end - 1.0 / fps).max(s.start));
                                 }
                                 if ui.small_button(icons::atom_sized(Icon::Close, 10.0, None)).on_hover_text(tr!("この区間を削除")).clicked() {
                                     remove_seg = Some(i);
@@ -2124,16 +2326,31 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(root, |ui| {
             let avail = ui.available_rect_before_wrap();
             let ppp = ui.ctx().pixels_per_point();
-            view_px = Some((avail.width() * ppp, avail.height() * ppp));
+            // メタデータを付けると選んだ種類、選んでいなければ元のメタデータの種類で見回す
+            let vr = self.vr.unwrap_or_else(|| d.main.get(d.cur).map_or(Vr::Flat, |s| s.vr));
+            let look = self.look.active(vr);
+            // 見回す表示は絵の一部を広げて見るので、その分だけ大きく読む (縦は横に合わせる)。再生は 60 fps で流せる大きさまで
+            let need = (self.look.need_width(vr, avail.size() * ppp) / 512.0).ceil() * 512.0;
+            view_px = Some(if look { (need.min(still::PLAY_W), f32::INFINITY) } else { (avail.width() * ppp, avail.height() * ppp) });
+            let fine = d.main.get(d.cur).filter(|_| look && !d.playing && !d.showing_proxy()).and_then(|s| {
+                let (w, h) = s.src_size?;
+                let w = w.min(need as u32).min(ui.input(|i| i.max_texture_side) as u32);
+                (w as f32 > still::PLAY_W).then(|| still::Key { path: s.path.clone(), t: d.paused_pos - d.offsets[d.cur], size: (w, h) })
+            });
+            let fine = self.still.get(ui.ctx(), fine);
             // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
             ui.painter().rect_filled(avail, 0.0, Pal::of(ui).gray(20));
-            if let Some(t) = &d.texture {
+            if let Some(t) = fine.as_ref().or(d.texture.as_ref()) {
                 let [w, h] = t.resolution();
                 let aspect = w as f32 / h as f32;
                 let ww = avail.width().min(avail.height() * aspect);
-                let r = egui::Rect::from_center_size(avail.center(), egui::vec2(ww, ww / aspect));
+                let r = if look { avail } else { egui::Rect::from_center_size(avail.center(), egui::vec2(ww, ww / aspect)) };
                 lemonteavideo_ui::paint_checker(ui, r);
-                ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                if look {
+                    self.look.show(ui, r, vr, Some((t.id(), [w, h])));
+                } else {
+                    ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
                 // 「プロキシ」の印: 表示中の映像をプロキシで読んでいるときだけ（プロキシ ON、元素材が見つからない）。
                 // 元素材で表示しているときは何も出さない。結合したファイルは今のファイルに合わせる
                 if d.texture_proxy {
@@ -2154,6 +2371,9 @@ impl eframe::App for App {
                 let r = egui::Rect::from_center_size(avail.center(), g.size()).expand(8.0);
                 ui.painter().rect_filled(r, 4.0, Pal::of(ui).gray(30));
                 ui.painter().galley(r.min + egui::vec2(8.0, 8.0), g, egui::Color32::WHITE);
+            }
+            if vr.is_vr() {
+                self.look.choice(ui, avail, vr, None);
             }
         });
         // 表示する大きさに合わせて読み込みの大きさを変える（元素材の画質を粗くしない）
@@ -2221,11 +2441,14 @@ mod tests {
             duration: 10.0,
             fps: 30.0,
             keyframes: vec![],
+            unsure: false,
+            starts: Default::default(),
             proxy: (!proxy_audio.is_empty()).then(|| PathBuf::from(format!("Proxies/{name}_Proxy.mov"))),
             missing: false,
             src_size: Some((1920, 1080)),
             keep: vec![true; streams.len()],
             streams,
+            vr: Vr::Flat,
             proxy_audio,
         }
     }
@@ -2245,6 +2468,43 @@ mod tests {
         let s = source("c", 2, vec![1]);
         assert_eq!(s.audio_srcs(true), vec![(PathBuf::from("Proxies/c_Proxy.mov"), 1), (PathBuf::from("c.mov"), 2)]);
         assert!(source("d", 0, vec![]).audio_srcs(true).is_empty());
+    }
+
+    /// 時刻の欄に「+10」と入れて確定すると、10 秒だけ進む（確定のあとのフレームでも、もう一度は足さない）
+    #[test]
+    fn relative_times_are_added_once() {
+        let ctx = egui::Context::default();
+        let mut v = 60.0;
+        let mut at = egui::Rect::NOTHING;
+        let mut frame = |events: Vec<egui::Event>, v: &mut f64| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| at = time_edit(ui, v, 600.0, 30.0).rect).textures_delta.clear();
+            at.center()
+        };
+        let c = frame(vec![], &mut v);
+        let button = |pressed| egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(c)], &mut v);
+        frame(vec![button(true)], &mut v);
+        frame(vec![button(false)], &mut v);
+        frame(vec![], &mut v);
+        let all = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        frame(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all }], &mut v);
+        frame(vec![egui::Event::Text("+10".into())], &mut v);
+        frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], &mut v);
+        for _ in 0..5 {
+            frame(vec![], &mut v);
+        }
+        assert_eq!(v, 70.0);
+    }
+
+    /// 前後に結合したファイルでは、残すトラックを「一覧の何番目か」で選ぶ（タイムコードの位置が違うと、番号がずれる）。終わりは、見えているコマまで
+    #[test]
+    fn joined_files_keep_their_own_track_numbers() {
+        let a = source("a", 1, vec![]);
+        let mut b = source("b", 1, vec![]);
+        b.streams[1].index = 2;
+        let p = export_plan(&[a, b], &[0.0, 10.0], &[], &[Segment { start: 5.0, end: 15.0 }]).unwrap();
+        assert_eq!(p[0].iter().map(|i| i[0].maps.clone()).collect::<Vec<_>>(), [vec![0, 1], vec![0, 2]]);
     }
 
     /// 途中で終わる追加トラックは、なくなるのがいつも後ろのトラックからになる（結合で別のトラックに混ざらない）

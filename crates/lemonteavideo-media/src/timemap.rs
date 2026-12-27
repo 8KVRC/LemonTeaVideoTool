@@ -79,6 +79,14 @@ impl TimeMap {
         packet.set_dts(packet.dts().map(|p| p + d));
     }
 
+    /// 詰めた時刻 `t` の、ファイルの中の時刻（コンテナの開始から）。同じ時刻の所がほかの区間にもあれば None
+    pub fn raw_of(&self, t: f64) -> Option<f64> {
+        let s = self.segs.iter().rev().find(|s| s.raw0 + s.offset <= t + 1e-6)?;
+        let raw = t - s.offset;
+        let others = self.segs.iter().filter(|o| !std::ptr::eq(*o, s)).any(|o| raw >= o.raw0 - MARGIN && raw <= o.raw1 + MARGIN);
+        (!others).then_some(raw)
+    }
+
     /// 時刻 `t`（詰めた時刻）の手前のキーフレームのバイトの位置と時刻（`t` が最初のキーフレームより前なら頭: (0, None)）
     pub fn seek_point(&self, t: f64) -> (i64, Option<f64>) {
         let i = self.keys.partition_point(|k| k.0 <= t);

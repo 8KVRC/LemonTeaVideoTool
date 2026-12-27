@@ -93,20 +93,197 @@ pub fn may_be_hdr(path: &Path) -> bool {
     matches!(ext.as_str(), "png" | "avif" | "heic" | "heif" | "jxl" | "exr" | "hdr" | "tif" | "tiff")
 }
 
+/// タイルに分けて入れた写真（iPhone の HEIC など。HEIF・AVIF の grid）の並び
+pub(crate) struct Grid {
+    /// タイルごとの（ストリームの番号, 左, 上）
+    tiles: Vec<(usize, u32, u32)>,
+    coded: (u32, u32),
+    /// 見せる範囲（左, 上, 幅, 高さ）
+    crop: (u32, u32, u32, u32),
+    /// 時計回りに回して見せる角度（0・90・180・270）
+    turn: i32,
+}
+
+impl Grid {
+    /// 見せる大きさ（回したあと）
+    pub(crate) fn size(&self) -> (u32, u32) {
+        let (w, h) = (self.crop.2, self.crop.3);
+        if self.turn % 180 != 0 { (h, w) } else { (w, h) }
+    }
+
+    /// 1 枚目のタイルのストリーム
+    pub(crate) fn first(&self) -> usize {
+        self.tiles[0].0
+    }
+}
+
+/// 開いたファイルの写真がタイルに分けてあれば、その並び（いくつもあれば、いちばん大きいもの。HDR 用の絵や縮小版も分けてあることがある）
+pub(crate) fn grid_of(ictx: &ff::format::context::Input) -> Option<Grid> {
+    use ff::ffi;
+    // SAFETY: 開いている入力の、組とその中の一覧を、書かれた数だけ読む
+    unsafe {
+        let c = &*ictx.as_ptr();
+        let mut best: Option<Grid> = None;
+        for i in 0..if c.stream_groups.is_null() { 0 } else { c.nb_stream_groups as usize } {
+            let g = &**c.stream_groups.add(i);
+            if g.type_ != ffi::AVStreamGroupParamsType::AV_STREAM_GROUP_PARAMS_TILE_GRID || g.params.tile_grid.is_null() {
+                continue;
+            }
+            let t = &*g.params.tile_grid;
+            if t.offsets.is_null() || t.nb_tiles == 0 || t.width <= 0 || t.height <= 0 || t.coded_width < t.horizontal_offset + t.width || t.coded_height < t.vertical_offset + t.height {
+                continue;
+            }
+            let tiles: Option<Vec<(usize, u32, u32)>> = (0..t.nb_tiles as usize)
+                .map(|k| {
+                    let o = &*t.offsets.add(k);
+                    (o.idx < g.nb_streams).then(|| ((**g.streams.add(o.idx as usize)).index as usize, o.horizontal.max(0) as u32, o.vertical.max(0) as u32))
+                })
+                .collect();
+            let Some(tiles) = tiles else { continue };
+            let turn = |list: *const ffi::AVPacketSideData, n: i32| {
+                let list = if list.is_null() { &[][..] } else { std::slice::from_raw_parts(list, n.max(0) as usize) };
+                list.iter().find(|d| d.type_ == ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX && d.size >= 36).map(|d| -ffi::av_display_rotation_get(d.data.cast()))
+            };
+            let turn = turn(g.coded_side_data, g.nb_coded_side_data).or_else(|| turn(t.coded_side_data, t.nb_coded_side_data)).filter(|t| t.is_finite()).unwrap_or(0.0);
+            let grid = Grid {
+                tiles,
+                coded: (t.coded_width as u32, t.coded_height as u32),
+                crop: (t.horizontal_offset.max(0) as u32, t.vertical_offset.max(0) as u32, t.width as u32, t.height as u32),
+                turn: ((turn / 90.0).round() as i32 * 90).rem_euclid(360),
+            };
+            let area = |g: &Grid| g.crop.2 as u64 * g.crop.3 as u64;
+            if best.as_ref().is_none_or(|b| area(&grid) > area(b)) {
+                best = Some(grid);
+            }
+        }
+        best
+    }
+}
+
+/// `src` の (`from`) から `w` x `h` の画素を、`dst` の (`to`) に写す（形式は同じ。面に分かれた、1 画素が 1・2 バイトのもの）。はみ出す所は写さない
+fn copy_area(dst: &mut ff::frame::Video, to: (u32, u32), src: &ff::frame::Video, from: (u32, u32), (w, h): (u32, u32)) -> Option<()> {
+    use ff::ffi;
+    // SAFETY: 形式の説明は、いつまでも残る表の中
+    let d = unsafe { ffi::av_pix_fmt_desc_get(src.format().into()).as_ref()? };
+    if src.format() != dst.format() || d.flags & (ffi::AV_PIX_FMT_FLAG_HWACCEL | ffi::AV_PIX_FMT_FLAG_PAL | ffi::AV_PIX_FMT_FLAG_BITSTREAM) as u64 != 0 {
+        return None;
+    }
+    let w = w.min(src.width().saturating_sub(from.0)).min(dst.width().saturating_sub(to.0));
+    let h = h.min(src.height().saturating_sub(from.1)).min(dst.height().saturating_sub(to.1));
+    for c in &d.comp[..d.nb_components as usize] {
+        let (p, step) = (c.plane as usize, c.step as usize);
+        let sub = if (p == 1 || p == 2) && d.flags & ffi::AV_PIX_FMT_FLAG_RGB as u64 == 0 { (d.log2_chroma_w, d.log2_chroma_h) } else { (0, 0) };
+        let at = |v: (u32, u32)| ((v.0 >> sub.0) as usize * step, (v.1 >> sub.1) as usize);
+        let ((sx, sy), (dx, dy)) = (at(from), at(to));
+        let (bytes, rows) = (w.div_ceil(1 << sub.0) as usize * step, h.div_ceil(1 << sub.1) as usize);
+        let (ss, ds) = (src.stride(p), dst.stride(p));
+        let (s, t) = (src.data(p), dst.data_mut(p));
+        for y in 0..rows {
+            let (a, b) = ((sy + y) * ss + sx, (dy + y) * ds + dx);
+            if a + bytes <= s.len() && b + bytes <= t.len() {
+                t[b..b + bytes].copy_from_slice(&s[a..a + bytes]);
+            }
+        }
+    }
+    Some(())
+}
+
+/// タイルに分けた写真を 1 枚に組む（見せる範囲を切り出し、向きも直す）
+pub(crate) fn decode_grid(ictx: &mut ff::format::context::Input, g: &Grid) -> Result<ff::frame::Video> {
+    let bad = || MediaError::Other(tr!("写真のタイルを読めません").into());
+    let mut canvas: Option<ff::frame::Video> = None;
+    let mut decs = std::collections::HashMap::new();
+    for (i, _, _) in &g.tiles {
+        let st = ictx.stream(*i).ok_or_else(bad)?;
+        let mut ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
+        // 1 枚ずつしか読まないので、スレッドは増やさない
+        ctx.set_threading(ff::threading::Config { kind: ff::threading::Type::Slice, count: 1 });
+        decs.insert(*i, ctx.decoder().video()?);
+    }
+    let mut tile = ff::frame::Video::empty();
+    let mut left = g.tiles.len();
+    for (s, packet) in ictx.packets() {
+        let Some(mut dec) = decs.remove(&s.index()) else { continue };
+        dec.send_packet(&packet)?;
+        dec.send_eof()?;
+        dec.receive_frame(&mut tile)?;
+        let c = canvas.get_or_insert_with(|| {
+            let mut c = ff::frame::Video::new(tile.format(), g.coded.0, g.coded.1);
+            // SAFETY: どちらも生きているフレーム。色の印などを引き継ぐ
+            unsafe { ff::ffi::av_frame_copy_props(c.as_mut_ptr(), tile.as_ptr()) };
+            c
+        });
+        // 同じタイルを何か所にも使うことがある
+        for (_, x, y) in g.tiles.iter().filter(|t| t.0 == s.index()) {
+            copy_area(c, (*x, *y), &tile, (0, 0), (tile.width(), tile.height())).ok_or_else(bad)?;
+            left -= 1;
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    let canvas = canvas.filter(|_| left == 0).ok_or_else(bad)?;
+    let (x, y, w, h) = g.crop;
+    let mut out = canvas;
+    if (x, y, w, h) != (0, 0, g.coded.0, g.coded.1) {
+        let mut cut = ff::frame::Video::new(out.format(), w, h);
+        // SAFETY: どちらも生きているフレーム
+        unsafe { ff::ffi::av_frame_copy_props(cut.as_mut_ptr(), out.as_ptr()) };
+        copy_area(&mut cut, (0, 0), &out, (x, y), (w, h)).ok_or_else(bad)?;
+        out = cut;
+    }
+    out.set_pts(Some(0));
+    let chain = match g.turn {
+        90 => "transpose=clock",
+        180 => "hflip,vflip",
+        270 => "transpose=cclock",
+        _ => return Ok(out),
+    };
+    let mut pipe = crate::source_fx::FilterPipe::new(w, h, out.format(), ff::Rational::new(1, 25), ff::Rational::new(25, 1), &out, chain)?;
+    pipe.push(&out)?;
+    pipe.finish()?;
+    let mut turned = ff::frame::Video::empty();
+    if !pipe.pull(&mut turned) {
+        return Err(bad());
+    }
+    Ok(turned)
+}
+
 /// 静止画を読む（`max_w` x `max_h` に収まる大きさに縮める。0 なら元の大きさ）
 pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
+    let fx = crate::source_fx::lookup(path).filter(|f| !f.is_identity());
+    let turn = fx.as_ref().map(|f| f.turn).unwrap_or_default();
+    // 絵の向き: 元の向きで読んで縮め、できた絵を回す
+    let (w, h) = turn.size((max_w, max_h));
+    let mut s = decode_as(path, w, h, fx.map(|f| f.unturned()).filter(|f| !f.is_identity()))?;
+    if !turn.is_none() {
+        let mut data = vec![0f32; s.data.len()];
+        crate::turn::pixels(s.data.as_chunks::<4>().0, (s.width as usize, s.height as usize), turn, data.as_chunks_mut::<4>().0);
+        (s.width, s.height) = turn.size((s.width, s.height));
+        (s.src_size, s.data) = (turn.size(s.src_size), data);
+    }
+    Ok(s)
+}
+
+/// `decode` の、処理 `fx`（向きのほか）を掛けて、元の向きのまま読む所
+fn decode_as(path: &Path, max_w: u32, max_h: u32, fx: Option<lemonteavideo_core::SourceFx>) -> Result<Still> {
     init();
     let mut ictx = crate::open_input(path)?;
-    let st = ictx.streams().best(ff::media::Type::Video).ok_or_else(|| MediaError::Other(tf!("映像がありません: {}", path.display())))?;
+    let st = crate::video::pick_video(&ictx, None).ok_or_else(|| MediaError::Other(tf!("映像がありません: {}", path.display())))?;
     let idx = st.index();
     let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
     let codec = ctx.id().name().to_string();
     let par_trc = unsafe { (*st.parameters().as_ptr()).color_trc as i32 };
     let par_pri = unsafe { (*st.parameters().as_ptr()).color_primaries as i32 };
+    let grid = grid_of(&ictx);
     let mut dec = ctx.decoder().video()?;
     let mut frame = ff::frame::Video::empty();
     let mut got = false;
-    for (s, packet) in ictx.packets() {
+    if let Some(g) = &grid {
+        frame = decode_grid(&mut ictx, g)?;
+        got = true;
+    }
+    for (s, packet) in ictx.packets().take(if got { 0 } else { usize::MAX }) {
         if s.index() != idx {
             continue;
         }
@@ -132,7 +309,7 @@ pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
     let primaries = primaries_of(if f_pri != 2 && f_pri != 0 { f_pri } else { par_pri }, trc);
     // 素材の映像の処理（クロップ・画素の縦横比など。`source_fx`）
     let (mut w, mut h) = (frame.width(), frame.height());
-    if let Some(fx) = crate::source_fx::lookup(path).filter(|f| !f.is_identity()) {
+    if let Some(fx) = fx {
         let shape = lemonteavideo_core::source::StreamShape { width: w, height: h, frame_rate: lemonteavideo_core::Rational::integer(25) };
         if let Some(chain) = crate::source_fx::lavfi_chain(&fx, shape, None) {
             let mut pipe = crate::source_fx::FilterPipe::new(w, h, frame.format(), ff::Rational::new(1, 25), ff::Rational::new(25, 1), &frame, &chain)?;
@@ -150,6 +327,11 @@ pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
     }
     let (fw, fh) = (frame.width(), frame.height());
     let (ow, oh) = fit(w, h, max_w, max_h);
+    // 16 ビットの浮動小数点（half の OpenEXR など）も、1 を超える値を切り詰めないように、面をそのまま読む
+    if let Some(full) = read_half(&frame, fw, fh) {
+        let data = if (ow, oh) == (fw, fh) { full } else { area_scale(&full, fw, fh, ow, oh) };
+        return Ok(Still { width: ow, height: oh, src_size: (w, h), data, trc, primaries });
+    }
     // 32-bit float の面（OpenEXR・Radiance HDR）: swscale は 1 を超える値を切り詰めるので、面をそのまま読んで縮小も自分で行う
     if let Some(alpha) = match frame.format() {
         ff::format::Pixel::GBRPF32LE => Some(false),
@@ -198,6 +380,49 @@ pub fn decode(path: &Path, max_w: u32, max_h: u32) -> Result<Still> {
         }
     }
     Ok(Still { width: ow, height: oh, src_size: (w, h), data, trc, primaries })
+}
+
+/// 16 ビットの浮動小数点の値
+fn half(b: [u8; 2]) -> f32 {
+    let v = u16::from_le_bytes(b);
+    let (sign, exp, frac) = (if v & 0x8000 != 0 { -1.0 } else { 1.0 }, (v >> 10 & 31) as i32, (v & 1023) as f32);
+    match exp {
+        // 0 に近い値と、無限大・数でないもの
+        0 => sign * frac * 2f32.powi(-24),
+        31 => 0.0,
+        e => sign * (1.0 + frac / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// 16 ビットの浮動小数点の画像（面に分かれたもの・1 画素ずつ並んだもの・灰色）→ RGBA。ほかの形式なら None
+fn read_half(f: &ff::frame::Video, w: u32, h: u32) -> Option<Vec<f32>> {
+    use ff::ffi;
+    // SAFETY: 形式の説明は、いつまでも残る表の中
+    let d = unsafe { ffi::av_pix_fmt_desc_get(f.format().into()).as_ref()? };
+    let has = |k: i64| d.flags & k as u64 != 0;
+    if !has(ffi::AV_PIX_FMT_FLAG_FLOAT as i64) || has(ffi::AV_PIX_FMT_FLAG_BE as i64) || d.comp[0].depth != 16 {
+        return None;
+    }
+    let mut data = vec![1f32; (w * h * 4) as usize];
+    let n = d.nb_components as usize;
+    // 灰色は 3 つの色に同じ値を。最後の 1 つは、偶数個なら不透明度
+    for ch in 0..4 {
+        let k = match (n, ch) {
+            (1 | 2, 0..3) => 0,
+            (2, _) => 1,
+            (3 | 4, _) if ch < n => ch,
+            _ => continue,
+        };
+        let c = d.comp[k];
+        let (stride, src) = (f.stride(c.plane as usize), f.data(c.plane as usize));
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let at = y * stride + x * c.step as usize + c.offset as usize;
+                data[(y * w as usize + x) * 4 + ch] = half([src[at], src[at + 1]]);
+            }
+        }
+    }
+    Some(data)
 }
 
 /// GBRP / GBRAP の 32-bit float の面 → RGBA（アルファの面がなければ 1）
@@ -331,6 +556,8 @@ mod files {
             ("sdr.png", format!("{G},format=rgb24"), vec![], Trc::Sdr, Primaries::Bt709),
             // 直線の float: 露出 +2 段で 1 を超える値を作る
             ("lin.exr", format!("{G},format=gbrpf32le,exposure=exposure=2"), vec!["-c:v", "exr"], Trc::Linear, Primaries::Bt709),
+            // 16 ビットの浮動小数点（OpenEXR でよく使われる形）
+            ("half.exr", format!("{G},format=gbrpf32le,exposure=exposure=2"), vec!["-c:v", "exr", "-format", "half"], Trc::Linear, Primaries::Bt709),
             ("lin.hdr", format!("{G},format=gbrpf32le,exposure=exposure=2"), vec!["-c:v", "hdr"], Trc::Linear, Primaries::Bt709),
         ];
         for (name, f, extra, trc, pri) in cases {

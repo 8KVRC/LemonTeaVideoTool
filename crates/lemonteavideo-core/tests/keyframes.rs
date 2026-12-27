@@ -858,3 +858,138 @@ fn auto_timing_follows_clip_length() {
     c.effects[0].set("timing", 0.0);
     assert_eq!(c.effects_at(2.0)[0].get("progress"), 50.0);
 }
+
+/// VR の切り出し: 付ける・外すと、画面の中での大きさが変わらないように拡大が直る。向きと画角にキーフレームを打てる。解像度を変えても画面いっぱいのまま
+#[test]
+fn vr_view() {
+    use lemonteavideo_core::vr::{Vr, VrView};
+    let mut t = setup();
+    let hd = SequenceSettings { width: 3840, height: 2160, edit_extended: true, ..settings(&t) };
+    t.ed.apply(Command::SetTimelineSettings { timeline_id: t.s.clone(), settings: hd.clone(), adjust: None }).unwrap();
+    // 8K の素材を、4K の画面いっぱい (拡大 50%) に置く
+    let video = serde_json::json!({"stream_index": 0, "codec": "hevc", "width": 7680, "height": 4320, "frame_rate": Rational::integer(60)});
+    let info: MediaInfo = serde_json::from_value(serde_json::json!({"duration": Rational::integer(60), "video": video})).unwrap();
+    let m = t.ed.apply(Command::AddMedia { path: "a.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+    let source = ClipSource::Media { media_id: m, stream_index: None };
+    let half = Some(Transform { x: 0.0, y: 0.0, scale: 0.5, rotation_deg: 0.0, opacity: 0.8, aspect_x: 1.0, aspect_y: 1.0 });
+    let add = Command::AddClip { timeline_id: t.s.clone(), track_id: t.v.clone(), source, start: Rational::integer(30), source_in: Rational::ZERO, duration: Rational::integer(10), link: None };
+    let c = t.ed.apply(add).unwrap().created[0].clone();
+    let transform = |t: &mut T, c: &str, transform: Option<Transform>| t.ed.apply(Command::SetClipTransform { timeline_id: t.s.clone(), clip_id: c.into(), transform }).unwrap();
+    let set = |t: &mut T, c: &str, vr: Option<VrView>| t.ed.apply(Command::SetClipVr { timeline_id: t.s.clone(), clip_id: c.into(), vr });
+    let keys = |t: &mut T, c: &str, p: Param, keyframes: Vec<Keyframe>| t.ed.apply(Command::SetClipKeyframes { timeline_id: t.s.clone(), clip_id: c.into(), param: p, keyframes });
+    let place = |t: &T, c: &str| clip(t, c).transform.map(|t| (t.x, t.y, t.scale, t.opacity));
+    transform(&mut t, &c, half.clone());
+    // 付けるまではキーフレームを打てない。文字には付けられない。使えない値は断る
+    assert!(keys(&mut t, &c, Param::VrYaw, vec![k(0, 0.0)]).unwrap_err().to_string().contains("VR の切り出し"));
+    let front = VrView::front(Vr::Full);
+    let text = t.clip.clone();
+    assert!(set(&mut t, &text, Some(front)).is_err());
+    assert!(set(&mut t, &c, Some(VrView { fov: 170.0, ..front })).unwrap_err().to_string().contains("fov"));
+    // 切り出した画面は、拡大 100% で画面いっぱい。不透明度は残る。外すと元の拡大に戻る
+    set(&mut t, &c, Some(front)).unwrap();
+    assert_eq!(place(&t, &c), Some((0.0, 0.0, 1.0, 0.8)));
+    set(&mut t, &c, None).unwrap();
+    assert_eq!(place(&t, &c), Some((0.0, 0.0, 0.5, 0.8)));
+    // 小さく置いていたものは、小さいまま
+    transform(&mut t, &c, Some(Transform { x: 700.0, scale: 0.125, ..half.clone().unwrap() }));
+    set(&mut t, &c, Some(front)).unwrap();
+    assert_eq!(place(&t, &c), Some((700.0, 0.0, 0.25, 0.8)));
+    // 向きと画角のキーフレーム。真上より先へは行かない。固定の値は変わらない
+    keys(&mut t, &c, Param::VrYaw, vec![k(0, 350.0), k(10, 370.0)]).unwrap();
+    keys(&mut t, &c, Param::VrFov, vec![k(0, 90.0), k(10, 60.0)]).unwrap();
+    t.ed.apply(Command::SetClipValues { timeline_id: t.s.clone(), clip_id: c.clone(), at: Rational::integer(35), values: vec![(Param::VrPitch, 20.0)] }).unwrap();
+    let v = clip(&t, &c).vr_at(5.0).unwrap();
+    assert!((v.yaw - 360.0).abs() < 1e-9 && (v.fov - 75.0).abs() < 1e-9 && v.pitch == 20.0, "{v:?}");
+    assert_eq!(clip(&t, &c).vr.unwrap(), VrView { pitch: 20.0, ..front });
+    assert_eq!((Param::VrPitch.limit(120.0), Param::from_key("vr_fov"), Param::VrYaw.format(-26.25)), (90.0, Some(Param::VrFov), "-26.2°".to_string()));
+    // 解像度と縦横比を変えて合わせても、画面いっぱいのものは画面いっぱい、小さいものは同じ割合
+    let resize = |t: &mut T, w: u32, h: u32| {
+        t.ed.apply(Command::SetTimelineSettings { timeline_id: t.s.clone(), settings: SequenceSettings { width: w, height: h, ..hd.clone() }, adjust: Some(lemonteavideo_core::command::LayoutAdjust::Fill) }).unwrap();
+    };
+    resize(&mut t, 1920, 1080);
+    assert_eq!(place(&t, &c), Some((350.0, 0.0, 0.25, 0.8)));
+    resize(&mut t, 3840, 2160);
+    assert_eq!(place(&t, &c), Some((700.0, 0.0, 0.25, 0.8)));
+    transform(&mut t, &c, None);
+    resize(&mut t, 1080, 1920);
+    assert_eq!(place(&t, &c).map_or(1.0, |p| p.2), 1.0);
+    // 保存して読み直しても同じ。外すとキーフレームも外れ、元に戻すと戻る
+    let (p2, _) = io::load_from_str(&io::to_string(&t.ed.project)).unwrap();
+    assert_eq!(p2.sequences, t.ed.project.sequences);
+    set(&mut t, &c, None).unwrap();
+    assert!(!clip(&t, &c).is_animated(Param::VrYaw) && clip(&t, &c).vr.is_none());
+    assert!(t.ed.undo());
+    assert!(clip(&t, &c).is_animated(Param::VrYaw));
+}
+
+/// 素材ごとの VR の種類と、VR のタイムラインの空間に置く平らなクリップ (文字も)。保存・元に戻す・距離のキーフレーム
+#[test]
+fn vr_kind_of_media_and_floating_clips() {
+    use lemonteavideo_core::vr::{Vr, VrView};
+    let mut t = setup();
+    let keys = |t: &mut T, c: &str, param: Param, keyframes: Vec<Keyframe>| t.ed.apply(Command::SetClipKeyframes { timeline_id: t.s.clone(), clip_id: c.to_string(), param, keyframes });
+    let p = |t: &T| t.ed.project.clone();
+    let on = SequenceSettings { edit_extended: true, ..settings(&t) };
+    t.ed.apply(Command::SetTimelineSettings { timeline_id: t.s.clone(), settings: on, adjust: None }).unwrap();
+    let info: MediaInfo = serde_json::from_value(serde_json::json!({"duration": "60", "video": {"stream_index": 0, "codec": "hevc", "width": 1920, "height": 1080, "frame_rate": "60"}})).unwrap();
+    let m = t.ed.apply(Command::AddMedia { path: "a.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+    let source = ClipSource::Media { media_id: m.clone(), stream_index: None };
+    let c = t.ed.apply(Command::AddClip { timeline_id: t.s.clone(), track_id: t.v.clone(), source, start: Rational::integer(100), source_in: Rational::ZERO, duration: Rational::integer(20), link: None }).unwrap().created[0].clone();
+    assert!(p(&t).media[0].vr_kind().is_flat());
+    // 平らな絵の置き方は、拡大を変えない。VR でないタイムラインでは浮かばない
+    let before = clip(&t, &c).transform.clone();
+    let place = VrView { yaw: 20.0, distance: 1.5, ..VrView::screen() };
+    let set = |t: &mut T, c: &str, vr| t.ed.apply(Command::SetClipVr { timeline_id: t.s.clone(), clip_id: c.to_string(), vr });
+    set(&mut t, &c, Some(place)).unwrap();
+    assert!(clip(&t, &c).transform == before && !clip(&t, &c).reframed() && !p(&t).floats(&p(&t).sequences[0], &clip(&t, &c)));
+    let st = SequenceSettings { vr: Vr::HalfLeftRight, ..p(&t).sequences[0].settings.clone() };
+    t.ed.apply(Command::SetTimelineSettings { timeline_id: t.s.clone(), settings: st, adjust: None }).unwrap();
+    assert!(p(&t).floats(&p(&t).sequences[0], &clip(&t, &c)));
+    // 距離のキーフレーム
+    keys(&mut t, &c, Param::VrDistance, vec![k(0, 1.0), k(10, 3.0)]).unwrap();
+    assert_eq!((clip(&t, &c).vr_at(5.0).unwrap().distance, Param::VrDistance.format(1.5), Param::from_key("vr_distance"), Param::VrDistance.limit(0.0)), (2.0, "1.50 m".to_string(), Some(Param::VrDistance), 0.3));
+    // 素材を VR に決めると、浮かばない。文字は VR の種類の向きを持てない
+    t.ed.apply(Command::SetMediaVr { media_id: m.clone(), vr: Some(Vr::Full) }).unwrap();
+    assert!(p(&t).media[0].vr_kind() == Vr::Full && !p(&t).floats(&p(&t).sequences[0], &clip(&t, &c)));
+    let track = p(&t).sequences[0].tracks[0].id.clone();
+    let text = t.ed.apply(Command::AddClip { timeline_id: t.s.clone(), track_id: track, source: ClipSource::Text { text: "a".into(), style: Default::default() }, start: Rational::integer(500), source_in: Rational::ZERO, duration: Rational::integer(5), link: None }).unwrap().created[0].clone();
+    assert!(set(&mut t, &text, Some(VrView::front(Vr::Full))).is_err());
+    set(&mut t, &text, Some(place)).unwrap();
+    assert!(set(&mut t, &text, Some(VrView { distance: 0.1, ..place })).is_err());
+    let (p2, _) = io::load_from_str(&io::to_string(&t.ed.project)).unwrap();
+    assert!(p2.sequences == p(&t).sequences && p2.media[0].vr == Some(Vr::Full));
+    // ファイルのメタデータより手で決めたものが先。None でファイルのメタデータに戻る。中身が全部 VR のグループも VR
+    t.ed.apply(Command::SetMediaVr { media_id: m, vr: None }).unwrap();
+    assert!(p(&t).media[0].vr.is_none() && !io::to_string(&t.ed.project).contains("\"vr\": \"360\""));
+}
+
+/// 1 本の VR の録画を、向きの違う何台ものカメラのマルチカメラにする (アングルごとの切り出し)。音は 1 本だけ
+#[test]
+fn vr_angles_from_one_recording() {
+    use lemonteavideo_core::vr::Vr;
+    let mut t = setup();
+    let info: MediaInfo = serde_json::from_value(serde_json::json!({
+        "duration": Rational::integer(60),
+        "video": {"stream_index": 0, "codec": "hevc", "width": 7680, "height": 4320, "frame_rate": Rational::integer(60), "vr": "360"},
+        "audio": [{"stream_index": 1, "codec": "aac", "channels": 2, "sample_rate": 48000}]
+    }))
+    .unwrap();
+    assert_eq!(info.video.as_ref().unwrap().vr, Vr::Full);
+    let m = t.ed.apply(Command::AddMedia { path: "a.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
+    let make = |yaw: f64| serde_json::json!({"op": "create_multicam", "name": "vr", "angles": [
+        {"media_id": m, "name": "正面", "vr": {"kind": "360"}},
+        {"media_id": m, "name": "右", "vr": {"kind": "360", "yaw": yaw, "fov": 60.0}},
+        {"media_id": m, "name": "全体"}
+    ]});
+    let mc = t.ed.apply(serde_json::from_value(make(90.0)).unwrap()).unwrap().created[0].clone();
+    let s = t.ed.project.sequence(&mc).unwrap();
+    let views: Vec<_> = s.tracks.iter().filter(|t| t.kind == TrackKind::Video).map(|t| t.clips[0].vr.map(|v| (v.yaw, v.fov))).collect();
+    assert_eq!(views, [Some((0.0, 90.0)), Some((90.0, 60.0)), None]);
+    // 音声のトラックは切り出しを持たず、鳴るのは 1 本目だけ
+    let sound: Vec<_> = s.tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| (t.muted, t.clips[0].vr.is_none())).collect();
+    assert_eq!(sound, [(false, true), (true, true), (true, true)]);
+    // 使えない値は断り、何も作らない
+    let n = t.ed.project.sequences.len();
+    assert!(t.ed.apply(serde_json::from_value(make(f64::MAX)).unwrap()).unwrap_err().to_string().contains("yaw"));
+    assert_eq!(t.ed.project.sequences.len(), n);
+}

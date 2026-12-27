@@ -90,7 +90,7 @@ pub const VIDEO_FORMATS: &[VideoFormat] = &[
         ext: "mov",
         group: Group::Common,
         desc: nt!("編集ソフトでよく使う形式。PCM (無圧縮) の音声も入れられる"),
-        video: Some(&["h264", "hevc", "prores", "mjpeg", "mpeg4", "h263", "h261", "svq1", "svq3", "cinepak", "dnxhd", "qtrle", "png", "rawvideo"]),
+        video: Some(&["h264", "hevc", "prores", "mjpeg", "mpeg4", "h263", "h261", "svq1", "svq3", "cinepak", "dnxhd", "qtrle", "png"]),
         audio: Some(&["aac", "alac", "mp3", "ac3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_s16be", "pcm_s24be", "pcm_s32be", "pcm_f32be"]),
         subtitle: Some(&["mov_text"]),
         audio_to: AudioFormat::Aac,
@@ -326,7 +326,7 @@ pub fn wav_label(codec: &str) -> String {
 /// そのままでは Opus が作れず、Vorbis は音の出る場所が入れ替わることがある
 pub const LAYOUTS: &str = "aformat=channel_layouts=7.1|6.1|5.1|5.0|quad|3.0|stereo";
 
-/// 生の PCM・AVI のように、音声の時刻を書く所がない入れ物では、遅れて始まる分と途中の抜けを無音で埋める (埋めないと、その分だけ音が早く鳴る)
+/// 生の PCM・AVI・MOV の PCM のように、音声の時刻を書く所がない入れ物では、遅れて始まる分と途中の抜けを無音で埋める (埋めないと、その分だけ音が早く鳴る)
 pub const FILL: &str = "aresample=async=1:first_pts=0";
 
 /// サンプリング周波数 `rate` が使えない形式（使えるかは `ok`）のとき、近い系列（44.1 か 48 kHz）にする引数
@@ -375,6 +375,11 @@ pub fn audio_args_in(ext: &str, f: AudioFormat, aac: AacEncoder, out_index: usiz
         };
         let cut = if extra > 0 { format!(",atrim=start={:.6}", extra as f64 / rate as f64) } else { String::new() };
         a.extend([format!("-filter:a:{out_index}"), format!("{FILL}{cut}")]);
+    } else if ext == "mov" && f == AudioFormat::Wav {
+        a.extend([format!("-filter:a:{out_index}"), FILL.to_string()]);
+    } else if ext == "mp4" && f == AudioFormat::Mp3 && (1..16000).contains(&src.sample_rate) {
+        // MP4 に入れられる MP3 は 16 kHz から
+        a.extend([format!("-ar:a:{out_index}"), "16000".to_string()]);
     }
     a
 }
@@ -492,8 +497,9 @@ impl Combo {
 
     /// 1 秒のコマの数 `rate` を、上限までにする (割り切れる数で減らす)
     pub fn rate(self, rate: Rational) -> Rational {
-        let r = self.most_fps().map_or(rate, |m| codecs::evenly(rate, m.as_f64() + 0.01));
-        self.codec().rate(r)
+        let most = self.most_fps();
+        let r = most.map_or(rate, |m| codecs::evenly(rate, m.as_f64() + 0.01));
+        self.codec().rate_up_to(r, most)
     }
 
     /// 選べる、いちばん多い 1 秒のコマの数 (`frame` と同じ理由)

@@ -34,7 +34,12 @@ pub fn applies(doc: &Doc, clip: &Clip) -> bool {
 /// 速度を変える（リンクしたクリップも）
 pub fn set_speed(doc: &mut Doc, clip_id: &str, speed: Rational, change_pitch: bool, ripple: bool) -> Result<(), String> {
     let ids = doc.linked_with(clip_id);
-    doc.apply(Command::SetClipSpeed { timeline_id: doc.seq_id.clone(), clip_ids: ids, speed, change_pitch, ripple, keep_duration: false, linked: doc.linked }).map(|_| ())
+    let gaps = lemonteavideo_core::lengths::speed_plan(&doc.editor.project, &doc.seq_id, &ids, speed, ripple, doc.linked).map_or(0, |p| p.gaps);
+    doc.apply(Command::SetClipSpeed { timeline_id: doc.seq_id.clone(), clip_ids: ids, speed, change_pitch, ripple, keep_duration: false, linked: doc.linked })?;
+    if gaps > 0 {
+        doc.last_notice = Some(tr!("後ろのクリップは、音が前の音に当たる所まで詰めました (映像と音声がずれないように、隙間を残しました)").into());
+    }
+    Ok(())
 }
 
 /// インスペクターの「速度」
@@ -102,7 +107,8 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, kind: TrackKind) -
     }
     if let Some(p) = target {
         // 欄を抜けただけ・「音程を保つ」だけを変えたときは、0.01% に乗らない速度 (1/3 など) もそのまま
-        let s = if (p - cur).abs() < 0.005 { clip.speed } else { speed_of_percent(p) };
+        // （欄は小数 2 桁で出すので、ちょうど半分の値 (10.625% など) は 0.005 だけずれて読み直される）
+        let s = if (p - cur).abs() <= 0.005 + 1e-9 { clip.speed } else { speed_of_percent(p) };
         if s != clip.speed || keep == clip.change_pitch {
             r = set_speed(doc, &clip.id, s, !keep, ripple);
         }

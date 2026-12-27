@@ -2506,8 +2506,11 @@ impl TimelineUi {
                     let t = &seq.tracks[ti];
                     let c = &t.clips[ci];
                     let r = match fx {
-                        crate::fx_ui::Fx::Transition(_) => {
-                            let d = 1.0f64.min(c.duration.as_f64());
+                        crate::fx_ui::Fx::Transition(k) => {
+                            // 離したときに付く長さで (末尾の先に接しているクリップがあれば、その頭に付く)
+                            let joined = t.clips.get(ci + 1).filter(|n| !head && n.start == c.end());
+                            let at = crate::state::TrSel { clip: joined.unwrap_or(c).id.clone(), audio: t.kind == TrackKind::Audio, head: head || joined.is_some() };
+                            let d = doc.new_transition_length(&at, k).map_or(0.0, |d| d.as_f64());
                             let (a, b) = if head {
                                 let s = c.start.as_f64();
                                 if ci > 0 && t.clips[ci - 1].end() == c.start { (s - d / 2.0, s + d / 2.0) } else { (s, s + d) }
@@ -2562,10 +2565,20 @@ impl TimelineUi {
                             doc.selected_transitions.clear();
                             crate::key_ui::enable(doc, &id).map(|m| *msg = Some(m))
                         }
+                        crate::fx_ui::Fx::Vr => {
+                            doc.selected = vec![id.clone()];
+                            doc.selected_transitions.clear();
+                            crate::vr_ui::enable(doc, &id).map(|m| *msg = Some(m))
+                        }
                         crate::fx_ui::Fx::Video(k) => {
                             doc.selected = vec![id.clone()];
                             doc.selected_transitions.clear();
                             crate::effects_ui::add(doc, &id, k).map(|m| *msg = Some(m))
+                        }
+                        crate::fx_ui::Fx::TextShow(i) => {
+                            doc.selected = vec![id.clone()];
+                            doc.selected_transitions.clear();
+                            crate::effects_ui::set_show(doc, &id, Some(i)).map(|m| *msg = Some(m))
                         }
                         // エフェクトとしては付けず、そのクリップの素材の映像の設定の画面を開く (素材ごとの処理)
                         crate::fx_ui::Fx::Deinterlace => match crate::fx_ui::deinterlace_media(&doc.editor.project, &seq.tracks[ti].clips[ci]) {

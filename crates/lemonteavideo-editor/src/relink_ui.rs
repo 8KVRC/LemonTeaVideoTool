@@ -103,8 +103,23 @@ enum Act {
     Close,
 }
 
+/// 指定し直したファイルを、素材の読み込みのプラグインで変換している間
+struct Convert {
+    media_id: String,
+    state: Arc<Mutex<crate::ConvertState>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<Checked, String>>,
+}
+
+impl Drop for Convert {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub struct RelinkUi {
+    convert: Option<Convert>,
     ask: Option<Ask>,
     list: Option<List>,
     /// 前に選んだフォルダ（次に選ぶ画面を開く所）
@@ -113,8 +128,13 @@ pub struct RelinkUi {
 
 /// 素材 `m` の代わりに `file` を使えるかを調べる（素材の読み込みのプラグインで読む形式は、変換した中間ファイルで）
 fn examine(m: &Media, file: &Path) -> Result<Checked, String> {
+    examine_with(m, file, &mut lemonteavideo_plugin::import::NoProgress)
+}
+
+/// `examine` の、変換の進み具合を知らせて途中で止められるもの
+fn examine_with(m: &Media, file: &Path, progress: &mut dyn lemonteavideo_plugin::ltv::Progress) -> Result<Checked, String> {
     let ff = lemonteavideo_media::ffmpeg_exe::find();
-    check(m, &lemonteavideo_plugin::import::prepare_for(m, file, &ff, &|p: &Path| lemonteavideo_media::probe::readable(p))?)
+    check(m, &lemonteavideo_plugin::import::prepare_for_with(m, file, &ff, &|p: &Path| lemonteavideo_media::probe::readable(p), progress)?)
 }
 
 fn file_name(p: &Path) -> String {
@@ -129,6 +149,7 @@ fn window<'a>(ctx: &egui::Context, title: &'a str, id: &str) -> egui::Window<'a>
 impl RelinkUi {
     /// 別のプロジェクトに替わる: 探すのをやめて、窓を閉じる
     pub fn leave_project(&mut self) {
+        self.convert = None;
         self.ask = None;
         self.list = None;
     }
@@ -169,7 +190,42 @@ impl RelinkUi {
     pub fn use_file(&mut self, doc: &mut Doc, id: &str, file: &Path) -> Option<String> {
         self.last_dir = file.parent().map(Path::to_path_buf);
         let m = doc.editor.project.media(id)?;
-        match examine(m, file) {
+        // プラグインで変換する形式は時間がかかるので、別のスレッドで（終わったら `poll_convert`）
+        if lemonteavideo_plugin::import::converts(file, &|p: &Path| lemonteavideo_media::probe::readable(p)) {
+            let state = Arc::new(Mutex::new(crate::ConvertState { count: 1, name: file_name(file), fraction: -1.0, ..Default::default() }));
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (m, file, mut progress) = (m.clone(), file.to_path_buf(), crate::ConvertProgress { state: state.clone(), cancel: cancel.clone() });
+            std::thread::spawn(move || drop(tx.send(examine_with(&m, &file, &mut progress))));
+            self.convert = Some(Convert { media_id: id.to_string(), state, cancel, rx });
+            return None;
+        }
+        let r = examine(m, file);
+        self.use_checked(doc, id, r)
+    }
+
+    /// 変換しているものの画面を出し、終わっていれば使う（違うファイルなら確かめの窓へ）
+    fn poll_convert(&mut self, ctx: &egui::Context, doc: &mut Doc, msg: &mut String) {
+        let Some(c) = &self.convert else { return };
+        match c.rx.try_recv() {
+            Ok(r) => {
+                let Some(c) = self.convert.take() else { return };
+                let stopped = c.cancel.load(Ordering::Relaxed);
+                let r = if stopped { Err(tr!("中止しました").into()) } else { r };
+                if let Some(m) = self.use_checked(doc, &c.media_id, r) {
+                    *msg = m;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                crate::convert_modal(ctx, &c.state, &c.cancel, tr!("素材を変換しています"), tr!("読み込みのプラグインで変換しています"));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.convert = None,
+        }
+    }
+
+    fn use_checked(&mut self, doc: &mut Doc, id: &str, r: Result<Checked, String>) -> Option<String> {
+        match r {
             Err(e) => Some(e),
             Ok(c) if c.matches() => Some(self.apply_one(doc, id, &c)),
             Ok(checked) => {
@@ -226,6 +282,12 @@ impl RelinkUi {
                 }
                 if let Some(f) = hits.iter().find(|f| f.media_id == m.id) {
                     r.hit = match examine(m, &f.path) {
+                        // 頭と終わりが同じファイルがほかにもある (無音で始まり終わる音声のステムなど): どれか決められない
+                        Ok(mut c) if !f.same && c.same == Some(true) => {
+                            c.same = None;
+                            c.differences.push(tr!("中身のよく似たファイルがほかにもあるので、合っているか確かめてください").into());
+                            Hit::Found(Box::new(c))
+                        }
                         Ok(c) => Hit::Found(Box::new(c)),
                         Err(e) => Hit::Bad(f.path.clone(), e),
                     };
@@ -293,6 +355,7 @@ impl RelinkUi {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, doc: &mut Doc, msg: &mut String) {
+        self.poll_convert(ctx, doc, msg);
         self.show_list(ctx, doc, msg);
         self.show_ask(ctx, doc, msg);
     }
