@@ -873,7 +873,7 @@ fn effects_ui(ui: &mut egui::Ui, place: &Place, owner: &str, kind: Kind, list: &
                         ui.colored_label(ui.visuals().warn_fg_color, err);
                     }
                 }
-                if let Some((v, k)) = param_rows(ui, owner, i, e, p, at, keyframes, bus) {
+                if let Some((v, k)) = param_rows(ui, owner, i, e, p, at, keyframes, bus, true) {
                     let mut l = list.to_vec();
                     l[i] = v;
                     out = Some((l, k));
@@ -885,8 +885,9 @@ fn effects_ui(ui: &mut egui::Ui, place: &Place, owner: &str, kind: Kind, list: &
 
 /// 値の欄。変わったら (新しいエフェクト, まとめる鍵)
 /// `bus` はトラック・タイムライン全体の欄のとき（`effects_ui` と同じ）: キーフレームを打てる値の ◆ の横に [グラフ]
+/// `undo` は「元に戻す」で戻せる値か（プロジェクトの値）。つまみのダブルクリックで標準に戻すのは、そのときだけ
 #[allow(clippy::too_many_arguments)]
-pub fn param_rows(ui: &mut egui::Ui, owner: &str, idx: usize, e: &PluginEffect, p: &PluginInfo, at: Rational, keyframes: bool, bus: Option<Option<&str>>) -> Option<(PluginEffect, Option<String>)> {
+pub fn param_rows(ui: &mut egui::Ui, owner: &str, idx: usize, e: &PluginEffect, p: &PluginInfo, at: Rational, keyframes: bool, bus: Option<Option<&str>>, undo: bool) -> Option<(PluginEffect, Option<String>)> {
     let mut out = None;
     let shown: Vec<&ParamInfo> = p.params.iter().filter(|x| !x.hidden).collect();
     // 値が多いプラグイン（VST3 には数千あるものも）は名前で絞る
@@ -965,7 +966,12 @@ pub fn param_rows(ui: &mut egui::Ui, owner: &str, idx: usize, e: &PluginEffect, 
                     if !x.unit.is_empty() {
                         s = s.suffix(format!(" {}", x.unit));
                     }
-                    if ui.add(s).changed() {
+                    let mut r = ui.add(s);
+                    // 標準が範囲の端なら、端まで動かせば合うので付けない
+                    if undo && x.default > lo && x.default < hi {
+                        r = crate::edit_widgets::centered(ui, r, &mut v, x.default, &x.name).on_hover_text(format!("{}\n{}", tf!("標準: {}", default_label(x)), crate::edit_widgets::reset_tip()));
+                    }
+                    if r.changed() {
                         set(v, true);
                     }
                 }
@@ -1074,7 +1080,7 @@ fn output_prefs(ui: &mut egui::Ui, device: &mut String, p: &PluginInfo) {
     {
         let cfg = registry::catalog().config;
         let e = cfg.setting(&pid);
-        if let Some((n, _)) = param_rows(ui, "output", 0, &e, p, Rational::ZERO, false, None) {
+        if let Some((n, _)) = param_rows(ui, "output", 0, &e, p, Rational::ZERO, false, None, false) {
             let mut c = cfg.clone();
             c.settings.insert(pid, n);
             registry::set_config(c);
@@ -1136,7 +1142,7 @@ pub fn post_export_section(ui: &mut egui::Ui) {
         if on && !p.params.is_empty() {
             let e = cfg.setting(&p.id);
             ui.indent(("post", &p.id), |ui| {
-                if let Some((n, _)) = param_rows(ui, &format!("post:{}", p.id), 0, &e, p, Rational::ZERO, false, None) {
+                if let Some((n, _)) = param_rows(ui, &format!("post:{}", p.id), 0, &e, p, Rational::ZERO, false, None, false) {
                     cfg.settings.insert(p.id.clone(), n);
                     changed = true;
                 }
@@ -1597,6 +1603,54 @@ mod window_tests {
             let mut t: lemonteavideo_plugin::trust::Trust = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
             t.set_mcp(true, t.mcp_choice());
             assert_eq!((t.allow_mcp, t.mcp_choice()), (start, start), "オンに戻したら元の状態");
+        }
+    }
+
+    /// プロジェクトの値のつまみは、溝をダブルクリックするとプラグインの標準に戻る。「元に戻す」で戻せない値（出力・書き出しのあとの
+    /// プラグイン）と、標準が端の値では戻らない
+    #[test]
+    fn double_click_resets_only_undoable_values() {
+        use crate::edit_widgets::tests::{Stage, on_rail};
+        let mut p: PluginInfo = serde_json::from_value(serde_json::json!({"id": "vst3:autotest.knobs", "format": "vst3", "kind": "audio_effect", "name": "つまみのテスト", "path": ""})).unwrap();
+        p.params = vec![ParamInfo::float("a", "値a", -1.0, 1.0, 0.25), ParamInfo::float("b", "値b", 0.0, 1.0, 0.0)];
+        lemonteavideo_plugin::registry::register(vec![p.clone()]);
+        // タイムライン全体のプラグイン: 「元に戻す」1 回で、押す前とまったく同じに戻る
+        let mut e = PluginEffect::new("vst3:autotest.knobs", "つまみのテスト");
+        e.params = [("a".to_string(), 0.7), ("b".to_string(), 0.7)].into();
+        let (mut d, mut st) = (Doc::new_empty_ext(true, true), Stage::new());
+        d.apply(Place::Timeline { timeline: d.seq_id.clone() }.command(vec![e.clone()])).unwrap();
+        let mut ui = |u: &mut egui::Ui, d: &mut Doc| timeline_section(u, d).unwrap();
+        for _ in 0..3 {
+            st.frame(&mut d, vec![], &mut ui);
+        }
+        let (before, n) = (d.editor.project.clone(), d.editor.undo_len());
+        assert_eq!(st.clicks(&mut d, on_rail("値a", 0.9), 2, &mut ui).as_deref(), Some("値a"));
+        let now = d.seq().settings.audio_plugins[0].params.clone();
+        assert_eq!((now["a"], now["b"], d.editor.undo_len()), (0.25, 0.7, n + 1));
+        assert!(d.editor.undo());
+        assert_eq!(d.editor.project, before);
+        // 値の欄だけを描く。`undo` が false なら、押した所へ動くだけ。標準が端の値も同じ
+        for undo in [true, false] {
+            let (e, rows) = (std::cell::RefCell::new(e.clone()), std::cell::RefCell::new(egui::Rect::NOTHING));
+            let mut ui = |u: &mut egui::Ui, _: &mut Doc| {
+                let now = e.borrow().clone();
+                let r = u.scope(|u| param_rows(u, "test", 0, &now, &p, Rational::ZERO, false, None, undo));
+                *rows.borrow_mut() = r.response.rect;
+                if let Some((n, _)) = r.inner {
+                    *e.borrow_mut() = n;
+                }
+            };
+            let (mut d, mut st) = (Doc::new_empty(), Stage::new());
+            st.frame(&mut d, vec![], &mut ui);
+            st.frame(&mut d, vec![], &mut ui);
+            // 2 回目 (false) は `centered` を通らないので、場所は 1 回目と同じ
+            let a = on_rail("値a", 0.9);
+            st.clicks(&mut d, a, 2, &mut ui);
+            let at = e.borrow().params["a"];
+            assert!(if undo { at == 0.25 } else { at > 0.8 }, "undo {undo}: {at}");
+            let b = egui::pos2(a.x, rows.borrow().bottom() - 9.0);
+            st.clicks(&mut d, b, 2, &mut ui);
+            assert!(e.borrow().params["b"] > 0.8, "undo {undo}");
         }
     }
 

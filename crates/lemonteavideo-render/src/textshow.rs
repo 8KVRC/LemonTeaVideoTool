@@ -1244,7 +1244,7 @@ fn upright(c: &Ctx) -> bool {
     c.glyphs.iter().all(|g| g.line == 0) && c.h > c.w.max(1.6 * c.s)
 }
 
-// レモン: 字の上を動くレモンがぎゅっと絞られ、しずくが落ちて字になる / 字がしずくになって落ちる
+// レモン: 半分に切ったレモンが字の上を動き、横からぎゅっと絞られ、しずくが落ちて字になる / 字がしずくになって落ちる
 fn lemon(t: f32, out: bool, c: &Ctx, o: &mut Show) {
     let n = c.glyphs.len();
     let col = paint::LEMON;
@@ -1264,10 +1264,10 @@ fn lemon(t: f32, out: bool, c: &Ctx, o: &mut Show) {
         let x = mix(c.glyphs[i].cx, next.cx, ease_in_out(part));
         let press = if n == 1 { bell(span(0.06, 0.20, t)) } else { (1.0 - part.min(1.0 - part) * 3.2).max(0.0) * smooth(0.06, 0.10, t) * (1.0 - smooth(FROM + LAST, FROM + LAST + 0.06, t)) };
         let (come, go) = (back(span(0.0, 0.09, t)), ease_in_out(span(FROM + LAST + 0.02, FROM + LAST + 0.16, t)));
-        let y = top - 0.52 * c.s - 0.06 * c.s * (1.0 - press) - 1.3 * c.s * go;
+        let y = top - 0.60 * c.s - 0.06 * c.s * (1.0 - press) - 1.3 * c.s * go;
         if come > 0.0 && go < 1.0 {
-            let r = 0.50 * c.s * come;
-            o.front.push(Sprite::scaled(shape::LEMON, x + 0.5 * c.s * go, y, r * (1.0 - 0.10 * press), r * (1.0 - 0.20 * press), -0.30 + 0.16 * (t * 40.0).sin() * (1.0 - press) + 0.8 * go, col[0], col[1], 1.0 - smooth(0.6, 1.0, go)).k([0.0, 0.0, 0.0, 0.07]));
+            let r = 0.60 * c.s * come;
+            o.front.push(Sprite::scaled(shape::LEMON, x + 0.5 * c.s * go, y, r * (1.0 - 0.18 * press), r * (1.0 + 0.04 * press), -0.16 + 0.14 * (t * 40.0).sin() * (1.0 - press) + 0.8 * go, col[0], col[1], 1.0 - smooth(0.6, 1.0, go)).k([1.0, 0.0, 0.0, 0.07]));
         }
         for (i, g) in c.glyphs.iter().enumerate() {
             let t0 = FROM + LAST * order(i, n);

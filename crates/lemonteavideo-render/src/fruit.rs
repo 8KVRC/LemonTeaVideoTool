@@ -55,13 +55,33 @@ pub(crate) fn wedge(u: f32, v: f32, r: f32, thin: f32) -> (f32, f32, f32) {
     (e, a.floor() - 10.0 * (a.floor() / 10.0).floor(), q)
 }
 
-/// 房の実の色（つぶつぶの筋つき）
-pub(crate) fn pulp(c: Rgb, r: f32, id: f32, q: f32) -> Rgb {
-    let s = (q * 40.0 + (r * 11.0 + id * 1.7).sin() * 1.6).sin();
-    mix3(dim(c, 0.97 + 0.05 * s), CREAM, 0.42 * smooth(0.62, 0.05, r))
+/// 房の実の色: 果肉のつぶ（真ん中から外へ向いた細長い粒）を、すき間なくかみ合うように並べる。中心ほど白い。
+/// `fine` は 1 画素の大きさ。小さくて粒を描けないときは、なめらかな色だけにする
+pub(crate) fn pulp(c: Rgb, r: f32, id: f32, q: f32, fine: f32) -> Rgb {
+    // 粒の半分の幅・長さを 1 とした位置。少しゆがめて、並びをそろえすぎない
+    let (x, y) = (q * r * (TAU / 10.0) / 0.022, r / 0.065);
+    let (x, y) = (x + 0.30 * (y * 1.3 + id * 2.1).sin(), y + 0.22 * (q * 23.0 + id * 1.7).sin() + 0.6 * id);
+    // 半分ずつずれた 2 組の並びの、近い方の粒。粒の境では、どの粒でも同じ色になる
+    let row = 3.0f32.sqrt();
+    let near = |ox: f32, oy: f32| {
+        let (i, j) = ((0.5 * (x - ox) + 0.5).floor(), (0.5 * (y - oy) / row + 0.5).floor());
+        let (dx, dy) = (x - ox - 2.0 * i, y - oy - 2.0 * row * j);
+        // 外側が太いしずくの形
+        (1.08 - (dx / (1.0 + 0.20 * dy)).powi(2) - dy * dy, dx, dy, i * 2.4 + j * 1.7 + ox)
+    };
+    let (a, b) = (near(0.0, 0.0), near(1.0, row));
+    let (e, dx, dy, n) = if a.0 > b.0 { a } else { b };
+    let g = smooth(0.0, 0.26, e);
+    let v = 0.5 + 0.5 * (n + id * 1.3).sin();
+    // 粒は鮮やかに、境目は実の色の少し明るい線
+    let mut grain = mix3(mix3(c, [1.0; 3], 0.32), mix3(c, c.map(|v| v * v), 0.12 + 0.30 * v), g);
+    grain = mix3(grain, [1.0; 3], 0.34 * g * smooth(0.50, 0.0, len(dx + 0.28, 0.40 * (dy - 0.15))));
+    let c = mix3(mix3(c, [1.0; 3], 0.06), grain, smooth(0.026, 0.011, fine));
+    mix3(c, CREAM, 0.34 * smooth(0.55, 0.05, r))
 }
 
-fn citrus(u: f32, v: f32, soft: f32, c0: Rgb, c1: Rgb, ow: f32) -> Px {
+#[allow(clippy::too_many_arguments)]
+fn citrus(u: f32, v: f32, soft: f32, fine: f32, c0: Rgb, c1: Rgb, ow: f32) -> Px {
     let r = len(u, v);
     let mut o = [0.0; 4];
     if ow > 0.0 {
@@ -70,7 +90,7 @@ fn citrus(u: f32, v: f32, soft: f32, c0: Rgb, c1: Rgb, ow: f32) -> Px {
     o = lay(o, mix3(c0, dim(c0, 0.84), smooth(0.90, 1.0, r)), cover(r - 1.0, soft));
     o = lay(o, CREAM, cover(r - 0.885, soft));
     let (e, id, q) = wedge(u, v, r, 1.0);
-    o = lay(o, pulp(c1, r, id, q), cover(-e, soft));
+    o = lay(o, pulp(c1, r, id, q, fine), cover(-e, soft));
     // 左上のつや
     let g = smooth(0.30, 0.0, (len(u + 0.34, v + 0.42) - 0.16).max(0.0)) * 0.28;
     lay(o, [1.0; 3], g * cover(r - 0.80, soft))
@@ -79,6 +99,12 @@ fn citrus(u: f32, v: f32, soft: f32, c0: Rgb, c1: Rgb, ow: f32) -> Px {
 fn lemon(u: f32, v: f32) -> f32 {
     let d = smin(ellipse(u, v, 0.80, 0.60), len(u - 0.86, v) - 0.10, 0.34);
     smin(d, len(u + 0.85, v) - 0.075, 0.28)
+}
+
+/// 半分に切ったレモン（切り口が下、へその側が上）の輪郭
+fn half_lemon(u: f32, v: f32) -> f32 {
+    let d = ellipse(u, v - 0.26, 0.80, if v < 0.26 { 0.88 } else { 0.42 });
+    smin(d, len(u, v + 0.66) - 0.085, 0.26)
 }
 
 fn apple(u: f32, v: f32) -> f32 {
@@ -192,7 +218,25 @@ pub(crate) fn px(id: u32, u: f32, v: f32, soft: f32, c0: Rgb, c1: Rgb, k: [f32; 
     // つや（だ円の光）
     let shine = |o: Px, x: f32, y: f32, rx: f32, ry: f32, cs: f32, sn: f32, a: f32| lay(o, white, a * smooth(0.05 + soft, -0.05, ellipse_r(u, v, x, y, rx, ry, cs, sn)));
     match id {
-        shape::CITRUS => citrus(u, v, soft, c0, c1, ow),
+        shape::CITRUS => citrus(u, v, soft, soft, c0, c1, ow),
+        shape::LEMON if k[0] > 0.5 => {
+            // 半分に切ったレモン: 皮の山と、下を向いた切り口（奥行きの分だけ縦に縮めた輪切り）
+            let d = half_lemon(u, v);
+            if ow > 0.0 {
+                o = lay(o, white, cover(d - ow, soft));
+            }
+            let (x, y) = (u / 0.80, (v - 0.26) / 0.42);
+            let r = len(x, y).max(0.05);
+            let mut c = mix3(c0, c1, smooth(-0.70, 0.45, v + 0.55 * u));
+            c = mix3(c, dim(c1, 0.90), 0.55 * smooth(0.34, 0.0, r - 1.0));
+            c = mix3(c, LEAF_LIGHT, 0.6 * smooth(-0.62, -0.76, v));
+            o = lay(o, c, cover(d, soft));
+            o = shine(o, -0.42, -0.16, 0.085, 0.25, 0.93, 0.37, 0.75);
+            o = shine(o, -0.20, -0.47, 0.045, 0.06, 1.0, 0.0, 0.6);
+            let cut = citrus(x, y, soft * len(x / 0.80, y / 0.42) / r, soft / 0.58, mix3(c0, c1, 0.5), mix3(c0, CREAM, 0.14), 0.0);
+            let q = 1.0 - cut[3];
+            [cut[0] + o[0] * q, cut[1] + o[1] * q, cut[2] + o[2] * q, cut[3] + o[3] * q]
+        }
         shape::LEMON => {
             let d = lemon(u, v);
             if ow > 0.0 {

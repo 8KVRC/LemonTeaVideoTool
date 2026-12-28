@@ -16,6 +16,10 @@ pub(crate) struct Snap {
     plugins: Vec<(Arc<Vec<PluginEffect>>, Vec<Arc<Vec<PluginEffect>>>)>,
     /// この段で新しく持ったものの大きさの目安 (バイト)
     pub(crate) bytes: usize,
+    /// 積んだときの通し番号 (`Editor::rollback_to`。「やり直し」で積み直した段は 0)
+    pub(crate) mark: u64,
+    /// 続けて動かす操作 (`Editor::apply_merged`) で積んだ段か
+    pub(crate) merged: bool,
 }
 
 const KEY: usize = std::mem::size_of::<crate::keyframe::Keyframe>();
@@ -131,7 +135,7 @@ impl Snap {
                 (whole, tracks)
             })
             .collect();
-        Snap { base: p, media, transcripts, clips, plugins, bytes }
+        Snap { base: p, media, transcripts, clips, plugins, bytes, mark: 0, merged: false }
     }
 
     pub(crate) fn next_id(&self) -> u64 {

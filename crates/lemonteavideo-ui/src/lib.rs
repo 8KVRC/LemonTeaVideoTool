@@ -401,8 +401,35 @@ pub fn fmt_hms_ms(t: f64) -> String {
     format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
 }
 
+/// このフレームで押したキーの、押したときの修飾キー（Ctrl など）。押したキーがなければ今の状態。
+/// 描くのに時間がかかって 1 フレームが長いと、Ctrl+Z を押して離すまでが 1 フレームに入り、`i.modifiers` は離したあとのものになる
+pub fn key_modifiers(i: &egui::InputState) -> egui::Modifiers {
+    let pressed = i.events.iter().rev().find_map(|e| match e {
+        egui::Event::Key { pressed: true, modifiers, .. } => Some(*modifiers),
+        _ => None,
+    });
+    pressed.unwrap_or(i.modifiers)
+}
+
 #[cfg(test)]
 mod tests {
+    /// 1 フレームの間に Ctrl+Z を押して離しても、押したときの Ctrl が分かる。キーを押していなければ今の状態
+    #[test]
+    fn modifiers_are_those_of_the_key_press() {
+        use super::egui::{self, Event, Modifiers};
+        let ctx = egui::Context::default();
+        let run = |events: Vec<Event>| {
+            let mut got = (Modifiers::NONE, Modifiers::NONE);
+            let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| got = ui.input(|i| (super::key_modifiers(i), i.modifiers)));
+            out.drop_without_applying_deltas();
+            got
+        };
+        let z = |pressed| Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+        let all = vec![Event::ModifiersChanged(Modifiers::COMMAND), z(true), z(false), Event::ModifiersChanged(Modifiers::NONE)];
+        assert_eq!(run(all), (Modifiers::COMMAND, Modifiers::NONE));
+        assert_eq!(run(vec![Event::ModifiersChanged(Modifiers::SHIFT)]).0, Modifiers::SHIFT);
+    }
+
     /// 映像を出せない理由は、長くても枠の中に収まる
     #[test]
     fn errors_stay_inside_the_picture() {

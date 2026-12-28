@@ -79,8 +79,9 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, track: &Track) -> 
         } else {
             ui.horizontal(|ui| {
                 ui.label(tr!("左右"));
-                ui.add(crate::edit_widgets::slider(&mut x, -100.0..=100.0).step_by(1.0).custom_formatter(|v, _| Param::PanX.format(v)))
-                    .on_hover_text(tr!("左の端 〜 右の端。中央は左右とも -3 dB (等パワー)"));
+                let r = ui.add(crate::edit_widgets::slider(&mut x, -100.0..=100.0).step_by(1.0).custom_formatter(|v, _| Param::PanX.format(v)));
+                crate::edit_widgets::centered(ui, r, &mut x, 0.0, Param::PanX.label())
+                    .on_hover_text(format!("{}\n{}", tr!("左の端 〜 右の端。中央は左右とも -3 dB (等パワー)"), crate::edit_widgets::reset_tip()));
                 kcmd = crate::keyframe_ui::key_button(ui, d, clip, Param::PanX);
             });
         }
@@ -120,7 +121,9 @@ fn room(ui: &mut egui::Ui, layout: AudioLayout, x: &mut f64, y: &mut f64, center
     let c = inner.center();
     let half = inner.width() / 2.0;
     let to_screen = |px: f64, py: f64| Pos2::new(c.x + px as f32 / 100.0 * half, c.y - py as f32 / 100.0 * half);
-    if resp.double_clicked() {
+    #[cfg(test)]
+    crate::edit_widgets::tests::RAILS.with_borrow_mut(|m| m.insert("room".into(), rect));
+    if crate::edit_widgets::reset_turn(ui, &resp, rect, tr!("パン")) {
         (*x, *y) = (0.0, 100.0);
     } else if (resp.dragged() || resp.clicked()) && ui.is_enabled() {
         if let Some(p) = resp.interact_pointer_pos() {

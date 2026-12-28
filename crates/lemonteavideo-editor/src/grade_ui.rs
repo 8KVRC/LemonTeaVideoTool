@@ -231,6 +231,14 @@ fn slider(ui: &mut egui::Ui, name: &str, hint: &str, v: &mut f64, lo: f64, hi: f
     r
 }
 
+/// 標準が範囲の真ん中のつまみ（溝をダブルクリックすると戻る）
+fn centered(ui: &mut egui::Ui, name: &str, hint: &str, v: &mut f64, lo: f64, hi: f64, step: f64, suffix: &str) {
+    ui.label(name).on_hover_text(hint);
+    let r = ui.add(crate::edit_widgets::slider(v, lo..=hi).step_by(step).suffix(suffix));
+    crate::edit_widgets::centered(ui, r, v, (lo + hi) / 2.0, name).on_hover_text(crate::edit_widgets::reset_tip());
+    ui.end_row();
+}
+
 impl GradeUi {
     /// 別のプロジェクトに替わる: 前のプロジェクトのクリップを指すものを捨てる
     pub fn leave_project(&mut self) {
@@ -792,9 +800,15 @@ impl GradeUi {
         if r.dragged() {
             *pos = (*pos + r.drag_delta().x / pic.width()).clamp(0.0, 1.0);
         }
+        // 真ん中には手で合わせにくいので、ダブルクリックで戻す（表示だけの線。保存しない）
+        if crate::edit_widgets::double_clicked(ui, &r) {
+            *pos = 0.5;
+        }
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
+        let x = pic.left() + pic.width() * *pos;
+        r.on_hover_text(tr!("ドラッグで境を動かします。ダブルクリックで真ん中に戻ります"));
         let col = if wipe { Color32::from_rgb(120, 200, 255) } else { Color32::WHITE };
         ui.painter().line_segment([pos2(x, pic.top()), pos2(x, pic.bottom())], Stroke::new(1.5, col));
         let label = if wipe { tr!("静止画 | 今") } else { tr!("補正なし | 補正あり") };
@@ -811,15 +825,15 @@ fn primary_ui(ui: &mut egui::Ui, n: &mut ColorCorrection, clip_id: &str) {
         crate::color_ui::wheel_widget(ui, &mut n.offset, size, tr!("オフセット"), tr!("全体に同じだけ足します (暗部から明部まで同じ量)"));
     });
     egui::Grid::new(("primary", clip_id)).num_columns(2).show(ui, |ui| {
-        slider(ui, tr!("露出"), tr!("光の量を段で変えます (+1 段で 2 倍の明るさ)"), &mut n.exposure, -4.0, 4.0, 0.01, tr!(" 段"));
-        slider(ui, tr!("コントラスト"), tr!("ピボットを中心に明暗の差を広げる (+) / 狭める (-)"), &mut n.contrast, -100.0, 100.0, 1.0, "");
-        slider(ui, tr!("ピボット"), tr!("コントラストの中心のずらし (0 = 標準: タイムラインのままは 50%、ACEScct は 18% の灰色)"), &mut n.pivot, -0.5, 0.5, 0.005, "");
+        centered(ui, tr!("露出"), tr!("光の量を段で変えます (+1 段で 2 倍の明るさ)"), &mut n.exposure, -4.0, 4.0, 0.01, tr!(" 段"));
+        centered(ui, tr!("コントラスト"), tr!("ピボットを中心に明暗の差を広げる (+) / 狭める (-)"), &mut n.contrast, -100.0, 100.0, 1.0, "");
+        centered(ui, tr!("ピボット"), tr!("コントラストの中心のずらし (0 = 標準: タイムラインのままは 50%、ACEScct は 18% の灰色)"), &mut n.pivot, -0.5, 0.5, 0.005, "");
         ui.label("");
         ui.checkbox(&mut n.contrast_luma, tr!("彩度を保つ (明るさだけに掛ける)"));
         ui.end_row();
-        slider(ui, tr!("彩度"), tr!("色の濃さ (-100 で白黒、+100 で 2 倍)"), &mut n.saturation, -100.0, 100.0, 1.0, "");
-        slider(ui, tr!("色温度 (簡易)"), tr!("+ で暖かく (赤み)、- で冷たく (青み)"), &mut n.temperature, -100.0, 100.0, 1.0, "");
-        slider(ui, tr!("色かぶり (簡易)"), tr!("+ でマゼンタ寄り、- で緑寄り"), &mut n.tint, -100.0, 100.0, 1.0, "");
+        centered(ui, tr!("彩度"), tr!("色の濃さ (-100 で白黒、+100 で 2 倍)"), &mut n.saturation, -100.0, 100.0, 1.0, "");
+        centered(ui, tr!("色温度 (簡易)"), tr!("+ で暖かく (赤み)、- で冷たく (青み)"), &mut n.temperature, -100.0, 100.0, 1.0, "");
+        centered(ui, tr!("色かぶり (簡易)"), tr!("+ でマゼンタ寄り、- で緑寄り"), &mut n.tint, -100.0, 100.0, 1.0, "");
         ui.label(tr!("白の補正")).on_hover_text(tr!("照明の色温度 (ケルビン) を指定すると、その光の色を白 (D65) に直します (Bradford の色順応)"));
         let mut on = n.kelvin > 0.0;
         ui.horizontal(|ui| {
@@ -828,12 +842,14 @@ fn primary_ui(ui: &mut egui::Ui, n: &mut ColorCorrection, clip_id: &str) {
                 n.kelvin_tint = 0.0;
             }
             if on {
-                ui.add(crate::edit_widgets::slider(&mut n.kelvin, 1700.0..=25000.0).logarithmic(true).step_by(10.0).suffix(" K")).on_hover_text(tr!("撮ったときの照明の色温度 (例: 電球 3200 K、晴天 5600 K)"));
+                let r = ui.add(crate::edit_widgets::slider(&mut n.kelvin, 1700.0..=25000.0).logarithmic(true).step_by(10.0).suffix(" K"));
+                crate::edit_widgets::centered(ui, r, &mut n.kelvin, 6500.0, tr!("白の補正"))
+                    .on_hover_text(format!("{}\n{}", tr!("撮ったときの照明の色温度 (例: 電球 3200 K、晴天 5600 K)"), crate::edit_widgets::reset_tip()));
             }
         });
         ui.end_row();
         if on {
-            slider(ui, tr!("照明の緑 ⇔ マゼンタ"), tr!("+ は照明が緑に寄っている (絵をマゼンタへ直す)"), &mut n.kelvin_tint, -100.0, 100.0, 1.0, "");
+            centered(ui, tr!("照明の緑 ⇔ マゼンタ"), tr!("+ は照明が緑に寄っている (絵をマゼンタへ直す)"), &mut n.kelvin_tint, -100.0, 100.0, 1.0, "");
         }
         ui.label(tr!("プリンターライト")).on_hover_text(tr!("R・G・B の光の量をポイントで変えます (12 ポイントで 1 段 = 2 倍の明るさ)"));
         ui.horizontal(|ui| {
@@ -1097,11 +1113,11 @@ fn windows_ui(ui: &mut egui::Ui, n: &mut ColorCorrection) {
             });
             egui::Grid::new(("win", i)).num_columns(2).show(ui, |ui| {
                 if w.shape != WindowShape::Polygon {
-                    slider(ui, tr!("中心 X"), tr!("画面の幅に対する割合"), &mut w.x, -0.5, 1.5, 0.001, "");
-                    slider(ui, tr!("中心 Y"), tr!("画面の高さに対する割合"), &mut w.y, -0.5, 1.5, 0.001, "");
+                    centered(ui, tr!("中心 X"), tr!("画面の幅に対する割合"), &mut w.x, -0.5, 1.5, 0.001, "");
+                    centered(ui, tr!("中心 Y"), tr!("画面の高さに対する割合"), &mut w.y, -0.5, 1.5, 0.001, "");
                     slider(ui, tr!("幅"), tr!("画面の幅に対する割合"), &mut w.w, 0.0, 2.0, 0.001, "");
                     slider(ui, tr!("高さ"), tr!("画面の高さに対する割合"), &mut w.h, 0.0, 2.0, 0.001, "");
-                    slider(ui, tr!("回転"), tr!("度"), &mut w.rotation, -180.0, 180.0, 0.5, "°");
+                    centered(ui, tr!("回転"), tr!("度"), &mut w.rotation, -180.0, 180.0, 0.5, "°");
                 }
                 if w.shape == WindowShape::Rect {
                     slider(ui, tr!("角の丸み"), tr!("0 で角、1 で短い辺の半分の丸み"), &mut w.roundness, 0.0, 1.0, 0.01, "");

@@ -214,7 +214,7 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
             }
             ui.data_mut(|d| d.insert_temp(hist, past.clone()));
         }
-        let undoing = te.has_focus() && ui.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::Y)));
+        let undoing = te.has_focus() && ui.input(|i| lemonteavideo_ui::key_modifiers(i).command && (i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::Y)));
         let was = past.iter().rev().find(|h| undoing && t != *text && h.0 == t).map(|h| h.1.clone());
         st.parts = was.unwrap_or_else(|| text_parts::follow(&st.parts, text, &t));
         let mut kcmds: Vec<Command> = Vec::new();

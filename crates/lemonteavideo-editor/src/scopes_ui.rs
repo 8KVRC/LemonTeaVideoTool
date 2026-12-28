@@ -50,7 +50,8 @@ impl ScopesUi {
             ui.separator();
             ui.label(RichText::new(tr!("明るさ")).small());
             // ダブルクリックで標準 (1 倍) に戻す
-            if ui.add(crate::edit_widgets::slider(&mut self.gain, 0.25..=4.0).logarithmic(true).show_value(false)).on_hover_text(tr!("スコープの線の明るさ。ダブルクリックで標準に戻す")).double_clicked() {
+            let r = ui.add(crate::edit_widgets::slider(&mut self.gain, 0.25..=4.0).logarithmic(true).show_value(false)).on_hover_text(tr!("スコープの線の明るさ。ダブルクリックで標準に戻す"));
+            if crate::edit_widgets::double_clicked(ui, &r) {
                 self.gain = 1.0;
             }
             if cs == ColorSpace::Bt2020Pq || cs == ColorSpace::Bt2020Hlg {
@@ -96,7 +97,7 @@ impl ScopesUi {
         // 種類を選ぶ
         let mut kind = self.kinds[i];
         let head = Rect::from_min_size(cell.min + vec2(4.0, 3.0), vec2(150.0, 18.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
+        let picker = ui.scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
             egui::ComboBox::from_id_salt(("scope kind", i)).selected_text(RichText::new(kind.label()).small()).width(140.0).show_ui(ui, |ui| {
                 for k in ScopeKind::ALL {
                     ui.selectable_value(&mut kind, k, k.label());
@@ -104,7 +105,10 @@ impl ScopesUi {
             });
         });
         self.kinds[i] = kind;
-        let body = Rect::from_min_max(pos2(cell.left() + 34.0, cell.top() + 24.0), pos2(cell.right() - 6.0, cell.bottom() - 6.0));
+        // 上は、選ぶ欄の下に、いちばん上の目盛りの文字の半分を空ける。下は、いちばん下の目盛りの文字の半分か、
+        // 絵の下に書く文字（パレードの R・G・B、ヒストグラムの 0・100%）の分を空ける
+        let under = if matches!(kind, ScopeKind::Parade | ScopeKind::Histogram) { 17.0 } else { 8.0 };
+        let body = Rect::from_min_max(pos2(cell.left() + 34.0, picker.response.rect.bottom() + 8.0), pos2(cell.right() - 6.0, cell.bottom() - under));
         if body.width() < 20.0 || body.height() < 20.0 {
             return;
         }

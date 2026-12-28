@@ -140,7 +140,8 @@ fn basic_ui(ui: &mut egui::Ui, doc: &Doc, clip: &Clip, c: &mut ColorCorrection, 
                 kcmds.extend(crate::keyframe_ui::key_button(ui, doc, clip, p));
                 ui.label(name).on_hover_text(hint);
             });
-            ui.add(crate::edit_widgets::slider(v, lo..=hi).step_by(step).suffix(suffix));
+            let r = ui.add(crate::edit_widgets::slider(v, lo..=hi).step_by(step).suffix(suffix));
+            crate::edit_widgets::centered(ui, r, v, 0.0, name).on_hover_text(crate::edit_widgets::reset_tip());
             ui.end_row();
         }
     });
@@ -213,8 +214,11 @@ pub(crate) fn wheel_widget(ui: &mut egui::Ui, w: &mut Wheel, size: f32, name: &s
         painter.circle(puck, 4.5, wheel_color(w.cb as f32 / 100.0, w.cr as f32 / 100.0), Stroke::new(1.5, Color32::WHITE));
         painter.circle_stroke(puck, 6.0, Stroke::new(1.0, Color32::BLACK));
         resp.on_hover_text(tf!("{hint}\nドラッグで色の向き (Shift で細かく)、ダブルクリックで中心に戻す\n青み {:+.0} / 赤み {:+.0}", w.cb, w.cr));
-        ui.spacing_mut().slider_width = size - 40.0;
-        ui.add(crate::edit_widgets::slider(&mut w.luma, -100.0..=100.0).step_by(1.0).show_value(false)).on_hover_text(tf!("{name}の明るさ ({:+.0})。右で明るく、左で暗く", w.luma));
+        // 輪と同じ幅にして、真ん中 (0) を輪の縦の線にそろえる
+        ui.spacing_mut().slider_width = size;
+        let r = ui.add(crate::edit_widgets::slider(&mut w.luma, -100.0..=100.0).step_by(1.0).show_value(false));
+        crate::edit_widgets::centered(ui, r, &mut w.luma, 0.0, &tf!("{name}の明るさ"))
+            .on_hover_text(format!("{}\n{}", tf!("{name}の明るさ ({:+.0})。右で明るく、左で暗く", w.luma), crate::edit_widgets::reset_tip()));
     });
 }
 

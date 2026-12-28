@@ -113,6 +113,48 @@ fn grouping_keeps_hidden_tracks_hidden() {
     }
 }
 
+/// ダブルクリックの 1 回目で動いた分だけを取り消す。ほかの操作・断られて何も積まなかった操作の前の段は、消さない
+#[test]
+fn rollback_to_drops_only_merged_steps() {
+    use lemonteavideo_core::command::{Command, Editor};
+    use lemonteavideo_core::{Project, SequenceSettings, TrackKind};
+    let mut e = Editor::new(Project::new("t", SequenceSettings::default()));
+    let s = e.apply(Command::CreateTimeline { name: "a".into(), settings: None }).unwrap().created[0].clone();
+    let v = e.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V1".into() }).unwrap().created[0].clone();
+    let name = |n: &str| Command::SetTrack { timeline_id: s.clone(), track_id: v.clone(), name: Some(n.into()), muted: None, gain_db: None };
+    e.dirty = false;
+    let (before, n, mark) = (e.project.clone(), e.undo_len(), e.undo_mark());
+    // 何も積んでいなければ何もしない
+    assert!(!e.rollback_to(mark, false));
+    assert_eq!((&e.project, e.undo_len()), (&before, n));
+    // 続けて動かした 2 段（間で区切っても）は、まとめて取り消す。「保存していない」も元のまま。やり直しには残さない
+    e.apply_merged(name("b"), "k").unwrap();
+    e.apply_merged(name("c"), "k").unwrap();
+    e.end_merge();
+    e.apply_batch_merged(vec![name("d")], "k").unwrap();
+    assert_eq!(e.undo_len(), n + 2);
+    assert!(e.rollback_to(mark, false));
+    assert_eq!((&e.project, e.undo_len(), e.dirty, e.can_redo()), (&before, n, false, false));
+    // 断った編集は段を積まない: 前の段を消さない
+    let mark = e.undo_mark();
+    e.apply_merged(name("b"), "k").unwrap();
+    e.cancel_to(before.clone(), n);
+    assert!(!e.rollback_to(mark, false));
+    assert_eq!((&e.project, e.undo_len()), (&before, n));
+    // ほかの操作が混ざっていたら、何も消さない
+    let mark = e.undo_mark();
+    e.apply_merged(name("b"), "k").unwrap();
+    e.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Audio, name: "A1".into() }).unwrap();
+    let after = e.project.clone();
+    assert!(!e.rollback_to(mark, false));
+    assert_eq!((&e.project, e.undo_len()), (&after, n + 2));
+    // 「元に戻す」「やり直し」で積み直した段も消さない
+    let mark = e.undo_mark();
+    assert!(e.undo() && e.redo());
+    assert!(!e.rollback_to(mark, false));
+    assert_eq!(e.project, after);
+}
+
 /// 続けて当てたいくつかの操作を、1 回の「元に戻す」にまとめる。何も変わらない操作が混ざっていてもよい
 #[test]
 fn several_operations_join_into_one_undo() {

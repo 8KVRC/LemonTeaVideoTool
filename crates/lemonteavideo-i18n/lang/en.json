@@ -4557,5 +4557,10 @@
   "64 mm に戻す": "Reset to 64 mm",
   "瞳孔間距離は {lo}〜{hi} mm にしてください": "Set the interpupillary distance between {lo} and {hi} mm",
   "左右の目の間の幅。文字・画像・普通の動画と、トランジションの飾りの視差 (左目と右目のずれ) に使います。広くするほど、同じ距離でも近く、飛び出して見えます。ふつうは 64 mm。録画の中の人や物と距離の感じが合わないときは、録画したときの左右のカメラの間隔に合わせてください (小さいアバターで録ったものは狭く、大きいアバターでは広く)": "The distance between the left and right eyes. It sets the parallax (the offset between the left and right eye pictures) of text, images, ordinary videos, and transition decorations. The wider it is, the closer things at the same distance appear. Usually 64 mm. If the sense of distance doesn't match the people and objects in the recording, match it to the spacing of the left and right cameras used for the recording (narrower for small avatars, wider for large ones)",
-  "VR の映像では、正面の見える範囲 (横 100 度・縦 84 度) に合わせた大きさで動きます。その外側にも、同じ場面の続きが出ます": "On VR video, the animation is sized to the area visible straight ahead (100° wide, 84° tall). The same scene continues outside it"
+  "VR の映像では、正面の見える範囲 (横 100 度・縦 84 度) に合わせた大きさで動きます。その外側にも、同じ場面の続きが出ます": "On VR video, the animation is sized to the area visible straight ahead (100° wide, 84° tall). The same scene continues outside it",
+  "つまみをダブルクリックすると標準に戻ります": "Double-click the slider to reset it to standard",
+  "{name}の明るさ": "{name} brightness",
+  "ドラッグで境を動かします。ダブルクリックで真ん中に戻ります": "Drag to move the divider. Double-click to return it to the center",
+  "標準: {}": "Standard: {}",
+  "「{name}」を標準に戻しました (元に戻す: Ctrl+Z)": "Reset \"{name}\" to standard (undo: Ctrl+Z)"
 }

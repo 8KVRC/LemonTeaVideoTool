@@ -1818,7 +1818,7 @@ impl eframe::App for App {
         } else {
             ctx.input(|i| {
                 // Ctrl・Alt などと一緒に押したときは効かない（Shift は ← → だけ）
-                let plain = i.modifiers.is_none();
+                let plain = lemonteavideo_ui::key_modifiers(i).is_none();
                 (
                     plain && i.key_pressed(egui::Key::Space),
                     i.key_pressed(egui::Key::ArrowLeft),
@@ -1837,10 +1837,11 @@ impl eframe::App for App {
             Default::default()
         } else {
             ctx.input(|i| {
-                let c = i.modifiers.command;
+                let m = lemonteavideo_ui::key_modifiers(i);
+                let c = m.command;
                 (
-                    c && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                    c && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+                    c && !m.shift && i.key_pressed(egui::Key::Z),
+                    c && (i.key_pressed(egui::Key::Y) || (m.shift && i.key_pressed(egui::Key::Z))),
                     !c && i.key_pressed(egui::Key::J),
                     !c && i.key_pressed(egui::Key::K),
                     !c && i.key_pressed(egui::Key::L),

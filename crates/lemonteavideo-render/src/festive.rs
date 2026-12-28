@@ -1751,7 +1751,7 @@ fn field_iris(q: &[f32; 20], x: f32, y: f32) -> (f32, [f32; 4]) {
     let hole = if open > 0.0 { cover((1.0 - open) * 0.18 - e, soft) } else { 0.0 };
     let peel = [1.0, 0.84, 0.20];
     let c = mix3(mix3(peel, peel.map(|v| v * 0.84), smooth(0.90, 1.0, r)), [1.0, 0.985, 0.90], cover(r - 0.885, soft));
-    let c = mix3(c, crate::fruit::pulp([1.0, 0.90, 0.40], r, id, f), inner);
+    let c = mix3(c, crate::fruit::pulp([1.0, 0.90, 0.40], r, id, f, soft), inner);
     let a = cover(r - 1.0, soft) * (1.0 - inner * hole);
     (inner * hole, [c[0] * a, c[1] * a, c[2] * a, a])
 }

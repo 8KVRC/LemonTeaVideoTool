@@ -106,8 +106,11 @@ impl SilenceUi {
         ui.add_enabled_ui(!busy, |ui| {
             egui::Grid::new("silence-settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label(tr!("無音とみなす音量"));
-                ui.add(crate::edit_widgets::slider(&mut self.settings.threshold_db, -70.0..=-20.0).step_by(1.0).suffix(" dB"))
-                    .on_hover_text(tr!("これより小さい音を無音とみなします。小さな雑音まで無音にしたいときは大きく (例 -35 dB)"));
+                let r = ui.add(crate::edit_widgets::slider(&mut self.settings.threshold_db, -70.0..=-20.0).step_by(1.0).suffix(" dB"));
+                if crate::edit_widgets::double_clicked(ui, &r) {
+                    self.settings.threshold_db = Settings::default().threshold_db;
+                }
+                r.on_hover_text(format!("{}\n{}", tr!("これより小さい音を無音とみなします。小さな雑音まで無音にしたいときは大きく (例 -35 dB)"), crate::edit_widgets::reset_tip()));
                 ui.end_row();
                 ui.label(tr!("無音とみなす長さ"));
                 ui.add(crate::edit_widgets::slider(&mut self.settings.min_seconds, 0.3..=10.0).step_by(0.1).suffix(tr!(" 秒"))).on_hover_text(tr!("無音がこれ以上続く所だけ切ります"));

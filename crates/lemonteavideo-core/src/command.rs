@@ -4003,6 +4003,9 @@ impl Editor {
         // 何も変わらなかったら、段を足していない。まとめ始めると、次の変更が 1 つ前の別の操作に入ってしまう
         if r.is_ok() && (same || self.revision != before) {
             self.merge_key = Some(key.to_string());
+            if !same && let Some(s) = self.undo.last_mut() {
+                s.merged = true;
+            }
         }
         r
     }
@@ -4024,6 +4027,9 @@ impl Editor {
         let r = self.batch_inner(cmds, !same);
         if r.is_ok() && (same || self.revision != before) {
             self.merge_key = Some(key.to_string());
+            if !same && let Some(s) = self.undo.last_mut() {
+                s.merged = true;
+            }
         }
         r
     }
@@ -4134,10 +4140,11 @@ impl Editor {
     }
 
     fn push_undo(&mut self, snapshot: Project) {
-        let snap = Snap::new(snapshot, self.undo.last());
+        let mut snap = Snap::new(snapshot, self.undo.last());
         self.undo_bytes += snap.bytes;
-        self.undo.push(snap);
         self.pushes += 1;
+        snap.mark = self.pushes;
+        self.undo.push(snap);
         // 段の数と、大きさの目安の両方で切る (多くのクリップを何度も動かすと、1 段でも大きい)。少なくとも 20 段は残す
         while self.undo.len() > UNDO_MAX || (self.undo_bytes > UNDO_BYTES && self.undo.len() > 20) {
             self.undo_bytes -= self.undo.remove(0).bytes;
@@ -4189,6 +4196,21 @@ impl Editor {
             }
             None => false,
         }
+    }
+
+    /// `mark` (`undo_mark`) のあとに、続けて動かす操作 (`apply_merged`) で積んだ段を取り消し、やり直しには残さない。`dirty` は、
+    /// `mark` を取ったときの「保存していない」。ダブルクリックの 1 回目で動いた値を、押す前に戻すのに使う。
+    /// ほかの操作 (ボタン・AI の編集など) の段が混ざっていたら、それまで消さないように何もしない (false)
+    pub fn rollback_to(&mut self, mark: u64, dirty: bool) -> bool {
+        let n = self.undo.iter().rev().take_while(|s| s.mark > mark).count();
+        if n == 0 || self.undo[self.undo.len() - n..].iter().any(|s| !s.merged) {
+            return false;
+        }
+        for _ in 0..n {
+            self.rollback();
+        }
+        self.dirty = dirty;
+        true
     }
 
     pub fn undo(&mut self) -> bool {

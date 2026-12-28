@@ -50,7 +50,7 @@ pub mod shape {
     // ここから下は、果物と野菜 (`fruit`。k3 = 白い縁取りの太さ)
     /// 柑橘の輪切り。主な色は皮、2 つ目の色は実
     pub const CITRUS: u32 = 20;
-    /// レモン 1 個 (両端がとがる。横向き)
+    /// レモン 1 個 (両端がとがる。横向き)。k0 = 1 で、半分に切って切り口を下にしたもの
     pub const LEMON: u32 = 21;
     /// オレンジ 1 個 (へたと葉つき)
     pub const ORANGE: u32 = 22;
@@ -837,6 +837,39 @@ mod tests {
             }
             assert!(seen > 0.3, "{id}: {seen}");
         }
+    }
+
+    /// 半分に切ったレモン: 描く範囲に収まり、下の切り口に白いわたと実が見え、上は皮
+    #[test]
+    fn half_lemon_shows_its_cut() {
+        let c = crate::fruit::paint::LEMON;
+        let s = Sprite::new(shape::LEMON, 100.0, 100.0, 80.0, 0.0, c[0], c[1], 1.0).k([1.0, 0.0, 0.0, 0.07]);
+        let b = s.bbox(200, 200).unwrap();
+        let at = |x: u32, y: u32| sprite_px(&s, x as f32 + 0.5, y as f32 + 0.5);
+        for (x, y) in (0..200).flat_map(|y| (0..200).map(move |x| (x, y))) {
+            let (p, inside) = (at(x, y), x >= b[0] && x < b[2] && y >= b[1] && y < b[3]);
+            assert!(p.iter().all(|v| (-1e-4..=1.03).contains(v)) && (inside || p[3] < 0.02), "({x}, {y}): {p:?}");
+        }
+        // 目で見るとき: 半分のレモンと、レモン・オレンジの輪切りを並べた絵を書き出す（LTV_LEMON_SCALE = 大きさの倍率）
+        if let Some(f) = std::env::var_os("LTV_LEMON_DUMP") {
+            let (l, o) = (crate::fruit::paint::LEMON_CUT, crate::fruit::paint::ORANGE_CUT);
+            let z = std::env::var("LTV_LEMON_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
+            let one = |shape: u32, x: f32, c: &[[f32; 3]; 2]| Sprite::new(shape, x * z, 190.0 * z, 160.0 * z, 0.0, c[0], c[1], 1.0);
+            let all = [one(shape::LEMON, 180.0, &c).k([1.0, 0.0, 0.0, 0.07]), one(shape::CITRUS, 520.0, &l), one(shape::CITRUS, 860.0, &o)];
+            let (w, h) = ((1040.0 * z) as u32, (380.0 * z) as u32);
+            let mut px = format!("P6 {w} {h} 255\n").into_bytes();
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x as f32 + 0.5, y as f32 + 0.5))) {
+                let c = all.iter().fold([0.65f32, 0.9, 0.8, 1.0], |b, s| {
+                    let p = sprite_px(s, x, y);
+                    std::array::from_fn(|k| b[k] * (1.0 - p[3]) + p[k])
+                });
+                px.extend(c[..3].iter().map(|v| (v * 255.0) as u8));
+            }
+            std::fs::write(f, px).unwrap();
+        }
+        // 青の強さ: わた（クリーム色） > 実 > 皮
+        let (pith, pulp, rind) = (at(100, 121), at(100, 97), at(110, 70));
+        assert!(pith[2] > pulp[2] + 0.1 && pulp[2] > rind[2] + 0.05, "{pith:?} {pulp:?} {rind:?}");
     }
 
     /// 動かした粒は、動かす前の粒の同じ所と同じ色

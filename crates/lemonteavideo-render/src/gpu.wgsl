@@ -3277,11 +3277,28 @@ fn fr_wedge(p: vec2<f32>, r: f32, thin: f32) -> vec3<f32> {
     let e = dc_smin(dc_smin(spoke - 0.026 * thin, 0.80 - r, 0.10), r - 0.13 * thin, 0.08);
     return vec3<f32>(e, f - 10.0 * floor(f / 10.0), q);
 }
-fn fr_pulp(c: vec3<f32>, r: f32, id: f32, q: f32) -> vec3<f32> {
-    let s = sin(q * 40.0 + sin(r * 11.0 + id * 1.7) * 1.6);
-    return mix(c * (0.97 + 0.05 * s), FR_CREAM, 0.42 * dc_smooth(0.62, 0.05, r));
+// 果肉のつぶ: (粒の濃さ, 粒の中の位置, 粒の番号)
+fn fr_grain(p: vec2<f32>, o: vec2<f32>) -> vec4<f32> {
+    let row = sqrt(3.0);
+    let n = floor(vec2<f32>(0.5 * (p.x - o.x) + 0.5, 0.5 * (p.y - o.y) / row + 0.5));
+    let d = vec2<f32>(p.x - o.x - 2.0 * n.x, p.y - o.y - 2.0 * row * n.y);
+    let k = d.x / (1.0 + 0.20 * d.y);
+    return vec4<f32>(1.08 - k * k - d.y * d.y, d, n.x * 2.4 + n.y * 1.7 + o.x);
 }
-fn fr_citrus(p: vec2<f32>, soft: f32, c0: vec3<f32>, c1: vec3<f32>, ow: f32) -> vec4<f32> {
+fn fr_pulp(c: vec3<f32>, r: f32, id: f32, q: f32, fine: f32) -> vec3<f32> {
+    let p = vec2<f32>(q * r * (DC_TAU / 10.0) / 0.022, r / 0.065);
+    let s = vec2<f32>(p.x + 0.30 * sin(p.y * 1.3 + id * 2.1), p.y + 0.22 * sin(q * 23.0 + id * 1.7) + 0.6 * id);
+    let a = fr_grain(s, vec2<f32>(0.0, 0.0));
+    let b = fr_grain(s, vec2<f32>(1.0, sqrt(3.0)));
+    let w = select(b, a, a.x > b.x);
+    let g = dc_smooth(0.0, 0.26, w.x);
+    let v = 0.5 + 0.5 * sin(w.w + id * 1.3);
+    var grain = mix(mix(c, vec3<f32>(1.0), 0.32), mix(c, c * c, 0.12 + 0.30 * v), g);
+    grain = mix(grain, vec3<f32>(1.0), 0.34 * g * dc_smooth(0.50, 0.0, length(vec2<f32>(w.y + 0.28, 0.40 * (w.z - 0.15)))));
+    let o = mix(mix(c, vec3<f32>(1.0), 0.06), grain, dc_smooth(0.026, 0.011, fine));
+    return mix(o, FR_CREAM, 0.34 * dc_smooth(0.55, 0.05, r));
+}
+fn fr_citrus(p: vec2<f32>, soft: f32, fine: f32, c0: vec3<f32>, c1: vec3<f32>, ow: f32) -> vec4<f32> {
     let r = length(p);
     var o = vec4<f32>(0.0);
     if (ow > 0.0) {
@@ -3290,7 +3307,7 @@ fn fr_citrus(p: vec2<f32>, soft: f32, c0: vec3<f32>, c1: vec3<f32>, ow: f32) -> 
     o = dc_put(o, mix(c0, c0 * 0.84, dc_smooth(0.90, 1.0, r)), dc_cover(r - 1.0, soft));
     o = dc_put(o, FR_CREAM, dc_cover(r - 0.885, soft));
     let w = fr_wedge(p, r, 1.0);
-    o = dc_put(o, fr_pulp(c1, r, w.y, w.z), dc_cover(-w.x, soft));
+    o = dc_put(o, fr_pulp(c1, r, w.y, w.z, fine), dc_cover(-w.x, soft));
     let g = dc_smooth(0.30, 0.0, max(length(p + vec2<f32>(0.34, 0.42)) - 0.16, 0.0)) * 0.28;
     return dc_put(o, vec3<f32>(1.0), g * dc_cover(r - 0.80, soft));
 }
@@ -3342,6 +3359,25 @@ fn fr_whole_lemon(p: vec2<f32>, soft: f32, c0: vec3<f32>, c1: vec3<f32>, k: vec4
     o = dc_put(o, c, dc_cover(d, soft));
     o = fr_shine(o, p, soft, vec2<f32>(-0.26, -0.30), vec2<f32>(0.26, 0.09), 0.97, -0.24, 0.80);
     return fr_shine(o, p, soft, vec2<f32>(0.16, -0.36), vec2<f32>(0.06, 0.045), 1.0, 0.0, 0.65);
+}
+// 半分に切ったレモン（切り口が下）
+fn fr_half_lemon(p: vec2<f32>, soft: f32, c0: vec3<f32>, c1: vec3<f32>, k: vec4<f32>) -> vec4<f32> {
+    let body = dc_ellipse(p - vec2<f32>(0.0, 0.26), vec2<f32>(0.80, select(0.42, 0.88, p.y < 0.26)));
+    let d = dc_smin(body, length(p + vec2<f32>(0.0, 0.66)) - 0.085, 0.26);
+    var o = vec4<f32>(0.0);
+    if (k.w > 0.0) {
+        o = dc_put(o, vec3<f32>(1.0), dc_cover(d - k.w, soft));
+    }
+    let q = vec2<f32>(p.x / 0.80, (p.y - 0.26) / 0.42);
+    let r = max(length(q), 0.05);
+    var c = mix(c0, c1, dc_smooth(-0.70, 0.45, p.y + 0.55 * p.x));
+    c = mix(c, c1 * 0.90, 0.55 * dc_smooth(0.34, 0.0, r - 1.0));
+    c = mix(c, FR_LIGHT, 0.6 * dc_smooth(-0.62, -0.76, p.y));
+    o = dc_put(o, c, dc_cover(d, soft));
+    o = fr_shine(o, p, soft, vec2<f32>(-0.42, -0.16), vec2<f32>(0.085, 0.25), 0.93, 0.37, 0.75);
+    o = fr_shine(o, p, soft, vec2<f32>(-0.20, -0.47), vec2<f32>(0.045, 0.06), 1.0, 0.0, 0.6);
+    let cut = fr_citrus(q, soft * length(q / vec2<f32>(0.80, 0.42)) / r, soft / 0.58, mix(c0, c1, 0.5), mix(c0, FR_CREAM, 0.14), 0.0);
+    return cut + o * (1.0 - cut.w);
 }
 fn fr_orange(p: vec2<f32>, soft: f32, c0: vec3<f32>, c1: vec3<f32>, k: vec4<f32>) -> vec4<f32> {
     let d = length(p - vec2<f32>(0.0, 0.05)) - 0.88;
@@ -3595,8 +3631,14 @@ fn fs_fruit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return dc_tone(dc_put(o, c0, dc_cover(d - k.z, soft) * (1.0 - dc_cover(d + soft, soft))) * u.a.z);
     }
     switch (u.m.x) {
-        case 20u: { o = fr_citrus(p, soft, c0, c1, k.w); }
-        case 21u: { o = fr_whole_lemon(p, soft, c0, c1, k); }
+        case 20u: { o = fr_citrus(p, soft, soft, c0, c1, k.w); }
+        case 21u: {
+            if (k.x > 0.5) {
+                o = fr_half_lemon(p, soft, c0, c1, k);
+            } else {
+                o = fr_whole_lemon(p, soft, c0, c1, k);
+            }
+        }
         case 22u: { o = fr_orange(p, soft, c0, c1, k); }
         case 23u: { o = fr_whole_apple(p, soft, c0, c1, k); }
         case 24u: { o = fr_berry(p, soft, c0, c1, k); }
@@ -3641,7 +3683,7 @@ fn fr_iris(px: vec2<f32>) -> Field {
     let peel = vec3<f32>(1.0, 0.84, 0.20);
     let ring = dc_cover(r - 0.885, soft);
     var c = mix(mix(peel, peel * 0.84, dc_smooth(0.90, 1.0, r)), FR_CREAM, ring);
-    c = mix(c, fr_pulp(vec3<f32>(1.0, 0.90, 0.40), r, w.y, w.z), inner);
+    c = mix(c, fr_pulp(vec3<f32>(1.0, 0.90, 0.40), r, w.y, w.z, soft), inner);
     let a = dc_cover(r - 1.0, soft) * (1.0 - inner * hole);
     o.m = inner * hole;
     o.light = vec4<f32>(c * a, a);

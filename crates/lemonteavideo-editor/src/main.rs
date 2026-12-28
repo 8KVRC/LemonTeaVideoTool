@@ -2339,7 +2339,8 @@ impl App {
         }
         let Some(doc) = self.doc.as_mut() else { return };
         let mut msg: Option<String> = None;
-        let (ctrl, shift, alt) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+        let mods = ctx.input(lemonteavideo_ui::key_modifiers);
+        let (ctrl, shift, alt) = (mods.command, mods.shift, mods.alt);
         let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
         if pressed(egui::Key::Space) {
             let p = !doc.playing;
@@ -2507,7 +2508,6 @@ impl App {
         }
         // + / -: 拡大縮小 (再生中は再生位置を中心に、止めているときは表示の真ん中を中心に)
         let area_w = self.timeline.area_w.max(100.0) as f64;
-        let ctrl = ctx.input(|i| i.modifiers.command);
         if !ctrl && (pressed(egui::Key::Plus) || pressed(egui::Key::Equals)) {
             doc.zoom_view(1.5, area_w, None);
         }
@@ -5462,6 +5462,13 @@ impl App {
             };
             let done = at.done.load(std::sync::atomic::Ordering::Acquire);
             let wait = |at: &AutoTest, s: f64| el > at.memo.first().copied().unwrap_or(0.0) + s;
+            let knob = std::env::args().skip_while(|a| a != "--autotest-knob").nth(1).and_then(|v| v.split_once(',').and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?))));
+            // 選んでいるクリップの補正の値（輪の明るさと露出など）・履歴の段の数・画面の下の知らせ
+            let knob_state = |doc: &state::Doc, msg: &str| {
+                let c = doc.seq().tracks.iter().flat_map(|t| &t.clips).find(|c| doc.selected.contains(&c.id)).and_then(|c| c.color.clone()).unwrap_or_default();
+                let w = &c.wheels;
+                format!("リフト {} ガンマ {} ゲイン {} オフセット {} 露出 {} コントラスト {} / {} 段 / {msg}", w.lift.luma, w.gamma.luma, w.gain.luma, c.offset.luma, c.exposure, c.contrast, doc.editor.undo_len())
+            };
             match at.stage {
                 0 => {
                     let gdir = std::env::temp_dir().join(format!("lemonteavideo_autotest_gallery_{}", std::process::id()));
@@ -5569,7 +5576,35 @@ impl App {
                     shot(at, ctx, 5);
                     at.stage = 10;
                 }
-                10 if done => {
+                // `--autotest-knob x,y`: 「一次」の画面の点 (x, y) にあるつまみをダブルクリックして撮り (`_6`)、Ctrl+Z を押して撮る (`_7`)
+                10 if done && knob.is_some() => {
+                    (self.grade.tab, self.grade.bypass, self.grade.wipe) = (grade_ui::Tab::Primary, false, None);
+                    at.memo = vec![el];
+                    at.stage = 11;
+                }
+                11 if wait(at, 2.0) => {
+                    println!("autotest: [つまみ] 前: {}", knob_state(doc, &self.message));
+                    let (p, m) = (knob.unwrap(), egui::Modifiers::NONE);
+                    let press = |t: f64, down: bool| (t, vec![ev_button(p, down, m)], m);
+                    at.play(vec![(0.0, vec![ev_move(p)], m), press(0.3, true), press(0.36, false), press(0.44, true), press(0.5, false)]);
+                    at.stage = 12;
+                }
+                12 if at.script_done(0.5) => {
+                    println!("autotest: [つまみ] ダブルクリックのあと: {}", knob_state(doc, &self.message));
+                    shot(at, ctx, 6);
+                    at.stage = 13;
+                }
+                13 if done => {
+                    let k = |pressed| egui::Event::Key { key: egui::Key::Z, physical_key: Some(egui::Key::Z), pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+                    at.play(vec![(0.0, vec![k(true)], egui::Modifiers::COMMAND), (0.05, vec![k(false)], egui::Modifiers::COMMAND), (0.1, vec![], egui::Modifiers::NONE)]);
+                    at.stage = 14;
+                }
+                14 if at.script_done(0.5) => {
+                    println!("autotest: [つまみ] 元に戻したあと: {}", knob_state(doc, &self.message));
+                    shot(at, ctx, 7);
+                    at.stage = 15;
+                }
+                10 | 15 if done => {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -11975,6 +12010,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
+        edit_widgets::begin(self.doc.as_ref());
         self.surface_retry.tick(ctx, frame);
         if let Some(rs) = self.gpu_recover.tick(ctx, frame) {
             // 前の装置に置いたプレビューの絵は、もうない。同じ重さでまた止まらないよう、合成は CPU にする
@@ -12400,6 +12436,7 @@ impl eframe::App for App {
         }
         self.seq_settings_window(ctx, &mut msg);
         // 値の欄のドラッグ・入力が終わったら、次の操作は別の Undo にする (同じクリップの違う値・オン / オフが 1 つにまとまらないように)
+        let reset = self.doc.as_mut().and_then(edit_widgets::finish);
         let released = dialog_win::take_released();
         if released || ctx.input(|i| i.pointer.any_released() || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
             if let Some(d) = self.doc.as_mut() {
@@ -12413,6 +12450,9 @@ impl eframe::App for App {
         shortcuts::window(ctx, &mut self.show_shortcuts);
         if let Some(m) = msg {
             self.message = m;
+        }
+        if let Some(name) = reset {
+            self.message = tf!("「{name}」を標準に戻しました (元に戻す: Ctrl+Z)");
         }
         // 再描画: 再生中は毎フレーム。進み具合を出す処理の間は時々。
         // それ以外は描き直さない（プレビューの合成・タイル・波形・サムネイルなどは、出来たときに別スレッドから描き直しを頼む）。

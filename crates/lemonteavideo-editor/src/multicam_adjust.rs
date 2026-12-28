@@ -60,12 +60,14 @@ pub struct AdjustUi {
 
 impl Default for AdjustUi {
     fn default() -> Self {
-        AdjustUi { open: false, window: 10.0, video: None, ref_idx: 0, max_shift: 0.2, last_matches: Vec::new(), provisional: Vec::new() }
+        AdjustUi { open: false, window: WINDOW, video: None, ref_idx: 0, max_shift: 0.2, last_matches: Vec::new(), provisional: Vec::new() }
     }
 }
 
 /// 映像を比べる範囲（再生位置の前後）
 const VIDEO_SPAN: f64 = 5.0;
+/// 波形の表示幅の標準 (秒)
+const WINDOW: f64 = 10.0;
 
 impl AdjustUi {
     /// 別のプロジェクトに替わる: 前のプロジェクトのマルチカメラの解析・仮の位置の印を捨てる
@@ -213,7 +215,11 @@ impl AdjustUi {
         crate::dialog_win::show(ctx, "sync_adjust", &tf!("同期と音声の調整: {}", mc.name), [1100.0, 720.0], false, &mut open, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr!("表示幅"));
-                ui.add(crate::edit_widgets::slider(&mut self.window, 1.0..=120.0).logarithmic(true).suffix(tr!(" 秒")));
+                let r = ui.add(crate::edit_widgets::slider(&mut self.window, 1.0..=120.0).logarithmic(true).suffix(tr!(" 秒")));
+                if crate::edit_widgets::double_clicked(ui, &r) {
+                    self.window = WINDOW;
+                }
+                r.on_hover_text(crate::edit_widgets::reset_tip());
                 ui.label(RichText::new(tr!("波形を左右にドラッグすると同期位置が変わります (Shift で細かく)。中央の赤線が再生位置、白い線は映像の変化")).small().weak());
             });
             if !provisional.is_empty() {
