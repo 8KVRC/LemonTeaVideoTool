@@ -106,6 +106,162 @@ pub enum Command {
         folder_ids: Vec<String>,
         folder: Option<String>,
     },
+    /// HTML への書き出しの設定（`crate::html::HtmlSettings`）を丸ごと替える。None ははじめの設定に戻す
+    SetHtmlSettings {
+        settings: Option<Box<crate::html::HtmlSettings>>,
+    },
+    /// アニメーション（ベクター。`crate::animation`）を作る。`symbols` がなければ、レイヤー 1 枚・`length` フレーム（省略は 48）の空のステージだけ。
+    /// 大きさ・フレームレートの省略は 1920x1080・24。`root` はステージにするシンボル（省略は `symbols` の最初のもの）。`kind` を transition に
+    /// すると、自作のトランジション（`set_clip_transition` の kind を {"animation": ID} にして使う）。created: [アニメーション]
+    CreateAnimation {
+        name: String,
+        #[serde(default)]
+        kind: Option<crate::animation::AnimationKind>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        frame_rate: Option<Rational>,
+        #[serde(default)]
+        length: Option<u32>,
+        #[serde(default)]
+        root: Option<String>,
+        #[serde(default)]
+        symbols: Vec<crate::animation::Symbol>,
+        /// 大きさとフレームレートを同期するタイムライン。渡した中身を、その設定に合わせて直す（`SetAnimation` と同じ）。空の文字なら同期しない。
+        /// 省略すると、同じ大きさ・フレームレートのタイムラインがあれば、それと同期する
+        #[serde(default)]
+        timeline_id: Option<String>,
+    },
+    /// アニメーションの名前・大きさ・フレームレート・ステージを変える（書いた項目だけ）。`timeline_id` を渡すと、大きさとフレームレートを
+    /// そのタイムラインの設定と同期する（空の文字でやめる）。絵の見た目と動きの速さは変わらない。同期しているときに、大きさか
+    /// フレームレートを渡すと、同期をやめる
+    SetAnimation {
+        animation_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        kind: Option<crate::animation::AnimationKind>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        frame_rate: Option<Rational>,
+        #[serde(default)]
+        root: Option<String>,
+        #[serde(default)]
+        timeline_id: Option<String>,
+    },
+    /// アニメーションを写す（元のもののすぐ後ろに）。created: [新しいアニメーション]
+    DuplicateAnimation {
+        animation_id: String,
+        name: String,
+    },
+    /// アニメーションを消す。どこかのタイムライン・グループに置かれていれば断る
+    RemoveAnimation {
+        animation_id: String,
+    },
+    /// シンボル（部品）を作る・変える（書いた項目だけ。`layers` は中身を丸ごと替える）。`symbol_id` のものがなければ作る（省略なら名前を付ける）。
+    /// created: 作ったときだけ [シンボル]
+    SetSymbol {
+        animation_id: String,
+        #[serde(default)]
+        symbol_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        length: Option<u32>,
+        #[serde(default)]
+        layers: Option<Vec<crate::animation::AnimLayer>>,
+    },
+    /// シンボルを消す（ステージと、ほかのシンボルに置かれているものは消せない）
+    RemoveSymbol {
+        animation_id: String,
+        symbol_id: String,
+    },
+    /// シンボル `symbol_id`（省略はステージ）のレイヤーを作る・変える（書いた項目だけ。`cels` は絵を丸ごと替える）。`layer_id` のものがなければ
+    /// 作る（一番上に）。`mask` は切り抜く形のレイヤー（"" で外す）、`below` はこのレイヤーのすぐ下へ移す（"" で一番上へ）。
+    /// created: 作ったときだけ [レイヤー]
+    SetLayer {
+        animation_id: String,
+        #[serde(default)]
+        symbol_id: Option<String>,
+        #[serde(default)]
+        layer_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        cels: Option<Vec<crate::animation::Cel>>,
+        #[serde(default)]
+        opacity: Option<f64>,
+        #[serde(default)]
+        blend: Option<crate::effects::BlendMode>,
+        #[serde(default)]
+        mask: Option<String>,
+        #[serde(default)]
+        mask_invert: Option<bool>,
+        #[serde(default)]
+        hidden: Option<bool>,
+        #[serde(default)]
+        locked: Option<bool>,
+        #[serde(default)]
+        below: Option<String>,
+    },
+    RemoveLayer {
+        animation_id: String,
+        #[serde(default)]
+        symbol_id: Option<String>,
+        layer_id: String,
+    },
+    /// フレーム `at` から始まる絵を作る・変える（書いた項目だけ。`tween` は null で外す）。前の絵は `at` で終わる
+    SetCel {
+        animation_id: String,
+        #[serde(default)]
+        symbol_id: Option<String>,
+        layer_id: String,
+        at: u32,
+        #[serde(default)]
+        items: Option<crate::animation::Items>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::project::present")]
+        tween: Option<Option<crate::animation::Tween>>,
+    },
+    /// フレーム `at` から始まる絵を消す（前の絵が、次の絵の手前まで続く）
+    RemoveCel {
+        animation_id: String,
+        #[serde(default)]
+        symbol_id: Option<String>,
+        layer_id: String,
+        at: u32,
+    },
+    /// フレーム `at` に見えている絵の中のものを、足す・変える・消す。`set` のそれぞれは、`id` か `index`（0 が一番下）のものに、書いた項目だけを
+    /// 重ねる（null の項目は消す。`type` が違えば丸ごと替える）。どちらもないか、その `id` のものがなければ、新しく足す（`below` のもののすぐ下。
+    /// 省略は一番上）。番号は、どれも変える前の並びのもの
+    EditItems {
+        animation_id: String,
+        #[serde(default)]
+        symbol_id: Option<String>,
+        layer_id: String,
+        at: u32,
+        #[serde(default)]
+        set: Vec<Map<String, serde_json::Value>>,
+        #[serde(default)]
+        remove: Vec<crate::animation::ItemRef>,
+        #[serde(default)]
+        below: Option<crate::animation::ItemRef>,
+    },
+    /// 置いたアニメーションのクリップの、使うアニメーションと動かし方を変える（書いた項目だけ）
+    SetClipAnimation {
+        timeline_id: String,
+        clip_id: String,
+        #[serde(default)]
+        animation_id: Option<String>,
+        #[serde(default)]
+        play: Option<crate::animation::ClipPlay>,
+        #[serde(default)]
+        snap_frames: Option<bool>,
+    },
     /// マルチカメラ用のシーケンスを作成する。アングルごとに映像トラックと音声トラックを 1 本ずつ作り、素材を同期位置に置く
     /// （映像と音声のクリップはリンク。音声トラックの `angle` が映像トラックの ID）。音声だけの素材は音声トラックだけ（音声だけのアングル）、
     /// 静止画は映像トラックだけ。トラックは映像をすべて並べたあと、音声をアングルの順（音声だけのアングルは最後）で並べる。
@@ -566,6 +722,7 @@ pub enum Command {
     },
     /// トランジションを設定・解除する。edge: in（頭）/ out（末尾）。
     /// 映像（cross_dissolve / dip_to_black / glass_shatter など）と音声（constant_power / constant_gain）は別々に持つ。
+    /// 自作のトランジション（種類が transition のアニメーション）は、kind を {"animation": アニメーションの ID} に。
     SetClipTransition {
         timeline_id: String,
         clip_id: String,
@@ -779,6 +936,8 @@ fn adjust_layout(p: &mut Project, timeline_id: &str, from: (u32, u32), to: (u32,
     }
     let (from, to) = ([from.0, from.1], [to.0, to.1]);
     let sizes: std::collections::HashMap<String, [u32; 2]> = p.sequences.iter().map(|s| (s.id.clone(), [s.settings.width, s.settings.height])).collect();
+    // VR の空間に浮かべた画面は、枠に収めた大きさが 100% なので、拡大は変えない
+    let floating: std::collections::HashSet<String> = p.sequence(timeline_id).filter(|s| s.settings.vr.is_vr()).into_iter().flat_map(|s| s.tracks.iter().flat_map(|t| &t.clips).filter(|c| p.floats(s, c))).map(|c| c.id.clone()).collect();
     for s in p.sequences.iter_mut() {
         let own = s.id == timeline_id;
         let size = [s.settings.width, s.settings.height];
@@ -811,7 +970,7 @@ fn adjust_layout(p: &mut Project, timeline_id: &str, from: (u32, u32), to: (u32,
                     b.ratio = if keep { same_aspect_ratio(mode, base, (from[0], from[1]), (to[0], to[1]), r0) } else { mode.ratio(base, (to[0], to[1])) };
                 }
                 // VR から切り出した画面は、いつもタイムラインと同じ大きさなので、拡大は変えない（位置だけを直す）
-                let vr = c.reframed();
+                let vr = c.reframed() || own && floating.contains(&c.id);
                 if vr {
                     b.group_ratio = b.ratio;
                 }
@@ -1000,6 +1159,17 @@ pub fn matte_pairs(p: &Project, ids: &[String]) -> Vec<(String, String)> {
     out
 }
 
+/// 本体の素材 `ids` を、組のアルファマットで切り抜くときの方式。録画の組なら、黒い背景と混ざった色を戻す方式。このアプリが書き出した組なら、
+/// 本体の色の持ち方 (`VideoInfo::fill`) に合うもの（1 つのトラックに違うものが並ぶときは、録画の組と同じに）
+fn pair_mode<'a>(p: &Project, ids: impl IntoIterator<Item = &'a String>) -> MatteMode {
+    let fills: Vec<Option<AlphaMode>> = ids.into_iter().map(|id| p.media(id)?.info.as_ref()?.video.as_ref()?.fill).collect();
+    match fills.first() {
+        Some(Some(AlphaMode::Straight)) if fills.iter().all(|f| *f == fills[0]) => MatteMode::Luma,
+        Some(Some(AlphaMode::Premultiplied)) if fills.iter().all(|f| *f == fills[0]) => MatteMode::LumaPremultiplied,
+        _ => MatteMode::LumaOnBlack,
+    }
+}
+
 /// 長さ `video` の本体に付ける、長さ `len` のアルファマットのクリップの長さ。Alpha Recorder の録画は、マットだけ最後の 1 フレームほど
 /// 短いことがある。そのままだと終わりで本体が消えるので、数フレームまでの不足は本体に合わせて延ばす（最後のマットが続く）
 fn matte_len(len: Rational, video: Rational, fps: Rational) -> Rational {
@@ -1125,6 +1295,10 @@ fn remove_media(p: &mut Project, media_ids: &[String]) -> CResult<()> {
             return Err(CommandError::Invalid(tf!("「{name}」は「{}」に置かれているため削除できません", s.name)));
         }
     }
+    if let Some((m, a)) = media_ids.iter().find_map(|m| Some((m, crate::animation::uses_media(p, m)?))) {
+        let name = p.media(m).and_then(|x| std::path::Path::new(&x.path).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(CommandError::Invalid(tf!("「{name}」は「{}」に置かれているため削除できません", a.name)));
+    }
     p.media.retain(|m| !media_ids.contains(&m.id));
     // 優先する音声ファイル (ビットパーフェクト) に選んであれば、自動に戻す
     for st in p.sequences.iter_mut().map(|s| &mut s.settings).chain(std::iter::once(&mut p.settings)) {
@@ -1216,6 +1390,18 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             });
             out.created.push(id);
         }
+        Command::CreateAnimation { .. }
+        | Command::SetAnimation { .. }
+        | Command::DuplicateAnimation { .. }
+        | Command::RemoveAnimation { .. }
+        | Command::SetSymbol { .. }
+        | Command::RemoveSymbol { .. }
+        | Command::SetLayer { .. }
+        | Command::RemoveLayer { .. }
+        | Command::SetCel { .. }
+        | Command::RemoveCel { .. }
+        | Command::EditItems { .. }
+        | Command::SetClipAnimation { .. } => crate::animation::apply(p, cmd, &mut out)?,
         Command::SetProxy { media_id, proxy } => {
             let m = p.media.iter_mut().find(|m| &m.id == media_id).ok_or_else(|| nf("media", media_id))?;
             m.proxy = proxy.clone();
@@ -1239,6 +1425,10 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 if v.is_some_and(|v| !c.fits(v.width, v.height)) {
                     return Err(CommandError::Invalid(tr!("クロップが映像からはみ出しています").into()));
                 }
+            }
+            // SVG は、図形から描き直すので、向きを直す所を通らない
+            if !fx.turn.is_none() && std::path::Path::new(&m.path).extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
+                return Err(CommandError::Invalid(tr!("SVG の向きは変えられません。置いたクリップを回転してください").into()));
             }
             if !fx.turn.is_valid() {
                 return Err(CommandError::Invalid(tr!("絵の向きは 0・90・180・270 度のどれかです").into()));
@@ -1283,6 +1473,13 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             out.unchanged = !crate::relink::apply(p, at, path, info.as_ref(), fingerprint.as_ref(), proxy.as_ref(), *clear_proxy).map_err(CommandError::Invalid)?;
         }
         Command::RemoveMedia { media_ids } => remove_media(p, media_ids)?,
+        Command::SetHtmlSettings { settings } => {
+            if let Some(s) = settings {
+                s.check().map_err(CommandError::Invalid)?;
+            }
+            // はじめの設定と同じなら、持たない
+            p.html = settings.clone().filter(|s| **s != crate::html::HtmlSettings::default());
+        }
         Command::AddFolder { name, parent } => {
             if name.trim().is_empty() {
                 return Err(CommandError::Invalid(tr!("フォルダの名前が空です").into()));
@@ -1594,7 +1791,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 at = at + dur;
             }
             if let Some(k) = matte_track {
-                videos[cut].matte = Some(TrackMatte { track_id: videos[k].id.clone(), mode: MatteMode::LumaOnBlack });
+                videos[cut].matte = Some(TrackMatte { track_id: videos[k].id.clone(), mode: pair_mode(p, matte_of.keys()) });
             }
             let mut tracks = videos;
             tracks.extend(audio);
@@ -1644,6 +1841,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             }
             let i = p.sequences.iter().position(|s| &s.id == timeline_id).ok_or_else(|| nf("timeline", timeline_id))?;
             p.sequences.remove(i);
+            crate::animation::timeline_gone(p, timeline_id);
         }
         Command::GroupClips { timeline_id, clip_ids, name } => {
             let s = p.sequence(timeline_id).ok_or_else(|| nf("timeline", timeline_id))?;
@@ -1727,7 +1925,8 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             for (cut, matte) in matte_tracks(p, &picked) {
                 let at = |ti: usize| used.iter().position(|u| *u == ti).unwrap();
                 if mattes.iter().all(|m| m.is_none()) && tracks[at(cut)].kind == TrackKind::Video && tracks[at(matte)].kind == TrackKind::Video {
-                    tracks[at(cut)].matte = Some(TrackMatte { track_id: tracks[at(matte)].id.clone(), mode: MatteMode::LumaOnBlack });
+                    let bodies = picked.iter().filter(|x| x.0 == cut).filter_map(|x| if let ClipSource::Media { media_id, .. } = &x.1.source { Some(media_id) } else { None });
+                    tracks[at(cut)].matte = Some(TrackMatte { track_id: tracks[at(matte)].id.clone(), mode: pair_mode(p, bodies) });
                 }
             }
             for (ti, mut c) in picked.iter().cloned() {
@@ -1950,6 +2149,12 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                         }
                     }
                 }
+                ClipSource::Animation { animation_id, .. } => {
+                    p.animation(animation_id).ok_or_else(|| nf("animation", animation_id))?;
+                    if p.sequence(timeline_id).and_then(|s| s.track(track_id)).is_some_and(|t| t.kind != TrackKind::Video) {
+                        return Err(CommandError::Invalid(tr!("アニメーションは映像トラックに置いてください").into()));
+                    }
+                }
                 ClipSource::Text { .. } => {}
             }
             let id = p.alloc_id("c");
@@ -2055,7 +2260,8 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 return Err(CommandError::Invalid(tr!("貼り付けるクリップがありません").into()));
             }
             for c in clips {
-                if c.clip.duration <= Rational::ZERO || (*at + c.clip.start).is_negative() {
+                // トラックは、番号の所まで作るので、とても大きな番号は断る
+                if c.clip.duration <= Rational::ZERO || (*at + c.clip.start).is_negative() || c.track > 10_000 {
                     return Err(CommandError::Invalid(tr!("クリップの位置か長さが正しくありません").into()));
                 }
                 if !c.clip.freeze {
@@ -2076,6 +2282,11 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                         }
                         if contains_sequence(p, sid, timeline_id, 0) {
                             return Err(CommandError::Invalid(tr!("その中にこのタイムライン・グループが入っているため、貼り付けられません (入れ子が循環します)").into()));
+                        }
+                    }
+                    ClipSource::Animation { animation_id, .. } => {
+                        if p.animation(animation_id).is_none() {
+                            return Err(CommandError::Invalid(tr!("コピーしたアニメーションが削除されています").into()));
                         }
                     }
                     ClipSource::Text { .. } => {}
@@ -2115,6 +2326,15 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 clip.id = id.clone();
                 clip.start = *at + c.clip.start;
                 let sh = if c.kind == TrackKind::Video { sv } else { sa };
+                // 自作のトランジション: 消したアニメーションのもの・VR のタイムラインでは外す
+                let vr = p.sequence(timeline_id).is_some_and(|s| s.settings.vr.is_vr());
+                for slot in [&mut clip.transition_in, &mut clip.transition_out] {
+                    slot.take_if(|t| t.kind.own().is_some_and(|id| vr || p.animation(id).is_none()));
+                }
+                // 自作の文字の出し方・消し方も、消したアニメーションのものは外す
+                for slot in clip.effects.iter_mut().flat_map(|e| &mut e.own) {
+                    slot.take_if(|id| p.animation(id.as_str()).is_none());
+                }
                 paste_color_group(p, timeline_id, &mut clip, c.color_group.as_ref())?;
                 let s = seq_mut(p, timeline_id)?;
                 // 配置の自動調整の元の値は、解像度の違うタイムラインでは使えない（今の値を元の値にする）
@@ -2337,7 +2557,9 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                     let mut ids = ids.into_iter();
                     for ti in (0..s.tracks.len()).filter(|&i| !s.tracks[i].locked).collect::<Vec<_>>() {
                         while let Some(ci) = s.tracks[ti].clips.iter().position(|c| c.start < *at && *at < c.end()) {
-                            split_in(s, ti, ci, *at, ids.next().unwrap())?;
+                            // とても細かい時刻では、割り切れずに、分けた後もまたぐことがある: 数えた分だけにする
+                            let Some(id) = ids.next() else { break };
+                            split_in(s, ti, ci, *at, id)?;
                         }
                     }
                     // 切れ目は分割の後で数える (分割した右側は新しい ID なので、前に数えると次の切れ目のトランジションが外れる)
@@ -2589,7 +2811,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             }
             let s = p.sequence(timeline_id).ok_or_else(|| nf("timeline", timeline_id))?;
             let (ti, ci) = s.find_clip(clip_id).ok_or_else(|| nf("clip", clip_id))?;
-            let text = matches!(s.tracks[ti].clips[ci].source, ClipSource::Text { .. });
+            let text = matches!(s.tracks[ti].clips[ci].source, ClipSource::Text { .. } | ClipSource::Animation { .. });
             if s.tracks[ti].kind != TrackKind::Video || (text && vr.is_some_and(|v| v.kind.is_vr())) {
                 return Err(CommandError::Invalid(tr!("VR の切り出しは映像のクリップにだけ使えます").into()));
             }
@@ -2841,6 +3063,15 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                     } else {
                         tr!("映像のトランジションは cross_dissolve / dip_to_black / glass_shatter などです").into()
                     }));
+                }
+                if let TransitionKind::Animation(id) = tr.kind {
+                    let a = p.animation(id.as_str()).ok_or_else(|| nf("animation", id.as_str()))?;
+                    if a.kind != crate::animation::AnimationKind::Transition {
+                        return Err(CommandError::Invalid(tf!("アニメーション「{}」は、トランジションではありません", a.name)));
+                    }
+                    if p.sequence(timeline_id).is_some_and(|s| s.settings.vr.is_vr()) {
+                        return Err(CommandError::Invalid(tr!("自作のトランジションは、VR のタイムラインでは使えません").into()));
+                    }
                 }
                 if tr.kind.changes_color() && !p.sequence(timeline_id).is_some_and(|s| s.settings.color_extended) {
                     return Err(CommandError::Invalid(tf!("「{}」は色を変えるトランジションなので、タイムライン設定で「色拡張」をオンにしてください", tr.kind.label())));
@@ -3113,6 +3344,12 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                         Some(k) if e.kind.value_names().any(|x| x == n) => tf!("{} の {} の値 {v} が範囲の外です ({}〜{})", e.kind.label(), lemonteavideo_i18n::tr(k.label), k.lo, k.hi),
                         _ => tf!("{} に値 {n} はありません", e.kind.label()),
                     }));
+                }
+            }
+            for id in list.iter().flat_map(|e| e.own).flatten() {
+                let a = p.animation(id.as_str()).ok_or_else(|| nf("animation", id.as_str()))?;
+                if !a.kind.is_text() {
+                    return Err(CommandError::Invalid(tf!("アニメーション「{}」は、文字の出し方・消し方ではありません", a.name)));
                 }
             }
             // id を付け直す（0・重なり・大きすぎるもの）
@@ -3608,6 +3845,7 @@ fn set_timeline_settings(p: &mut Project, timeline_id: &str, settings: &Sequence
     crate::plugin::keep_uids(&s.settings.audio_plugins, &mut settings.audio_plugins);
     s.settings = settings.clone();
     adjust_layout(p, timeline_id, from, (settings.width, settings.height), adjust);
+    crate::animation::settings_changed(p, timeline_id, adjust);
     Ok(())
 }
 
@@ -3719,7 +3957,7 @@ fn split(t: &mut Track, ci: usize, at: Rational, new_id: String) -> CResult<()> 
 }
 
 /// シーケンス `outer` の中に（入れ子も含めて）`target` が置かれているか
-fn contains_sequence(p: &Project, outer: &str, target: &str, depth: u32) -> bool {
+pub(crate) fn contains_sequence(p: &Project, outer: &str, target: &str, depth: u32) -> bool {
     if depth > 16 {
         return true;
     }

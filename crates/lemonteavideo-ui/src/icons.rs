@@ -59,6 +59,8 @@ pub enum Icon {
     Group,
     /// 画像（額縁と山）
     Image,
+    /// アニメーション（はねる玉）
+    Animation,
     /// 音声（音符）
     Audio,
     /// ダウンロード（下向きの矢印と受け皿）
@@ -94,6 +96,34 @@ pub enum Icon {
     Ruler,
     /// すぐ終わる（稲妻）
     Bolt,
+    /// 作画の道具: ブラシ・点で描く・消しゴム・塗る (バケツ)・太さ直し・色を拾う (スポイト)・紙を動かす (手)
+    Brush,
+    Points,
+    Eraser,
+    Bucket,
+    LineWidth,
+    Dropper,
+    Hand,
+    /// 見せる / 隠す（目）
+    Eye,
+    EyeOff,
+    /// 止める（四角）・録音（丸）・くり返し（回る矢印）
+    Stop,
+    Record,
+    Repeat,
+    /// メトロノーム・ヘッドホン（自分だけの音）
+    Metronome,
+    Headphones,
+    /// 楽器（鍵盤）・マイク・ミキサー（つまみ）・バス（集まる線）
+    Piano,
+    Mic,
+    Mixer,
+    Bus,
+    Drum,
+    Chord,
+    Plus,
+    /// 再生位置を追いかける（縦の線と、右への矢印）
+    Follow,
 }
 
 fn p(r: Rect, x: f32, y: f32) -> Pos2 {
@@ -327,11 +357,151 @@ pub fn paint(painter: &egui::Painter, r: Rect, icon: Icon, col: Color32) {
             painter.rect_stroke(Rect::from_min_max(p(r, 0.1, 0.1), p(r, 0.9, 0.9)), 1.5, s, egui::StrokeKind::Middle);
             painter.rect_filled(Rect::from_min_max(p(r, 0.3, 0.3), p(r, 0.7, 0.7)), 1.0, col);
         }
+        Icon::Brush => {
+            // 斜めの軸と、先の太い穂
+            painter.line_segment([p(r, 0.92, 0.08), p(r, 0.5, 0.5)], Stroke::new(s.width * 1.7, col));
+            painter.add(Shape::convex_polygon(vec![p(r, 0.36, 0.48), p(r, 0.52, 0.64), p(r, 0.4, 0.8), p(r, 0.08, 0.92), p(r, 0.2, 0.62)], col, Stroke::NONE));
+        }
+        Icon::Points => {
+            // 点を通る曲線
+            let c = |t: f32| { let u = 1.0 - t; let q = |a: f32, b: f32, c: f32, d: f32| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d; p(r, q(0.12, 0.2, 0.75, 0.88), q(0.8, -0.35, 1.3, 0.2)) };
+            painter.add(Shape::line((0..=16).map(|i| c(i as f32 / 16.0)).collect(), s));
+            for t in [0.0, 0.5, 1.0] {
+                painter.circle_filled(c(t), r.width() * 0.13, col);
+            }
+        }
+        Icon::Eraser => {
+            painter.add(Shape::closed_line(vec![p(r, 0.56, 0.1), p(r, 0.92, 0.46), p(r, 0.48, 0.9), p(r, 0.26, 0.9), p(r, 0.08, 0.7), p(r, 0.08, 0.58)], s));
+            painter.add(Shape::convex_polygon(vec![p(r, 0.32, 0.34), p(r, 0.68, 0.7), p(r, 0.48, 0.9), p(r, 0.26, 0.9), p(r, 0.08, 0.7), p(r, 0.08, 0.58)], col.gamma_multiply(0.45), Stroke::NONE));
+            painter.line_segment([p(r, 0.48, 0.92), p(r, 0.94, 0.92)], s);
+        }
+        Icon::Bucket => {
+            painter.add(Shape::convex_polygon(vec![p(r, 0.42, 0.14), p(r, 0.78, 0.5), p(r, 0.42, 0.86), p(r, 0.06, 0.5)], col.gamma_multiply(0.45), Stroke::NONE));
+            painter.add(Shape::closed_line(vec![p(r, 0.42, 0.14), p(r, 0.78, 0.5), p(r, 0.42, 0.86), p(r, 0.06, 0.5)], s));
+            painter.add(Shape::convex_polygon(vec![p(r, 0.88, 0.52), p(r, 0.98, 0.76), p(r, 0.93, 0.88), p(r, 0.83, 0.88), p(r, 0.78, 0.76)], col, Stroke::NONE));
+        }
+        Icon::LineWidth => {
+            // 真ん中が太く、両端が細い線
+            let half = |x: f32| 0.03 + 0.2 * (std::f32::consts::PI * (x - 0.06) / 0.88).sin().max(0.0);
+            let n = 12;
+            for i in 0..n {
+                let (a, b) = (0.06 + 0.88 * i as f32 / n as f32, 0.06 + 0.88 * (i + 1) as f32 / n as f32);
+                painter.add(Shape::convex_polygon(vec![p(r, a, 0.5 - half(a)), p(r, b, 0.5 - half(b)), p(r, b, 0.5 + half(b)), p(r, a, 0.5 + half(a))], col, Stroke::NONE));
+            }
+        }
+        Icon::Dropper => {
+            painter.line_segment([p(r, 0.12, 0.88), p(r, 0.6, 0.4)], Stroke::new(s.width * 2.2, col.gamma_multiply(0.6)));
+            painter.line_segment([p(r, 0.46, 0.26), p(r, 0.74, 0.54)], Stroke::new(s.width * 1.6, col));
+            painter.line_segment([p(r, 0.62, 0.38), p(r, 0.84, 0.16)], Stroke::new(s.width * 3.2, col));
+        }
+        Icon::Hand => {
+            // 上下左右の矢印
+            painter.line_segment([p(r, 0.5, 0.1), p(r, 0.5, 0.9)], s);
+            painter.line_segment([p(r, 0.1, 0.5), p(r, 0.9, 0.5)], s);
+            for (x, y) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                let q = |a: f32, b: f32| p(r, 0.5 + x * a - y * b, 0.5 + y * a + x * b);
+                painter.add(Shape::convex_polygon(vec![q(0.48, 0.0), q(0.3, 0.15), q(0.3, -0.15)], col, Stroke::NONE));
+            }
+        }
+        Icon::Eye | Icon::EyeOff => {
+            let lid = |up: f32| (0..=12).map(move |i| { let t = i as f32 / 12.0; (0.04 + 0.92 * t, 0.5 - up * 0.34 * (std::f32::consts::PI * t).sin()) });
+            painter.add(Shape::line(lid(1.0).map(|(x, y)| p(r, x, y)).collect(), s));
+            painter.add(Shape::line(lid(-1.0).map(|(x, y)| p(r, x, y)).collect(), s));
+            painter.circle_filled(p(r, 0.5, 0.5), r.width() * 0.15, col);
+            if icon == Icon::EyeOff {
+                painter.line_segment([p(r, 0.12, 0.9), p(r, 0.88, 0.1)], Stroke::new(s.width * 1.3, col));
+            }
+        }
+        Icon::Animation => {
+            // 地面と、弧を描いてはねる玉（前の位置は小さく薄い点）
+            painter.line_segment([p(r, 0.08, 0.9), p(r, 0.92, 0.9)], s);
+            for (x, y, k, a) in [(0.14, 0.66, 0.06, 0.45), (0.24, 0.42, 0.07, 0.6), (0.4, 0.27, 0.08, 0.8)] {
+                painter.circle_filled(p(r, x, y), r.width() * k, col.gamma_multiply(a));
+            }
+            painter.circle_filled(p(r, 0.68, 0.36), r.width() * 0.21, col);
+        }
         Icon::Image => {
             painter.rect_stroke(Rect::from_min_max(p(r, 0.08, 0.16), p(r, 0.92, 0.84)), 1.0, s, egui::StrokeKind::Middle);
             painter.add(Shape::convex_polygon(vec![p(r, 0.18, 0.74), p(r, 0.4, 0.42), p(r, 0.62, 0.74)], col, Stroke::NONE));
             painter.add(Shape::convex_polygon(vec![p(r, 0.48, 0.74), p(r, 0.66, 0.52), p(r, 0.82, 0.74)], col, Stroke::NONE));
             painter.circle_filled(p(r, 0.7, 0.34), r.width() * 0.07, col);
+        }
+        Icon::Stop => {
+            painter.rect_filled(Rect::from_min_max(p(r, 0.22, 0.22), p(r, 0.78, 0.78)), r.width() * 0.06, col);
+        }
+        Icon::Record => {
+            painter.circle_filled(p(r, 0.5, 0.5), r.width() * 0.32, col);
+        }
+        Icon::Repeat => {
+            // 角の丸い輪に、矢じりを 2 つ
+            painter.add(Shape::line(vec![p(r, 0.12, 0.5), p(r, 0.12, 0.38), p(r, 0.22, 0.28), p(r, 0.72, 0.28)], s));
+            painter.add(Shape::line(vec![p(r, 0.88, 0.5), p(r, 0.88, 0.62), p(r, 0.78, 0.72), p(r, 0.28, 0.72)], s));
+            painter.add(Shape::convex_polygon(vec![p(r, 0.7, 0.12), p(r, 0.92, 0.28), p(r, 0.7, 0.44)], col, Stroke::NONE));
+            painter.add(Shape::convex_polygon(vec![p(r, 0.3, 0.56), p(r, 0.08, 0.72), p(r, 0.3, 0.88)], col, Stroke::NONE));
+        }
+        Icon::Metronome => {
+            painter.add(Shape::closed_line(vec![p(r, 0.38, 0.1), p(r, 0.62, 0.1), p(r, 0.84, 0.9), p(r, 0.16, 0.9)], s));
+            painter.line_segment([p(r, 0.5, 0.72), p(r, 0.8, 0.2)], s);
+            painter.line_segment([p(r, 0.22, 0.68), p(r, 0.78, 0.68)], s);
+        }
+        Icon::Headphones => {
+            let c = p(r, 0.5, 0.52);
+            let k = r.width() * 0.36;
+            let arc: Vec<Pos2> = (0..=12).map(|i| std::f32::consts::PI * (1.0 + i as f32 / 12.0)).map(|a| pos2(c.x + k * a.cos(), c.y + k * a.sin())).collect();
+            painter.add(Shape::line(arc, s));
+            painter.rect_filled(Rect::from_min_max(p(r, 0.08, 0.52), p(r, 0.28, 0.88)), r.width() * 0.07, col);
+            painter.rect_filled(Rect::from_min_max(p(r, 0.72, 0.52), p(r, 0.92, 0.88)), r.width() * 0.07, col);
+        }
+        Icon::Piano => {
+            painter.add(Shape::closed_line(vec![p(r, 0.08, 0.16), p(r, 0.92, 0.16), p(r, 0.92, 0.86), p(r, 0.08, 0.86)], s));
+            for x in [0.36, 0.64] {
+                painter.rect_filled(Rect::from_min_max(p(r, x - 0.08, 0.16), p(r, x + 0.08, 0.58)), 0.0, col);
+                painter.line_segment([p(r, x, 0.58), p(r, x, 0.86)], s);
+            }
+        }
+        Icon::Mic => {
+            painter.rect_filled(Rect::from_min_max(p(r, 0.36, 0.08), p(r, 0.64, 0.58)), r.width() * 0.14, col);
+            let c = p(r, 0.5, 0.46);
+            let k = r.width() * 0.28;
+            let arc: Vec<Pos2> = (0..=10).map(|i| std::f32::consts::PI * i as f32 / 10.0).map(|a| pos2(c.x + k * a.cos(), c.y + k * a.sin())).collect();
+            painter.add(Shape::line(arc, s));
+            painter.line_segment([p(r, 0.5, 0.74), p(r, 0.5, 0.92)], s);
+            painter.line_segment([p(r, 0.3, 0.92), p(r, 0.7, 0.92)], s);
+        }
+        Icon::Mixer => {
+            for (x, y) in [(0.2, 0.62), (0.5, 0.3), (0.8, 0.5)] {
+                painter.line_segment([p(r, x, 0.1), p(r, x, 0.9)], s);
+                painter.rect_filled(Rect::from_center_size(p(r, x, y), vec2(r.width() * 0.24, r.height() * 0.16)), 1.0, col);
+            }
+        }
+        Icon::Bus => {
+            // 3 本の線が 1 つに集まる
+            for y in [0.18, 0.5, 0.82] {
+                painter.add(Shape::line(vec![p(r, 0.08, y), p(r, 0.36, y), p(r, 0.6, 0.5)], s));
+            }
+            painter.line_segment([p(r, 0.6, 0.5), p(r, 0.78, 0.5)], s);
+            painter.add(Shape::convex_polygon(vec![p(r, 0.74, 0.32), p(r, 0.96, 0.5), p(r, 0.74, 0.68)], col, Stroke::NONE));
+        }
+        Icon::Drum => {
+            painter.add(Shape::ellipse_stroke(p(r, 0.5, 0.4), vec2(r.width() * 0.4, r.height() * 0.16), s));
+            painter.add(Shape::line(vec![p(r, 0.1, 0.4), p(r, 0.1, 0.72), p(r, 0.26, 0.84), p(r, 0.5, 0.88), p(r, 0.74, 0.84), p(r, 0.9, 0.72), p(r, 0.9, 0.4)], s));
+            painter.line_segment([p(r, 0.56, 0.36), p(r, 0.88, 0.06)], s);
+        }
+        Icon::Chord => {
+            // 3 つ重なった音符の玉
+            for (x, y) in [(0.44, 0.8), (0.44, 0.56), (0.44, 0.32)] {
+                painter.add(Shape::ellipse_filled(p(r, x, y), vec2(r.width() * 0.2, r.height() * 0.12), col));
+            }
+            painter.line_segment([p(r, 0.63, 0.8), p(r, 0.63, 0.06)], s);
+        }
+        Icon::Follow => {
+            painter.line_segment([p(r, 0.24, 0.1), p(r, 0.24, 0.9)], s);
+            painter.line_segment([p(r, 0.24, 0.5), p(r, 0.66, 0.5)], s);
+            painter.add(Shape::convex_polygon(vec![p(r, 0.62, 0.28), p(r, 0.92, 0.5), p(r, 0.62, 0.72)], col, Stroke::NONE));
+        }
+        Icon::Plus => {
+            painter.line_segment([p(r, 0.5, 0.16), p(r, 0.5, 0.84)], s);
+            painter.line_segment([p(r, 0.16, 0.5), p(r, 0.84, 0.5)], s);
         }
         Icon::Audio => {
             // 音符: 玉・棒・旗

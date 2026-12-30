@@ -31,9 +31,13 @@ impl Resource {
     }
 }
 
-/// リポジトリの一番上のフォルダ (このクレートの 2 つ上)
+/// リポジトリの一番上のフォルダ (このクレートの 2 つ上)。試験のプログラムだけをほかの PC へ持っていくときは、
+/// 環境変数 `LTV_TEST_ROOT` に、`testmedia` と `deps/ffmpeg/bin` のあるフォルダを入れる
 pub fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    match std::env::var_os("LTV_TEST_ROOT") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    }
 }
 
 /// 環境変数 `LTV_TEST_REQUIRE` でその資源が要ると決められているか

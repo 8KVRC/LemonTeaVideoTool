@@ -259,6 +259,7 @@ mod tests {
             gpu: None,
             frame_rate: None,
             sdr: false,
+            alpha: Default::default(),
         };
         let cases = [
             (opts(Site::YouTube, Account::Free), (2560, 1440), "pcm_f32le"),

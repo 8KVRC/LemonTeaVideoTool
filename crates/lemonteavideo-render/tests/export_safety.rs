@@ -39,6 +39,7 @@ fn spec(s: &str, out: &Path, args: &str) -> ExportSpec {
         gpu: None,
         frame_rate: None,
         sdr: false,
+        alpha: Default::default(),
     }
 }
 

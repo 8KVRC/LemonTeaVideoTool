@@ -22,7 +22,7 @@ pub struct Preset {
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "master",
-        description: nt!("マスター品質 MOV (H.265/HEVC + PCM)。動画サイトへの投稿用やローカル保存用"),
+        description: nt!("マスター品質 (H.265/HEVC・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用"),
         extension: "mov",
         args: &[
             // 基本の設定 (docs/PLAN.md)。固定 QP (constqp) の画質は -qp で決める (-cq は VBR の目標の画質で、constqp では効かない)
@@ -51,7 +51,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "web",
-        description: nt!("Web サイト掲載用。画質を保って小さく"),
+        description: WEB_DESC,
         extension: "webm",
         args: &[
             // 基本の設定から。ビットレートを節約する用途なので VBR (画質の目標 -cq。固定 QP だと 3 倍ほど大きくなる)
@@ -119,10 +119,43 @@ static LEGACY_OLD: [Preset; 2] = [
     },
 ];
 
+const WEB_DESC: &str = nt!("Web サイト掲載用。画質を保って小さく");
+
+/// web の VP9 (`variant`)。AV1 を GPU で作れない古い PC 向け。画質は、web の AV1 と同じ見た目になる値 (`Combo::quality`)。
+/// 2 つ目は、CPU だけで作るもの (コマンドライン・MCP の `vp9-cpu`。画面では、エンコーダーの欄で選ぶ)
+static WEB_VP9: [Preset; 2] = [
+    Preset {
+        id: "web",
+        description: WEB_DESC,
+        extension: "webm",
+        args: &["-c:v", "vp9_qsv", "-preset", "veryslow", "-q:v", "51", "-qsv_params", "QPI=52:QPP=70:QPB=70", "-g", "250", "-c:a", "libopus", "-b:a", "192k"],
+        split_encode: false,
+        default_size: None,
+        max_size: None,
+        combo: Some(Combo::Vp9),
+    },
+    Preset {
+        id: "web",
+        description: WEB_DESC,
+        extension: "webm",
+        args: &[
+            "-c:v", "libvpx-vp9", "-crf", "25", "-b:v", "0", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-tile-columns", "4", "-g", "250",
+            "-c:a", "libopus", "-b:a", "192k",
+        ],
+        split_encode: false,
+        default_size: None,
+        max_size: None,
+        combo: Some(Combo::Vp9),
+    },
+];
+
+/// web の VP9 を CPU だけで作るものの名前 (`variant_by_name`)
+const VP9_CPU: &str = "vp9-cpu";
+
 /// プリセット `p` で選べる組み合わせ (web・legacy だけ。書き出しの画面の「種類」)
 pub fn combos(p: &Preset) -> &'static [Combo] {
     match p.combo {
-        Some(Combo::Webm) => &Combo::WEB,
+        Some(Combo::Webm | Combo::Vp9) => &Combo::WEB,
         Some(_) => &Combo::LEGACY,
         None => &[],
     }
@@ -133,16 +166,22 @@ pub fn variant(p: &'static Preset, c: Combo) -> &'static Preset {
     if !combos(p).contains(&c) {
         return p;
     }
-    PRESETS.iter().chain(&LEGACY_OLD).find(|x| x.id == p.id && x.combo == Some(c)).unwrap_or(p)
+    PRESETS.iter().chain(&LEGACY_OLD).chain(&WEB_VP9).find(|x| x.id == p.id && x.combo == Some(c)).unwrap_or(p)
 }
 
-/// `variant` の、組み合わせを名前 (`mp4`・`avi`・`mpg`・`webm`) で選ぶもの (コマンドライン・MCP)
+/// `variant` の、組み合わせを名前 (`mp4`・`avi`・`mpg`・`webm`・`vp9`・`vp9-cpu`) で選ぶもの (コマンドライン・MCP)
 pub fn variant_by_name(p: &'static Preset, name: &str) -> Result<&'static Preset, String> {
     let all = combos(p);
+    if all.contains(&Combo::Vp9) && name.eq_ignore_ascii_case(VP9_CPU) {
+        return Ok(&WEB_VP9[1]);
+    }
     match all.iter().find(|c| c.id().eq_ignore_ascii_case(name)) {
         Some(c) => Ok(variant(p, *c)),
-        None if all.is_empty() => Err(format!("プリセット {} では、形式を選べません (legacy は mp4 / avi / mpg、web は webm)", p.id)),
-        None => Err(format!("プリセット {} の形式は {} のどれかです: {name}", p.id, all.iter().map(|c| c.id()).collect::<Vec<_>>().join(" / "))),
+        None if all.is_empty() => Err(format!("プリセット {} では、形式を選べません (legacy は mp4 / avi / mpg、web は webm / vp9 / vp9-cpu)", p.id)),
+        None => {
+            let cpu = all.contains(&Combo::Vp9).then_some(VP9_CPU);
+            Err(format!("プリセット {} の形式は {} のどれかです: {name}", p.id, all.iter().map(|c| c.id()).chain(cpu).collect::<Vec<_>>().join(" / ")))
+        }
     }
 }
 
@@ -342,7 +381,16 @@ impl Backend {
     }
 }
 
-/// プリセット `p` で選べるエンコーダーの種類（libaom-av1 は AV1 のプリセットだけ）
+/// コーデックを作れるエンコーダーの種類（試す順）。VP9 を作れる GPU は Intel だけ、libaom-av1 は AV1 だけ
+pub fn backends_for(codec: &str) -> &'static [Backend] {
+    match codec {
+        "av1" => &Backend::ALL,
+        "vp9" => &[Backend::Qsv, Backend::Cpu],
+        _ => &[Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Cpu],
+    }
+}
+
+/// プリセット `p` で選べるエンコーダーの種類
 pub fn backends(p: &Preset) -> Vec<Backend> {
     if is_audio_only(p) {
         // 映像のエンコーダーは使わない (どれを選んでいても同じ)
@@ -351,7 +399,7 @@ pub fn backends(p: &Preset) -> Vec<Backend> {
     if old_combo(p).is_some() {
         return vec![Backend::Cpu];
     }
-    Backend::ALL.into_iter().filter(|b| *b != Backend::CpuAom || codec_of(p) == "av1").collect()
+    backends_for(codec_of(p)).to_vec()
 }
 
 /// 画面に出すエンコーダーの名前（「CPU (libaom-av1) (非常に遅い)」など）
@@ -373,13 +421,61 @@ fn codec_of(p: &Preset) -> &'static str {
         "h264"
     } else if v.starts_with("av1") {
         "av1"
+    } else if v.contains("vp9") {
+        "vp9"
     } else {
         "hevc"
     }
 }
 
-/// プリセットの画質（NVENC の -cq の値。固定 QP のものは -qp の値）
+/// VP9 の、libvpx の画質の値 (CRF。0〜63) を、QSV の QP (0〜255) にする。同じ録画で、見た目 (VMAF) が同じになる値
+/// (録画 3 本の 2K で、CRF 15・20・25 と QP 34・52・70 の差が、どれも 0.4 まで)
+fn vp9_qp(crf: u32) -> u32 {
+    (crf as f64 * 3.6 - 20.0).round().clamp(1.0, 255.0) as u32
+}
+
+/// VP9 の引数の画質 (CRF)。QSV のものは QP から戻す
+fn vp9_crf<'a>(args: impl Iterator<Item = &'a str> + Clone) -> u32 {
+    let of = |key: &str| args.clone().skip_while(|a| *a != key).nth(1);
+    let qp = || of("-qsv_params")?.split(':').find_map(|x| x.strip_prefix("QPP="))?.parse::<f64>().ok();
+    of("-crf").and_then(|v| v.parse().ok()).or_else(|| Some(((qp()? + 20.0) / 3.6).round() as u32)).unwrap_or(25)
+}
+
+/// QSV で作る VP9 の引数。`crf` は libvpx の目盛り。
+/// - VP9 では、ほかの形式で使う画質の指定 (ICQ。`-global_quality`) が効かない: エラーも出ずに、どの値でも 0.5 Mbps ほどの、ひどい画質になる
+/// - 固定 QP の `-q:v` は、ffmpeg が 51 までに切り詰めるので (VP9 の目盛りは 255 まで)、大きなファイルになる。そのため QP を QSV に直接渡す
+///   (`-qsv_params`)。渡せない ffmpeg では、`-q:v 51` だけにする (`step_down`)
+fn vp9_qsv_args(crf: u32) -> Vec<String> {
+    let p = vp9_qp(crf);
+    let i = (p * 3 / 4).max(1);
+    ["-c:v", "vp9_qsv", "-preset", "veryslow", "-q:v", "51", "-qsv_params", &format!("QPI={i}:QPP={p}:QPB={p}"), "-g", "250"].map(String::from).to_vec()
+}
+
+/// QSV で作る VP9 に、色の情報 (行列と範囲) を書き足す。QSV は映像の中に書かない (不明になる) ので、入れ物 (WebM) に正しく書いてあっても、
+/// 再生ソフトや ffmpeg が BT.601 と見なして、赤がピンクに寄ることがある。色は、引数の `-colorspace`・`-color_range` に合わせる (なければ BT.709)。
+/// ほかのエンコーダーと、もう `-bsf` があるものは変えない
+pub fn tag_vp9(args: &mut Vec<String>) {
+    let of = |keys: &[&str]| args.windows(2).rev().find(|w| keys.contains(&w[0].as_str())).map(|w| w[1].clone());
+    let Some(at) = args.windows(2).position(|w| w[0] == "-c:v" && w[1] == "vp9_qsv") else { return };
+    if args.iter().any(|a| a.starts_with("-bsf")) {
+        return;
+    }
+    let space = match of(&["-colorspace", "-colorspace:v"]).as_deref() {
+        Some("bt2020nc" | "bt2020c" | "bt2020_ncl" | "bt2020_cl") => "bt2020",
+        Some("smpte170m") => "smpte170",
+        Some("bt470bg") => "bt601",
+        Some("smpte240m") => "smpte240",
+        _ => "bt709",
+    };
+    let range = if matches!(of(&["-color_range", "-color_range:v"]).as_deref(), Some("pc" | "jpeg" | "full" | "2")) { "pc" } else { "tv" };
+    args.splice(at + 2..at + 2, ["-bsf:v".to_string(), format!("vp9_metadata=color_space={space}:color_range={range}")]);
+}
+
+/// プリセットの画質（NVENC の -cq の値。固定 QP のものは -qp の値、VP9 は CRF の値）
 fn cq_of(p: &Preset) -> u32 {
+    if codec_of(p) == "vp9" {
+        return vp9_crf(p.args.iter().copied());
+    }
     p.args.iter().position(|a| *a == "-cq" || *a == "-qp").and_then(|i| p.args[i + 1].parse().ok()).unwrap_or(23)
 }
 
@@ -402,6 +498,8 @@ pub fn encoder_name_for(codec: &str, backend: Backend) -> &'static str {
         ("h264", Backend::Qsv) => "h264_qsv",
         ("hevc", Backend::Qsv) => "hevc_qsv",
         ("av1", Backend::Qsv) => "av1_qsv",
+        ("vp9", Backend::Cpu | Backend::CpuAom) => "libvpx-vp9",
+        ("vp9", _) => "vp9_qsv",
         ("h264", Backend::Cpu) => "libx264",
         ("hevc", Backend::Cpu) => "libx265",
         (_, Backend::CpuAom) => "libaom-av1",
@@ -414,9 +512,14 @@ fn video_args(p: &Preset, backend: Backend) -> Vec<String> {
     video_args_for(codec_of(p), cq_of(p), backend)
 }
 
-/// コーデック（h264 / hevc / av1）と NVENC の -cq 相当の画質から、そのエンコーダーの映像の引数を作る
+/// コーデック（h264 / hevc / av1 / vp9）と NVENC の -cq 相当の画質（VP9 は CRF）から、そのエンコーダーの映像の引数を作る
 pub fn video_args_for(codec: &str, cq: u32, backend: Backend) -> Vec<String> {
     let enc = encoder_name_for(codec, backend);
+    match enc {
+        "vp9_qsv" => return vp9_qsv_args(cq),
+        "libvpx-vp9" => return crate::codecs::vp9_args(cq, None),
+        _ => {}
+    }
     let av1 = codec == "av1";
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
     match backend {
@@ -767,12 +870,17 @@ pub fn encoder_works(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, 
 /// GPU が対応していないかもしれない所を外した引数。外すものがなければ None
 /// - AMF: 画質の段階を 1 つ下げる（high_quality → quality）。high_quality は新しい段階なので、古い ffmpeg は名前を知らず、
 ///   GPU やドライバーによっては断られることがある
+/// - QSV の VP9: QP を直接渡すのをやめる（`-qsv_params` のない古い ffmpeg など。画質は高く、大きめになる。`vp9_qsv_args`）
 /// - NVENC の H.265: B フレームと時間方向の適応量子化を外す（GTX 10 シリーズなど、H.265 では対応していない世代は、
 ///   頼むと開けない。外さないと、GPU で作れるのに CPU の遅い作り方になる）
 fn step_down(args: &[String]) -> Option<Vec<String>> {
     let mut a = args.to_vec();
     if let Some(i) = args.windows(2).position(|w| w[0] == "-quality" && w[1] == "high_quality") {
         a[i + 1] = "quality".into();
+        return Some(a);
+    }
+    if let Some(i) = args.windows(2).position(|w| w[0] == "-qsv_params").filter(|_| args.iter().any(|x| x == "vp9_qsv")) {
+        a.drain(i..i + 2);
         return Some(a);
     }
     if !args.iter().any(|x| x == "hevc_nvenc") {
@@ -845,10 +953,12 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         "hevc"
     } else if enc.contains("av1") {
         "av1"
+    } else if enc.contains("vp9") {
+        "vp9"
     } else {
         return (args.to_vec(), Some(tf!("映像のエンコーダー {enc} を使えません")));
     };
-    let cq = args.iter().position(|a| a == "-cq" || a == "-qp").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(23);
+    let cq = if family == "vp9" { vp9_crf(args.iter().map(|a| a.as_str())) } else { args.iter().position(|a| a == "-cq" || a == "-qp").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(23) };
     // 音声などの部分（-c:a か -an から後ろ。custom のコンテナの -f も含む。NVENC だけの分割エンコードの指定は除く）
     let ca = args.iter().position(|a| a == "-c:a" || a == "-an").unwrap_or(args.len());
     let mut rest: Vec<String> = args[ca..].to_vec();
@@ -856,12 +966,14 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         rest.drain(i..(i + 2).min(rest.len()));
     }
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
-    let mut cands: Vec<Vec<String>> = [Backend::Qsv, Backend::Amf, Backend::Nvenc, Backend::Cpu].iter().map(|b| video_args_for(family, cq, *b)).collect();
+    let order = [Backend::Qsv, Backend::Amf, Backend::Nvenc, Backend::Cpu].into_iter().filter(|b| backends_for(family).contains(b));
+    let mut cands: Vec<Vec<String>> = order.map(|b| video_args_for(family, cq, b)).collect();
     // 同梱の ffmpeg（LGPL 版）には x264 / x265 がないので、ほかの CPU のエンコーダーも
     let kbps = ((w as u64 * h as u64 * 4) / 1000).max(2000);
     match family {
         "h264" => cands.push(s(&["-c:v", "libopenh264", "-b:v", &format!("{kbps}k"), "-maxrate", &format!("{}k", kbps * 2)])),
         "hevc" => cands.push(s(&["-c:v", "libkvazaar", "-kvazaar-params", &format!("preset=medium,qp={}", cq.saturating_sub(2))])),
+        "vp9" => {}
         _ => cands.push(s(&["-c:v", "libaom-av1", "-cpu-used", "6", "-row-mt", "1", "-crf", &cq.to_string(), "-b:v", "0"])),
     }
     for v in cands {
@@ -888,7 +1000,7 @@ pub fn keeps_chroma(ffmpeg: &std::path::Path, enc: &str, pix_fmt: &str) -> bool 
         return true;
     }
     let Some(line) = encoder_formats(ffmpeg, enc) else { return true };
-    formats_have_chroma(&line, want)
+    plain_formats(&line).is_empty() || formats_have_chroma(&line, want)
 }
 
 /// エンコーダーが `pix_fmt`（yuv420p10le など）と同じ色差の間引きの 10 ビット以上の形式を受け取れるか。8 ビットの形式なら確かめない。
@@ -899,7 +1011,8 @@ pub fn keeps_depth(ffmpeg: &std::path::Path, enc: &str, pix_fmt: &str) -> bool {
     }
     let Some(line) = encoder_formats(ffmpeg, enc) else { return true };
     // 色差が違っても (4:2:0 のタイムラインを ProRes の 4:2:2 で書くなど)、10 ビット以上の形式があれば、ffmpeg はそれを選ぶ
-    plain_formats(&line).into_iter().any(|f| lemonteavideo_core::BitDepth::from_pix_fmt(f) != lemonteavideo_core::BitDepth::Eight)
+    let all = plain_formats(&line);
+    all.is_empty() || all.into_iter().any(|f| lemonteavideo_core::BitDepth::from_pix_fmt(f) != lemonteavideo_core::BitDepth::Eight)
 }
 
 /// `-h encoder=` の「Supported pixel formats: ...」の行（分からなければ None）
@@ -916,7 +1029,8 @@ fn encoder_formats(ffmpeg: &std::path::Path, enc: &str) -> Option<String> {
     text.lines().find(|l| l.contains("Supported pixel formats:")).map(String::from)
 }
 
-/// GPU の上のフレームの形式（cuda・d3d11・qsv など）。色差・深さが分からないので数えない
+/// GPU の上のフレームの形式（cuda・d3d11・qsv など）。色差・深さが分からないので数えない（これだけを受け取る Vulkan などの
+/// エンコーダーには、渡した形式のまま GPU へ送る。送れない形式は失敗するので、黙って変わることはない）
 const HW_FORMATS: [&str; 9] = ["cuda", "cuarray", "d3d11", "d3d12", "dxva2_vld", "qsv", "amf", "vaapi", "vulkan"];
 
 /// 「Supported pixel formats: ...」の行の、書いた映像の色差と深さが分かる形式。RGB の形式は、YUV も受け取るエンコーダー（AMF など）では
@@ -974,6 +1088,77 @@ pub fn join_args(a: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// web の VP9: QSV か CPU。画質は web の AV1 と同じ見た目になる値で、VP9 の QSV に効かない指定 (ICQ) は使わない
+    #[test]
+    fn web_has_vp9_for_older_pcs() {
+        use super::*;
+        let own = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let web = find("web").unwrap();
+        let (vp9, cpu) = (variant(web, Combo::Vp9), variant_by_name(web, "vp9-cpu").unwrap());
+        assert_eq!((combos(web), combos(vp9), vp9.id, vp9.extension, cpu.extension, vp9.combo), (&Combo::WEB[..], &Combo::WEB[..], "web", "webm", "webm", Some(Combo::Vp9)));
+        // はじめは AV1 のまま
+        assert!(Combo::WEB[0] == Combo::Webm && web.args.contains(&"av1_nvenc") && std::ptr::eq(variant(vp9, Combo::Webm), web));
+        assert!(std::ptr::eq(variant_by_name(web, "VP9").unwrap(), vp9) && std::ptr::eq(variant_by_name(web, "webm").unwrap(), web));
+        assert!(variant_by_name(web, "mp4").is_err_and(|e| e.contains("webm / vp9 / vp9-cpu")) && variant_by_name(find("legacy").unwrap(), "vp9-cpu").is_err());
+        assert_eq!((backends(vp9), backends(web).len()), (vec![Backend::Qsv, Backend::Cpu], 5));
+        assert_eq!([Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Cpu].map(|b| encoder_name(vp9, b)), ["vp9_qsv", "vp9_qsv", "vp9_qsv", "libvpx-vp9"]);
+        // 書いてある引数と、画質の値から作る引数が同じ
+        let q = Combo::Vp9.quality(crate::codecs::Quality::Standard);
+        for (p, b) in [(vp9, Backend::Qsv), (cpu, Backend::Cpu)] {
+            let want = [video_args_for("vp9", q, b), own(&["-c:a", "libopus", "-b:a", "192k"])].concat();
+            assert_eq!((own(p.args), build_with(vp9, b, Some(2), Some("libopus"), &["-b:a", "192k"])), (want.clone(), want));
+        }
+        assert!(!build(vp9, None, None).iter().any(|a| a == "-global_quality"));
+        // libvpx の値と QSV の値の行き来 (エンコーダーを替えるとき)
+        assert_eq!([15, 20, 25, 63].map(vp9_qp), [34, 52, 70, 207]);
+        for crf in 6..=63 {
+            for a in [vp9_qsv_args(crf), crate::codecs::vp9_args(crf, None)] {
+                assert_eq!(vp9_crf(a.iter().map(|x| x.as_str())), crf, "{a:?}");
+            }
+        }
+        // QP を直接渡せない ffmpeg では、その指定だけを外す
+        assert_eq!(step_down(&vp9_qsv_args(25)), Some(own(&["-c:v", "vp9_qsv", "-preset", "veryslow", "-q:v", "51", "-g", "250"])));
+        assert_eq!(step_down(&crate::codecs::vp9_args(25, None)), None);
+    }
+
+    /// QSV で作れないとき (その GPU がない・8192 を超える大きさなど) は、同じ画質で CPU に。音声などの引数はそのまま
+    #[test]
+    fn vp9_falls_back_to_cpu() {
+        use super::*;
+        let ff = crate::builder::find_ffmpeg();
+        if !one_frame_works(&ff, &[], "libvpx-vp9") {
+            return;
+        }
+        let vp9 = variant(find("web").unwrap(), Combo::Vp9);
+        let (a, note) = ensure_encoder(&ff, &build(vp9, None, None), 8704, 256, "yuv420p");
+        assert_eq!(a, [crate::codecs::vp9_args(25, None), ["-c:a", "libopus", "-b:a", "192k"].map(String::from).to_vec()].concat());
+        assert!(note.is_some_and(|n| n.contains("vp9_qsv") && n.contains("libvpx-vp9")));
+        // CPU を選んだときは、そのまま
+        let cpu = variant_by_name(vp9, "vp9-cpu").unwrap();
+        assert_eq!(ensure_encoder(&ff, &build(cpu, None, None), 640, 360, "yuv420p"), (cpu.args.iter().map(|x| x.to_string()).collect(), None));
+    }
+
+    /// QSV の VP9 は、映像の中に色の情報を書かないので、書き足す。ほかのエンコーダーと、自分で `-bsf` を付けたものは変えない
+    #[test]
+    fn vp9_by_qsv_says_its_colors() {
+        use super::*;
+        let tagged = |s: &str| {
+            let mut a = split_args(s);
+            tag_vp9(&mut a);
+            let first = a.clone();
+            tag_vp9(&mut a);
+            assert_eq!(a, first, "2 回目は変えない");
+            join_args(&a)
+        };
+        for (matrix, range, want) in [("bt709", "tv", "bt709:color_range=tv"), ("bt2020nc", "tv", "bt2020:color_range=tv"), ("smpte170m", "pc", "smpte170:color_range=pc"), ("bt470bg", "tv", "bt601:color_range=tv")] {
+            assert_eq!(tagged(&format!("-c:v vp9_qsv -q:v 51 -colorspace {matrix} -color_range {range}")), format!("-c:v vp9_qsv -bsf:v vp9_metadata=color_space={want} -q:v 51 -colorspace {matrix} -color_range {range}"));
+        }
+        assert_eq!(tagged("-c:v vp9_qsv -g 250"), "-c:v vp9_qsv -bsf:v vp9_metadata=color_space=bt709:color_range=tv -g 250");
+        for same in ["-c:v libvpx-vp9 -crf 25", "-c:v av1_qsv -g 250", "-c:v vp9_qsv -bsf:v null", "-vn -c:a libopus"] {
+            assert_eq!(tagged(same), same);
+        }
+    }
+
     /// legacy の AVI・MPG: 設定が「変換」と同じ。CPU だけで、大きさは昔の機器で再生できる範囲に
     #[test]
     fn legacy_has_older_formats() {
@@ -1231,6 +1416,7 @@ mod tests {
         use lemonteavideo_core::Chroma::*;
         let kvazaar = "    Supported pixel formats: yuv420p";
         assert!(formats_have_chroma(kvazaar, Yuv420));
+        assert!(plain_formats("    Supported pixel formats: vulkan").is_empty());
         assert!(!formats_have_chroma(kvazaar, Yuv422));
         assert!(!formats_have_chroma(kvazaar, Yuv444));
         // NVENC は 4:2:2 を nv16 などで受け取る。GPU の上の形式（cuda など）は数えない

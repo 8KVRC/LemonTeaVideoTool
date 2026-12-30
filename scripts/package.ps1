@@ -13,7 +13,7 @@
 # 7z は LZMA2 の圧縮レベル 9 (7-Zip か NanaZip の 7z.exe が要る)。ソースの ZIP はいつも zip。
 #
 # 入れるもの: 4 つの exe と MCP サーバー (lemonteavideo-mcp.exe。cargo build --release -p lemonteavideo-mcp)・FFmpeg の DLL と ffmpeg.exe / ffprobe.exe (deps/ffmpeg)・CUDA の DLL (環境変数 CUDA_PATH の bin\x64)・
-#   VC++ の DLL (System32)・画面のフォント (assets/fonts)・licenses (scripts/make_licenses.py)・はじめにお読みください.txt (scripts/dist/readme_ja.txt)
+#   VC++ の DLL (System32)・画面のフォント (assets/fonts)・音声編集の GM の音色 (deps/gm。scripts/fetch_gm.ps1)・licenses (scripts/make_licenses.py)・はじめにお読みください.txt (scripts/dist/readme_ja.txt)
 # 一緒に <ファイル>.sha256 (SHA-256) を作る。既にあるファイルは上書きしない。
 param(
     [ValidateSet('test', 'release')]
@@ -60,11 +60,11 @@ if ($Kind -eq 'release') {
     if (-not $Version) { $Version = Get-WorkspaceVersion }
     $base = "LemonTeaVideoTool-v$Version"
     $title = $Version
-    $projectNote = 'プロジェクトファイル (.ltvproj) は、公開した版 (1.0.0 以降) で保存したものを、この先のすべての版で読み込めます'
+    $projectNote = 'プロジェクトファイル (動画編集の .ltvproj は 1.0.0 から、音声編集の .ltvsong は 1.1.0 から) は、公開した版で保存したものを、この先のすべての版で読み込めます'
 } else {
     $base = "LemonTeaVideoTool-$date-$commit"
     $title = "動作テスト版 $((Get-Date).ToString('yyyy-MM-dd')) / $commit"
-    $projectNote = 'プロジェクトファイル (.ltvproj) は、動作テスト版で保存したものを公開版で読めないことがあります'
+    $projectNote = 'プロジェクトファイル (.ltvproj・.ltvsong) は、動作テスト版で保存したものを公開版で読めないことがあります'
 }
 # CUDA なしの版は名前で分かるようにする
 $flavor = if ($NoCuda) { 'win64-nocuda' } else { 'win64' }
@@ -96,7 +96,7 @@ function Test-Exe([string]$path) {
     if ($cuda) { $script:cudaExe++ }
 }
 $cudaExe = 0
-foreach ($e in 'lemonteavideo.exe', 'lemonteavideo-cli.exe', 'lemonteavideo-fast.exe', 'lemonteavideo-convert.exe', 'lemonteavideo-mcp.exe') {
+foreach ($e in 'lemonteavideo.exe', 'lemonteavideo-cli.exe', 'lemonteavideo-fast.exe', 'lemonteavideo-convert.exe', 'lemonteavideo-daw.exe', 'lemonteavideo-mcp.exe') {
     $p = Join-Path $TargetDir $e; Need $p; Test-Exe $p; Copy-Item $p $stage
 }
 # ---- FFmpeg (DLL と ffmpeg.exe・ffprobe.exe。ffplay は入れない)
@@ -123,6 +123,11 @@ foreach ($f in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll') {
 # ---- 画面のフォント (exe と同じフォルダの fonts から読む)
 New-Item -ItemType Directory -Force (Join-Path $stage 'fonts') | Out-Null
 $ttc = Join-Path $repo 'assets\fonts\NotoSansCJK-Regular.ttc'; Need $ttc; Copy-Item $ttc (Join-Path $stage 'fonts')
+# ---- 音声編集の GM の音色 (exe と同じフォルダの soundfonts から読む)
+New-Item -ItemType Directory -Force (Join-Path $stage 'soundfonts') | Out-Null
+$gm = Join-Path $repo 'deps\gm\MuseScore_General.sf3'
+if (-not (Test-Path $gm)) { throw "見つかりません: $gm (先に pwsh scripts/fetch_gm.ps1)" }
+Copy-Item $gm (Join-Path $stage 'soundfonts')
 # ---- ライセンス
 $py = Get-Command py -ErrorAction SilentlyContinue
 $pyArgs = @('-I')

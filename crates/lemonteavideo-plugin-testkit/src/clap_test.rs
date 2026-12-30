@@ -491,7 +491,7 @@ unsafe extern "C" fn p_main(_p: *const clap_plugin) {}
 // --- 一覧 ---
 
 unsafe extern "C" fn f_count(_f: *const clap_plugin_factory) -> u32 {
-    6
+    8
 }
 unsafe extern "C" fn f_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
     match i {
@@ -501,11 +501,19 @@ unsafe extern "C" fn f_desc(_f: *const clap_plugin_factory, i: u32) -> *const cl
         3 => &GAINCFG_DESC,
         4 => &GUIGAIN_DESC,
         5 => &PORTS_DESC,
+        6 => &crate::synth_clap::DESC,
+        7 => &crate::ara_test::DESC,
         _ => std::ptr::null(),
     }
 }
 unsafe extern "C" fn f_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
+    if id == crate::synth_clap::SYNTH_ID {
+        return crate::synth_clap::create(host);
+    }
+    if id == crate::ara_test::VOICE_ID {
+        return crate::ara_test::create(host);
+    }
     let (desc, delay, ports) = if id == GAIN_ID {
         (&GAIN_DESC as *const clap_plugin_descriptor, false, 2)
     } else if id == DELAY_ID {

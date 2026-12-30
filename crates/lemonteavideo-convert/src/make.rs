@@ -92,6 +92,7 @@ pub fn most_size(p: Preset) -> Option<Size> {
 fn takes(p: Preset, v: &Picture, ext: &str) -> bool {
     match p {
         Preset::Webm => matches!(v.codec.as_str(), "av1" | "vp9"),
+        Preset::Vp9 => v.codec == "vp9",
         Preset::Avi if ext != "avi" => false,
         _ => p.codec().is(&v.codec) && v.plain() && !v.color_space().is_hdr() && !v.full_range,
     }
@@ -277,6 +278,8 @@ pub struct Want {
     /// 「どこでも再生」と「小さくして保存」の形式
     pub any_preset: Preset,
     pub web_preset: Preset,
+    /// 「小さくして保存」の VP9 を、CPU だけで作る (オフなら、QSV で作れれば QSV で)
+    pub vp9_cpu: bool,
     /// 「どこでも再生」と「小さくして保存」の解像度 (はじめの値が違うので別々に覚える)
     pub any_size: Size,
     pub web_size: Size,
@@ -304,7 +307,7 @@ pub struct Want {
 
 impl Default for Want {
     fn default() -> Self {
-        Want { purpose: Purpose::Web, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, any_size: Size::K2, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
+        Want { purpose: Purpose::Web, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, vp9_cpu: false, any_size: Size::K2, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
             custom: Custom { container: 0, video: VideoMode::Make(Codec::Hevc), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, vr: None, adjust: false }
     }
 }
@@ -567,6 +570,8 @@ pub struct Make {
     pub audio_rate: f64,
     /// マルチパス (`Want::multipass`)
     pub multipass: bool,
+    /// VP9 を、QSV でも作る (「小さくして保存」だけ。`Want::vp9_cpu`)
+    pub qsv: bool,
 }
 
 impl Make {
@@ -661,9 +666,15 @@ impl Make {
     /// 書き出しの設定 (`presets`) にない形式の引数 (`codecs::CpuJob`)
     fn cpu_args(&self, e: Encoder) -> Option<Vec<String>> {
         let job = CpuJob { codec: self.codec, ext: self.ext, size: self.size, rate: self.rate, seconds: self.seconds, cq: self.cq, player: self.player, cap: self.cap.map(|c| (c.target_bps, c.max_bps)) };
-        match e {
-            Encoder::Cpu => job.args(false),
-            Encoder::Spare => job.args(true),
+        match (e, self.cap) {
+            (Encoder::Cpu, _) => job.args(false),
+            (Encoder::Spare, _) => job.args(true),
+            (Encoder::Qsv, None) if self.qsv => Some(presets::video_args_for("vp9", self.cq, Backend::Qsv)),
+            // 大きさを決めるとき: 平均ビットレートで
+            (Encoder::Qsv, Some(c)) if self.qsv => {
+                let k = |bps: u64| format!("{}k", (bps / 1000).max(1));
+                Some(["-c:v", "vp9_qsv", "-preset", "veryslow", "-b:v", &k(c.target_bps), "-maxrate", &k(c.max_bps), "-bufsize", &k(c.max_bps * 2), "-g", "250"].map(String::from).to_vec())
+            }
             _ => None,
         }
     }
@@ -727,6 +738,7 @@ impl Make {
         }
         a.extend(self.audio.iter().cloned());
         a.extend(plan::muxer_args(self.ext, self.codec.id()).iter().map(|x| x.to_string()));
+        presets::tag_vp9(&mut a);
         a.push(OUT.into());
         a
     }
@@ -1252,7 +1264,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             // 形式・入れ物・いちばん大きい枠 (legacy は書き出しと同じ 2K まで)
             let preset = w.preset();
             let (codec, format) = match (preset, w.custom.fitting()) {
-                (Some(p), _) => (p.codec(), format_of(p.id())),
+                (Some(p), _) => (p.codec(), format_of(p.ext())),
                 (None, VideoMode::Make(c)) => (c, w.custom.container),
                 _ => unreachable!("上で決めた"),
             };
@@ -1407,6 +1419,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             notes.extend(frame.is_some_and(|f| inside(out, f, 2) != out).then_some(Note::Bars));
             let m = Make {
                 multipass: w.multipass,
+                qsv: preset == Some(Preset::Vp9) && !w.vp9_cpu,
                 codec,
                 ext,
                 size: out,
@@ -1415,7 +1428,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
                 seconds: secs,
                 // VVenC が受け取るのは 10 ビットだけ
                 deep: codec.deep() && v.deep() || codec == Codec::Vvc,
-                cq: codec.quality(w.quality),
+                cq: preset.map_or_else(|| codec.quality(w.quality), |p| p.quality(w.quality)),
                 own,
                 player,
                 work: Work { frame, ..work(codec.color(color, out), thin) },
@@ -1498,6 +1511,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             }
             let acts = audio.iter().take(1).map(|a| (a.index, Action::Convert(plan.audio_label()))).collect();
             let m = Make {
+                qsv: false,
                 multipass: w.multipass,
                 codec: Codec::Hevc,
                 ext: "mov",
@@ -1619,6 +1633,42 @@ mod tests {
     }
 
     /// 小さくして保存: AV1 と Opus の WebM。解像度・10 ビット・HDR はそのまま
+    /// 「小さくして保存」の VP9: QSV か CPU。画質は AV1 と同じ見た目になる値。カスタムの VP9 は、今までどおり CPU だけ
+    #[test]
+    fn webm_by_vp9() {
+        let l = file("mov", "hevc", (1920, 1080), 60, &["pcm_s16le"], 60.0, 900.0);
+        let w = Want { web_preset: Preset::Vp9, ..want(Purpose::Web) };
+        let m = made(&go(&l, w)).clone();
+        assert_eq!((m.codec, m.ext, m.cq, m.qsv, m.size), (Codec::Vp9, "webm", 25, true, (1920, 1080)));
+        assert!([Encoder::Nvenc, Encoder::Amf, Encoder::Spare].iter().all(|e| m.video_args(*e).is_none()) && m.likely_encoder() == Encoder::Qsv);
+        // QSV は、映像の中に色の情報を書かないので、書き足す
+        let line = |m: &Make, e| m.args(&m.video_args(e).unwrap(), Decode::Cpu, None).join(" ");
+        assert!(line(&m, Encoder::Qsv).contains("-c:v vp9_qsv -bsf:v vp9_metadata=color_space=bt709:color_range=tv -preset veryslow -q:v 51 -qsv_params QPI=52:QPP=70:QPB=70"), "{}", line(&m, Encoder::Qsv));
+        assert!(line(&m, Encoder::Cpu).contains("-c:v libvpx-vp9 -crf 25 -b:v 0") && !line(&m, Encoder::Cpu).contains("vp9_metadata"));
+        for (q, cq) in [(Quality::Fine, 19), (Quality::Small, 35)] {
+            assert_eq!(made(&go(&l, Want { quality: q, ..w })).cq, cq);
+        }
+        // HDR はそのまま
+        let mut hdr = l.clone();
+        (hdr.video.as_mut().unwrap().pix_fmt, hdr.video.as_mut().unwrap().color) = ("yuv420p10le".into(), Some(ColorSpace::Bt2020Pq));
+        let h = made(&go(&hdr, w)).clone();
+        assert!(h.deep && h.work.tone.is_none() && line(&h, Encoder::Qsv).contains("color_space=bt2020:color_range=tv"));
+        // CPU だけで作る
+        let c = made(&go(&l, Want { vp9_cpu: true, ..w })).clone();
+        assert!(!c.qsv && c.video_args(Encoder::Qsv).is_none() && c.likely_encoder() == Encoder::Cpu);
+        // 大きさを決めるとき: 平均ビットレートで
+        let a = made(&go(&l, Want { limits: [None, None, Some(20), None], ..w })).video_args(Encoder::Qsv).unwrap().join(" ");
+        assert!(a.contains("-b:v ") && a.contains("-maxrate ") && !a.contains("-qsv_params"), "{a}");
+        // もう VP9 の WebM なら要らない。AV1 は、作り直す
+        assert!(ready(&go(&file("webm", "vp9", (1920, 1080), 60, &["opus"], 60.0, 30.0), w)));
+        assert_eq!(made(&go(&file("webm", "av1", (1920, 1080), 60, &["opus"], 60.0, 30.0), w)).codec, Codec::Vp9);
+        // カスタム
+        let mut c = want(Purpose::Custom);
+        (c.custom.container, c.custom.video) = (VIDEO_FORMATS.iter().position(|f| f.ext == "webm").unwrap(), VideoMode::Make(Codec::Vp9));
+        let own = made(&go(&l, c)).clone();
+        assert!(!own.qsv && own.cq == 15 && own.video_args(Encoder::Qsv).is_none());
+    }
+
     #[test]
     fn webm() {
         let w = want(Purpose::Web);
@@ -1857,7 +1907,7 @@ mod tests {
     /// どこでも再生の MPG (MPEG-1 + MP2): 1990 年代の機器でも再生できるように、選んであった値にかかわらず 352x240 の枠・30 fps まで
     #[test]
     fn anywhere_mpg() {
-        assert_eq!((Purpose::Any.presets(), Purpose::Web.presets(), Purpose::Custom.presets()), (&[Preset::Mp4, Preset::Avi, Preset::Mpg][..], &[Preset::Webm][..], &[][..]));
+        assert_eq!((Purpose::Any.presets(), Purpose::Web.presets(), Purpose::Custom.presets()), (&[Preset::Mp4, Preset::Avi, Preset::Mpg][..], &[Preset::Webm, Preset::Vp9][..], &[][..]));
         let w = Want { any_preset: Preset::Mpg, ..want(Purpose::Any) };
         let l = file("mov", "hevc", (7680, 4320), 60, &["pcm_s16le"], 60.0, 900.0);
         let args = |d: &Decision| made(d).args(&made(d).video_args(made(d).likely_encoder()).unwrap(), Decode::Cpu, None).join(" ");

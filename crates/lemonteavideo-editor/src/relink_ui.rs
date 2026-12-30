@@ -106,6 +106,8 @@ enum Act {
 /// 指定し直したファイルを、素材の読み込みのプラグインで変換している間
 struct Convert {
     media_id: String,
+    /// 長さなどが違っても、確かめずに使う（もとの曲を読み込み直すとき）
+    sure: bool,
     state: Arc<Mutex<crate::ConvertState>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     rx: std::sync::mpsc::Receiver<Result<Checked, String>>,
@@ -197,11 +199,24 @@ impl RelinkUi {
             let (tx, rx) = std::sync::mpsc::channel();
             let (m, file, mut progress) = (m.clone(), file.to_path_buf(), crate::ConvertProgress { state: state.clone(), cancel: cancel.clone() });
             std::thread::spawn(move || drop(tx.send(examine_with(&m, &file, &mut progress))));
-            self.convert = Some(Convert { media_id: id.to_string(), state, cancel, rx });
+            self.convert = Some(Convert { media_id: id.to_string(), sure: false, state, cancel, rx });
             return None;
         }
         let r = examine(m, file);
         self.use_checked(doc, id, r)
+    }
+
+    /// もとの作曲プロジェクト `file` を、もう一度素材にして入れ替える（長さが変わっていても聞かない）
+    pub fn use_song(&mut self, doc: &mut Doc, id: &str, file: &Path) -> Option<String> {
+        let r = self.use_file(doc, id, file);
+        if let Some(c) = &mut self.convert {
+            c.sure = true;
+        }
+        r
+    }
+
+    pub fn converting(&self) -> bool {
+        self.convert.is_some()
     }
 
     /// 変換しているものの画面を出し、終わっていれば使う（違うファイルなら確かめの窓へ）
@@ -212,6 +227,10 @@ impl RelinkUi {
                 let Some(c) = self.convert.take() else { return };
                 let stopped = c.cancel.load(Ordering::Relaxed);
                 let r = if stopped { Err(tr!("中止しました").into()) } else { r };
+                if let (true, Ok(x)) = (c.sure, &r) {
+                    *msg = self.apply_one(doc, &c.media_id, x);
+                    return;
+                }
                 if let Some(m) = self.use_checked(doc, &c.media_id, r) {
                     *msg = m;
                 }

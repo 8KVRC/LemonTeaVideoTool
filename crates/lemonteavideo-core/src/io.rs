@@ -99,6 +99,7 @@ pub fn load_from_str(s: &str) -> Result<(Project, LoadReport), LoadError> {
     let mut p: Project = serde_json::from_value(v)?;
     check_values(&p)?;
     fix_handles(&mut p);
+    crate::animation::settle(&mut p);
     // 手書き・AI が作ったファイルで通し番号がない・小さいとき、もうある ID を新しいものに付けない
     p.next_id = p.next_id.max(max_id + 1);
     let converted = migrate_legacy_multicam(&mut p);
@@ -166,6 +167,11 @@ fn check_values(p: &Project) -> Result<(), LoadError> {
     for s in std::iter::once((&p.settings, tr!("プロジェクトの設定").to_string())).chain(p.sequences.iter().map(|s| (&s.settings, format!("{} \"{}\"", s.id, s.name)))) {
         if s.0.frame_rate <= Rational::ZERO {
             return bad(tf!("{} のフレームレートが {} です", s.1, s.0.frame_rate));
+        }
+    }
+    for a in &p.animations {
+        if a.frame_rate <= Rational::ZERO {
+            return bad(tf!("{} のフレームレートが {} です", format!("{} \"{}\"", a.id, a.name), a.frame_rate));
         }
     }
     for s in &p.sequences {

@@ -17,7 +17,7 @@ fn info() -> MediaInfo {
     MediaInfo {
         video_tracks: Vec::new(),
         duration: r(100),
-        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }),
+        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None }),
         audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
     }
 }
@@ -321,7 +321,7 @@ fn removed_multicam_audio_stays_removed() {
     let info = |i: u32| MediaInfo {
         video_tracks: Vec::new(),
         duration: Rational::integer(10),
-        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }),
+        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None }),
         audio: vec![AudioInfo { stream_index: i, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
     };
     let ids: Vec<String> = ["a.mov", "b.mov"].iter().map(|p| e.apply(Command::AddMedia { path: p.to_string(), info: Some(info(1)), proxy: None, fingerprint: None }).unwrap().created[0].clone()).collect();

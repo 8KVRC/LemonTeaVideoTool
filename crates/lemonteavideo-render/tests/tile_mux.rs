@@ -31,6 +31,7 @@ fn run_export(p: &Project, timeline: &str, out: &Path, ff: &Path, args: &[String
         gpu: None,
         frame_rate: None,
         sdr: false,
+        alpha: Default::default(),
     };
     export(p, &spec, |_| {}).unwrap().encoder_note.unwrap_or_default()
 }

@@ -14,7 +14,7 @@
 
 use crate::ltv::{DETAIL_EXTENSIONS, ImportItem, ImportSink, ImportSource, Progress};
 use crate::ltv_abi::{LTV_IMPORT_AUDIO, LTV_IMPORT_VIDEO, LTV_PROBE_ASK, LTV_PROBE_FALLBACK, LTV_PROBE_YES};
-use crate::{Format, Kind, PluginInfo, Result};
+use crate::{Format, Kind, PluginInfo, Result, song};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom, Write};
@@ -46,6 +46,8 @@ pub fn importers() -> Vec<PluginInfo> {
 /// 素材の読み込みのプラグインが読む拡張子の一覧（ファイルを選ぶ画面に足す。"*" は除く）
 pub fn all_extensions() -> Vec<String> {
     let mut v: Vec<String> = importers().iter().flat_map(extensions_of).filter(|e| e != "*").collect();
+    // 音声編集の作曲プロジェクト（内蔵。`song`）
+    v.push(song::EXT.into());
     v.sort();
     v.dedup();
     v
@@ -76,6 +78,9 @@ pub enum Claim {
 pub fn claim(file: &Path) -> Option<(PluginInfo, Claim)> {
     if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvproj")) || is_converted(file) {
         return None;
+    }
+    if song::is_song(file) {
+        return Some((song::importer(), Claim::Yes));
     }
     let mut fallback = None;
     for p in importers().into_iter().filter(|p| ext_matches(p, file)) {
@@ -306,7 +311,7 @@ pub fn prepare_for_with(m: &lemonteavideo_core::Media, file: &Path, ffmpeg: &Pat
     // 前に読み込んだときの記録があれば、同じプラグイン・ファイルごとの値・曲で（最後に使った値で変換すると、中身が違うことがある）
     let rec: Option<Origin> = m.extra.get(lemonteavideo_core::io::IMPORTED_FROM).and_then(|v| serde_json::from_value(v.clone()).ok());
     if let Some(o) = rec.filter(|_| !is_converted(file)) {
-        let plugin = crate::registry::loadable(&o.plugin).ok().filter(|p| p.kind == Kind::MediaImport && ext_matches(p, file));
+        let plugin = plugin_of(&o.plugin).filter(|p| p.kind == Kind::MediaImport && ext_matches(p, file));
         if let (Some(p), Some(dir)) = (plugin, cache_dir()) {
             return convert_one(&dir, file, &p, &o.values.unwrap_or_default(), o.item.as_ref(), ffmpeg, progress);
         }
@@ -317,6 +322,18 @@ pub fn prepare_for_with(m: &lemonteavideo_core::Media, file: &Path, ffmpeg: &Pat
     files.into_iter().nth(at).ok_or_else(|| tf!("{} を読めません: {e}", file.display(), e = tr!("見つかりません")))
 }
 
+/// 記録にある ID のプラグイン（内蔵のものも）
+fn plugin_of(id: &str) -> Option<PluginInfo> {
+    if id == song::ID { Some(song::importer()) } else { crate::registry::loadable(id).ok() }
+}
+
+/// 作曲プロジェクトの、今の中間ファイルの鍵
+pub(crate) fn song_key(file: &Path) -> Option<String> {
+    let p = song::importer();
+    let setting = crate::registry::catalog().config.setting(&p.id);
+    cache_key(&std::path::absolute(file).ok()?, &p, &setting, &FileValues::default(), None).ok()
+}
+
 /// 中間ファイルの鍵（元のファイルの中身・プラグインの ID と版・設定の値・ファイルごとの値・曲）
 fn cache_key(file: &Path, p: &PluginInfo, setting: &lemonteavideo_core::PluginEffect, values: &FileValues, item: Option<&ImportItem>) -> Result<String> {
     let fp = lemonteavideo_core::io::fingerprint(file).map_err(|e| tf!("{} を読めません: {e}", file.display()))?;
@@ -325,6 +342,9 @@ fn cache_key(file: &Path, p: &PluginInfo, setting: &lemonteavideo_core::PluginEf
     // 値も曲もないときは 1.3 と同じ鍵（前に作った中間ファイルを使い続ける）
     if *values != FileValues::default() || item.is_some() {
         s += &format!("|{}|{}", serde_json::to_string(values).unwrap_or_default(), item.map(|i| i.id.as_str()).unwrap_or(""));
+    }
+    if p.id == song::ID {
+        s += &song::depends(file);
     }
     for b in s.bytes() {
         h ^= b as u64;
@@ -362,7 +382,7 @@ pub fn convert_one(dir: &Path, file: &Path, p: &PluginInfo, values: &FileValues,
     };
     // 鍵はフォルダの名前にして、ファイルの名前は元の名前（曲の名前）+ .mkv / .mka にする（素材の一覧に出る名前を読みやすく）
     let dir = dir.join(&key);
-    for ext in ["mkv", "mka", "png"] {
+    for ext in ["mkv", "mka", "png", "wv", "wav"] {
         let c = dir.join(format!("{name}.{ext}"));
         if c.is_file() && is_converted(&c) {
             return Ok(c);
@@ -373,6 +393,16 @@ pub fn convert_one(dir: &Path, file: &Path, p: &PluginInfo, values: &FileValues,
     let work = dir.join(format!("work-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&work).map_err(|e| tf!("{} を作れません: {e}", work.display()))?;
     let r = (|| {
+        if p.id == song::ID {
+            let ext = song::output_ext(&file);
+            let tmp = work.join(format!("out.{ext}"));
+            song::render(&file, &tmp, progress).map_err(|e| format!("{} ({}): {e}", p.name, name))?;
+            let out = dir.join(format!("{name}.{ext}"));
+            std::fs::rename(&tmp, &out).map_err(|e| tf!("{} を置けません: {e}", out.display()))?;
+            let o = serde_json::json!({"original": file, "plugin": p.id, "plugin_name": p.name, "plugin_version": p.version, "key": key});
+            let _ = std::fs::write(origin_path(&out), serde_json::to_string_pretty(&o).unwrap_or_default());
+            return Ok(out);
+        }
         let mut b = Builder::new(&work, ffmpeg);
         let src = ImportSource { file: &file, work_dir: &work, ffmpeg: ffmpeg.is_file().then_some(ffmpeg), file_values: &values.params, file_text: &values.text, item: item.map(|i| i.id.as_str()) };
         let id = local_id(&p.id).to_string();
@@ -410,13 +440,13 @@ pub fn convert_one(dir: &Path, file: &Path, p: &PluginInfo, values: &FileValues,
 }
 
 #[cfg(windows)]
-fn no_window(c: &mut Command) {
+pub(crate) fn no_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 }
 
 #[cfg(not(windows))]
-fn no_window(_c: &mut Command) {}
+pub(crate) fn no_window(_c: &mut Command) {}
 
 /// 解いた音声を float の WAV に書く（大きさは最後に書き直す）
 struct WavOut {
@@ -724,7 +754,7 @@ pub fn restore_missing_in(dir: &Path, p: &mut lemonteavideo_core::Project, ffmpe
         }
         // 記録 (`imported_from`) にある、使ったプラグイン・ファイルごとの値・曲で作り直す
         let rec: Option<Origin> = m.extra.get(lemonteavideo_core::io::IMPORTED_FROM).and_then(|v| serde_json::from_value(v.clone()).ok());
-        let pl = rec.as_ref().and_then(|o| crate::registry::loadable(&o.plugin).ok()).filter(|p| p.kind == Kind::MediaImport).or_else(|| importer_for(&orig));
+        let pl = rec.as_ref().and_then(|o| plugin_of(&o.plugin)).filter(|p| p.kind == Kind::MediaImport).or_else(|| importer_for(&orig));
         let values = rec.as_ref().and_then(|o| o.values.clone()).unwrap_or_default();
         let item = rec.as_ref().and_then(|o| o.item.clone());
         if let Some(i) = &item {

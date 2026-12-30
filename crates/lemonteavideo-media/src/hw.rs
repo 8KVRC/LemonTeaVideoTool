@@ -206,8 +206,22 @@ pub fn set_integrated_gpu(on: bool) {
     INTEGRATED.store(on, Ordering::Relaxed);
 }
 
+/// Vulkan で描くと、ドライバーの中で強制終了する GPU か: Intel の第 9 世代の内蔵 GPU（HD Graphics 5xx・6xx、UHD Graphics 6xx、Iris の同じ番号）の
+/// Windows のドライバー。UHD 630（ドライバー 31.0.101.2140）で、合成の準備の途中で落ちた（DirectX 12 では問題ない）。
+/// この世代は Vulkan でのデコードにも対応していないので、環境設定では選べない。ほかの PC の設定を写したときなどのための守り
+pub fn vulkan_crashes(vendor: u32, name: &str) -> bool {
+    let Some((_, no)) = name.split_once("Graphics ").filter(|_| cfg!(windows) && vendor == 0x8086) else { return false };
+    let no: String = no.trim_start_matches('P').chars().take_while(|c| c.is_ascii_digit()).collect();
+    no.len() == 3 && (no.starts_with('5') || no.starts_with('6'))
+}
+
 /// 合成に使う GPU（名前, ベンダーの番号, 装置の番号）。GPU が 2 つ以上ある PC で、D3D12VA・Vulkan のデコードを同じ GPU で開くため
 static RENDER_GPU: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
+
+/// 合成に使う GPU が内蔵 GPU か（`set_integrated_gpu` で知らされたもの。知らされていなければ false）
+pub fn integrated_gpu() -> bool {
+    INTEGRATED.load(Ordering::Relaxed)
+}
 
 /// 合成に使う GPU を知らせる（内蔵 GPU かも。`set_integrated_gpu`）。知らせないと、D3D12VA は最初の GPU（内蔵のことが多い）で開かれ、
 /// 単体の GPU で合成しているのに内蔵 GPU で読んでしまう
@@ -1410,6 +1424,18 @@ unsafe impl Send for HwPipe {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn vulkan_is_avoided_on_old_intel() {
+        for name in ["Intel(R) UHD Graphics 630", "Intel(R) HD Graphics 530", "Intel(R) HD Graphics P630", "Intel(R) Iris(R) Plus Graphics 655"] {
+            assert!(vulkan_crashes(0x8086, name), "{name}");
+        }
+        for name in ["Intel(R) UHD Graphics 770", "Intel(R) UHD Graphics", "Intel(R) Iris(R) Xe Graphics", "Intel(R) Arc(TM) A580 Graphics", "Intel(R) Arc(TM) Graphics", "Intel(R) HD Graphics 4600"] {
+            assert!(!vulkan_crashes(0x8086, name), "{name}");
+        }
+        assert!(!vulkan_crashes(0x1002, "AMD Radeon(TM) Graphics 610"));
+    }
 
     /// CUDA の縮小の準備の途中: プレビューはすぐに CPU で縮めた絵を出し（GPU で縮めた絵とほぼ同じ）、準備が済んだら GPU に替わる。
     /// 書き出しは準備を待つ

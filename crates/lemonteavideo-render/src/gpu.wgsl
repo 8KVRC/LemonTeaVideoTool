@@ -22,6 +22,11 @@ struct U {
     o: vec4<f32>,
 };
 
+// 絵柄・段の種類（命令ごとの値 `u.m.x` と同じ）。種類ごとに、この番号の枝（`switch (KIND)`）だけを残した小さなシェーダーにする（`wgsl.rs`）。
+// 何十種類もの絵柄を 1 つのシェーダーに入れると、UHD 630 のドライバーは、コンパイルに 2〜4 秒かかっていた。
+// （`override` は、使っている naga では、関数の中の定数の式を扱い損ねてエラーになる）
+const KIND: u32 = 0u;
+
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var t0: texture_2d<f32>;
 @group(1) @binding(1) var t1: texture_2d<f32>;
@@ -194,6 +199,13 @@ fn vr_read(p: vec2<f32>) -> vec4<f32> {
     }
     let f = floor(s);
     let t = s - f;
+    // 大きく縮めるときは、周り 4 画素から（`vrview::COARSE`）
+    if (u.m.x >= 3u) {
+        let i = vec2<i32>(f);
+        let top = mix(vr_texel(i), vr_texel(i + vec2<i32>(1, 0)), t.x);
+        let bottom = mix(vr_texel(i + vec2<i32>(0, 1)), vr_texel(i + vec2<i32>(1, 1)), t.x);
+        return mix(top, bottom, t.y) * cover;
+    }
     var acc = vec4<f32>(0.0);
     var sum = 0.0;
     for (var j = -1; j <= 2; j++) {
@@ -275,6 +287,13 @@ fn sphere_read(p: vec2<f32>) -> vec4<f32> {
     }
     let f = floor(s);
     let t = s - f;
+    // 大きく縮めるときは、周り 4 画素から（`vrview::COARSE`）
+    if (u.m.x >= 3u) {
+        let i = vec2<i32>(f);
+        let top = mix(sphere_texel(i), sphere_texel(i + vec2<i32>(1, 0)), t.x);
+        let bottom = mix(sphere_texel(i + vec2<i32>(0, 1)), sphere_texel(i + vec2<i32>(1, 1)), t.x);
+        return mix(top, bottom, t.y) * cover;
+    }
     var acc = vec4<f32>(0.0);
     var sum = 0.0;
     for (var j = -1; j <= 2; j++) {
@@ -372,7 +391,7 @@ fn edge_cover(p: f32, n: f32, scale: f32) -> f32 {
 }
 
 // トラックの画素 t をトラックマット（t1）で切り抜く。m.x: 0 = マットなし、1 = アルファ、2 = アルファの反転、3 = 輝度、4 = 輝度の反転、
-// 5 = 輝度（黒背景の録画。黒と混ざる前の色に戻す。b.z = 色に掛けるマットのべき。`hdr::Target::on_black_power`）
+// 6 = 輝度（透過を掛けた色で書き出したもの。色はそのまま）、5 = 輝度（黒背景の録画。黒と混ざる前の色に戻す。b.z = 色に掛けるマットのべき。`hdr::Target::on_black_power`）
 fn matted(t: vec4<f32>, p: vec2<i32>) -> vec4<f32> {
     if (u.m.x == 0u) {
         return t;
@@ -386,6 +405,7 @@ fn matted(t: vec4<f32>, p: vec2<i32>) -> vec4<f32> {
         case 2u: { return t * (1.0 - a); }
         case 3u: { return t * luma; }
         case 4u: { return t * (1.0 - luma); }
+        case 6u: { return vec4<f32>(min(t.rgb, vec3<f32>(t.a * luma)), t.a * luma); }
         default: {
             let o = t.a * luma;
             return vec4<f32>(min(t.rgb * pow(luma, u.b.z), vec3<f32>(o)), o);
@@ -475,6 +495,48 @@ fn fs_uv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let cb = (128.0 + 224.0 * (c.b - y) / (2.0 * (1.0 - u.a.y))) / 255.0;
     let cr = (128.0 + 224.0 * (c.r - y) / (2.0 * (1.0 - u.a.x))) / 255.0;
     return vec4<f32>(clamp(cb, 0.0, 1.0), clamp(cr, 0.0, 1.0), 0.0, 1.0);
+}
+
+// 書き出しの透過（CPU の `unmix` と同じ式）: プリマルチプライドのキャンバスの色を、透過を掛ける前の色に。透明な所には近くの色を
+// 広げておく（圧縮したときに、縁に黒がにじまない）
+@fragment
+fn fs_unmix(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let c = textureLoad(t0, p, 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    let empty = 1.0 / 4096.0;
+    if (a > empty) {
+        return vec4<f32>(clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+    }
+    let size = vec2<i32>(textureDimensions(t0));
+    for (var r = 1; r <= 8; r = r * 2) {
+        var s = vec4<f32>(0.0);
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let q = p + vec2<i32>(dx, dy) * r;
+                if ((dx != 0 || dy != 0) && all(q >= vec2<i32>(0)) && all(q < size)) {
+                    s += textureLoad(t0, q, 0);
+                }
+            }
+        }
+        if (s.a > empty) {
+            return vec4<f32>(clamp(s.rgb / s.a, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+        }
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, a);
+}
+
+// 書き出しの透過の面。b.xy = 透明の値と、不透明までの幅
+@fragment
+fn fs_a(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let a = clamp(textureLoad(t0, vec2<i32>(pos.xy), 0).a, 0.0, 1.0);
+    return vec4<f32>((u.b.x + u.b.y * a) / 255.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_a16(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
+    let a = clamp(textureLoad(t0, vec2<i32>(pos.xy), 0).a, 0.0, 1.0);
+    return vec4<u32>(u32(u.b.x + u.b.y * a + 0.5), 0u, 0u, 1u);
 }
 
 // 10 ビットの書き出し（R16Uint / Rg16Uint に 0〜1023）。CPU の `canvas_to_yuv` と同じく 8 ビットの式の 4 倍を切り捨てる
@@ -718,21 +780,54 @@ fn from_ycc(y: f32, cb: f32, cr: f32) -> vec3<f32> {
 
 // 作業の色空間 ⇔ 直線（work: 0 = 2.2 乗、1 = ACEScct）
 fn to_lin(v: f32, work: f32) -> f32 {
-    if (work == 1.0) {
-        return cct_decode(v);
+    switch (KIND) {
+        case 1u: {}
+        default: {
+            if (work == 1.0) {
+                return cct_decode(v);
+            }
+        }
     }
     return sp(v, 2.2);
 }
 
 fn from_lin(l: f32, work: f32) -> f32 {
-    if (work == 1.0) {
-        return cct_encode(l);
+    switch (KIND) {
+        case 1u: {}
+        default: {
+            if (work == 1.0) {
+                return cct_encode(l);
+            }
+        }
     }
     return sp(l, 1.0 / 2.2);
 }
 
 fn wheel1(b: u32, k: u32, x: f32) -> f32 {
     return sp(pg(b + 28u + k) + pg(b + 31u + k) * x, pg(b + 34u + k));
+}
+
+// 1 つのノードの、トーンカーブ・色相のカーブ・LUT
+fn apply_tables(b: u32, flags: u32, c: vec3<f32>) -> vec3<f32> {
+    var o = c;
+    if ((flags & 8u) != 0u) {
+        let t = u32(pg(b + 3u));
+        o = vec3<f32>(curve(t, 0u, o.r), curve(t, 1u, o.g), curve(t, 2u, o.b));
+    }
+    if ((flags & 16u) != 0u) {
+        let t = u32(pg(b + 4u));
+        let hs = hue_sat(o);
+        let turn = hue_tab(t, 0u, hs.h);
+        let k = hue_tab(t, 1u, hs.h) * hue_tab(t, 3u, hs.y) * hue_tab(t, 4u, hs.s);
+        let yy = hs.y + hue_tab(t, 2u, hs.h) * min(hs.s * 4.0, 1.0);
+        let sn = sin(turn * 6.2831855);
+        let cs = cos(turn * 6.2831855);
+        o = from_ycc(yy, (hs.cb * cs - hs.cr * sn) * k, (hs.cb * sn + hs.cr * cs) * k);
+    }
+    if ((flags & 32u) != 0u) {
+        o = o + (lut(b, o) - o) * pg(b + 7u);
+    }
+    return o;
 }
 
 fn apply_node(b: u32, c: vec3<f32>, work: f32) -> vec3<f32> {
@@ -769,22 +864,9 @@ fn apply_node(b: u32, c: vec3<f32>, work: f32) -> vec3<f32> {
         let wm = max(1.0 - ws - wh, 0.0);
         o = o + ws * pg3(b + 37u) + wm * pg3(b + 40u) + wh * pg3(b + 43u);
     }
-    if ((flags & 8u) != 0u) {
-        let t = u32(pg(b + 3u));
-        o = vec3<f32>(curve(t, 0u, o.r), curve(t, 1u, o.g), curve(t, 2u, o.b));
-    }
-    if ((flags & 16u) != 0u) {
-        let t = u32(pg(b + 4u));
-        let hs = hue_sat(o);
-        let turn = hue_tab(t, 0u, hs.h);
-        let k = hue_tab(t, 1u, hs.h) * hue_tab(t, 3u, hs.y) * hue_tab(t, 4u, hs.s);
-        let yy = hs.y + hue_tab(t, 2u, hs.h) * min(hs.s * 4.0, 1.0);
-        let sn = sin(turn * 6.2831855);
-        let cs = cos(turn * 6.2831855);
-        o = from_ycc(yy, (hs.cb * cs - hs.cr * sn) * k, (hs.cb * sn + hs.cr * cs) * k);
-    }
-    if ((flags & 32u) != 0u) {
-        o = o + (lut(b, o) - o) * pg(b + 7u);
+    switch (KIND) {
+        case 1u: {}
+        default: { o = apply_tables(b, flags, o); }
     }
     return o;
 }
@@ -866,7 +948,15 @@ fn qual_axis(q: u32, a: u32, x: f32, kind: f32) -> f32 {
     return band(x, p0, p1, s);
 }
 
+// ノードを掛ける割合（クオリファイア・ウィンドウ）
 fn node_key(b: u32, c: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> f32 {
+    switch (KIND) {
+        case 1u: { return 1.0; }
+        default: { return node_key_all(b, c, pos, size); }
+    }
+}
+
+fn node_key_all(b: u32, c: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> f32 {
     let flags = u32(pg(b + 2u));
     var k = 1.0;
     if ((flags & 64u) != 0u) {
@@ -923,13 +1013,8 @@ fn out1(l: f32, tm: f32, peak: f32, enc: f32) -> f32 {
     return sp(m, 1.0 / 2.4);
 }
 
-// プログラムを 1 画素（ストレートの RGB）に掛ける（core の `Program::apply_at` と同じ）。pos = 画素の中心、size = 画面の大きさ
-fn run_grade(c0: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
-    let split = pg(3u);
-    if (split >= 0.0 && pos.x < split * size.x) {
-        return c0;
-    }
-    let cm = pg(1u) != 0.0;
+// 入力の変換（色の管理）
+fn grade_in(cm: bool, c0: vec3<f32>) -> vec3<f32> {
     var c = c0;
     if (cm) {
         let t = u32(pg(4u));
@@ -940,30 +1025,12 @@ fn run_grade(c0: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
         let m = pmat(16u, lin);
         c = vec3<f32>(cct_encode(m.x), cct_encode(m.y), cct_encode(m.z));
     }
-    let work = pg(11u);
-    let nn = u32(pg(0u));
-    let show = pg(2u);
-    var acc = c;
-    var gin = c;
-    for (var i = 0u; i < nn; i++) {
-        let b = 48u + 192u * i;
-        let mode = pg(b);
-        if (mode == 0.0) {
-            gin = acc;
-        }
-        let src = gin;
-        let corrected = apply_node(b, src, work);
-        let k = node_key(b, src, pos, size) * pg(b + 1u);
-        if (show == f32(i)) {
-            return vec3<f32>(k);
-        }
-        if (mode == 1.0) {
-            acc = acc + (corrected - src) * k;
-        } else {
-            acc = acc + (corrected - acc) * k;
-        }
-    }
-    var o = acc;
+    return c;
+}
+
+// 出力の変換（色の管理）と粒子
+fn grade_out(cm: bool, c: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    var o = c;
     if (cm) {
         let tm = pg(9u);
         let peak = pg(10u);
@@ -987,7 +1054,53 @@ fn run_grade(c0: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
     return o;
 }
 
-// クロマキーと色補正を掛ける（CPU の `filter_px` と同じ）。m.x: 1 = 色補正（group 2 のプログラム。a.xy = 画面の大きさ）、2 = クロマキー、3 = 両方（キー → 色補正の順）
+// プログラムを 1 画素（ストレートの RGB）に掛ける（core の `Program::apply_at` と同じ）。pos = 画素の中心、size = 画面の大きさ
+fn run_grade(c0: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let split = pg(3u);
+    if (split >= 0.0 && pos.x < split * size.x) {
+        return c0;
+    }
+    let cm = pg(1u) != 0.0;
+    var c = c0;
+    switch (KIND) {
+        case 1u: {}
+        default: { c = grade_in(cm, c); }
+    }
+    let work = pg(11u);
+    let nn = u32(pg(0u));
+    let show = pg(2u);
+    var acc = c;
+    var gin = c;
+    for (var i = 0u; i < nn; i++) {
+        let b = 48u + 192u * i;
+        let mode = pg(b);
+        if (mode == 0.0) {
+            gin = acc;
+        }
+        let src = gin;
+        let corrected = apply_node(b, src, work);
+        let k = node_key(b, src, pos, size) * pg(b + 1u);
+        switch (KIND) {
+            case 1u: {}
+            default: {
+                if (show == f32(i)) {
+                    return vec3<f32>(k);
+                }
+            }
+        }
+        if (mode == 1.0) {
+            acc = acc + (corrected - src) * k;
+        } else {
+            acc = acc + (corrected - acc) * k;
+        }
+    }
+    switch (KIND) {
+        case 1u: { return acc; }
+        default: { return grade_out(cm, acc, pos, size); }
+    }
+}
+
+// クロマキーと色補正を掛ける（CPU の `filter_px` と同じ）。KIND 1 は、クロマキーがなく、基本の補正だけのときの軽いもの（core の `Program::is_basic`）。m.x: 1 = 色補正（group 2 のプログラム。a.xy = 画面の大きさ）、2 = クロマキー、3 = 両方（キー → 色補正の順）
 @fragment
 fn fs_grade(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p0 = textureLoad(t0, vec2<i32>(pos.xy), 0);
@@ -996,12 +1109,17 @@ fn fs_grade(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     var c = p0.rgb / p0.a;
     var a = p0.a;
-    if ((u.m.x & 2u) != 0u) {
-        let kk = key(c);
-        c = kk.rgb;
-        a = a * kk.a;
-        if (a <= 0.0) {
-            return vec4<f32>(0.0);
+    switch (KIND) {
+        case 1u: {}
+        default: {
+            if ((u.m.x & 2u) != 0u) {
+                let kk = key(c);
+                c = kk.rgb;
+                a = a * kk.a;
+                if (a <= 0.0) {
+                    return vec4<f32>(0.0);
+                }
+            }
         }
     }
     if ((u.m.x & 1u) == 0u) {
@@ -1302,47 +1420,49 @@ fn fx_rem(a: f32, b: f32) -> f32 {
     return r;
 }
 
-fn fx_point(o: u32, c: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
-    if (o == 1u) { return mix(c, vec3<f32>(1.0) - c, u.a.x); }
-    if (o == 2u) {
-        let l = luma709(c);
-        var k = select(0.0, 1.0, l >= u.a.x);
-        if (u.a.y > 0.0) {
-            k = fx_smooth(u.a.x - u.a.y * 0.5, u.a.x + u.a.y * 0.5, l);
+fn fx_point(c: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
+    switch (KIND) {
+        case 1u: { return mix(c, vec3<f32>(1.0) - c, u.a.x); }
+        case 2u: {
+            let l = luma709(c);
+            var k = select(0.0, 1.0, l >= u.a.x);
+            if (u.a.y > 0.0) {
+                k = fx_smooth(u.a.x - u.a.y * 0.5, u.a.x + u.a.y * 0.5, l);
+            }
+            return mix(u.b.xyz, u.c.xyz, k);
         }
-        return mix(u.b.xyz, u.c.xyz, k);
-    }
-    if (o == 3u) {
-        let n = u.a.x;
-        return min(floor(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * n), vec3<f32>(n - 1.0)) / (n - 1.0);
-    }
-    if (o == 4u) {
-        let l = clamp(luma709(c), 0.0, 1.0);
-        var g = mix(u.b.xyz, u.d.xyz, l);
-        if (u.a.y >= 0.5) {
-            g = select(mix(u.c.xyz, u.d.xyz, (l - 0.5) * 2.0), mix(u.b.xyz, u.c.xyz, l * 2.0), l < 0.5);
+        case 3u: {
+            let n = u.a.x;
+            return min(floor(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * n), vec3<f32>(n - 1.0)) / (n - 1.0);
         }
-        return mix(c, g, u.a.x);
+        case 4u: {
+            let l = clamp(luma709(c), 0.0, 1.0);
+            var g = mix(u.b.xyz, u.d.xyz, l);
+            if (u.a.y >= 0.5) {
+                g = select(mix(u.c.xyz, u.d.xyz, (l - 0.5) * 2.0), mix(u.b.xyz, u.c.xyz, l * 2.0), l < 0.5);
+            }
+            return mix(c, g, u.a.x);
+        }
+        case 5u: { return mix(c, u.b.xyz, u.a.x); }
+        case 6u: {
+            let s = u.a.y;
+            let cx = i32(floor(pos.x / s));
+            let cy = i32(floor(pos.y / s));
+            let seed = u32(u.a.w);
+            let mono = u.a.z >= 0.5;
+            let n = vec3<f32>(noise(cx, cy, fx_seed(seed, 0u, mono)), noise(cx, cy, fx_seed(seed, 1u, mono)), noise(cx, cy, fx_seed(seed, 2u, mono)));
+            return max(c + n * 2.0 * u.a.x, vec3<f32>(0.0));
+        }
+        case 7u: {
+            let s = u.a.y;
+            let seed = u32(u.a.w);
+            let mono = u.a.z >= 0.5;
+            let soft = u.b.x;
+            let n = vec3<f32>(fx_block(pos, s, fx_seed(seed, 0u, mono), soft), fx_block(pos, s, fx_seed(seed, 1u, mono), soft), fx_block(pos, s, fx_seed(seed, 2u, mono), soft));
+            return c + (blend3(4u, c, n) - c) * u.a.x;
+        }
+        default: { return c; }
     }
-    if (o == 5u) { return mix(c, u.b.xyz, u.a.x); }
-    if (o == 6u) {
-        let s = u.a.y;
-        let cx = i32(floor(pos.x / s));
-        let cy = i32(floor(pos.y / s));
-        let seed = u32(u.a.w);
-        let mono = u.a.z >= 0.5;
-        let n = vec3<f32>(noise(cx, cy, fx_seed(seed, 0u, mono)), noise(cx, cy, fx_seed(seed, 1u, mono)), noise(cx, cy, fx_seed(seed, 2u, mono)));
-        return max(c + n * 2.0 * u.a.x, vec3<f32>(0.0));
-    }
-    if (o == 7u) {
-        let s = u.a.y;
-        let seed = u32(u.a.w);
-        let mono = u.a.z >= 0.5;
-        let soft = u.b.x;
-        let n = vec3<f32>(fx_block(pos, s, fx_seed(seed, 0u, mono), soft), fx_block(pos, s, fx_seed(seed, 1u, mono), soft), fx_block(pos, s, fx_seed(seed, 2u, mono), soft));
-        return c + (blend3(4u, c, n) - c) * u.a.x;
-    }
-    return c;
 }
 
 fn fx_mask(pos: vec2<f32>) -> f32 {
@@ -1434,73 +1554,73 @@ fn fs_fx(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let sz = u.o.zw;
     let p = pos.xy + u.o.xy;
     let c = textureLoad(t0, ip, 0);
-    let o = u.m.x;
-    if (o == 8u) {
-        // 走査線: 線の高さの中の絵を縦に平均して 1 本の中身にし、ビームの形で暗くする (CPU の `fx.rs` の op::SCANLINES と同じ)
-        let period = u.a.y;
-        let v = p.y + u.a.w;
-        let ln = floor(v / period);
-        let top = ln * period - u.a.w;
-        let n = clamp(i32(ceil(period)), 1, 64);
-        var l = vec4<f32>(0.0);
-        for (var k = 0; k < n; k = k + 1) {
-            l = l + fx_sample(p.x, top + (f32(k) + 0.5) * period / f32(n), 1u);
+    switch (KIND) {
+        case 8u: {
+            // 走査線: 線の高さの中の絵を縦に平均して 1 本の中身にし、ビームの形で暗くする (CPU の `fx.rs` の op::SCANLINES と同じ)
+            let period = u.a.y;
+            let v = p.y + u.a.w;
+            let ln = floor(v / period);
+            let top = ln * period - u.a.w;
+            let n = clamp(i32(ceil(period)), 1, 64);
+            var l = vec4<f32>(0.0);
+            for (var k = 0; k < n; k = k + 1) {
+                l = l + fx_sample(p.x, top + (f32(k) + 0.5) * period / f32(n), 1u);
+            }
+            l = l / f32(n);
+            if (l.a <= 0.0) { return vec4<f32>(0.0); }
+            let d = abs((v - ln * period) / period - 0.5) * 2.0;
+            let wb = 1.0 - u.a.z;
+            let kk = min(wb, 1.0 - wb);
+            var beam = select(0.0, 1.0, d < wb);
+            if (kk > 1.0e-6) { beam = 1.0 - fx_smooth(wb - kk, wb + kk, d); }
+            return vec4<f32>(mix(l.rgb / l.a, u.b.xyz, u.a.x * (1.0 - beam)) * l.a, l.a);
         }
-        l = l / f32(n);
-        if (l.a <= 0.0) { return vec4<f32>(0.0); }
-        let d = abs((v - ln * period) / period - 0.5) * 2.0;
-        let wb = 1.0 - u.a.z;
-        let kk = min(wb, 1.0 - wb);
-        var beam = select(0.0, 1.0, d < wb);
-        if (kk > 1.0e-6) { beam = 1.0 - fx_smooth(wb - kk, wb + kk, d); }
-        return vec4<f32>(mix(l.rgb / l.a, u.b.xyz, u.a.x * (1.0 - beam)) * l.a, l.a);
-    }
-    if (o >= 1u && o <= 7u) {
-        let al = c.a;
-        if (al <= 0.0) { return c; }
-        let r = fx_point(o, c.rgb / al, p);
-        return vec4<f32>(r * al, al);
-    }
-    if (o == 9u) {
-        return c * fx_mask(p);
-    }
-    if (o == 12u) {
-        let al = c.a;
-        if (al <= 0.0) { return vec4<f32>(0.0); }
-        let l = luma709(c.rgb / al);
-        let k = max(l - u.a.x, 0.0) / max(1.0 - u.a.x, 1.0e-3);
-        return vec4<f32>(c.rgb * k * u.b.xyz, al * k);
-    }
-    if (o == 13u) {
-        let d = textureLoad(t1, ip, 0);
-        if (u.a.x < 0.5) {
-            return vec4<f32>(c.rgb + d.rgb * u.a.y, min(c.a + d.a * u.a.y, 1.0));
+        default: {
+            let al = c.a;
+            if (al <= 0.0) { return c; }
+            let r = fx_point(c.rgb / al, p);
+            return vec4<f32>(r * al, al);
         }
-        return vec4<f32>(max(c.rgb + (c.rgb - d.rgb) * u.a.y, vec3<f32>(0.0)), c.a);
-    }
-    if (o == 14u) {
-        let edge = u32(u.a.y);
-        if (u.a.x == 6.0) {
-            let r = fx_sample(p.x + u.b.x, p.y + u.b.y, edge);
-            let g = fx_sample(p.x, p.y, edge);
-            let b = fx_sample(p.x - u.b.x, p.y - u.b.y, edge);
-            return vec4<f32>(r.r, g.g, b.b, max(max(r.a, g.a), b.a));
+        case 9u: {
+            return c * fx_mask(p);
         }
-        let s = fx_warp_src(p, sz.x, sz.y);
-        if (s.z == 0.0) { return vec4<f32>(0.0); }
-        return fx_sample(s.x, s.y, edge);
+        case 12u: {
+            let al = c.a;
+            if (al <= 0.0) { return vec4<f32>(0.0); }
+            let l = luma709(c.rgb / al);
+            let k = max(l - u.a.x, 0.0) / max(1.0 - u.a.x, 1.0e-3);
+            return vec4<f32>(c.rgb * k * u.b.xyz, al * k);
+        }
+        case 13u: {
+            let d = textureLoad(t1, ip, 0);
+            if (u.a.x < 0.5) {
+                return vec4<f32>(c.rgb + d.rgb * u.a.y, min(c.a + d.a * u.a.y, 1.0));
+            }
+            return vec4<f32>(max(c.rgb + (c.rgb - d.rgb) * u.a.y, vec3<f32>(0.0)), c.a);
+        }
+        case 14u: {
+            let edge = u32(u.a.y);
+            if (u.a.x == 6.0) {
+                let r = fx_sample(p.x + u.b.x, p.y + u.b.y, edge);
+                let g = fx_sample(p.x, p.y, edge);
+                let b = fx_sample(p.x - u.b.x, p.y - u.b.y, edge);
+                return vec4<f32>(r.r, g.g, b.b, max(max(r.a, g.a), b.a));
+            }
+            let s = fx_warp_src(p, sz.x, sz.y);
+            if (s.z == 0.0) { return vec4<f32>(0.0); }
+            return fx_sample(s.x, s.y, edge);
+        }
+        case 15u: {
+            let mono = u.a.z >= 0.5;
+            let ep = vec2<i32>(p);
+            let gx = -fx_edge_l(ep.x - 1, ep.y - 1) - 2.0 * fx_edge_l(ep.x - 1, ep.y) - fx_edge_l(ep.x - 1, ep.y + 1) + fx_edge_l(ep.x + 1, ep.y - 1) + 2.0 * fx_edge_l(ep.x + 1, ep.y) + fx_edge_l(ep.x + 1, ep.y + 1);
+            let gy = -fx_edge_l(ep.x - 1, ep.y - 1) - 2.0 * fx_edge_l(ep.x, ep.y - 1) - fx_edge_l(ep.x + 1, ep.y - 1) + fx_edge_l(ep.x - 1, ep.y + 1) + 2.0 * fx_edge_l(ep.x, ep.y + 1) + fx_edge_l(ep.x + 1, ep.y + 1);
+            let g4 = clamp(sqrt(gx * gx + gy * gy), vec4<f32>(0.0), vec4<f32>(1.0));
+            var e = select(g4.xyz, vec3<f32>(g4.w), mono);
+            if (u.a.y >= 0.5) { e = vec3<f32>(1.0) - e; }
+            return vec4<f32>(c.rgb + (e * c.a - c.rgb) * u.a.x, c.a);
+        }
     }
-    if (o == 15u) {
-        let mono = u.a.z >= 0.5;
-        let ep = vec2<i32>(p);
-        let gx = -fx_edge_l(ep.x - 1, ep.y - 1) - 2.0 * fx_edge_l(ep.x - 1, ep.y) - fx_edge_l(ep.x - 1, ep.y + 1) + fx_edge_l(ep.x + 1, ep.y - 1) + 2.0 * fx_edge_l(ep.x + 1, ep.y) + fx_edge_l(ep.x + 1, ep.y + 1);
-        let gy = -fx_edge_l(ep.x - 1, ep.y - 1) - 2.0 * fx_edge_l(ep.x, ep.y - 1) - fx_edge_l(ep.x + 1, ep.y - 1) + fx_edge_l(ep.x - 1, ep.y + 1) + 2.0 * fx_edge_l(ep.x, ep.y + 1) + fx_edge_l(ep.x + 1, ep.y + 1);
-        let g4 = clamp(sqrt(gx * gx + gy * gy), vec4<f32>(0.0), vec4<f32>(1.0));
-        var e = select(g4.xyz, vec3<f32>(g4.w), mono);
-        if (u.a.y >= 0.5) { e = vec3<f32>(1.0) - e; }
-        return vec4<f32>(c.rgb + (e * c.a - c.rgb) * u.a.x, c.a);
-    }
-    return c;
 }
 
 // 映像のエフェクトの前後で、タイムラインの色（HDR・BT.2020）と SDR の BT.709 の値を行き来する段（64 = SDR に、65 = 戻す。
@@ -1877,8 +1997,8 @@ fn dc_cloud(p: vec2<f32>) -> f32 {
     return dc_smin(dc_smin(dc_smin(a, b, 0.12), c, 0.12), base, 0.12);
 }
 
-fn dc_sdf(shape: u32, p: vec2<f32>, k: vec4<f32>) -> f32 {
-    switch (shape) {
+fn dc_sdf(p: vec2<f32>, k: vec4<f32>) -> f32 {
+    switch (KIND) {
         case 2u: { return dc_star(p); }
         case 3u: { return dc_heart(p); }
         case 4u: { return dc_petal(p); }
@@ -2024,7 +2144,7 @@ fn fs_decor(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let white = vec3<f32>(1.0);
     var c = c0;
     var a = 0.0;
-    switch (u.m.x) {
+    switch (KIND) {
         case 0u: {
             let g = max(1.0 - r * r, 0.0);
             a = g * g * g;
@@ -2086,35 +2206,36 @@ fn fs_decor(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             c = mix(c0, c1, dc_smooth(-0.3, 0.75, p.y + 0.16 * sin(p.x * 5.0)));
         }
         case 8u: {
-            let d = dc_sdf(8u, p, k);
+            let d = dc_sdf(p, k);
             let halo = exp(-max(d, 0.0) * 13.0) * dc_smooth(1.18, 0.8, r) * 0.42;
             let body = dc_cover(d, soft);
             c = mix(c1, c0, max(body, 1.0 - r));
             a = body + (1.0 - body) * halo;
         }
         default: {
-            let d = dc_sdf(u.m.x, p, k);
+            let d = dc_sdf(p, k);
             let body = dc_cover(d, soft);
             c = mix(c0, c1, dc_smooth(-0.9, 0.95, p.y));
             let g = k.z;
             if (g > 0.0) {
                 var hl: f32;
-                if (u.m.x == 3u) {
-                    hl = dc_ellipse_r(p, vec2<f32>(-0.44, -0.46), vec2<f32>(0.27, 0.15), 0.80, -0.60);
-                } else if (u.m.x == 2u) {
-                    hl = dc_ellipse_r(p, vec2<f32>(-0.17, -0.36), vec2<f32>(0.13, 0.24), 0.92, 0.39);
-                } else {
-                    hl = dc_ellipse_r(p, vec2<f32>(-0.3, -0.3), vec2<f32>(0.2, 0.12), 0.8, -0.6);
+                switch (KIND) {
+                    case 3u: { hl = dc_ellipse_r(p, vec2<f32>(-0.44, -0.46), vec2<f32>(0.27, 0.15), 0.80, -0.60); }
+                    case 2u: { hl = dc_ellipse_r(p, vec2<f32>(-0.17, -0.36), vec2<f32>(0.13, 0.24), 0.92, 0.39); }
+                    default: { hl = dc_ellipse_r(p, vec2<f32>(-0.3, -0.3), vec2<f32>(0.2, 0.12), 0.8, -0.6); }
                 }
                 c = mix(c, white, dc_smooth(0.05 + soft, -0.05, hl) * g);
                 c = mix(c, white, dc_smooth(-0.22, 0.0, d) * 0.28 * g);
             }
-            if (u.m.x == 4u) {
-                let vein = dc_smooth(0.10, 0.0, abs(abs(p.x) - 0.16 * (1.0 - p.y))) * 0.10 + dc_smooth(0.06, 0.0, abs(p.x)) * 0.12;
-                c = mix(c, c1, vein * dc_smooth(-0.7, 0.4, p.y));
+            switch (KIND) {
+                case 4u: {
+                    let vein = dc_smooth(0.10, 0.0, abs(abs(p.x) - 0.16 * (1.0 - p.y))) * 0.10 + dc_smooth(0.06, 0.0, abs(p.x)) * 0.12;
+                    c = mix(c, c1, vein * dc_smooth(-0.7, 0.4, p.y));
+                }
+                default: {}
             }
             a = body;
-            let plain = u.m.x == 14u;
+            let plain = KIND == 14u;
             let ow = select(k.x, 0.0, plain);
             if (ow > 0.0) {
                 let o = dc_cover(d - ow, soft);
@@ -2144,7 +2265,7 @@ fn fs_decor(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs_window(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = pos.xy + u.o.xy;
     let p = dc_local(px);
-    let c = dc_cover(dc_sdf(u.m.x, p, u.e) - u.c.x, u.a.w) * u.a.z;
+    let c = dc_cover(dc_sdf(p, u.e) - u.c.x, u.a.w) * u.a.z;
     if (c <= 0.0) {
         discard;
     }
@@ -2322,7 +2443,7 @@ fn dc_flash(px: vec2<f32>) -> Field {
 // `at` は絵の全体の画素。式には、画面の中の位置（画面の外側は `u.x.x` で縮めたもの）を渡す
 fn dc_field(at: vec2<f32>) -> Field {
     let px = wd_near(at);
-    switch (u.m.x) {
+    switch (KIND) {
         case 1u: { return dc_star_tail(px); }
         case 2u: {
             var o = dc_wind(px);
@@ -2811,7 +2932,7 @@ fn sg_puzzle(p: vec2<f32>) -> vec4<f32> {
 fn fs_stage(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = pos.xy + u.o.xy - u.v.xy;
     var o: vec4<f32>;
-    switch (u.m.x) {
+    switch (KIND) {
         case 0u: { o = sg_page(p); }
         case 1u: { o = sg_curtain(p); }
         case 2u: { o = sg_zipper(p); }
@@ -3063,10 +3184,9 @@ fn sg_wash(p: vec2<f32>, incoming: bool) -> vec4<f32> {
 fn fs_mix(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = pos.xy + u.o.xy - u.v.xy;
     var o: vec4<f32>;
-    if (u.m.x == 4u) {
-        o = sg_kaleido(p, u.m.y == 1u);
-    } else {
-        o = sg_wash(p, u.m.y == 1u);
+    switch (KIND) {
+        case 4u: { o = sg_kaleido(p, u.m.y == 1u); }
+        default: { o = sg_wash(p, u.m.y == 1u); }
     }
     if (o.a <= 0.0) {
         discard;
@@ -3471,8 +3591,10 @@ fn fr_pine(p: vec2<f32>, soft: f32, c0: vec3<f32>, c1: vec3<f32>, k: vec4<f32>) 
     let e = 0.5 - max(abs(q.x), abs(q.y));
     var c = mix(c0, c1, dc_smooth(-0.45, 0.60, y + 0.5 * p.x));
     c = mix(c, mix(c0, vec3<f32>(1.0), 0.35), 0.55 * dc_smooth(0.05, 0.40, e) * dc_smooth(0.1, -0.35, q.x + q.y));
-    c = mix(c, c1 * 0.66, 0.85 * dc_smooth(0.11, 0.03, e));
-    c = mix(c, c1 * 0.72, 0.7 * dc_smooth(0.13, 0.08, length(q)));
+    let fine = 5.25 * soft;
+    c = mix(c, c1 * 0.82, 0.45 * dc_smooth(0.24, 0.065, e));
+    c = mix(c, c1 * 0.60, 0.92 * dc_cover(e - 0.065, fine));
+    c = mix(c, c1 * 0.68, 0.85 * dc_cover(length(q) - 0.105, fine));
     o = dc_put(o, c, dc_cover(d, soft));
     return fr_shine(o, p, soft, vec2<f32>(-0.24, 0.06), vec2<f32>(0.07, 0.20), 0.95, 0.31, 0.42);
 }
@@ -3627,10 +3749,10 @@ fn fs_fruit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let k = u.e;
     var o = vec4<f32>(0.0);
     if (k.z > 0.0) {
-        let d = dc_sdf(u.m.x, p, k);
+        let d = dc_sdf(p, k);
         return dc_tone(dc_put(o, c0, dc_cover(d - k.z, soft) * (1.0 - dc_cover(d + soft, soft))) * u.a.z);
     }
-    switch (u.m.x) {
+    switch (KIND) {
         case 20u: { o = fr_citrus(p, soft, soft, c0, c1, k.w); }
         case 21u: {
             if (k.x > 0.5) {
@@ -3882,7 +4004,8 @@ fn fr_scales(px: vec2<f32>) -> Field {
     let c1 = vec3<f32>(0.88, 0.54, 0.14);
     var k = mix(c0, c1, dc_smooth(-0.5, 0.6, l.x - l.y + 0.2));
     k = mix(k, vec3<f32>(1.0, 0.93, 0.62), 0.65 * dc_smooth(0.05, 0.36, e) * dc_smooth(0.15, -0.45, l.x - l.y));
-    k = mix(k, c1 * 0.62, 0.9 * dc_smooth(0.085, 0.02, e));
+    k = mix(k, c1 * 0.80, 0.55 * dc_smooth(0.20, 0.05, e));
+    k = mix(k, c1 * 0.52, dc_cover(e - 0.050, s));
     k = mix(k, vec3<f32>(0.46, 0.58, 0.20), 0.85 * dc_smooth(0.13, 0.09, length(l - vec2<f32>(-0.03, 0.03))));
     k = mix(k, vec3<f32>(1.0, 0.98, 0.84), 0.75 * sin(g1 * DC_TAU * 0.5));
     let a = gold * (1.0 - hole);

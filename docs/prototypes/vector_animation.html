@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>アニメーションの試作</title>
+<style>
+:root { --bg: #1b1b1b; --panel: #242424; --panel2: #2e2e2e; --line: #3a3a3a; --text: #e8e8e8; --weak: #9a9a9a; --on: #0a6ea0; --lemon: #ffd54a; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; background: var(--bg); color: var(--text); font: 13px/1.5 "Yu Gothic UI", "Meiryo", sans-serif; display: grid; grid-template: 44px minmax(0, 1fr) 236px / 54px minmax(0, 1fr) 252px; user-select: none; overflow: hidden; }
+header { grid-column: 1 / 4; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap; }
+header h1 { font-size: 14px; margin: 0 8px 0 0; }
+button, select { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid transparent; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
+button:hover, select:hover { background: #3a3a3a; }
+button.on { background: var(--on); }
+button:disabled { opacity: .4; cursor: default; }
+#tools { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; padding: 6px 5px; overflow-y: auto; }
+#tools button { padding: 4px 0; height: 44px; font-size: 10px; line-height: 1.2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; flex: none; }
+#tools svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+#stage { position: relative; overflow: hidden; background: #111; }
+#stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+#tip { position: absolute; left: 10px; bottom: 8px; color: #bbb; background: #000a; padding: 3px 10px; border-radius: 5px; pointer-events: none; }
+#side { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; padding: 8px 12px 14px; }
+#side h2 { font-size: 13px; margin: 10px 0 4px; padding-bottom: 3px; border-bottom: 1px solid var(--line); }
+#side h2:first-child { margin-top: 0; }
+.row { display: grid; grid-template-columns: 92px 1fr 34px; gap: 6px; align-items: center; margin: 3px 0; }
+.row output { text-align: right; color: var(--weak); font-variant-numeric: tabular-nums; }
+input[type=range] { width: 100%; accent-color: var(--on); }
+.sw { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.sw i { width: 22px; height: 22px; border-radius: 4px; border: 1px solid #0006; cursor: pointer; }
+.sw i.on { outline: 2px solid var(--lemon); }
+.weak { color: var(--weak); font-size: 12px; }
+#sheet { grid-column: 1 / 4; background: var(--panel); border-top: 1px solid var(--line); display: grid; grid-template-rows: 36px 1fr; min-height: 0; }
+#bar { display: flex; align-items: center; gap: 6px; padding: 0 10px; border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap; }
+#bar .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; flex: none; }
+#rows { display: grid; grid-template-columns: 210px 1fr; overflow: auto; min-height: 0; }
+#names { position: sticky; left: 0; background: var(--panel); z-index: 1; border-right: 1px solid var(--line); }
+#names div { height: 24px; display: flex; align-items: center; gap: 6px; padding: 0 8px; cursor: pointer; border-bottom: 1px solid #0003; }
+#names div.on { background: #0a6ea066; }
+#names div:first-child { height: 20px; cursor: default; }
+#names span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#names b { font-weight: normal; opacity: .85; width: 18px; text-align: center; }
+#frames { display: block; }
+dialog { width: min(900px, 92vw); height: 80vh; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+dialog[open] { display: grid; grid-template-rows: auto 1fr auto; gap: 10px; }
+dialog textarea { width: 100%; height: 100%; background: #161616; color: #d7e3ea; border: 1px solid var(--line); font: 12px/1.5 Consolas, monospace; resize: none; user-select: text; }
+</style>
+</head>
+<body>
+<header>
+  <h1>アニメーションの試作</h1>
+  <button data-doc="blank">白紙</button>
+  <button data-doc="jump">見本 1: はねるレモン</button>
+  <button data-doc="wipe">見本 2: 自作のトランジション</button>
+  <span style="flex:1"></span>
+  <button id="undo" title="Ctrl+Z">元に戻す</button><button id="redo" title="Ctrl+Y">やり直し</button>
+  <label class="weak">下に敷く動画 <input type="file" id="under" accept="video/*" style="width:180px"></label>
+  <button id="data">データを見る</button>
+  <label class="weak">HTML の動き <select id="pace" title="垂直同期: 補間の動きを、画面の更新 (60 Hz・144 Hz など) に合わせてなめらかに動かします&#10;設定の FPS: 下の「速さ」で決めた FPS のコマごとに動かします&#10;手描きの絵が切り替わる時刻は、どちらも同じです"><option value="free">垂直同期 (FPS は自由)</option><option value="fixed">設定の FPS に制限</option></select></label>
+  <button id="html">HTML に書き出す</button>
+</header>
+<nav id="tools"></nav>
+<main id="stage"><canvas id="cv"></canvas><canvas id="live"></canvas><div id="tip"></div></main>
+<aside id="side"></aside>
+<section id="sheet">
+  <div id="bar"></div>
+  <div id="rows"><div id="names"></div><canvas id="frames"></canvas></div>
+</section>
+<dialog id="dlg"><div>このアニメーションのデータです。文字だけなので、AI も人も書けます。書き換えて「読み込む」を押すと、絵が変わります</div><textarea spellcheck="false"></textarea><div style="text-align:right"><button id="load">読み込む</button> <button id="close">閉じる</button></div></dialog>
+
+<script id="engine">
+'use strict';
+// ---- 絵を描く部分。HTML への書き出しでも、これをそのまま入れる ----
+const Engine = (() => {
+  const paths = new WeakMap(), byText = new Map(), pool = [];
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const rgba = c => { const h = c.slice(1), n = h.length < 6 ? [...h].map(x => x + x).join('') : h; return [0, 2, 4, 6].map(i => i < n.length ? parseInt(n.slice(i, i + 2), 16) : 255); };
+  const mixColor = (a, b, t) => { const x = rgba(a), y = rgba(b); return '#' + x.map((v, i) => Math.round(lerp(v, y[i], t)).toString(16).padStart(2, '0')).join(''); };
+  const EASE = { linear: t => t, in: t => t * t, out: t => 1 - (1 - t) * (1 - t), in_out: t => t < .5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t) };
+  function ease(e, t) {
+    if (!Array.isArray(e)) return (EASE[e] || EASE.linear)(t);
+    const [x1, y1, x2, y2] = e, f = (a, b, u) => 3 * a * u * (1 - u) * (1 - u) + 3 * b * u * u * (1 - u) + u * u * u;
+    let lo = 0, hi = 1; for (let i = 0; i < 24; i++) { const m = (lo + hi) / 2; f(x1, x2, m) < t ? lo = m : hi = m; }
+    return f(y1, y2, (lo + hi) / 2);
+  }
+  /** 点 [x, y, 太さの割合, ...] を通るなめらかな線を、細かい点の列にする (間隔の違う点でも輪を作らない Catmull-Rom) */
+  function resample(p, step = 3) {
+    const n = p.length / 3, at = i => { i = Math.max(0, Math.min(n - 1, i)) * 3; return [p[i], p[i + 1], p[i + 2]]; }, out = [at(0)];
+    for (let i = 0; i < n - 1; i++) {
+      const a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2), gap = (u, v) => Math.sqrt(Math.hypot(v[0] - u[0], v[1] - u[1])), d1 = gap(a, b), d2 = gap(b, c), d3 = gap(c, d);
+      const c1 = b.slice(), c2 = c.slice();
+      if (d1 > 1e-3 && d2 > 1e-3) for (const k of [0, 1]) c1[k] = (d1 * d1 * c[k] - d2 * d2 * a[k] + (2 * d1 * d1 + 3 * d1 * d2 + d2 * d2) * b[k]) / (3 * d1 * (d1 + d2));
+      if (d3 > 1e-3 && d2 > 1e-3) for (const k of [0, 1]) c2[k] = (d3 * d3 * b[k] - d2 * d2 * d[k] + (2 * d3 * d3 + 3 * d3 * d2 + d2 * d2) * c[k]) / (3 * d3 * (d3 + d2));
+      const m = Math.max(1, Math.ceil(d2 * d2 / step));
+      for (let k = 1; k <= m; k++) { const t = k / m, u = 1 - t, q = j => u * u * u * b[j] + 3 * u * u * t * c1[j] + 3 * u * t * t * c2[j] + t * t * t * c[j]; out.push([q(0), q(1), lerp(b[2], c[2], t)]); }
+    }
+    return out;
+  }
+  /** 太さの変わる線の輪郭 */
+  function outline(points, size) {
+    const path = new Path2D(), r = p => Math.max(.2, p[2] * size / 2), q = resample(points).filter((p, i, a) => !i || Math.hypot(p[0] - a[i - 1][0], p[1] - a[i - 1][1]) > .01);
+    // 区間ごとの横向きの長さ 1 の矢印。ゆるい曲がりでは、となりと平均した向きを両方で使うので、継ぎ目にすき間ができない
+    const side = q.slice(1).map((p, i) => { const L = Math.hypot(p[0] - q[i][0], p[1] - q[i][1]); return [-(p[1] - q[i][1]) / L, (p[0] - q[i][0]) / L]; });
+    const joint = side.map((n, i) => { const m = side[i - 1]; if (!m || n[0] * m[0] + n[1] * m[1] < .94) return null; const v = [n[0] + m[0], n[1] + m[1]], L = Math.hypot(...v); return [v[0] / L, v[1] / L]; });
+    q.forEach((p, i) => {
+      const R = r(p);
+      if (i < side.length) { const o = q[i + 1], S = r(o), m = joint[i] || side[i], n = joint[i + 1] || side[i]; path.moveTo(p[0] - m[0] * R, p[1] - m[1] * R); path.lineTo(o[0] - n[0] * S, o[1] - n[1] * S); path.lineTo(o[0] + n[0] * S, o[1] + n[1] * S); path.lineTo(p[0] + m[0] * R, p[1] + m[1] * R); path.closePath(); }
+      if (!joint[i]) { path.moveTo(p[0] + R, p[1]); path.arc(p[0], p[1], R, 0, Math.PI * 2); path.closePath(); }
+    });
+    return path;
+  }
+  function pathOf(it) {
+    let p = paths.get(it);
+    if (!p) {
+      if (it.type === 'stroke') p = outline(it.points, it.size);
+      else { p = byText.get(it.d); if (!p) { p = new Path2D(it.d); if (byText.size > 4000) byText.clear(); byText.set(it.d, p); } }
+      paths.set(it, p);
+    }
+    return p;
+  }
+  const NUM = { x: 0, y: 0, scale_x: 1, scale_y: 1, rotation: 0, opacity: 1, size: 0, frame: 0 };
+  const words = new Map(), split = d => { let v = words.get(d); if (!v) words.set(d, v = d.match(/[A-Za-z]|-?[\d.]+(?:e-?\d+)?/g)); return v; };
+  /** 2 つのキーの間の絵。id が同じものどうしをつなぐ (動き・形・色) */
+  function mix(a, b, t, tw) {
+    const o = { ...a };
+    for (const k in NUM) if (k in a || k in b) o[k] = lerp(a[k] ?? NUM[k], b[k] ?? NUM[k], t);
+    if (tw.spin) o.rotation = (o.rotation || 0) + 360 * tw.spin * t;
+    if (a.play === 'still') o.frame = a.frame;
+    if (a.color && b.color) o.color = mixColor(a.color, b.color, t);
+    if (typeof a.fill === 'string' && typeof b.fill === 'string') o.fill = mixColor(a.fill, b.fill, t);
+    if (a.points && b.points && a.points.length === b.points.length) o.points = a.points.map((v, i) => lerp(v, b.points[i], t));
+    if (a.d && b.d && a.d !== b.d) { const u = split(a.d), v = split(b.d); if (u.length === v.length) o.d = u.map((s, i) => isNaN(s) ? s : +lerp(+s, +v[i], t).toFixed(2)).join(' '); }
+    return o;
+  }
+  /** レイヤーの、フレーム f の絵 (次のキーまで続く) */
+  function itemsAt(layer, f) {
+    let i = -1; layer.cels.forEach((c, k) => { if (c.at <= f + 1e-6) i = k; });
+    if (i < 0) return null;
+    const c = layer.cels[i], n = layer.cels[i + 1];
+    if (!c.tween || !n) return { cel: c, items: c.items };
+    const t = ease(c.tween.ease, (f - c.at) / (n.at - c.at));
+    return { cel: c, items: c.items.map(it => { const j = it.id && n.items.find(x => x.id === it.id); return j ? mix(it, j, t, c.tween) : it; }) };
+  }
+  const matrix = it => { const [ox, oy] = it.origin || [0, 0]; return new DOMMatrix().translate((it.x || 0) + ox, (it.y || 0) + oy).rotate(it.rotation || 0).scale(it.scale_x ?? 1, it.scale_y ?? 1).translate(-ox, -oy); };
+  const world = (it, now, deep = 0) => { const p = it.parent && deep < 16 && now.get(it.parent); return p ? world(p, now, deep + 1).multiply(matrix(it)) : matrix(it); };
+  const paint = (g, f) => {
+    if (typeof f === 'string') return f;
+    const l = f.type === 'radial' ? g.createRadialGradient(...f.from, 0, ...f.from, Math.hypot(f.to[0] - f.from[0], f.to[1] - f.from[1])) : g.createLinearGradient(...f.from, ...f.to);
+    for (const [t, c] of f.stops) l.addColorStop(t, c); return l;
+  };
+  function drawItem(g, A, it, t, f, cel, now, o) {
+    g.save();
+    const m = world(it, now); g.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+    g.globalAlpha *= it.opacity ?? 1;
+    if (it.erase) g.globalCompositeOperation = 'destination-out';
+    if (it.type === 'stroke') { g.fillStyle = it.color; g.fill(pathOf(it)); }
+    else if (it.type === 'path') {
+      const p = pathOf(it);
+      if (it.fill) { g.fillStyle = paint(g, it.fill); g.fill(p, it.rule || 'nonzero'); }
+      if (it.line) { g.strokeStyle = it.line.color; g.lineWidth = it.line.width; g.lineJoin = g.lineCap = 'round'; g.stroke(p); }
+    } else if (it.type === 'symbol') {
+      // くり返しは、外側の時間のまま進む (口パクとまばたきの周期が、体の動きの周期に縛られない)
+      const s = A.symbols.find(s => s.id === it.symbol), at = it.frame || 0;
+      if (s) draw(g, A, s.id, it.play === 'still' ? at : it.play === 'once' ? Math.min(s.length - 1, f - cel.at + at) : t * (it.speed || 1) + at, o);
+    } else if (it.type === 'text') { g.font = `${it.weight || 700} ${it.size}px ${it.font || '"Yu Gothic UI", sans-serif'}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = it.color; if (it.line) { g.strokeStyle = it.line.color; g.lineWidth = it.line.width * 2; g.lineJoin = 'round'; g.strokeText(it.text, 0, 0); } g.fillText(it.text, 0, 0); }
+    else if (it.type === 'input') { const v = o.inputs?.[it.which]; if (typeof v === 'function') v(g, A); else if (v) g.drawImage(v, 0, 0, A.width, A.height); }
+    g.restore();
+  }
+  function sheet(g) { const c = pool.pop() || document.createElement('canvas'); if (c.width !== g.canvas.width || c.height !== g.canvas.height) { c.width = g.canvas.width; c.height = g.canvas.height; } const h = c.getContext('2d'); h.setTransform(1, 0, 0, 1, 0, 0); h.globalAlpha = 1; h.globalCompositeOperation = 'source-over'; h.clearRect(0, 0, c.width, c.height); return h; }
+  function drawLayer(g, A, sym, l, t, f, now, o) {
+    const r = itemsAt(l, f); if (!r || !r.items.length) return;
+    const each = h => { for (const it of r.items) drawItem(h, A, it, t, f, r.cel, now, o); };
+    const mask = l.mask && sym.layers.find(m => m.id === l.mask);
+    if (!mask && (l.opacity ?? 1) === 1 && !l.blend && !r.items.some(i => i.erase)) return each(g);
+    const h = sheet(g); h.setTransform(g.getTransform()); each(h);
+    if (mask) { const k = sheet(g); k.setTransform(g.getTransform()); const q = itemsAt(mask, f); if (q) for (const it of q.items) drawItem(k, A, it, t, f, q.cel, now, o); h.setTransform(1, 0, 0, 1, 0, 0); h.globalCompositeOperation = l.mask_invert ? 'destination-out' : 'destination-in'; h.drawImage(k.canvas, 0, 0); pool.push(k.canvas); }
+    g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha *= l.opacity ?? 1; if (l.blend) g.globalCompositeOperation = l.blend; g.drawImage(h.canvas, 0, 0); g.restore(); pool.push(h.canvas);
+  }
+  /** シンボル id の、時刻 t (フレーム) の絵 */
+  function draw(g, A, id, t, o = {}) {
+    const sym = A.symbols.find(s => s.id === id), f = ((t % sym.length) + sym.length) % sym.length, now = new Map(), masks = new Set(sym.layers.map(l => l.mask));
+    for (const l of sym.layers) for (const it of itemsAt(l, f)?.items || []) if (it.id) now.set(it.id, it);
+    for (const l of sym.layers) if (!l.hidden && !masks.has(l.id)) drawLayer(g, A, sym, l, t, f, now, o);
+  }
+  /** キャンバスが占める、画面の実際のピクセル数を知らせる (始めと、窓の大きさ・拡大率・モニターが変わるたび)。
+      この数のまま描けば、画面に出すときに引き延ばされないので、ぼやけない */
+  function sharp(canvas, then) {
+    const tell = (w, h) => then(Math.max(1, w), Math.max(1, h));
+    const rough = () => { const r = canvas.getBoundingClientRect(), k = devicePixelRatio || 1; tell(Math.round(r.width * k), Math.round(r.height * k)); };
+    // 拡大率 125% や 150% では、計算だけだと 1 ピクセルずれることがある。正確な数を教えてくれるブラウザーでは、それを使う
+    try { new ResizeObserver(e => { const b = e[0].devicePixelContentBoxSize[0]; tell(b.inlineSize, b.blockSize); }).observe(canvas, { box: 'device-pixel-content-box' }); }
+    catch { rough(); addEventListener('resize', rough); }
+  }
+  return { draw, itemsAt, outline, resample, pathOf, matrix, world, drawItem, sheet, pool, lerp, sharp };
+})();
+</script>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id), clamp = (v, a, b) => Math.max(a, Math.min(b, v)), round = v => Math.round(v * 10) / 10;
+let uid = 1; const newId = p => p + (uid++).toString(36) + Math.random().toString(36).slice(2, 5);
+
+// ---- 見本 (AI がデータだけで書いた絵) ----
+function blank() {
+  return { format: 'ltv-animation', version: 1, name: '白紙', width: 1920, height: 1080, frame_rate: 24, root: 'main', symbols: [{ id: 'main', name: 'ステージ', length: 48, layers: [
+    { id: 'l_fill', name: '塗り', cels: [{ at: 0, items: [] }] }, { id: 'l_line', name: '線', cels: [{ at: 0, items: [] }] }] }] };
+}
+function jump() {
+  const ink = '#4a3416', st = (points, size, id, more) => ({ type: 'stroke', ...(id && { id }), color: ink, size, points, ...more }), pa = (d, fill, more) => ({ type: 'path', d, fill, ...more });
+  const hill = (y, h) => { let d = `M 0 1080 L 0 ${y}`; for (let i = 0; i < 4; i++) d += ` C ${i * 960 + 240} ${y - h} ${i * 960 + 720} ${y + h} ${(i + 1) * 960} ${y}`; return d + ' L 3840 1080 Z'; };
+  const cloud = 'M -150 40 C -210 40 -210 -30 -150 -30 C -140 -90 -50 -100 -30 -55 C 10 -110 110 -90 105 -30 C 170 -40 185 40 120 40 Z';
+  const arm = (id, x, y) => ({ id, type: 'symbol', symbol: 'arm', x, y, parent: 'body' });
+  const tuft = (x, y) => st([x - 14, y - 26, .2, x - 4, y, .9, x, y, 1, x + 2, y - 34, .2, x + 6, y, .9, x + 18, y - 22, .2], 9, null, { color: '#3f9a4b' });
+  const keys = (list, make) => list.map(([at, v, e], i) => ({ at, items: [make(v)], ...(i < list.length - 1 && { tween: { ease: e || 'in_out' } }) }));
+  return { format: 'ltv-animation', version: 1, name: 'はねるレモン', width: 1920, height: 1080, frame_rate: 24, root: 'main', symbols: [
+    { id: 'main', name: 'ステージ', length: 96, layers: [
+      { id: 'sky', name: '空', cels: [{ at: 0, items: [pa('M 0 0 L 1920 0 L 1920 1080 L 0 1080 Z', { type: 'linear', from: [0, 0], to: [0, 900], stops: [[0, '#6cc4f5'], [1, '#e6f9ff']] })] }] },
+      { id: 'sun', name: '太陽', cels: [{ at: 0, tween: { ease: 'linear', spin: .25 }, items: [{ id: 'sun1', type: 'symbol', symbol: 'sun', x: 1560, y: 230 }] }, { at: 96, items: [{ id: 'sun1', type: 'symbol', symbol: 'sun', x: 1560, y: 230 }] }] },
+      { id: 'cloud', name: '雲', cels: [[0, 260, 960], [96, 100, 800]].map(([at, a, b], i) => ({ at, ...(!i && { tween: { ease: 'linear' } }), items: [{ ...pa(cloud, '#ffffffee'), id: 'c1', x: a, y: 220, scale_x: 1.2, scale_y: 1.2 }, { ...pa(cloud, '#ffffffcc'), id: 'c2', x: b, y: 150, scale_x: .8, scale_y: .8 }] })) },
+      { id: 'far', name: '遠くの丘', cels: [[0, 0], [96, -960]].map(([at, x], i) => ({ at, ...(!i && { tween: { ease: 'linear' } }), items: [{ ...pa(hill(720, 120), '#a5dd92'), id: 'h1', x }] })) },
+      { id: 'near', name: '地面', cels: [[0, 0], [96, -1920]].map(([at, x], i) => ({ at, ...(!i && { tween: { ease: 'linear' } }), items: [{ ...pa(hill(890, 40), '#6cc26a'), id: 'g1', x }] })) },
+      { id: 'grass', name: '草', cels: [[0, 0], [96, -1920]].map(([at, x], i) => ({ at, ...(!i && { tween: { ease: 'linear' } }), items: [{ id: 'gr', type: 'symbol', symbol: 'grass', x, y: 0 }] })) },
+      { id: 'shade', name: '影', cels: keys([[0, 1.1], [11, .55], [24, 1.1], [35, .55], [48, 1.1], [59, .55], [72, 1.1], [83, .55], [96, 1.1]], s => ({ ...pa('M -190 0 C -190 -34 190 -34 190 0 C 190 34 -190 34 -190 0 Z', '#2f7a3a55'), id: 'sh', x: 900, y: 905, scale_x: s, scale_y: s })) },
+      { id: 'hero', name: 'レモン', cels: [0, 24, 48, 72, 96].flatMap(b => [[b, 690, 1.16, .84, 'out'], [b + 4, 610, .92, 1.1, 'out'], [b + 11, 330, 1, 1, 'in'], [b + 20, 610, .94, 1.08, 'in']]).filter(k => k[0] <= 96).map(([at, y, sx, sy, e]) => ({ at, tween: { ease: e }, items: [{ id: 'lemon', type: 'symbol', symbol: 'lemon', x: 900, y, scale_x: sx, scale_y: sy, origin: [0, 190] }] })) },
+      { id: 'title', name: '題', cels: [{ at: 0, tween: { ease: [.3, 1.6, .5, 1] }, items: [{ id: 'ti', type: 'text', text: 'はねるレモン', size: 120, color: '#ff8a3d', line: { color: '#ffffff', width: 14 }, x: 960, y: -120, rotation: -6 }] }, { at: 16, items: [{ id: 'ti', type: 'text', text: 'はねるレモン', size: 120, color: '#ff8a3d', line: { color: '#ffffff', width: 14 }, x: 960, y: 130, rotation: 0 }] }] }] },
+    { id: 'lemon', name: 'レモン', length: 24, layers: [
+      { id: 'feet', name: '足', cels: [[0, 0], [11, 34], [24, 0]].map(([at, k], i) => ({ at, ...(i < 2 && { tween: { ease: 'in_out' } }), items: [st([-70, 120, 1, -78, 175 - k, 1, -112 - k, 196 - k / 2, 1.1], 20, 'f1'), st([70, 120, 1, 78, 175 - k, 1, 112 + k, 196 - k / 2, 1.1], 20, 'f2')] })) },
+      { id: 'armb', name: '後ろの腕', cels: [[0, 60], [11, -70], [24, 60]].map(([at, rotation], i) => ({ at, ...(i < 2 && { tween: { ease: 'in_out' } }), items: [{ ...arm('ar', 165, 10), rotation: -rotation - 40, scale_x: 1 }] })) },
+      { id: 'body', name: 'からだ', cels: [{ at: 0, items: [{ id: 'body', type: 'symbol', symbol: 'fruit' }] }] },
+      { id: 'eyes', name: '目', cels: [{ at: 0, items: [{ id: 'e1', type: 'symbol', symbol: 'eye', x: -62, y: -14, parent: 'body' }, { id: 'e2', type: 'symbol', symbol: 'eye', x: 66, y: -14, parent: 'body' }] }] },
+      { id: 'mouth', name: '口', cels: [{ at: 0, items: [{ id: 'm', type: 'symbol', symbol: 'mouth', x: 2, y: 52, parent: 'body', play: 'still', frame: 0 }] }, { at: 6, items: [{ id: 'm', type: 'symbol', symbol: 'mouth', x: 2, y: 52, parent: 'body', play: 'still', frame: 1 }] }, { at: 18, items: [{ id: 'm', type: 'symbol', symbol: 'mouth', x: 2, y: 52, parent: 'body', play: 'still', frame: 2 }] }] },
+      { id: 'armf', name: '手前の腕', cels: [[0, 60], [11, -70], [24, 60]].map(([at, rotation], i) => ({ at, ...(i < 2 && { tween: { ease: 'in_out' } }), items: [{ ...arm('al', -165, 10), rotation: rotation + 40, scale_x: -1 }] })) }] },
+    { id: 'fruit', name: '実', length: 1, layers: [{ id: 'b', name: '実', cels: [{ at: 0, items: [
+      pa('M -204 6 C -214 -14 -192 -40 -166 -58 C -118 -128 -58 -150 4 -150 C 74 -150 128 -124 164 -64 C 186 -46 214 -30 218 -4 C 220 14 196 26 182 40 C 158 72 146 92 118 112 C 82 140 42 150 0 150 C -66 150 -128 122 -164 58 C -180 42 -198 28 -204 6 Z', { type: 'radial', from: [-50, -60], to: [190, 140], stops: [[0, '#fff28a'], [.55, '#ffd93b'], [1, '#f2a91f']] }),
+      st([-204, 6, .5, -192, -36, .8, -166, -58, .7, -90, -132, 1, 4, -150, .7, 100, -128, .9, 164, -64, .6, 206, -32, .9, 218, -4, 1, 182, 40, .8, 118, 112, 1.1, 0, 150, 1.3, -100, 122, 1.1, -164, 58, .8, -196, 28, .8, -204, 6, .5], 15),
+      st([-120, -70, .1, -96, -98, 1, -56, -118, .1], 16, null, { color: '#ffffffcc' }), st([104, 60, .3, 110, 62, .8, 116, 60, .3], 10, null, { color: '#d8931f' }), st([-118, 66, .3, -112, 68, .8, -106, 64, .3], 10, null, { color: '#d8931f' }), st([20, 112, .3, 27, 114, .8, 34, 112, .3], 10, null, { color: '#d8931f' }),
+      pa('M 10 -148 C 30 -210 110 -224 150 -196 C 120 -152 62 -134 10 -148 Z', '#63bd4d'), st([10, -148, .3, 60, -196, .9, 150, -196, .4, 96, -152, .9, 10, -148, .3], 11), st([14, -149, .3, 70, -176, .7, 122, -192, .2], 8),
+      pa('M -128 42 C -128 24 -84 24 -84 42 C -84 60 -128 60 -128 42 Z', '#ff8f5a88'), pa('M 88 42 C 88 24 132 24 132 42 C 132 60 88 60 88 42 Z', '#ff8f5a88')] }] }] },
+    { id: 'eye', name: '目', length: 74, layers: [{ id: 'e', name: '目', cels: [
+      { at: 0, items: [pa('M -15 0 C -15 -32 15 -32 15 0 C 15 30 -15 30 -15 0 Z', ink), pa('M -8 -10 C -8 -20 4 -20 4 -10 C 4 -1 -8 -1 -8 -10 Z', '#ffffff')] }, { at: 66, items: [st([-15, 0, .7, 0, 8, 1, 15, 0, .7], 14)] }, { at: 68, items: [st([-17, 6, .5, 0, 12, 1, 17, 6, .5], 9)] }, { at: 72, items: [st([-15, 0, .7, 0, 8, 1, 15, 0, .7], 14)] }] }] },
+    { id: 'mouth', name: '口', length: 3, layers: [{ id: 'm', name: '口', cels: [
+      { at: 0, items: [st([-30, -4, .4, 0, 14, 1, 30, -4, .4], 12)] },
+      { at: 1, items: [pa('M -30 -8 C -14 -2 14 -2 30 -8 C 32 34 -32 34 -30 -8 Z', '#c8443a'), pa('M -16 18 C -8 8 12 8 18 16 C 8 28 -8 28 -16 18 Z', '#ff9a8a'), st([-31, -9, .5, 0, -2, 1, 31, -9, .5], 9)] },
+      { at: 2, items: [pa('M -13 6 C -13 -12 13 -12 13 6 C 13 24 -13 24 -13 6 Z', '#c8443a', { line: { color: ink, width: 7 } })] }] }] },
+    { id: 'arm', name: '腕', length: 1, layers: [{ id: 'a', name: '腕', cels: [{ at: 0, items: [st([0, 0, 1, 38, 14, .9, 70, 40, 1], 18), pa('M 62 40 C 58 18 96 16 98 40 C 98 62 66 64 62 40 Z', '#ffffff', { line: { color: ink, width: 7 } })] }] }] },
+    { id: 'sun', name: '太陽', length: 1, layers: [{ id: 's', name: '太陽', cels: [{ at: 0, items: [...Array(8)].map((_, i) => ({ ...st([0, -118, .3, 0, -142, 1, 0, -176, .2], 26, null, { color: '#ffd13b' }), rotation: i * 45 })).concat(pa('M -92 0 C -92 -122 92 -122 92 0 C 92 122 -92 122 -92 0 Z', { type: 'radial', from: [-20, -30], to: [80, 70], stops: [[0, '#fff3a6'], [1, '#ffc93a']] })) }] }] },
+    { id: 'grass', name: '草', length: 1, layers: [{ id: 'g', name: '草', cels: [{ at: 0, items: [120, 540, 830, 1300, 1700].flatMap((x, i) => [0, 1920].map(o => tuft(x + o, 930 + i * 53 % 110))) }] }] }] };
+}
+function wipe() {
+  const drop = 'M 0 -120 C 40 -60 90 -10 90 50 C 90 110 45 150 0 150 C -45 150 -90 110 -90 50 C -90 -10 -40 -60 0 -120 Z';
+  const lemon = 'M -204 6 C -214 -14 -192 -40 -166 -58 C -118 -128 -58 -150 4 -150 C 74 -150 128 -124 164 -64 C 186 -46 214 -30 218 -4 C 220 14 196 26 182 40 C 158 72 146 92 118 112 C 82 140 42 150 0 150 C -66 150 -128 122 -164 58 C -180 42 -198 28 -204 6 Z';
+  const grow = (fill, late) => [{ at: late, tween: { ease: 'in' }, items: [{ id: 'w', type: 'path', d: lemon, fill, x: 960, y: 540, scale_x: .01, scale_y: .01, rotation: -60 }] }, { at: 34 + late, items: [{ id: 'w', type: 'path', d: lemon, fill, x: 960, y: 540, scale_x: 9, scale_y: 9, rotation: 20 }] }];
+  return { format: 'ltv-animation', version: 1, kind: 'transition', name: 'レモンの窓', width: 1920, height: 1080, frame_rate: 24, root: 'main', symbols: [{ id: 'main', name: 'トランジション', length: 48, layers: [
+    { id: 'from', name: '前の映像', cels: [{ at: 0, items: [{ type: 'input', which: 'from' }] }] },
+    { id: 'ring', name: '縁取り (黄)', cels: grow('#ffd93b', 0) },
+    { id: 'shape', name: '窓の形 (マスク)', cels: grow('#000000', 5) },
+    { id: 'to', name: '次の映像', mask: 'shape', cels: [{ at: 0, items: [{ type: 'input', which: 'to' }] }] },
+    { id: 'drops', name: 'しずく', cels: [{ at: 4, tween: { ease: 'out' }, items: [...Array(12)].map((_, i) => ({ id: 'd' + i, type: 'path', d: drop, fill: '#fff3a6', x: 960, y: 540, scale_x: .2, scale_y: .2, rotation: i * 30 + 180 })) }, { at: 34, items: [...Array(12)].map((_, i) => ({ id: 'd' + i, type: 'path', d: drop, fill: '#fff3a600', x: 960 + Math.sin(-i * Math.PI / 6) * -1100, y: 540 - Math.cos(i * Math.PI / 6) * 800, scale_x: .5, scale_y: .5, rotation: i * 30 + 180 })) }] }] }] };
+}
+// トランジションの見本の「前の映像」「次の映像」。画像ではなく描く関数なので、どの大きさでもぼやけない。書き出した HTML にも、このまま入れる
+const PICTURES = { from: ['前の映像', '#31507a', '#8ab6d6'], to: ['次の映像', '#7a3d5c', '#f0b7a4'] };
+const pictures = list => Object.fromEntries(Object.entries(list).map(([k, [name, a, b]]) => [k, (g, A) => {
+  g.save(); g.scale(A.width / 960, A.height / 540); g.beginPath(); g.rect(0, 0, 960, 540); g.clip();
+  const l = g.createLinearGradient(0, 0, 960, 540); l.addColorStop(0, a); l.addColorStop(1, b); g.fillStyle = l; g.fillRect(0, 0, 960, 540);
+  g.fillStyle = '#ffffff22'; for (let i = 0; i < 9; i++) { g.beginPath(); g.arc(80 + i * 110, 120 + (i * 137) % 330, 30 + i * 9, 0, 7); g.fill(); }
+  g.fillStyle = '#fff'; g.font = '700 76px "Yu Gothic UI", sans-serif'; g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.fillText(name, 480, 295); g.restore();
+}]));
+const inputs = pictures(PICTURES);
+
+// ---- 状態 ----
+let A = blank(), undo = [], redo = [];
+const S = { sym: 'main', layer: 'l_line', frame: 0, tool: 'brush', color: '#1b2146', size: 12, stab: 40, way: 'after', inn: 25, out: 35, speed: 0, pen: true, gap: 2, onion: true, prev: 2, next: 1, koma: 2, pace: 'free', play: false, sel: null, view: null, under: null };
+const sym = () => A.symbols.find(s => s.id === S.sym), layer = () => sym().layers.find(l => l.id === S.layer) || sym().layers.at(-1);
+const celAt = (l, f) => l.cels.filter(c => c.at <= f).at(-1);
+const copy = a => ({ ...a, symbols: a.symbols.map(s => ({ ...s, layers: s.layers.map(l => ({ ...l, cels: l.cels.map(c => ({ ...c, items: [...c.items] })) })) })) });
+function edit(fn) { undo.push(A); if (undo.length > 200) undo.shift(); redo = []; A = copy(A); fn(); panel(); refresh(); }
+function step(from, to) { if (!from.length) return; to.push(A); A = from.pop(); if (!A.symbols.some(s => s.id === S.sym)) S.sym = A.root; S.sel = null; panel(); refresh(); }
+/** 今のレイヤーの、今のフレームの絵 (なければ作る) */
+function cel() { const l = layer(); let c = celAt(l, S.frame); if (!c) { c = { at: S.frame, items: [] }; l.cels.push(c); l.cels.sort((a, b) => a.at - b.at); } return c; }
+
+// ---- 画面 ----
+const cv = $('cv'), live = $('live'), g = cv.getContext('2d'), lg = live.getContext('2d');
+/** 全体が入る大きさで見せる */
+function home() { const z = Math.min(cv.width / (A.width + 80), cv.height / (A.height + 80)); S.view = { z, x: (cv.width - A.width * z) / 2, y: (cv.height - A.height * z) / 2 }; render(); }
+const put = c => c.setTransform(S.view.z, 0, 0, S.view.z, S.view.x, S.view.y);
+let dirty = false; function refresh() { if (!dirty) { dirty = true; requestAnimationFrame(() => { dirty = false; render(); }); } }
+function render() {
+  g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, cv.width, cv.height); put(g);
+  g.fillStyle = A.kind === 'transition' ? '#000' : '#fff'; g.fillRect(0, 0, A.width, A.height);
+  if (S.under) { const w = S.under.videoWidth, h = S.under.videoHeight; if (w) { const k = Math.min(A.width / w, A.height / h); g.globalAlpha = .55; g.drawImage(S.under, (A.width - w * k) / 2, (A.height - h * k) / 2, w * k, h * k); g.globalAlpha = 1; } }
+  if (S.onion && !S.play) onion();
+  g.save(); g.beginPath(); if (!S.play) g.rect(-1e4, -1e4, 2e4, 2e4); else g.rect(0, 0, A.width, A.height); g.clip();
+  Engine.draw(g, A, S.sym, S.frame, { inputs }); g.restore();
+  g.strokeStyle = '#888'; g.lineWidth = 1 / S.view.z; g.strokeRect(0, 0, A.width, A.height);
+  const it = S.sel && cel().items.find(i => i.id === S.sel);
+  if (it && !S.play) { g.save(); const m = Engine.matrix(it); g.transform(m.a, m.b, m.c, m.d, m.e, m.f); if (it.type === 'stroke') { g.fillStyle = '#ff8a00'; const q = it.points; for (let i = 0; i < q.length; i += 3) { g.beginPath(); g.arc(q[i], q[i + 1], 3.5 / S.view.z, 0, 7); g.fill(); } } else if (it.d) { g.strokeStyle = '#ff8a00'; g.lineWidth = 2 / S.view.z; g.stroke(Engine.pathOf(it)); } g.restore(); }
+  frames();
+}
+/** 前後の絵を、色を付けて透かす */
+function onion() {
+  const l = layer(); if (l.hidden) return; const i = l.cels.indexOf(celAt(l, S.frame));
+  for (const [n, dir, color] of [[S.prev, -1, '#2a7de1'], [S.next, 1, '#e2711d']]) for (let k = n; k >= 1; k--) {
+    const c = l.cels[i + dir * k]; if (!c || !c.items.length || c.at >= sym().length) continue;
+    const h = Engine.sheet(g); h.setTransform(g.getTransform()); for (const it of c.items) Engine.drawItem(h, A, it, c.at, c.at, c, new Map(), { inputs });
+    h.setTransform(1, 0, 0, 1, 0, 0); h.globalCompositeOperation = 'source-in'; h.fillStyle = color; h.fillRect(0, 0, h.canvas.width, h.canvas.height);
+    g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = .34 / k; g.drawImage(h.canvas, 0, 0); g.restore(); Engine.pool.push(h.canvas);
+  }
+}
+
+// ---- 線を描く: 手ぶれ補正・入り抜き・筆圧 ----
+// 補正のしかた: after = 遅れずに描いて、通ったあとの線を整える / pull = 線がポインターを追いかける
+let drag = null;
+const toStage = e => { const r = cv.getBoundingClientRect(), k = cv.width / r.width; return [((e.clientX - r.left) * k - S.view.x) / S.view.z, ((e.clientY - r.top) * k - S.view.y) / S.view.z]; };
+function follow(d, now) {
+  const dt = Math.min(60, now - d.t); d.t = now; if (dt <= 0) return;
+  const a = S.stab ? 1 - Math.exp(-dt / (S.stab * 1.3)) : 1, b = 1 - Math.exp(-dt / 28), [x, y, k] = d.cur;
+  const n = [x + (d.raw[0] - x) * a, y + (d.raw[1] - y) * a, k + (d.raw[2] - k) * b], moved = Math.hypot(n[0] - x, n[1] - y);
+  if (S.speed && !d.pressure) { const v = moved / dt, want = clamp(1 - v * S.speed / 260, .25, 1); d.fast += (want - d.fast) * .25; }
+  d.cur = n; const last = d.pts.at(-1); if (Math.hypot(n[0] - last[0], n[1] - last[1]) > .7 / S.view.z) d.pts.push([n[0], n[1], n[2] * d.fast]);
+}
+/** 動かした跡 [x, y, 太さ, 時刻] を、前後の時刻と混ぜてなめらかにする (両端は動かさない)。止まっていた時間は短く数える */
+function settle(raw) {
+  const n0 = raw.length; if (n0 < 3) return raw.map(p => p.slice(0, 3));
+  const at = [0]; for (let i = 1; i < n0; i++) at.push(at[i - 1] + Math.min(40, Math.max(.5, raw[i][3] - raw[i - 1][3])));
+  const step = 4, n = Math.max(2, Math.ceil(at.at(-1) / step)), even = []; for (let i = 0, j = 0; i <= n; i++) { const t = at.at(-1) * i / n; while (j < n0 - 2 && at[j + 1] < t) j++; const u = clamp((t - at[j]) / (at[j + 1] - at[j]), 0, 1); even.push([0, 1, 2].map(k => Engine.lerp(raw[j][k], raw[j + 1][k], u))); }
+  const blur = (ms, ks) => { const s = ms / step; if (s < .3) return; const r = Math.ceil(s * 3), w = [...Array(r + 1)].map((_, i) => Math.exp(-i * i / (2 * s * s))), a = even.map(p => p.slice()), get = (i, k) => i < 0 ? 2 * a[0][k] - a[Math.min(n, -i)][k] : i > n ? 2 * a[n][k] - a[Math.max(0, 2 * n - i)][k] : a[i][k];
+    for (let i = 0; i <= n; i++) for (const k of ks) { let v = a[i][k], m = 1; for (let j = 1; j <= r; j++) { v += (get(i - j, k) + get(i + j, k)) * w[j]; m += 2 * w[j]; } even[i][k] = v / m; } };
+  blur(S.stab * .8, [0, 1]); blur(22, [2]); return even.map(p => [p[0], p[1], Math.max(.02, p[2])]);
+}
+/** 描いている線の、今の形 */
+function shape(d) {
+  if (S.way === 'pull') return [...d.pts, [d.cur[0], d.cur[1], d.pts.at(-1)[2]]];
+  const q = settle(d.trail); if (S.speed && !d.pressure) { let f = 1; for (let i = 1; i < q.length; i++) { f += (clamp(1 - Math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]) / 4 * S.speed / 260, .25, 1) - f) * .12; q[i][2] *= f; } } return q;
+}
+function taper(pts, done) {
+  const at = [0]; for (let i = 1; i < pts.length; i++) at.push(at[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const all = at.at(-1) || 1, a = Math.min(all * S.inn / 100, 260), b = done ? Math.min(all * S.out / 100, 340) : 0, up = t => .06 + .94 * Math.sin(clamp(t, 0, 1) * Math.PI / 2);
+  return pts.map((p, i) => [p[0], p[1], p[2] * (a ? up(at[i] / a) : 1) * (b ? up((all - at[i]) / b) : 1)]);
+}
+/** 形が変わらない点を省く (太さの違いも見る) */
+function thin(pts, tol, size) {
+  const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1; const todo = [[0, pts.length - 1]];
+  while (todo.length) { const [a, b] = todo.pop(); let far = 0, at = -1; const [ax, ay, ak] = pts[a], [bx, by, bk] = pts[b], L = Math.hypot(bx - ax, by - ay) || 1e-6;
+    for (let i = a + 1; i < b; i++) { const [x, y, k] = pts[i], t = clamp(((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / (L * L), 0, 1), d = Math.max(Math.hypot(x - ax - (bx - ax) * t, y - ay - (by - ay) * t), Math.abs(k - Engine.lerp(ak, bk, t)) * size * .35); if (d > far) { far = d; at = i; } }
+    if (far > tol) { keep[at] = 1; todo.push([a, at], [at, b]); } }
+  return pts.filter((_, i) => keep[i]);
+}
+const flat = pts => pts.flatMap(p => [round(p[0]), round(p[1]), Math.round(p[2] * 100) / 100]);
+function down(e) {
+  try { live.setPointerCapture(e.pointerId); } catch {} const p = toStage(e), pressure = S.pen && e.pointerType === 'pen';
+  if (S.play) toggle();
+  if (e.button === 1 || S.space || S.tool === 'hand') { drag = { kind: 'pan', x: e.clientX, y: e.clientY, v: { ...S.view } }; return; }
+  if (e.button > 1) return;
+  if (S.tool === 'fill') return fill(p);
+  if (S.tool === 'pick') { const c = g.getImageData(...[e.clientX, e.clientY].map((v, i) => (v - cv.getBoundingClientRect()[i ? 'top' : 'left']) * cv.width / cv.clientWidth), 1, 1).data; S.color = '#' + [...c].slice(0, 3).map(v => v.toString(16).padStart(2, '0')).join(''); panel(); return; }
+  if (S.tool === 'select') { const items = cel().items, hit = [...items].reverse().find(i => i.type !== 'symbol' && over(i, p)); S.sel = hit ? (hit.id ||= newId('i')) : null; drag = hit && { kind: 'move', p, it: hit, first: true }; refresh(); return; }
+  if (S.tool === 'width') { drag = { kind: 'width', thin: e.altKey || e.button === 2, first: true }; return widen(p); }
+  if (S.tool === 'point') { (S.points ||= []).push([...p, 1]); return preview(); }
+  const k = pressure ? e.pressure : 1; drag = { kind: 'line', erase: S.tool === 'erase' || !!(e.buttons & 32), pressure, raw: [...p, k], cur: [...p, k], pts: [[...p, k]], trail: [[...p, k, e.timeStamp]], t: performance.now(), fast: 1 }; loop();
+}
+function loop() { if (drag?.kind !== 'line') return; follow(drag, performance.now()); preview(); requestAnimationFrame(loop); }
+function preview(at) {
+  lg.setTransform(1, 0, 0, 1, 0, 0); lg.clearRect(0, 0, live.width, live.height); put(lg);
+  if (drag?.kind === 'line') { lg.fillStyle = drag.erase ? '#ffffffcc' : S.color; lg.fill(Engine.outline(taper(shape(drag), false).flat(), S.size * (drag.erase ? 2 : 1))); }
+  if (S.points?.length) { const q = at ? [...S.points, [...at, 1]] : S.points; lg.fillStyle = S.color; if (q.length > 1) lg.fill(Engine.outline(taper(q, true).flat(), S.size)); lg.fillStyle = '#ff8a00'; for (const [x, y] of S.points) { lg.beginPath(); lg.arc(x, y, 5 / S.view.z, 0, 7); lg.fill(); } }
+}
+function move(e) {
+  const p = toStage(e);
+  if (S.tool === 'point' && S.points?.length) preview(p);
+  if (!drag) return;
+  if (drag.kind === 'pan') { const k = cv.width / cv.clientWidth; S.view = { ...drag.v, x: drag.v.x + (e.clientX - drag.x) * k, y: drag.v.y + (e.clientY - drag.y) * k }; return refresh(); }
+  if (drag.kind === 'width') return widen(p);
+  if (drag.kind === 'move') { const dx = p[0] - drag.p[0], dy = p[1] - drag.p[1], go = () => { const c = cel(), i = c.items.findIndex(x => x.id === drag.it.id); c.items[i] = { ...drag.it, x: round((drag.it.x || 0) + dx), y: round((drag.it.y || 0) + dy) }; }; if (drag.first) { drag.first = false; edit(go); } else { go(); refresh(); } return; }
+  for (const x of e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e]) { drag.raw = [...toStage(x), drag.pressure ? x.pressure : 1]; drag.trail.push([...drag.raw, x.timeStamp]); follow(drag, Math.max(drag.t, x.timeStamp || performance.now())); }
+}
+function up() {
+  const d = drag; drag = null; if (!d) return; if (d.kind !== 'line') return;
+  // 追いつくまで進めてから終える
+  for (let i = 0; i < 200 && Math.hypot(d.raw[0] - d.cur[0], d.raw[1] - d.cur[1]) > .5; i++) follow(d, d.t + 8);
+  let pts = S.way === 'pull' ? d.pts : shape(d); if (pts.length < 2) pts = [d.pts[0], [d.pts[0][0] + .1, d.pts[0][1], d.pts[0][2]]]; else pts = taper(pts, true);
+  const points = flat(thin(pts, .3 / Math.min(1, S.view.z), S.size));
+  lg.setTransform(1, 0, 0, 1, 0, 0); lg.clearRect(0, 0, live.width, live.height);
+  edit(() => cel().items.push({ id: newId('s'), type: 'stroke', color: d.erase ? '#000000' : S.color, size: S.size * (d.erase ? 2 : 1), points, ...(d.erase && { erase: true }) }));
+}
+function endPoints() { const q = S.points; S.points = null; preview(); if (q?.length > 1) edit(() => cel().items.push({ id: newId('s'), type: 'stroke', color: S.color, size: S.size, points: flat(taper(q, true)) })); }
+const over = (it, [x, y]) => { g.save(); g.setTransform(Engine.matrix(it)); const hit = g.isPointInPath(Engine.pathOf(it), ...(q => [q.x, q.y])(new DOMPoint(x, y))) || it.type === 'stroke' && Engine.resample(it.points).some(p => Math.hypot(p[0] + (it.x || 0) - x, p[1] + (it.y || 0) - y) < p[2] * it.size / 2 + 6 / S.view.z); g.restore(); return hit; };
+/** 線の太さを、あとから直す: なぞった所だけ太く (Alt か右ボタンで細く) */
+function widen([x, y]) {
+  const R = 60, go = () => { const c = cel(); c.items = c.items.map(it => { if (it.type !== 'stroke' || it.erase) return it; let q = null; const p = it.points; for (let i = 0; i < p.length; i += 3) { const d = Math.hypot(p[i] + (it.x || 0) - x, p[i + 1] + (it.y || 0) - y); if (d < R) { q ||= [...p]; q[i + 2] = clamp(p[i + 2] * (1 + (drag.thin ? -.06 : .06) * (1 - d / R)), .05, 3); } } return q ? { ...it, points: q } : it; }); };
+  if (drag.first) { drag.first = false; edit(go); } else { go(); refresh(); }
+}
+/** 塗りつぶし: 見えている絵の線で囲まれた所を、ベクターの形にする。すき間は、線を太らせて閉じてから塗る */
+function fill([px, py]) {
+  const W = 960, H = 540, k = A.width / W, c = document.createElement('canvas'); c.width = W; c.height = H; const h = c.getContext('2d', { willReadFrequently: true }); h.scale(1 / k, 1 / k); Engine.draw(h, A, S.sym, S.frame, { inputs });
+  const d = h.getImageData(0, 0, W, H).data, x0 = Math.floor(px / k), y0 = Math.floor(py / k); if (x0 < 0 || y0 < 0 || x0 >= W || y0 >= H) return;
+  const s = (y0 * W + x0) * 4, same = i => { i *= 4; return Math.abs(d[i + 3] - d[s + 3]) < 100 && (d[s + 3] < 100 || Math.abs(d[i] - d[s]) + Math.abs(d[i + 1] - d[s + 1]) + Math.abs(d[i + 2] - d[s + 2]) < 60); };
+  const grow = (m, r) => { for (let n = 0; n < r; n++) { const o = m.slice(); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = y * W + x; if (!o[i] && (x && o[i - 1] || x < W - 1 && o[i + 1] || y && o[i - W] || y < H - 1 && o[i + W])) m[i] = 1; } } return m; };
+  const wall = grow(Uint8Array.from({ length: W * H }, (_, i) => same(i) ? 0 : 1), S.gap), m = new Uint8Array(W * H), todo = [y0 * W + x0];
+  if (wall[todo[0]]) return tip('線の上では塗れません。囲まれた所の中を押してください');
+  m[todo[0]] = 1; let n = 0, edge = false; while (todo.length) { const i = todo.pop(), x = i % W, y = (i - x) / W; n++; if (!x || !y || x === W - 1 || y === H - 1) edge = true; for (const [q, ok] of [[i - 1, x], [i + 1, x < W - 1], [i - W, y], [i + W, y < H - 1]]) if (ok && !wall[q] && !m[q]) { m[q] = 1; todo.push(q); } }
+  if (edge && d[s + 3] < 100) return tip('線が閉じていないので、外まで広がります。「すき間を閉じる」を大きくしてみてください');
+  grow(m, S.gap + 1);
+  // 画素の境目をたどって輪にする
+  const next = new Map(), add = (a, b) => { (next.get(a) || next.set(a, []).get(a)).push(b); }, V = W + 1, on = (x, y) => x >= 0 && y >= 0 && x < W && y < H && m[y * W + x];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (m[y * W + x]) { if (!on(x, y - 1)) add(y * V + x, y * V + x + 1); if (!on(x + 1, y)) add(y * V + x + 1, (y + 1) * V + x + 1); if (!on(x, y + 1)) add((y + 1) * V + x + 1, (y + 1) * V + x); if (!on(x - 1, y)) add((y + 1) * V + x, y * V + x); }
+  let out = ''; while (next.size) { const a = next.keys().next().value; let p = a; const ring = []; do { ring.push([p % V, Math.floor(p / V)]); const q = next.get(p), t = q.pop(); if (!q.length) next.delete(p); p = t; } while (p !== a);
+    if (ring.length < 24) continue; const half = ring.map((p, i) => { const q = ring[(i + 1) % ring.length]; return [(p[0] + q[0]) / 2 * k, (p[1] + q[1]) / 2 * k, 1]; }); half.push(half[0]);
+    const mid = Math.floor(half.length / 2), t = [...thin(half.slice(0, mid + 1), 1.6, 0), ...thin(half.slice(mid), 1.6, 0).slice(1)], z = Engine.resample(t.flat(), 8); out += 'M ' + z.map(p => `${round(p[0])} ${round(p[1])}`).join(' L ') + ' Z '; }
+  const c2 = sym().layers.find(l => l.name === '塗り') || layer();
+  edit(() => { const l = sym().layers.find(l => l.id === c2.id); let c = celAt(l, S.frame); const mine = celAt(layer(), S.frame); if (!c || l !== layer() && mine && c.at < mine.at) { c = { at: mine ? mine.at : S.frame, items: [] }; l.cels.push(c); l.cels.sort((a, b) => a.at - b.at); } const it = { id: newId('f'), type: 'path', d: out.trim(), fill: S.color, rule: 'evenodd' }; l === layer() ? c.items.unshift(it) : c.items.push(it); });
+}
+
+// ---- 道具・右の欄 ----
+const TOOLS = [['select', '選ぶ', 'V', 'M5 3l12 7-5 1.5L9.500 17z'], ['brush', 'ブラシ', 'B', 'M4 16c3 0 3-2 5-4l7-8 1 1-8 7c-2 2-2 4-5 4z'], ['point', '点で描く', 'P', 'M4 15c2-9 8-1 12-10M4 15h.01M10 9.500h.01M16 5h.01'], ['erase', '消しゴム', 'E', 'M7 16l-3-3 8-8 4 4-7 7zM9 8l4 4M7 16h9'], ['fill', '塗る', 'G', 'M4 10l6-6 6 6-6 6zM16 12c2 2.500 1 4 0 4s-2-1.500 0-4z'], ['width', '太さ直し', 'W', 'M3 10c4-6 10-6 14 0-4 6-10 6-14 0z'], ['pick', '色を拾う', 'I', 'M12 4l4 4M4 16l1-3 6-6 2 2-6 6z'], ['hand', '動かす', 'H', 'M10 3v14M3 10h14M8 5l2-2 2 2M8 15l2 2 2-2M5 8l-2 2 2 2M15 8l2 2-2 2']];
+const HELP = { select: 'クリックで選んで、ドラッグで動かします。Delete で消します', brush: 'ドラッグで線を描きます。ペンなら、筆圧で太さが変わります', point: 'クリックで点を置くと、なめらかな線でつなぎます。Enter かダブルクリックで終わります (マウスでもきれいな曲線になります)', erase: 'なぞった所を消します (線はベクターのまま残り、元に戻せます)', fill: '線で囲まれた所をクリックすると塗ります', width: '線をなぞると太くなります。Alt を押しながら (または右ボタン) で細くなります', pick: '画面の色を拾います', hand: 'ドラッグで画面を動かします。ホイールで拡大・縮小 (スペースキーを押している間も、動かせます)' };
+let tipTimer; function tip(s) { $('tip').textContent = s || HELP[S.tool]; clearTimeout(tipTimer); if (s) tipTimer = setTimeout(() => tip(), 5000); }
+function tool(t) { if (S.points) endPoints(); S.tool = t; S.sel = t === 'select' ? S.sel : null; live.style.cursor = { hand: 'grab', select: 'default', fill: 'cell' }[t] || 'crosshair'; panel(); tip(); refresh(); }
+const SW = ['#1b2146', '#4a3416', '#e4572e', '#ff8a3d', '#ffd93b', '#63bd4d', '#2a9d8f', '#3a86ff', '#7b5cd6', '#e2508c', '#ffd9c2', '#ffffff', '#8a8f98', '#000000'];
+function panel() {
+  $('tools').innerHTML = TOOLS.map(([id, n, k, d]) => `<button data-t="${id}" class="${S.tool === id ? 'on' : ''}" title="${n} (${k})"><svg viewBox="0 0 20 20"><path d="${d}"/></svg>${n}</button>`).join('');
+  const r = (k, n, a, b, unit = '') => `<label class="row"><span>${n}</span><input type="range" data-k="${k}" min="${a}" max="${b}" value="${S[k]}"><output>${S[k]}${unit}</output></label>`;
+  const s = sym();
+  $('side').innerHTML = `<h2>線</h2>${r('size', '太さ', 1, 80)}${r('stab', '手ぶれ補正', 0, 100)}<label class="row" style="grid-template-columns:92px 1fr"><span>補正のしかた</span><select id="way"><option value="after" ${S.way === 'after' ? 'selected' : ''}>あとから整える</option><option value="pull" ${S.way === 'pull' ? 'selected' : ''}>ひっぱる</option></select></label>${r('inn', '入り', 0, 60, '%')}${r('out', '抜き', 0, 60, '%')}${r('speed', '速いと細く', 0, 100)}<label><input type="checkbox" data-c="pen" ${S.pen ? 'checked' : ''}> ペンの筆圧を使う</label>
+  <h2>色</h2><div class="sw">${SW.map(c => `<i data-color="${c}" style="background:${c}" class="${S.color === c ? 'on' : ''}"></i>`).join('')}</div><input type="color" id="col" value="${S.color.slice(0, 7)}">
+  <h2>塗る</h2>${r('gap', 'すき間を閉じる', 0, 8)}
+  <h2>前後の絵を透かす</h2><label><input type="checkbox" data-c="onion" ${S.onion ? 'checked' : ''}> オニオンスキン</label>${r('prev', '前 (青)', 0, 4)}${r('next', '後 (橙)', 0, 4)}
+  <h2>シンボル</h2><select id="syms" style="width:100%">${A.symbols.map(x => `<option value="${x.id}" ${x.id === S.sym ? 'selected' : ''}>${x.id === A.root ? '★ ' : ''}${x.name} (${x.length} フレーム)</option>`).join('')}</select><div class="weak">部品ごとの絵です。選ぶと中を描き直せ、使っている所がすべて変わります</div>`;
+  $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
+  const f = S.frame, b = (id, n, t) => `<button id="${id}" title="${t}">${n}</button>`;
+  $('bar').innerHTML = `${b('prevK', '◀ 前の絵', ', キー')}${b('play', S.play ? '■ 停止' : '▶ 再生', 'Enter')}${b('nextK', '次の絵 ▶', '. キー')}<span id="pos" class="weak" style="width:120px"></span><i class="sep"></i>
+  ${b('copyNext', '写して次へ (F6)', '今の絵を写して、次の絵にする')}${b('blankNext', '白紙で次へ (F7)', '何もない次の絵を足す')}${b('longer', 'のばす (F5)', '今の絵を 1 フレーム長く')}${b('shorter', '縮める', '今の絵を 1 フレーム短く (Shift+F5)')}${b('delK', 'この絵を消す', 'Shift+F6')}<i class="sep"></i>
+  <label>1 枚の長さ <select id="koma">${[1, 2, 3, 4].map(n => `<option value="${n}" ${n === S.koma ? 'selected' : ''}>${n} コマ打ち</option>`).join('')}</select></label>
+  <label>速さ <select id="fps">${[...new Set([8, 12, 15, 24, 30, 60, A.frame_rate])].sort((a, b) => a - b).map(n => `<option ${n === A.frame_rate ? 'selected' : ''}>${n}</option>`).join('')}</select> fps</label>
+  <label>全体 <input id="len" type="number" min="1" max="2000" value="${s.length}" style="width:64px;background:var(--panel2);color:inherit;border:0;border-radius:5px;padding:3px 6px"> フレーム</label><i class="sep"></i>${b('addL', '+ レイヤー', '')}${b('delL', '- レイヤー', '')}${b('upL', '▲', '上へ')}${b('downL', '▼', '下へ')}`;
+  $('names').innerHTML = '<div class="weak">レイヤー</div>' + [...s.layers].reverse().map(l => `<div data-l="${l.id}" class="${l.id === layer().id ? 'on' : ''}"><b data-eye="${l.id}" title="見せる / 隠す">${l.hidden ? '–' : '●'}</b><span>${l.name}</span>${s.layers.some(x => x.mask === l.id) ? '<small class="weak">マスク</small>' : ''}</div>`).join('');
+  frames();
+}
+// ---- 下の表 (レイヤー x フレーム) ----
+const CW = 13; let lastFrame = -1;
+function frames() {
+  const s = sym(), c = $('frames'), k = devicePixelRatio || 1, W = Math.max(s.length + 24, 80) * CW, H = 20 + s.layers.length * 24;
+  const w = Math.round(W * k), h1 = Math.round(H * k); if (c.width !== w || c.height !== h1 || +c.dataset.k !== k) { c.width = w; c.height = h1; c.style.width = w / k + 'px'; c.style.height = h1 / k + 'px'; c.dataset.k = k; }
+  const h = c.getContext('2d'); h.setTransform(k, 0, 0, k, 0, 0); h.fillStyle = '#1e1e1e'; h.fillRect(0, 0, W, H); h.fillStyle = '#161616'; h.fillRect(s.length * CW, 20, W, H);
+  h.font = '10px sans-serif'; h.textBaseline = 'middle'; for (let f = 0; f * CW < W; f++) { h.fillStyle = f % 5 ? '#ffffff10' : '#ffffff28'; h.fillRect(f * CW, f % 5 ? 14 : 4, 1, H); if (f % 5 === 0) { h.fillStyle = '#aaa'; h.fillText(f + 1, f * CW + 3, 9); } }
+  [...s.layers].reverse().forEach((l, r) => { const y = 20 + r * 24; if (l.id === layer().id) { h.fillStyle = '#0a6ea033'; h.fillRect(0, y, W, 24); }
+    l.cels.forEach((c, i) => { if (c.at >= s.length) return; const e = Math.min(l.cels[i + 1]?.at ?? s.length, s.length), x = c.at * CW, w = (e - c.at) * CW; h.fillStyle = !c.items.length ? '#3a3a3a' : c.tween ? '#7a66c8' : '#6f9fb8'; h.fillRect(x + 1, y + 3, w - 1.500, 18);
+      if (c.tween && w > 20) { h.strokeStyle = '#fff9'; h.beginPath(); h.moveTo(x + 12, y + 12); h.lineTo(x + w - 5, y + 12); h.lineTo(x + w - 9, y + 9); h.moveTo(x + w - 5, y + 12); h.lineTo(x + w - 9, y + 15); h.stroke(); }
+      h.beginPath(); h.arc(x + 6, y + 12, 2.800, 0, 7); if (c.items.length) { h.fillStyle = '#fff'; h.fill(); } else { h.strokeStyle = '#aaa'; h.stroke(); } });
+    h.fillStyle = '#0005'; h.fillRect(0, y + 23, W, 1); });
+  const f = Math.floor(S.frame), x = f * CW; h.fillStyle = '#ffd54a33'; h.fillRect(x, 20, CW, H); h.fillStyle = '#ffd54a'; h.fillRect(x, 0, CW, 20); h.fillStyle = '#222'; h.fillText(f + 1, x + 1, 9); h.fillStyle = '#ffd54a'; h.fillRect(x, 0, 1, H);
+  if ($('pos')) $('pos').textContent = `${f + 1} / ${s.length} (${(f / A.frame_rate).toFixed(2)} 秒)`;
+  if (S.under && lastFrame !== f) { lastFrame = f; S.under.currentTime = Math.min(S.under.duration || 0, f / A.frame_rate); }
+}
+const go = f => { S.frame = clamp(Math.floor(f), 0, sym().length - 1); S.sel = null; refresh(); };
+let started = 0; function toggle() { S.play = !S.play; started = performance.now() - S.frame / A.frame_rate * 1000; if (!S.play) S.frame = Math.floor(S.frame); panel(); refresh(); if (S.play) tick(); }
+function tick() { if (!S.play) return; const t = (performance.now() - started) / 1000 * A.frame_rate; S.frame = Math.floor(t) % sym().length; render(); requestAnimationFrame(tick); }
+const idx = () => { const l = layer(); return l.cels.indexOf(celAt(l, S.frame)); };
+/** 次の絵を足す。どのレイヤーも、同じ所から次の絵にする (選んだレイヤーだけ) */
+function next(copyIt) { const l0 = layer(), c = celAt(l0, S.frame), at = (c ? c.at : 0) + S.koma; if (l0.cels.some(x => x.at === at)) return go(at);
+  edit(() => { const l = layer(), i = idx(), s = sym(); l.cels.splice(i + 1, 0, { at, items: copyIt && c ? c.items.map(x => ({ ...x, id: newId('c') })) : [] }); if (at >= s.length) s.length = at + S.koma; }); go(at); }
+function shift(n) { const i = idx(), l0 = layer(), len = (l0.cels[i + 1]?.at ?? sym().length) - (l0.cels[i]?.at ?? 0); if (i < 0 || len + n < 1) return; edit(() => { const l = layer(); l.cels.forEach((c, k) => { if (k > i) c.at += n; }); const s = sym(), last = l.cels.at(-1); if (l.cels.length - 1 === i || last.at + 1 > s.length) s.length = Math.max(1, Math.max(s.length + (i === l.cels.length - 1 ? n : 0), last.at + 1)); }); }
+const jumpKey = d => { const l = layer(), c = d < 0 ? l.cels.filter(c => c.at < (celAt(l, S.frame)?.at ?? 0)).at(-1) : l.cels.find(c => c.at > S.frame && c.at < sym().length); if (c) go(c.at); };
+const ACT = { prevK: () => jumpKey(-1), nextK: () => jumpKey(1), play: toggle, copyNext: () => next(true), blankNext: () => next(false), longer: () => shift(1), shorter: () => shift(-1), delK: () => { const i = idx(); if (i > 0) { const at = layer().cels[i - 1].at; edit(() => layer().cels.splice(i, 1)); go(at); } else edit(() => { cel().items = []; }); },
+  addL: () => edit(() => { const s = sym(), id = newId('l'); s.layers.splice(s.layers.indexOf(layer()) + 1, 0, { id, name: 'レイヤー ' + (s.layers.length + 1), cels: [{ at: 0, items: [] }] }); S.layer = id; }), delL: () => { if (sym().layers.length > 1) edit(() => { const s = sym(), i = s.layers.indexOf(layer()); s.layers.splice(i, 1); S.layer = s.layers[Math.max(0, i - 1)].id; }); },
+  upL: () => shiftLayer(1), downL: () => shiftLayer(-1) };
+const shiftLayer = d => { const s = sym(), i = s.layers.indexOf(layer()); if (s.layers[i + d]) edit(() => { const s = sym(); [s.layers[i], s.layers[i + d]] = [s.layers[i + d], s.layers[i]]; }); };
+function open(a) { A = a; undo = []; redo = []; Object.assign(S, { sym: A.root, frame: 0, sel: null, points: null, play: false }); const ls = sym().layers; S.layer = (ls.find(l => l.name === '線') || ls.at(-1)).id; home(); panel(); tip(); }
+/** データの文字。点と小さい物は 1 行に */
+const text = () => JSON.stringify(A, null, 1).replace(/\[\n\s+(-?[\d."#][^\[\]{}]*?)\n\s+\]/g, (_, x) => '[' + x.replace(/\s*\n\s*/g, ' ') + ']');
+
+// ---- つなぐ ----
+live.addEventListener('pointerdown', down); live.addEventListener('pointermove', move); for (const n of ['pointerup', 'pointercancel']) live.addEventListener(n, up);
+live.addEventListener('dblclick', () => S.points && endPoints()); live.addEventListener('contextmenu', e => e.preventDefault());
+live.addEventListener('wheel', e => { e.preventDefault(); const k = Math.exp(-e.deltaY / 500), r = cv.width / cv.clientWidth, x = e.offsetX * r, y = e.offsetY * r, z = clamp(S.view.z * k, .05, 20), q = z / S.view.z; S.view = { z, x: x - (x - S.view.x) * q, y: y - (y - S.view.y) * q }; refresh(); }, { passive: false });
+document.addEventListener('click', e => { const t = e.target.closest('[data-t],[data-doc],[data-color],[data-eye],[data-l],button'); if (!t) return; const d = t.dataset;
+  if (d.t) tool(d.t); else if (d.doc) open({ blank, jump, wipe }[d.doc]()); else if (d.color) { S.color = d.color; panel(); } else if (d.eye) edit(() => { const l = sym().layers.find(l => l.id === d.eye); l.hidden = !l.hidden; }); else if (d.l) { S.layer = d.l; S.sel = null; panel(); refresh(); } else if (ACT[t.id]) ACT[t.id]();
+  else if (t.id === 'undo') step(undo, redo); else if (t.id === 'redo') step(redo, undo); else if (t.id === 'data') { $('dlg').querySelector('textarea').value = text(); $('dlg').showModal(); } else if (t.id === 'close') $('dlg').close();
+  else if (t.id === 'load') { try { const a = JSON.parse($('dlg').querySelector('textarea').value); if (!a.symbols?.some(s => s.id === a.root)) throw Error('root のシンボルがありません'); undo.push(A); A = a; S.sym = A.root; $('dlg').close(); panel(); refresh(); } catch (x) { alert('読めません: ' + x.message); } }
+  else if (t.id === 'html') save(); });
+document.addEventListener('input', e => { const d = e.target.dataset; if (d?.k) { S[d.k] = +e.target.value; e.target.nextElementSibling.textContent = S[d.k] + (['inn', 'out'].includes(d.k) ? '%' : ''); refresh(); } else if (d?.c) { S[d.c] = e.target.checked; refresh(); } else if (e.target.id === 'col') S.color = e.target.value; });
+document.addEventListener('change', e => { const t = e.target; if (t.id === 'koma') S.koma = +t.value; else if (t.id === 'way') S.way = t.value; else if (t.id === 'pace') S.pace = t.value; else if (t.id === 'fps') edit(() => { A.frame_rate = +t.value; }); else if (t.id === 'len') edit(() => { sym().length = clamp(+t.value || 1, 1, 2000); }); else if (t.id === 'syms') { S.sym = t.value; S.layer = sym().layers.at(-1).id; go(0); panel(); } else if (t.id === 'under' && t.files[0]) { const v = document.createElement('video'); v.muted = true; v.src = URL.createObjectURL(t.files[0]); v.onloadeddata = v.onseeked = refresh; S.under = v; } if (t.matches('select')) t.blur(); });
+$('frames').addEventListener('pointerdown', e => { const f = $('frames'); try { f.setPointerCapture(e.pointerId); } catch {} const pick = x => { if (S.play) toggle(); go(x.offsetX / CW); }; const r = Math.floor((e.offsetY - 20) / 24), l = [...sym().layers].reverse()[r]; if (e.offsetY >= 20 && l) { S.layer = l.id; panel(); } pick(e); f.onpointermove = pick; f.onpointerup = () => { f.onpointermove = null; }; });
+document.addEventListener('keydown', e => { if (e.target.matches('textarea, input[type=number]') || $('dlg').open) return; const k = e.key.toLowerCase(), t = !e.ctrlKey && TOOLS.find(t => t[2].toLowerCase() === k);
+  if (e.ctrlKey && k === 'z') step(undo, redo); else if (e.ctrlKey && k === 'y') step(redo, undo); else if (k === ' ') S.space = true; else if (k === 'enter') S.points ? endPoints() : toggle(); else if (k === 'escape' && S.points) { S.points = null; preview(); } else if (k === 'f5') shift(e.shiftKey ? -1 : 1); else if (k === 'f6') e.shiftKey ? ACT.delK() : next(true); else if (k === 'f7') next(false); else if (k === ',') jumpKey(-1); else if (k === '.') jumpKey(1); else if (k === 'arrowleft') go(S.frame - 1); else if (k === 'arrowright') go(S.frame + 1);
+  else if (k === 'delete' && S.sel) edit(() => { const c = cel(); c.items = c.items.filter(i => i.id !== S.sel); S.sel = null; }); else if (t) tool(t[0]); else return; e.preventDefault(); });
+document.addEventListener('keyup', e => { if (e.key === ' ') S.space = false; });
+/** HTML (Canvas) に書き出す: 描く部分とデータを 1 つのファイルに。
+    ステージの大きさ (1920x1080 など) は縦横の割合に使うだけで、画面の実際のピクセル数で描く。
+    動きも、はじめは設定の FPS ではなく、画面の更新 (垂直同期) に合わせる */
+function page() {
+  const json = v => JSON.stringify(v).replace(/</g, '\\u003c'), name = A.name.replace(/[&<]/g, c => c === '&' ? '&amp;' : '&lt;');
+  return `<!DOCTYPE html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${name}</title>
+<style>html, body { margin: 0; height: 100%; background: #111; } canvas { position: fixed; inset: 0; width: 100%; height: 100%; }</style>
+<canvas id="c"></canvas>
+<script>${$('engine').textContent}
+const A = ${json(A)};
+const inputs = ${A.kind === 'transition' ? `(${pictures})(${json(PICTURES)})` : '{}'};
+const LIMIT = ${S.pace === 'fixed'}; // false = 垂直同期 (画面の更新に合わせて、なめらかに動かす)、true = 設定の FPS (${A.frame_rate}) に制限する
+const PAPER = '${A.kind === 'transition' ? '' : '#ffffff'}'; // 紙の色 (作画の画面と同じ白)。空にすると透明
+// コマの間で変わるものがなければ (手描きだけなど)、垂直同期でも、絵が変わるときだけ描く
+const smooth = !LIMIT && A.symbols.some(s => s.layers.some(l => l.cels.some(k => k.tween || k.items.some(i => (i.speed ?? 1) !== 1))));
+const c = document.getElementById('c'), g = c.getContext('2d');
+let last = 0;
+function show(f) {
+  const z = Math.min(c.width / A.width, c.height / A.height), w = Math.round(A.width * z), h = Math.round(A.height * z);
+  g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, c.width, c.height); g.save();
+  g.setTransform(w / A.width, 0, 0, h / A.height, (c.width - w) >> 1, (c.height - h) >> 1); g.beginPath(); g.rect(0, 0, A.width, A.height); g.clip();
+  if (PAPER) { g.fillStyle = PAPER; g.fillRect(0, 0, A.width, A.height); }
+  Engine.draw(g, A, A.root, f, { inputs }); g.restore(); last = f;
+}
+Engine.sharp(c, (w, h) => { c.width = w; c.height = h; show(last); });
+// 描くのは、いつも画面の更新 (垂直同期) に合わせて、1 回の更新に 1 回まで。設定の FPS が 1000 でも、60 Hz の画面では 1 秒に 60 回、1000 Hz の画面では 1000 回になる
+let before = 0, gap = 1000 / 60;
+requestAnimationFrame(function go(ms) {
+  if (before) gap += (Math.min(50, ms - before) - gap) * .1; // 画面の更新の間隔 (平均)
+  before = ms;
+  // コマの区切りを、更新と更新の真ん中に置く (同じ所だと、更新の時刻のわずかな揺れで、コマが飛んだり重なったりする)
+  const t = ms / 1000 * A.frame_rate, f = smooth ? t : Math.floor(t + gap / 2000 * A.frame_rate);
+  if (f !== last) show(f); requestAnimationFrame(go);
+});
+<\/script>
+</html>`;
+}
+function save() { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([page()], { type: 'text/html' })); a.download = A.name + '.html'; a.click(); }
+open(location.hash === '#jump' ? jump() : location.hash === '#wipe' ? wipe() : blank()); tool('brush');
+Engine.sharp(cv, (w, h) => { for (const c of [cv, live]) { c.width = w; c.height = h; } home(); preview(); });
+</script>
+</body>
+</html>

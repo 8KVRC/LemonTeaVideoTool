@@ -201,7 +201,7 @@ mod tests {
 }
 
 /// 主ボタン（設定の「適用」・書き出しの「書き出す」など、その画面でいちばん大事な操作）。
-/// 選択の色 (ライト・ダークとも青) で塗り、白い太字にして、全部の画面で同じ見た目にする。
+/// 青 (ダークは選択の色、ライトは白い字が読める濃い青) で塗り、白い太字にして、全部の画面で同じ見た目にする。
 /// 押せないとき (`ui.add_enabled(false, ..)`) は、ふつうのボタンと同じ灰色にする (青のままだと押せないと分かりにくい)
 pub fn primary_button(_ui: &egui::Ui, text: &str) -> PrimaryButton {
     PrimaryButton { text: text.to_string(), min_size: egui::Vec2::ZERO }
@@ -224,7 +224,8 @@ impl egui::Widget for PrimaryButton {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let enabled = ui.is_enabled();
         let v = ui.visuals();
-        let (fill, color) = if enabled { (v.selection.bg_fill, egui::Color32::WHITE) } else { (v.widgets.inactive.weak_bg_fill, v.weak_text_color()) };
+        let blue = if v.dark_mode { v.selection.bg_fill } else { Pal { dark: false }.accent() };
+        let (fill, color) = if enabled { (blue, egui::Color32::WHITE) } else { (v.widgets.inactive.weak_bg_fill, v.weak_text_color()) };
         ui.add(egui::Button::new(egui::RichText::new(self.text).color(color).strong()).fill(fill).min_size(self.min_size))
     }
 }

@@ -1,7 +1,7 @@
 # プロジェクトファイル形式 (`.ltvproj`, スキーマ v1)
 
 UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きできることを重視しています。
-実例は、公開した版で保存した見本 [crates/lemonteavideo-core/tests/fixtures/v1.0.1/](../crates/lemonteavideo-core/tests/fixtures/v1.0.1) の `compose.ltvproj` (ふつうの編集)・`all_features.ltvproj` (全部の機能) を参照してください。
+実例は、公開した版で保存した見本 [crates/lemonteavideo-core/tests/fixtures/v1.1.0/](../crates/lemonteavideo-core/tests/fixtures/v1.1.0) の `compose.ltvproj` (ふつうの編集)・`all_features.ltvproj` (全部の機能) を参照してください。
 
 ## 互換性のルール
 
@@ -31,7 +31,7 @@ UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きで�
 ### 互換の試験
 
 `crates/lemonteavideo-core/tests/fixtures/v<版>/` に、公開した版ごとに、その版で保存したファイルと、そのときの既定値・選択肢・名前の控えを凍結します
-(**公開した版のフォルダ (`v1.0.0/`・`v1.0.1/`) は書き換えない**)。新しい版を公開するときは、直前にその版のフォルダを足します
+(**公開した版のフォルダは書き換えない**)。新しい版を公開するときは、直前にその版のフォルダを足します
 (手順は `docs/RELEASE_CHECK.md` の「公開の手順」)。`tests/compat_v1.rs` が、あるすべての版のフォルダについて次を確かめます。
 
 - どのファイルも開け、知らない値として退避するもの (規則 4) がない
@@ -39,6 +39,12 @@ UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きで�
 - 開いたときの中身 (省略した項目の既定値も含む) の控え `*.expanded.txt` の行が、今の中身にすべて同じ順で残っている (既定値・意味の変更は失敗)
 - エフェクトの種類・値の名前・選択肢・既定値、キーフレームの名前、文字の値の一覧 (`catalog.json`) が、今も同じ意味で読める
 - 残りの選ぶ値・値の範囲と単位 (`catalog_more.json`) が、同じ名前で読め、狭くなっていない
+
+1.1.0 からは、アニメーション 1 つだけのファイル (`.ltvanim`・`.ltvtrans`・`.ltvtext`) も、同じフォルダに凍結して、同じように確かめます。
+
+作曲プロジェクト (`.ltvsong`。1.1.0 から。形は [DAW.md](DAW.md) の「データの形」) も、同じ約束です。`crates/lemonteavideo-song/tests/compat.rs` が、`tests/fixtures/v<版>/` の曲を、
+同じやり方 (開ける・同じ意味で読める・保存し直しても残る・名前の一覧) で確かめます。曲には、はじめの値と違う値だけが保存されることがあるので、内蔵のエフェクトと音色の値の名前・範囲・はじめの値も、
+`crates/lemonteavideo-sound/tests/compat.rs` が確かめます。
 
 `tests/keep_unknown.rs` は、凍結したファイルのすべての要素に知らない項目を足し、開いて保存しても 1 つも消えないことを確かめます。
 
@@ -106,7 +112,7 @@ Project
 │   ├─ path / relative_path   絶対パスとプロジェクトからの相対パス (移動時は相対パスで解決)
 │   ├─ home_path              別の場所で開いて場所が変わったときの、もとの絶対パス (下の「ファイルの場所の解決」)
 │   ├─ fingerprint            {size, sample_hash} 再リンク時の照合用
-│   ├─ info                   {duration, video{..., alpha, still, color_space, scan, sample_aspect, hdr, vr (VR の動画のメタデータ。設定の vr と同じ名前。1.0.2 から)}, audio[...]} プローブ結果 (still = 静止画、audio は音声トラックごと)
+│   ├─ info                   {duration, video{..., alpha, still, color_space, scan, sample_aspect, hdr, vr (VR の動画のメタデータ。設定の vr と同じ名前。1.0.2 から), fill (アルファマットと一緒に書き出した本体の、色の持ち方: straight = 透過を掛ける前の色 / premultiplied = 黒い背景に重ねた色。1.1.0 から)}, audio[...]} プローブ結果 (still = 静止画、audio は音声トラックごと)
 │   │                          scan = "progressive" | {"interlaced": "tff" | "bff" | null}  ファイルに書かれた走査の方式 (なければ省略)
 │   │                          hdr = {primaries, max_nits, min_nits, max_cll, max_fall}  ファイルに書かれた HDR のマスタリングの情報 (なければ省略)
 │   │                          sample_aspect = "8/9" など  ファイルに書かれた画素の縦横比 (1:1・不明なら省略)。そのままは使わず、確認画面で fx に入れる
@@ -168,6 +174,8 @@ Project
 │                      前に出しているタブ・その中で選んでいるクリップの ID。開き直したときに戻し、なくなった ID は飛ばす。
 │                      playheads はタイムラインごとの再生位置 (タイムラインの ID → 時刻 (秒)。例 {"s1": "25/2"})。先頭のものは書かない。
 │                      1.0.0 の版では知らない項目としてそのまま書き戻される
+├─ animations[]        アニメーション (ベクター。1.1.0 から。省略可)。下の「アニメーション」
+├─ html                HTML への書き出しの設定 (1.1.0 から。省略 = はじめの設定)。下の「HTML への書き出しの設定」
 ├─ folders[] {id, name, parent}   素材のフォルダ (プロジェクトの中だけの分類。parent で入れ子)。素材の folder がフォルダの ID
 └─ timelines[]          1 つのプロジェクトに複数持てる。どれも別のタイムラインにクリップとして置ける (グループ)。
     │                    以前の名前 sequences[] と、クリップの source の "type":"sequence"・"sequence_id" も読める (保存は新しい名前)
@@ -186,8 +194,9 @@ Project
         │   │        audio_plugins = トラックの音声のプラグインのエフェクト (下の clips[] の audio_plugins と同じ形。キーフレームはタイムラインの時刻)
         │   │        locked = ロック (クリップを選べず、動かせない。削除して詰める・隙間を詰めるときも動かさない)
         │   │        angle = マルチカメラの音声トラックの組になる映像トラック (アングル)
-        │   │        matte = {track_id, mode: alpha|alpha_inverted|luma|luma_inverted|luma_on_black} (トラックマット。luma_on_black は
-        │   │                黒い背景で録画した本体用: 明るさで切り抜き、半透明の縁を黒と混ざる前の色に戻す)
+        │   │        matte = {track_id, mode: alpha|alpha_inverted|luma|luma_inverted|luma_on_black|luma_premultiplied} (トラックマット。luma_on_black は
+        │   │                黒い背景で録画した本体用: 明るさで切り抜き、半透明の縁を黒と混ざる前の色に戻す。luma_premultiplied は、透過を
+        │   │                掛けた色で書き出した本体用: 明るさで切り抜き、色はそのまま使う。1.1.0 から)
         │   │        後ろのトラックほど上に重なる
         │   └─ clips[] {id, source, start, source_in, duration, speed, change_pitch, freeze, reverse, gain_db, transform, stabilize, vr, color, chroma_key, effects, blend, keyframes, loudness,
         │               transition_in, transition_out, audio_transition_in, audio_transition_out, link, video_plugins, audio_plugins, muted, disabled}
@@ -230,6 +239,11 @@ Project
         │                 グループの音声: 同じ時刻に音声トラックにそのグループのクリップがあれば、音声はそちらで鳴らし、映像トラックのクリップからは出さない
         │                 (新しく置くと映像・音声の 2 つのクリップをリンクして置く。旧形式のマルチカメラは読み込み時に音声トラックのクリップを足す)
         │               | {"type":"timeline","timeline_id":"s3","angle_id":"a4","audio_mode":"mixed"}   … マルチカメラとして使う (映像トラック a4 だけ)
+        │               | {"type":"animation","animation_id":"an1","play":"loop","snap_frames":false}   … アニメーション (映像トラックだけ。1.1.0 から)
+        │                 play = "loop" (既定・省略。終わりまで来たら始めに戻る) | "once" (最後の絵で止まる)。長さは自由 (1 回分より長くてよい)
+        │                 snap_frames = 絵と絵の間の動きも、アニメーションのフレームごとに進める (既定 false・省略。タイムラインのフレームごとになめらかに動かす)
+        │                 素材の時刻 (source_in・speed・キーフレーム) は秒で、時刻 x animations[].frame_rate がアニメーションのフレーム。
+        │                 拡大 (transform.scale) 1 は、座標の 1 がタイムラインの 1 画素 (グループと同じ)。描くのは、拡大・回転を図形に掛けたあとの、出力の画素の細かさ
         │               | {"type":"text","text":"本文","style":{font, size, color, outline_color, outline_width, align, v_center, x, y, line_height, shadow, brightness, vertical, parts, underline}}  vertical = true で縦書き (省略は横書き。行は縦の列で右から左、align は列の中の上・中央・下、line_height は列の間隔)。v_center = "line" (既定・省略。行の高さの真ん中を位置 y に置く) | "ink" (描かれた字の上端〜下端の真ん中。複数行は全体。縁取り・影は含めない)
         │          brightness = HDR のタイムライン (bt2020_pq / bt2020_hlg) での文字の塗りの明るさ (白の nits。色もこれに比例)。省略は SDR の白の基準 (203 nits)。
         │                   縁取り・シャドウの色は SDR の白の基準で載せる。SDR のタイムラインでは使わない
@@ -365,6 +379,7 @@ Project
         │                      shooting_star|cat|hearts|paw_prints|sakura|glitter|bubbles|fireworks|ribbons|snow_crystals|music_notes|rainbow|penlights|
         │                      kaleidoscope|magic_circle|watercolor|page_turn|curtain|zipper|puzzle|
         │                      lemon|orange|apple|grapes|pineapple|peach|cherries|carrot (shooting_star からここまでの 28 種は 1.0.2 から)|
+        │                      {animation: "an1"} (自作のトランジション。1.1.0 から。下の「アニメーション」)|
         │                      constant_power|constant_gain, duration}
         └─ markers[] {id, time, duration, name, comment, chapter, color}  duration = 範囲の長さ (省略は 0 = 時点だけ)。  color = yellow (既定) / green / red / purple / orange / blue / cyan / white
 ```
@@ -409,6 +424,8 @@ LUT (`lut_files`) も同じ順で、4 の代わりにプロジェクトのフォ
 | `Media/` | 渡すとき: プロキシのない素材 (音声・画像など)。「プロキシがある場合でも、動画素材の本体も入れる」なら動画の元の素材も (ZIP でもフォルダでも) |
 | `LUTs/` | 渡すとき: 色補正で使っている LUT (.cube。キーフレームのものも)。`lut_files` の `relative_path` をここへ向ける |
 | `Added/`、`Added/Proxies/`、`Added/LUTs/` | 返すとき: 受け取った側で足した素材と、そのプロキシ・LUT |
+| `Plugins/` | 使っている (返すときは足した) AI が作ったプラグインと、そのソースコード |
+| `Transitions/` | 選んで入れた、登録した自作のトランジション (`.ltvtrans`) と文字の出し方・消し方 (`.ltvtext`)。1.1.0 から。開いたプロジェクトの隣にあれば、エフェクトの一覧に出す |
 | `追加したプラグインとフォント.txt` | 返すとき: 足したプラグイン・フォントがあれば、その一覧 |
 
 入れた素材の `relative_path` をこの場所に向け、絶対パスは元の PC のまま残します。展開したフォルダで開けば相対パスで見つかり、
@@ -465,6 +482,113 @@ LUT (`lut_files`) も同じ順で、4 の代わりにプロジェクトのフォ
 | `seed` | 粒の散り方 |
 | `timing` | 1 (既定) = クリップの頭と終わりに合わせて動く。0 = `progress`・`leave` で動かす (キーフレームを打てる) |
 | `progress`・`leave` | 登場の進み・退場の進み (%)。登場は 100 でいつもの文字、退場は 0 でいつもの文字・100 で消える |
+| `order` | 自作のもの (下) の、まとまりの動く順番。0 = 前から / 1 = 後ろから / 2 = 真ん中から / 3 = ばらばら (`seed` で決まる)。1.1.0 から |
+| `spread` | 自作のものの、となりのまとまりとの重なり (%。既定 70)。0 = 1 つずつ順に、100 = 一斉に。1.1.0 から |
+
+**自作のもの** (1.1.0 から): 値と並べて、`own_in` (登場)・`own_out` (退場) に、`animations` の中の、`kind` が `text_in` か `text_out` のアニメーションの id を書きます
+(`{"kind": "text_show", "id": 1, "own_in": "an1", "own_out": "an1", "values": {…}}`)。書いた側は、`show_in`・`show_out` の種類の代わりに、それを使います。描き方は、下の「アニメーション」にあります。
+
+### アニメーション (`animations`。1.1.0 から)
+
+線と塗りの絵 (ベクター) を動かすデータです。設計は [`VECTOR_ANIMATION.md`](VECTOR_ANIMATION.md)、型は `crates/lemonteavideo-core/src/animation/` にあります。
+
+```text
+animations[] {id: "an1", name, kind, width, height, frame_rate, timeline_id, root, symbols[]}
+│   kind = 使い道。省略で、クリップとして置くもの (animation)。transition = 自作のトランジション、text_in・text_out = 自作の文字の出し方・消し方 (下)
+│   width・height = 座標の広さ (左上が 0,0。1〜32768)。絵の細かさではない。広さの外は表示しない
+│   timeline_id = 解像度とフレームレートを同期しているタイムライン (グループも) の id。"" = 同期しない。kind が animation のものだけ。
+│                 そのタイムラインの設定を変えると、編集コマンドが、見た目を変えずに width・height・frame_rate と中の座標・太さ・at・length を直す
+│                 (だから、描くときには見なくてよい)。省略・もうない id なら、開いたときに、同じ解像度・フレームレートのタイムラインがあれば、
+│                 それと同期する (いくつもあれば、置いてあるものを先に)
+│   root = ステージ (一番外側のシンボル) の id
+└─ symbols[] {id, name, length, layers[]}   部品。ステージも。id は、このアニメーションの中で重ならない名前。length = 長さ (フレーム。1 以上)
+    └─ layers[] {id, name, cels[], opacity, blend, mask, mask_invert, hidden, locked}   後ろのものほど上に重なる。id は、このシンボルの中で重ならない名前
+        │   opacity = 0〜1 (省略で 1。レイヤーの絵をまとめてから薄くする)、blend = クリップの blend と同じ名前 (省略で normal。下のレイヤーとの混ぜ方)
+        │   mask = 切り抜く形に使うレイヤーの id (その絵の不透明な所だけを残す。mask_invert なら逆)。マスクに使うレイヤーは、自分では表示されない
+        │   hidden = 表示しない (書き出しでも)、locked = 画面で編集しない
+        └─ cels[] {at, tween, items[]}   絵。at (フレーム。小さい順) から、次の絵の at まで続く (最後の絵は、シンボルの終わりまで)。最初の絵より前は何もない
+            │   tween = {ease, spin}  次の絵の、同じ id のものまで動かす (次の絵にないものは、この絵の間そのまま)。
+            │           ease = "linear" (既定) | "in" (t²) | "out" (1-(1-t)²) | "in_out" | [x1, y1, x2, y2] (CSS の cubic-bezier)。spin = 途中で回す回数 (時計回り)
+            │           位置・大きさ・回転・origin・不透明度・太さ・色 (8 ビットの値と不透明度を別々に) を直線で混ぜる。stroke は点の数、path は命令の並びが
+            │           同じなら形も。グラデーションは、種類と色の数が同じなら。文字は大きさ・色・縁取り・位置
+            └─ items[]   置いたもの。後ろのものほど上に重なる。空なら白紙
+                共通 = {id, x, y, scale_x, scale_y, rotation, origin, opacity, parent, erase}  どれも省略可 (0・0・1・1・0・[0,0]・1・なし・false)
+                    id = 補間のつなぎ先と parent の相手に使う名前 (同じ絵の中で重ならない)
+                    動き = 移動 (x + origin) → 回転 (時計回りの度) → 拡大 → 移動 (-origin)。parent = 同じシンボルの、同じ時刻に見えているものの id
+                    (その動きを先に掛ける。不透明度は引き継がない)。erase = 描く代わりに、同じ絵の下のものを消す
+                {"type":"stroke", points, size, color}   手描きの線。点を通るなめらかな曲線 (間隔が違っても輪を作らない Catmull-Rom) で、場所ごとの太さ = size x 点の太さの割合。
+                    端と角は丸い。points = ファイルでは詰めた文字列 (下)、読むときは数の並び [x, y, 太さ, x, y, 太さ, …] と [[x, y, 太さ], …] も
+                {"type":"path", d, fill, line, rule}   図形。d = SVG の path と同じ (読むときはどの命令も。書くときは M・L・Q・C・Z の絶対座標、小数 2 桁)。
+                    fill = 色 | {type: "linear"|"radial", from, to, stops: [[0〜1, 色], …]} (radial は from が中心、to までの距離が半径。間の色は、sRGB の値と
+                    不透明度を別々に混ぜる)、line = {color, width} (端と角の丸い縁)、rule = "evenodd" (省略で nonzero)
+                {"type":"symbol", symbol, play, frame, speed}   部品を置く。play = "loop" (既定・省略。部品のフレーム = 外側の時間 x speed + frame を、長さでくり返す。
+                    外側がくり返しても戻らない) | "once" (現れたフレームから 1 回。前の絵にも同じ id で置いてあれば、そこから続き) | "still" (frame 番目の絵のまま)
+                {"type":"text", text, style}   文字。style は文字のクリップと同じ。文字のブロックの真ん中が原点
+                {"type":"image", media_id, width, height}   画像の素材。真ん中が原点。width・height の省略は、画像の画素の数 (片方だけなら縦横比を保つ)
+                {"type":"input", which}   自作のトランジションの、前の映像 (which = "from")・次の映像 ("to")。広さいっぱいに置いたもので、左上が原点。
+                    kind が transition でないアニメーションでは、何も描かない。
+                    which = "text" は、自作の文字の出し方・消し方の、文字のまとまり 1 つ (真ん中が原点)。kind が text_in・text_out のものだけで使う
+```
+
+色は `"#rrggbb"` か `"#rrggbbaa"` です。シンボルの中のシンボルと `parent` は 16 段までで、自分の中に自分は入れられません。
+
+**`points` の詰めた形**: 点ごとに x (1/100)・y (1/100)・太さの割合 (1/1000) を整数にして、前の点との差 (最初の点は 0 との差) を並べます。1 つの数は、
+絶対値を 1 ビット左にずらして、負なら 1 を足し、下から 5 ビットずつ、続きがあれば 32 を足して、`A-Z a-z 0-9 + /` の 64 文字の 1 文字にします (ソースマップの VLQ と同じ)。
+詰めた形と数の並びは、行き来しても値が変わりません。MCP の `get_animation` は数の並びで返します。
+
+この版が知らない種類の `items` は、描かずに、そのまま書き戻します。
+
+**自作のトランジション** (`kind` が `transition` のアニメーション): クリップの `transition_in`・`transition_out` の `kind` を `{"animation": "an1"}` にして使います。
+
+- 区間の進み具合 (0〜1) x ステージの長さが、見せるフレームです (くり返さず、終わりは `at` = 長さ の絵。なければ最後の絵のまま)。間の動きは、いつもなめらかに動かします
+- 前・次の映像には、クリップの置き方・エフェクト・色補正まで掛けたものが入ります。`input` の動き・不透明度・レイヤーのマスク・混ぜ方が、そのまま掛かります
+  (部品の中に置いた映像には、その部品の中のマスクと混ぜ方は掛かりません。拡大の負の値は、裏返しにはなりません)
+- 絵を何も描いていない所は、下のトラックが見えます。接するクリップのない端では、ない方の映像は何も描きません
+- アニメーションの縦横の割合がタイムラインと違うときは、画面を埋める大きさにして、はみ出した所は切れます
+- VR のタイムラインでは使えません (付けようとすると断り、あとから VR にしたものはクロスディゾルブになります)。使っているアニメーションは削除できません
+
+**自作の文字の出し方・消し方** (`kind` が `text_in`・`text_out` のアニメーション): 文字のクリップのエフェクト `text_show` の `own_in`・`own_out` に id を書いて使います。
+
+- ステージに描くのは、文字のまとまり (`unit`。1 文字・単語・行) 1 つ分です。ステージの真ん中が、まとまりの真ん中 (行の高さの真ん中) に重なり、ステージの短い辺の半分が、文字の大きさ
+  (`size`) になるように伸び縮みします (表示比率・拡大・回転も掛かります)。ステージの外にはみ出した絵も切りません
+- `text_in` は、最後 (`at` = 長さ の絵。なければ最後の絵のまま) がいつもの字、`text_out` は、始めがいつもの字です。`text_in` を退場に、`text_out` を登場に使うと、逆に動きます
+- まとまり 1 つの動く長さを 1 として、`order` の順に、1 - `spread` / 100 ずつ遅れて始まります。全部が動き終わるまでが `in_secs`・`out_secs` です
+- 動きの前のまとまり (登場) と、終わったまとまり (退場) は、何も描きません。登場が終わって退場が始まるまでは、いつもの文字です
+- ステージのレイヤーごとに、全部のまとまりを描いてから、次のレイヤーを描きます。文字の置いたものの動き・不透明度・レイヤーのマスクは、そのまま掛かります。混ぜ方 (`blend`) は、この文字のクリップの中の絵にだけ掛かります
+- 使っているアニメーションは、削除も、`kind` を変えることもできません
+
+**アニメーション 1 つだけのファイル** (`.ltvtrans` = 自作のトランジション、`.ltvtext` = 自作の文字の出し方・消し方、`.ltvanim` = ふつうのアニメーション): ほかの人に渡すための JSON です。
+
+```text
+{format: "lemonteavideo.transition" | "lemonteavideo.text_in" | "lemonteavideo.text_out" | "lemonteavideo.animation", version: 1, app_version, animation: {animations[] の 1 つと同じ。id・kind・timeline_id は書かない。sync: true = タイムライン設定と同期していたもの}}
+```
+
+`sync` が true のものは、取り込んだ先の、今開いているタイムラインと同期します。省略・false なら、ファイルの大きさとフレームレートのままです。
+
+`points` は、読める数の並びで書きます。`version` がこのアプリの知っているものより新しければ、読みません。画像の素材 (`image`) を使ったものは、書き出せません (画像のファイルが別に要るため)。
+
+### HTML への書き出しの設定 (`html`。1.1.0 から)
+
+アニメーション・タイムラインをブラウザーで見られるページにするときの設定です。書き出し直すときに同じ設定を使うためのもので、編集の中身には関係ありません。どの項目も省略できます。
+
+```text
+html {
+  limit_fps: false        動きの細かさ。false = 見る人の画面の更新に合わせる、true = 設定の FPS に制限する
+  repeat                  終わりまで来たらくり返すか (true / false)。省略 = アニメーションならくり返し、タイムラインなら止まる
+  paper: "#ffffff"        アニメーションの紙の色。null = 透明 (タイムラインでは使わない)
+  around: "#111111"       絵のまわりの色。null = 透明
+  empty: "#000000"        タイムラインの、何も置いていない所の色 (透過のある素材の後ろにも見える)。null = 透明 (アニメーションでは使わない)
+  image_cap               画像の長い辺の上限 (画素。0 = 元の大きさのまま)。省略 = タイムライン設定 (アニメーションならその) 解像度まで
+  images {素材の ID: {format: "auto" | "avif" | "webp_lossless" | "jxl" | "jxl_lossless", cap}}   1 枚ずつの決め方。cap の省略 = 全体と同じ
+  video: "av1" | "vp9"    動画の形式 (WebM)
+                          透過の動画 (文字などの上に重なるもの・何もない所が黒以外で透けて見えるもの) は、どちらでも VP9 になる
+  video_cap               動画の長い辺の上限 (0 = ソースに合わせる)。省略 = タイムライン設定の解像度まで
+  videos {素材の ID: 上限}
+  opus_kbps: 128
+  sound: "opus" | "lossless"   lossless = ロスレスの素材だけロスレスのまま (24 ビット整数までは FLAC、32 ビット以上は WavPack)
+  sounds {素材の ID: "opus" | "lossless"}   タイムライン全体に掛ける音の加工があって 1 本に混ぜるときは、ID の代わりに "mix"
+}
+```
 
 ### 文字起こしとタイムラインの時刻
 
@@ -486,6 +610,7 @@ LUT (`lut_files`) も同じ順で、4 の代わりにプロジェクトのフォ
 {"op": "add_marker", "timeline_id": "s6", "time": "90", "name": "2曲目"}
 {"op": "edit_transcript_segment", "transcript_id": "tr12", "index": 3, "text": "修正した文"}
 {"op": "set_angle_offset", "timeline_id": "s5", "angle_id": "a7", "offset": "8214/100"}
+{"op": "set_cel", "animation_id": "an1", "symbol_id": "sy2", "layer_id": "la1", "at": 12, "items": [], "tween": null}
 ```
 
 コマンドの一覧は `crates/lemonteavideo-core/src/command.rs` の `enum Command` を参照してください。

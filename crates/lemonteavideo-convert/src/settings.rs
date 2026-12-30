@@ -22,6 +22,7 @@ const PREMIUM: &str = "convert_site_premium";
 const HIGH_QUALITY: &str = "convert_high_quality";
 const ANY_PRESET: &str = "convert_legacy_format";
 const WEB_PRESET: &str = "convert_web_format";
+const VP9_CPU: &str = "convert_web_vp9_cpu";
 const ANY_SIZE: &str = "convert_legacy_size";
 const WEB_SIZE: &str = "convert_web_size";
 /// 1 秒のコマの数（`Want::fps` の並び）
@@ -150,6 +151,7 @@ impl Saved {
                 site,
                 any_preset: preset(ANY_PRESET, Purpose::Any, w.any_preset),
                 web_preset: preset(WEB_PRESET, Purpose::Web, w.web_preset),
+                vp9_cpu: b(VP9_CPU, w.vp9_cpu),
                 any_size: size(ANY_SIZE, Purpose::Any, w.any_size),
                 web_size: size(WEB_SIZE, Purpose::Web, w.web_size),
                 fps,
@@ -197,6 +199,7 @@ impl Saved {
             (HIGH_QUALITY, w.site.high_quality.into()),
             (ANY_PRESET, w.any_preset.id().into()),
             (WEB_PRESET, w.web_preset.id().into()),
+            (VP9_CPU, w.vp9_cpu.into()),
             (ANY_SIZE, w.any_size.id().into()),
             (WEB_SIZE, w.web_size.id().into()),
             (QUALITY, w.quality.id().into()),
@@ -347,7 +350,8 @@ pub mod tests {
                 purpose: Purpose::Custom,
                 site: lemonteavideo_media::sites::Options { site: Site::Niconico, account: Account::Premium, high_quality: !defaults().want.site.high_quality, ..defaults().want.site },
                 any_preset: Preset::Mpg,
-                web_preset: Preset::Webm,
+                web_preset: Preset::Vp9,
+                vp9_cpu: true,
                 any_size: Size::P720,
                 web_size: Size::K4,
                 fps: [Some(Rational::integer(30)), None, Some(Rational::new(60000, 1001)), Some(Rational::integer(24))],
@@ -386,10 +390,10 @@ pub mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["ffmpeg_path"], "C:\\ffmpeg.exe");
         assert_eq!(v["theme"], "dark");
-        // どの項目も書かれている (既定と同じ値の項目は書かないので、全部を変えた見本で確かめる。「小さくして保存」の形式だけは、まだ 1 つしかない)
+        // どの項目も書かれている (既定と同じ値の項目は書かないので、全部を変えた見本で確かめる)
         let same: Vec<_> = sample().entries().into_iter().filter(|e| defaults().entries().contains(e)).map(|e| e.0).collect();
-        assert_eq!(same, [WEB_PRESET]);
-        assert_eq!(v.as_object().unwrap().keys().filter(|k| k.starts_with("convert_")).count(), sample().entries().len() - 1);
+        assert_eq!(same, [""; 0]);
+        assert_eq!(v.as_object().unwrap().keys().filter(|k| k.starts_with("convert_")).count(), sample().entries().len());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

@@ -18,6 +18,7 @@ LemonTea Video Tool (内部名 lemonteavideo) をソースから作る・試験�
 - CMake・Ninja (whisper.cpp のビルド。`.cargo/config.toml` の `CMAKE_GENERATOR`)
 - FFmpeg の LGPL 共有ビルドを `deps/ffmpeg` に: `pwsh scripts/fetch_ffmpeg.ps1` (版を固定し、SHA-256 を確かめて展開する)
   - パスは `.cargo/config.toml` の `FFMPEG_DIR` で設定済み。DLL はビルドのときに `target/debug` などへ写される
+- (なくてもよい) 音声編集の GM の音色を `deps/gm` に: `pwsh scripts/fetch_gm.ps1` (約 38 MB)。なければ、OS に入っている音色で鳴る。配布物を作るときには要る
 
 ```powershell
 cargo build --workspace --no-default-features
@@ -103,6 +104,8 @@ VCVARS_USER_VERSION = "14.44"
 - GPU の合成の確かめ用の環境変数:
   - `LEMONTEAVIDEO_GPU_SPLIT=<数>`: 1 回に GPU へ出す仕事の量 (100 万画素の単位。0 で分けない)。変えても絵は同じになる
   - `LEMONTEAVIDEO_GPU_LOSE_AT=<n>` / `LEMONTEAVIDEO_GPU_FAIL_AT=<n>`: n フレーム目の前に GPU の装置を失わせる / 失敗させる (書き出し・プレビュー・ベンチマーク)
+  - `LEMONTEAVIDEO_DEBUG_PIPES=1`: シェーダーを 1 つ作るたびに、かかった時間を標準エラー出力に書く。`LEMONTEAVIDEO_PIPE_SLOW=<n>`: CPU を n 倍使わせる (作るのが遅い PC の代わり)
+  - `LEMONTEAVIDEO_DEBUG_PREVIEW=1`: プレビューの 1 枚ごとに、GPU と CPU のどちらで合成して何ミリ秒かかったか (シェーダー待ち・読み込み・命令作り・GPU) と、描いた数・シェーダーを切り替えた数を書く
   - `LEMONTEAVIDEO_FRAME_LOG=1`: 合成に渡した素材の絵ごとに、時刻と中身のハッシュを標準エラー出力に書く (絵が違うとき、読み込みと合成のどちらの問題かを調べる)
   - `LEMONTEAVIDEO_FRAME_REF=<ファイル>`: 正しい絵の一覧 (1 行に「素材 時刻 ハッシュ」)。上の記録で違う絵が出たら、その中身を一覧の隣の `odd` フォルダに書く
   - `LEMONTEAVIDEO_D3D12_READ=ffmpeg`: D3D12VA で読んだ絵を、自前の縮小 (`lemonteavideo-media/src/d3d12_read.rs`) でなく、1.0.0 と同じ FFmpeg の `scale_d3d12` で縮める (比べるとき)
@@ -110,6 +113,7 @@ VCVARS_USER_VERSION = "14.44"
 ### 協力者に頼む GPU の試験
 
 - `scripts/radeon_test/make_package.ps1`: NVIDIA 以外の GPU の PC で、読み込み・合成・書き出しなどを一通り確かめるキット
+- `scripts/radeon_test/make_package.ps1 -Shaders`: 小さなキット。シェーダーを 1 つずつ作る時間、合成の試験を 1 つずつ、新しいトランジションなどの再生だけを見る
 - `scripts/radeon_test/make_fx_package.ps1`: DirectX 12 で読んだ絵がたまに帯の形に壊れる件 (RX 7900 XTX) を調べる小さなキット。
   同じ書き出しを読み方を変えながら交互に繰り返し、読んだ絵の中身を 1 枚ずつ比べて、違う絵を残す
 
@@ -123,7 +127,7 @@ pwsh scripts/package.ps1 -Kind release    # リリース: dist/LemonTeaVideoTool
 ```
 
 - 入るもの: 4 つの exe と MCP サーバー (`lemonteavideo-mcp.exe`)・FFmpeg の DLL と ffmpeg.exe / ffprobe.exe・CUDA の DLL (環境変数 `CUDA_PATH` から)・VC++ の DLL・
-  画面のフォント (`assets/fonts`)・`licenses` (`scripts/make_licenses.py`)・「はじめにお読みください.txt」(`scripts/dist/readme_ja.txt`)
+  画面のフォント (`assets/fonts`)・音声編集の GM の音色 (`deps/gm` → `soundfonts`)・`licenses` (`scripts/make_licenses.py`)・「はじめにお読みください.txt」(`scripts/dist/readme_ja.txt`)
 - 形式は 7z (`-Format zip` / `-Format both` で zip も作れる)。7z は LZMA2 の圧縮レベル 9 で、7-Zip か NanaZip の `7z.exe` が要る
 - 一緒に `.sha256` を作る。`-SourceRepo <公開用のリポジトリ>` でソースの ZIP も作る
 - `licenses` の中身: 本ソフトの Unlicense、exe に組み込まれた Rust のライブラリのライセンス全文 (cargo metadata から)、Rust の標準ライブラリ、

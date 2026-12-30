@@ -45,6 +45,9 @@ pub fn old_codec(args: &[String]) -> Option<Codec> {
 /// 引数 `args` で書くときの、色差とビット深度（`asked` は選んだもの）。古い形式は 4:2:0 の 8 bpc だけ。MPEG-2 は 4:2:2 も書ける
 /// （放送用の MXF など）ので、4:2:0 でないものは 4:2:2 にする
 pub fn colors(args: &[String], asked: (Chroma, BitDepth)) -> (Chroma, BitDepth) {
+    if let Some(c) = lemonteavideo_media::master::fixed_colors(args) {
+        return c;
+    }
     match old_codec(args) {
         None => asked,
         Some(Codec::H262) if asked.0 != Chroma::Yuv420 => (Chroma::Yuv422, BitDepth::Eight),
@@ -60,6 +63,8 @@ pub fn plan(args: &[String], want: (u32, u32), fps: Rational, st: &SequenceSetti
     let out = codec.map_or(want, |c| c.size(want));
     let to = match codec {
         Some(c) => c.color(from, out),
+        // ページに入れる透過の動画（Firefox は、透過のある VP9 の色を、印を見ずに BT.601 で読む）
+        None if sdr && from != ColorSpace::Bt601 && value(args, &["-colorspace"]) == Some("smpte170m") => ColorSpace::Bt601,
         None if sdr && from.is_bt2020() => ColorSpace::Bt709,
         // 動画サイト向け: 書く色の印が BT.709 なら、BT.601 のタイムラインも直す
         None if sdr && from != ColorSpace::Bt709 && value(args, &["-colorspace"]) == Some("bt709") => ColorSpace::Bt709,

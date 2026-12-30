@@ -11,6 +11,9 @@
 extern crate lemonteavideo_i18n;
 
 mod ai_link;
+mod animation_ui;
+mod own_tr;
+mod draw;
 mod update_check;
 mod aspect;
 mod autosave;
@@ -30,12 +33,14 @@ mod export_queue;
 mod export_ui;
 mod queue_app;
 mod file_check;
+mod fps_ui;
 mod fx_ui;
 mod import_ui;
 mod font_picker;
 use lemonteavideo_ui::{icons, install_ui_font, launch_sibling};
 mod prefs;
 mod prefs_search;
+mod preview_size;
 mod cache;
 mod inspector;
 mod labels;
@@ -46,8 +51,10 @@ mod layout;
 mod media_ui;
 mod multicam_adjust;
 mod multicam_ui;
+mod html_ui;
 mod package_ui;
 mod relink_ui;
+mod song_ui;
 mod pan_ui;
 mod proxy_ui;
 mod source_ui;
@@ -119,6 +126,9 @@ struct AutoTest {
     proxy_menu: bool,
     /// プレビュー上の位置・サイズの枠の確認（`--autotest-transform`）
     transform: bool,
+    /// アニメーションの作画の画面の確認（`--autotest-animation`。自作のトランジションは `--autotest-own-transition`、文字の出し方は `--autotest-own-text`。`draw::auto` の台本。
+    /// 途中を `<出力>_<名前>.png` に撮る）
+    animation: std::collections::VecDeque<draw::auto::Step>,
     /// VR のタイムラインを見回す操作の確認（`--autotest-look`。右上で切り替え、ドラッグ・ホイール・ダブルクリック）
     look: bool,
     /// 素材のフォルダの並べ替えの確認（`--autotest-folders`。運んでいる途中と、置いたあとを撮る）
@@ -204,6 +214,8 @@ struct AutoTest {
     fonts: bool,
     /// 協力者に渡す・協力依頼者に返すの確認（`--autotest-collab`。`package_ui::autotest_step`。保存しない）
     collab: bool,
+    /// HTML への書き出しの確認（`--autotest-html [画像 ..]`。`html_ui::autotest_step`。保存しない）
+    html: Option<Vec<PathBuf>>,
     /// 起動時の機能の選択の表示（`--autotest-launcher`）
     launcher: bool,
     /// 複数のシーケンス・マルチカメラを開く（`--autotest-sequences`）
@@ -229,8 +241,13 @@ struct AutoTest {
     speed: f64,
     /// 通常の自己テストで、最後のスクリーンショットまで余分に待つ秒数 (`--settle 秒`)
     settle: f64,
+    /// 開いてから再生を始めるまで待つ秒数 (`--play-after 秒`。シェーダーの準備などが済んだ、ふだんの形で測るため) と、開いた時刻
+    play_after: f64,
+    opened: Option<Instant>,
     /// 通常の自己テストで、タイムラインの拡大率 (`--zoom 1 秒あたりの画素数`。定規の確認用)
     zoom: Option<f64>,
+    /// 通常の自己テストで、最後の再生位置にある一番上の映像のクリップを選んで撮る (`--select`。インスペクターの確認用)
+    select: bool,
     /// マウス・ホイールの操作 (範囲選択・当たり判定・ホイール) とアングルの切り替えの確認 (`--autotest-input`)
     input: bool,
     /// この実行だけ、タイムラインのホイールを上下の移動・Shift+ホイールを左右の移動にする (`--wheel-vertical`。環境設定は変えない)
@@ -496,8 +513,11 @@ struct App {
     fx: fx_ui::FxUi,
     export: export_ui::ExportUi,
     package: package_ui::PackageUi,
+    html: html_ui::HtmlUi,
     /// 見つからない素材の場所を直す画面
     relink: relink_ui::RelinkUi,
+    /// 作曲プロジェクトから作った素材の見張り
+    songs: song_ui::SongWatch,
     chapters: chapters_ui::ChaptersUi,
     /// マーカーの管理 (表と名前の一括適用)
     markers: marker_ui::MarkerUi,
@@ -514,6 +534,8 @@ struct App {
     monitor_gpu: Option<egui::TextureId>,
     /// VR のタイムラインを、プレビューで見回す表示 (表示だけ)
     look: lemonteavideo_ui::look::Look,
+    /// アニメーションの作画の画面（タブで開いている間、プレビュー・タイムライン・インスペクターが替わる）
+    draw: draw::Draw,
     /// 見回している向きで切り出す確認・VR の録画からマルチカメラを作る画面
     vr_cut: Option<vr_ui::Cut>,
     /// プレビューの映像の場所 (自己テストのマウスの操作用)
@@ -541,6 +563,8 @@ struct App {
     last_frame: Option<Instant>,
     /// プレビューの更新回数（自己テストの計測用）
     preview_updates: u64,
+    /// プレビューを合成する大きさ
+    preview_fit: preview_size::Fit,
     /// LEMONTEAVIDEO_DEBUG_VIEW で表示した最後のプレビューの大きさ
     debug_view: Option<(u32, u32, bool)>,
     /// プレビューの読み込み方の判定 ((表示の版, プロキシ ON) → (映像の素材すべてをプロキシで読むか, 元素材が見つからずプロキシで代わりに読む素材の数))。
@@ -616,7 +640,7 @@ struct App {
     /// タイムライン設定で VR を選んだとき、種類の分からない同じ大きさの動画は VR にしない（窓のチェックを外した）
     seq_vr_only: bool,
     /// タイムライン設定の画面のフレームレートの直接入力（入力中の文字, 読めなかった理由）。None は一覧から選ぶ
-    seq_fps_input: Option<(String, Option<String>)>,
+    seq_fps_input: fps_ui::Input,
     /// タイムライン設定の画面で開いている分類
     seq_cat: SeqCat,
     /// タイムライン設定の画面のタイムラインの名前 (入力中。開いたときに今の名前から作り、閉じたら捨てる)
@@ -656,27 +680,7 @@ struct App {
     ai_focused: bool,
 }
 
-/// OS のマウスカーソルの位置（ウィンドウの中の egui の座標）。ファイルのドラッグ中はウィンドウにポインターの移動が届かないため
-#[cfg(windows)]
-fn os_pointer_pos(ctx: &egui::Context, view: egui::ViewportId) -> Option<egui::Pos2> {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetCursorPos(p: *mut [i32; 2]) -> i32;
-    }
-    let mut p = [0i32; 2];
-    // SAFETY: POINT と同じ並び（x, y の i32）の領域を渡す
-    if unsafe { GetCursorPos(&mut p) } == 0 {
-        return None;
-    }
-    let (ppp, inner) = ctx.input_for(view, |i| (i.pixels_per_point, i.viewport().inner_rect));
-    let inner = inner?;
-    Some(egui::pos2(p[0] as f32 / ppp - inner.min.x, p[1] as f32 / ppp - inner.min.y))
-}
-
-#[cfg(not(windows))]
-fn os_pointer_pos(ctx: &egui::Context, view: egui::ViewportId) -> Option<egui::Pos2> {
-    ctx.input_for(view, |i| i.pointer.hover_pos())
-}
+use lemonteavideo_ui::os_pointer::os_pointer_pos;
 
 /// 環境設定の左の項目（`App::prefs_window` の番号の順）
 const PREFS_PAGES: [&str; 12] = [nt!("表示"), nt!("保存"), nt!("マウスホイール"), nt!("タイムライン"), nt!("マーカー"), nt!("マルチカメラ"), nt!("MCP からの操作"), nt!("素材の読み込み"), nt!("プロキシ"), nt!("書き出し"), nt!("音声出力"), nt!("キャッシュ")];
@@ -945,9 +949,19 @@ fn time_sync_files() -> Vec<PathBuf> {
     files
 }
 
-/// 数を 3 桁の欄に右寄せ（999 を超えたら 999 で止める。表示の欄の幅を変えないため）
-fn fixed3(v: f64) -> String {
-    format!("{:>3.0}", v.clamp(0.0, 999.0))
+/// 数を 4 桁の欄に右寄せ（9999 を超えたら 9999 で止める。表示の欄の幅を変えないため）。1000 Hz のモニターでは、FPS が 4 桁になる
+fn fixed4(v: f64) -> String {
+    format!("{:>4.0}", v.clamp(0.0, 9999.0))
+}
+
+/// 1 フレームの間隔 `dt` (秒) を足した、画面の FPS の平均。間隔のほうを平均する（1 ÷ 間隔を平均すると、間隔が揺れるほど多めに出る。
+/// リフレッシュレートが高いほど、揺れの割合が大きい）。描き直していなかった間（長い間隔）は数えない
+fn average_fps(fps: f64, dt: f64) -> f64 {
+    match dt {
+        d if d <= 0.0 || d > 0.25 => fps,
+        d if fps <= 0.0 => 1.0 / d,
+        d => 1.0 / (0.9 / fps + 0.1 * d),
+    }
 }
 
 /// プレビューの上の情報の表記: (文字, 等幅か) を小さい薄い字で 1 行に並べる。数字の欄は等幅にして、桁数が変わっても後ろが揺れないように
@@ -999,6 +1013,7 @@ fn main() -> eframe::Result<()> {
         proxy_menu: args.iter().any(|a| a == "--autotest-proxy-menu"),
         transform: args.iter().any(|a| a == "--autotest-transform"),
         look: args.iter().any(|a| a == "--autotest-look"),
+        animation: if args.iter().any(|a| a == "--autotest-animation") { draw::auto::steps().into() } else if args.iter().any(|a| a == "--autotest-own-transition") { draw::auto::switch_steps().into() } else if args.iter().any(|a| a == "--autotest-own-text") { draw::auto::letter_steps().into() } else { Default::default() },
         folders: args.iter().any(|a| a == "--autotest-folders"),
         vr: args.iter().any(|a| a == "--autotest-vr"),
         vr_space: args.iter().position(|a| a == "--autotest-vr-space").map(|i| args.get(i + 1).filter(|a| !a.starts_with("--")).map(PathBuf::from)),
@@ -1025,6 +1040,7 @@ fn main() -> eframe::Result<()> {
         queue: args.iter().any(|a| a == "--autotest-queue"),
         fonts: args.iter().any(|a| a == "--autotest-fonts"),
         collab: args.iter().any(|a| a == "--autotest-collab"),
+        html: args.iter().position(|a| a == "--autotest-html").map(|i| args[i + 1..].iter().take_while(|a| !a.starts_with("--")).map(PathBuf::from).collect()),
         launcher: args.iter().any(|a| a == "--autotest-launcher"),
         sequences: args.iter().any(|a| a == "--autotest-sequences"),
         groups: if args.iter().any(|a| a == "--autotest-time-sync") {
@@ -1039,7 +1055,10 @@ fn main() -> eframe::Result<()> {
         play: args.iter().position(|a| a == "--play").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(2.0),
         speed: args.iter().position(|a| a == "--speed").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(1.0),
         settle: args.iter().position(|a| a == "--settle").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0),
+        play_after: args.iter().position(|a| a == "--play-after").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0),
+        opened: None,
         zoom: args.iter().position(|a| a == "--zoom").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()),
+        select: args.iter().any(|a| a == "--select"),
         input: args.iter().any(|a| a == "--autotest-input"),
         wheel_vertical: args.iter().any(|a| a == "--wheel-vertical"),
         swap: args.iter().any(|a| a == "--autotest-swap"),
@@ -1146,7 +1165,7 @@ fn main() -> eframe::Result<()> {
             if let Some(at) = &autotest {
                 dialog_win::set_autotest_out(at.out.clone());
             }
-            let mut app = App { autotest, layout, prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, prefs_bottom, ..Default::default() };
+            let mut app = App { autotest, layout, draw: Default::default(), prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, prefs_bottom, ..Default::default() };
             // プレビューの合成に画面と同じ GPU の装置を使う（出来た画像をそのまま貼る）
             if let Some(rs) = cc.wgpu_render_state.clone() {
                 // 受け取り先のない GPU のエラーで落とさない (記録して続ける)。プレビューの合成は別のスレッドで同じ装置を使うので、
@@ -1167,6 +1186,9 @@ fn main() -> eframe::Result<()> {
                 };
                 if app.cpu_compose {
                     app.gpu = None;
+                }
+                if let Some(g) = app.gpu.as_ref().filter(|_| app.prefs.gpu_compose) {
+                    g.warm_up();
                 }
                 eprintln!("画面の描画: {} ({:?})、テクスチャの上限 {}。プレビューの合成: {how}", info.name, info.backend, rs.device.limits().max_texture_dimension_2d);
                 lemonteavideo_media::crash::set_context(tr!("画面の描画"), tf!("{} ({:?}、ドライバー {})。プレビューの合成: {how}", info.name, info.backend, info.driver_info));
@@ -1323,6 +1345,17 @@ fn save_png(out: &Path, img: &egui::ColorImage) {
 
 
 impl App {
+    /// 音声編集を開いて、この窓を閉じる（曲のファイルを渡せば、それを開く。`--record` なら録音の画面）
+    fn to_audio(&mut self, ctx: &egui::Context, arg: Option<&Path>) {
+        match launch_sibling("lemonteavideo-daw.exe", arg) {
+            Ok(()) => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => self.message = e,
+        }
+    }
+
     /// 新しい版の確かめの結果 (はじめて呼んだときに 1 度だけ始める。環境設定でオフ・つながらない・まだ届いていないなら None)
     fn update_status(&mut self, ctx: &egui::Context) -> Option<update_check::Status> {
         if self.update.is_none() {
@@ -2136,6 +2169,12 @@ impl App {
                     ui.close();
                     self.export.open = true;
                 }
+                if let Some(doc) = self.doc.as_mut() {
+                    if ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("今のタイムライン (描いているときは、そのアニメーション) を、ブラウザーで見られるページのフォルダにする")).clicked() {
+                        ui.close();
+                        doc.open_html = Some(html_target(doc));
+                    }
+                }
                 if ui.add_enabled(self.doc.is_some(), egui::Button::new(tr!("チャプターを書き出す..."))).on_hover_text(tr!("マーカーを、動画サイトのチャプター・FFMETADATA・Matroska チャプター XML・テキスト・CSV で保存する")).clicked() {
                     ui.close();
                     self.chapters.open = true;
@@ -2191,6 +2230,10 @@ impl App {
                 if ui.add_enabled(doc.editor.can_redo(), egui::Button::new(tr!("やり直し (Ctrl+Y)"))).clicked() {
                     doc.redo();
                     ui.close();
+                }
+                // アニメーションを描いている間は、見えていないタイムラインを変えるものを出さない
+                if self.draw.is_open() {
+                    return;
                 }
                 ui.separator();
                 if ui.button(tr!("再生位置で分割 (S)")).clicked() {
@@ -2342,6 +2385,16 @@ impl App {
         let mods = ctx.input(lemonteavideo_ui::key_modifiers);
         let (ctrl, shift, alt) = (mods.command, mods.shift, mods.alt);
         let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
+        // アニメーションを描いている間は、保存と書き出しのほかは、作画のキー
+        if self.draw.keys(ctx, doc, &mut self.prefs.draw) {
+            if ctrl && pressed(egui::Key::S) {
+                if shift { self.save_as() } else { self.save() }
+            }
+            if ctrl && pressed(egui::Key::E) {
+                self.export.open = true;
+            }
+            return;
+        }
         if pressed(egui::Key::Space) {
             let p = !doc.playing;
             doc.set_playing(p);
@@ -2392,8 +2445,13 @@ impl App {
                 Err(e) => e,
             });
         }
-        let ripple = ctx.input(|i| i.modifiers.shift);
-        if (pressed(egui::Key::Delete) || pressed(egui::Key::Backspace)) && ripple && !(self.media.active && !self.media.selected().is_empty()) {
+        // Windows では、Shift+Delete は「切り取り」のイベントで届く（Delete のキーとしては届かない）
+        let shift_delete = ctx.input(|i| {
+            let held = |f: &dyn Fn(&egui::Modifiers) -> bool| f(&i.modifiers) || i.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(m) if f(m)));
+            i.events.iter().any(|e| matches!(e, egui::Event::Cut)) && held(&|m| m.shift) && !held(&|m| m.command)
+        });
+        let ripple = shift_delete || ctx.input(lemonteavideo_ui::key_modifiers).shift;
+        if (pressed(egui::Key::Delete) || pressed(egui::Key::Backspace) || shift_delete) && ripple && !(self.media.active && !self.media.selected().is_empty()) {
             // Shift+Delete: 削除して詰める
             if let Err(e) = doc.ripple_delete_selected() {
                 msg = Some(e);
@@ -2414,7 +2472,7 @@ impl App {
             let has = |f: &dyn Fn(&egui::Event) -> bool| i.events.iter().any(f);
             (has(&|e| matches!(e, egui::Event::Copy)), has(&|e| matches!(e, egui::Event::Cut)), has(&|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))))
         });
-        if (copy || cut) && !self.media.active {
+        if (copy || (cut && !shift_delete)) && !self.media.active {
             let n = doc.copy_selected();
             if n > 0 {
                 ctx.copy_text(tf!("タイムラインのクリップ {n} 個"));
@@ -2546,6 +2604,12 @@ impl App {
                 } else {
                     self.seq_tabs(ui);
                 }
+                if self.draw.is_open() {
+                    self.timeline.geom = None;
+                    let doc = self.doc.as_mut().unwrap();
+                    self.draw.sheet(ui, doc, &mut self.prefs.draw, self.prefs.wheel_vertical);
+                    return;
+                }
                 self.toolbox(ui, msg);
                 let doc = self.doc.as_mut().unwrap();
                 self.timeline.zoom_step = self.prefs.wheel_zoom_step;
@@ -2554,6 +2618,10 @@ impl App {
                 self.timeline.wheel_vertical = self.prefs.wheel_vertical || self.autotest.as_ref().is_some_and(|a| a.wheel_vertical);
                 self.timeline.show_thumbs = self.prefs.timeline_thumbs || self.autotest.as_ref().is_some_and(|a| a.thumbs);
                 doc.default_video_tr = self.prefs.default_video_transition;
+                if doc.default_video_tr.own().is_some() {
+                    // 登録した自作のトランジションの名前と長さを、読んでおく
+                    own_tr::rev();
+                }
                 doc.default_audio_tr = self.prefs.default_audio_transition;
                 bitperfect_ui::banner(ui, doc);
                 // 読み込んだインターレースの素材の確認 (開いている間・後にした素材があるとき)
@@ -2584,10 +2652,8 @@ impl App {
                 }
             }
             Panel::Effects => {
-                // 色を変えるエフェクトは、今のタイムラインの色拡張がオンのときだけ出す
                 let doc = self.doc.as_mut().unwrap();
-                let ext = doc.seq().settings.color_extended;
-                if self.fx.ui(ui, &mut self.prefs, ext, &mut doc.show_seq_settings) {
+                if self.fx.ui(ui, &mut self.prefs, doc, msg) {
                     self.prefs.save();
                 }
             }
@@ -2636,6 +2702,24 @@ impl App {
                         });
                     }
                     media_ui::MediaAction::Export => self.export.open = true,
+                    media_ui::MediaAction::NewAnimation(kind) => {
+                        if let Err(e) = animation_ui::create(doc, kind) {
+                            *msg = Some(e);
+                        }
+                    }
+                    media_ui::MediaAction::ImportAnimation => {
+                        let d = rfd::FileDialog::new().set_title(tr!("アニメーションに取り込むファイル"));
+                        if let Some(files) = d.add_filter(tr!("SVG・アニメーション・トランジション"), &animation_ui::FILES).pick_files() {
+                            *msg = Some(match animation_ui::import(&files, doc.fps(), &doc.seq_id).and_then(|(c, say)| doc.apply_batch(c).map(|_| say)) {
+                                Ok(say) | Err(say) => say,
+                            });
+                        }
+                    }
+                    media_ui::MediaAction::SaveAnimation(id) => {
+                        if let Some(m) = doc.editor.project.animation(&id).and_then(animation_ui::save) {
+                            *msg = Some(m);
+                        }
+                    }
                     media_ui::MediaAction::None => {}
                 }
             }
@@ -2648,10 +2732,15 @@ impl App {
                     self.prefs.save();
                 }
             }
+            Panel::Inspector if self.draw.is_open() => {
+                let doc = self.doc.as_mut().unwrap();
+                self.draw.side(ui, doc, &mut self.prefs.draw);
+            }
             Panel::Inspector => {
                 let doc = self.doc.as_mut().unwrap();
                 inspector::ui(ui, doc, msg, &mut self.fonts, &mut self.prefs);
             }
+            Panel::Preview if self.draw.is_open() => self.paper(ui),
             Panel::Preview if self.multicam.open && !mc_separate => {
                 // 左: プログラム（書き出し結果と同じ）、右: 全アングル。境界はドラッグで動かせる（ダブルクリックで元に戻す）
                 let r = ui.available_rect_before_wrap();
@@ -2763,6 +2852,8 @@ impl App {
                         f.size = [r.width(), r.height()];
                     }
                 }
+                // 文字を打っている途中か（Enter で決めると、描いたあとには欄から外れているので、先に見ておく）
+                let typing = vctx.egui_wants_keyboard_input();
                 egui::CentralPanel::default().show(ui, |ui| self.panel_ui(ui, panel, msg, make_multicam, mc_separate));
                 dialog_win::note_release(&vctx);
                 // 自己テスト: 別窓も `<出力>_float_<パネル>.png` に撮る
@@ -2799,7 +2890,7 @@ impl App {
                 if panel != layout::Panel::Project && vctx.input(|i| i.pointer.any_pressed()) {
                     self.media.active = false;
                 }
-                if focused {
+                if focused && !typing {
                     self.keyboard(&vctx);
                 }
             });
@@ -2809,6 +2900,80 @@ impl App {
         }
     }
 
+    /// 作画の紙（アニメーションを開いている間の、プレビューの区画）
+    fn paper(&mut self, ui: &mut egui::Ui) {
+        let under = self.under(ui);
+        let Some(doc) = self.doc.as_mut() else { return };
+        self.draw.paper(ui, doc, &mut self.prefs.draw, under);
+    }
+
+    /// 紙に敷く映像: いつものプレビューの合成に、開いているクリップより下のトラックだけを頼む
+    fn under(&mut self, ui: &egui::Ui) -> Option<draw::Under> {
+        let doc = self.doc.as_mut()?;
+        let b = self.draw.below(doc, &self.prefs.draw)?;
+        let s = doc.seq().settings.clone();
+        // 画面に出る大きさで合成する（タイムラインの解像度まで）
+        let w = ((b.width as u32).clamp(64, 3840)) & !1;
+        let shown = (w, ((w as f64 * s.height as f64 / s.width.max(1) as f64) as u32).max(2) & !1);
+        let (size, more) = self.preview_fit.size(shown, preview_size::cap(s.width, false, u32::MAX), (s.width, s.height), ui.input(|i| i.time), doc.playing);
+        if more {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(preview_size::REST));
+        }
+        if !doc.preview.has_waker() {
+            let c = ui.ctx().clone();
+            doc.preview.set_waker(std::sync::Arc::new(move || c.request_repaint()));
+        }
+        doc.preview.set_gpu(if self.prefs.gpu_compose { self.gpu.as_ref() } else { None });
+        doc.preview.set_readback(false);
+        doc.preview.set_view(Default::default());
+        doc.preview.set_live(doc.playing && doc.speed > 0.0);
+        let sid = doc.seq_id.clone();
+        doc.preview.request(&b.project, b.revision, &sid, b.t, size.0, size.1, doc.use_proxy);
+        self.take_preview(ui.ctx());
+        // 開いた直後など、いつものプレビューの絵がまだ残っている間は敷かない
+        self.shown.filter(|k| draw::is_below(k.0))?;
+        Some(draw::Under { tex: self.preview_tex()?, size: [s.width as f64, s.height as f64], m: b.m })
+    }
+
+    /// 合成のできた絵を、画面に貼る絵にする
+    fn take_preview(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.doc.as_ref().and_then(|d| d.preview.latest()) else { return };
+        let key = (f.revision, f.t, f.w, f.h, f.serial);
+        // 装置が切り替わる前に、前の装置で合成したフレームは貼れない (CPU で合成し直したものを待つ)
+        let old = f.gpu.is_some() && (self.gpu.is_none() || self.gpu_recover.stale());
+        if self.shown == Some(key) || old {
+            return;
+        }
+        match (&f.gpu, &self.wgpu) {
+            // GPU で合成した画像は、GPU に置いたまま画面に貼る
+            (Some(img), Some(rs)) => {
+                let mut r = rs.renderer.write();
+                let filter = lemonteavideo_render::gpu::wgpu::FilterMode::Linear;
+                match self.monitor_gpu {
+                    Some(id) => r.update_egui_texture_from_wgpu_texture(&rs.device, &img.view, filter, id),
+                    None => self.monitor_gpu = Some(r.register_native_texture(&rs.device, &img.view, filter)),
+                }
+                self.monitor_gpu_img = Some(img.clone());
+            }
+            _ => {
+                let img = egui::ColorImage::from_rgba_premultiplied([f.w as usize, f.h as usize], &f.rgba);
+                match &mut self.monitor {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => self.monitor = Some(ctx.load_texture("monitor", img, egui::TextureOptions::LINEAR)),
+                }
+                self.monitor_gpu_img = None;
+            }
+        }
+        self.shown = Some(key);
+        self.shown_proxy = f.proxy;
+        self.preview_updates += 1;
+    }
+
+    /// 画面に貼る、プレビューの絵
+    fn preview_tex(&self) -> Option<egui::TextureId> {
+        if self.monitor_gpu_img.is_some() { self.monitor_gpu } else { self.monitor.as_ref().map(|t| t.id()) }
+    }
+
     fn monitor(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = self.doc.as_mut() else { return };
         let avail = ui.available_rect_before_wrap();
@@ -2816,19 +2981,17 @@ impl App {
         let area = egui::Rect::from_min_max(avail.min, egui::pos2(avail.right(), avail.bottom() - ctrl_h));
         let s = doc.seq().settings.clone();
         let aspect = s.width as f32 / s.height.max(1) as f32;
-        let w = area.width().min(area.height() * aspect);
-        // 見回す表示は、タイムラインの縦横比によらず、空いている所いっぱいに描く
+        let ppp = ui.ctx().pixels_per_point();
+        // 見回す表示は、タイムラインの縦横比によらず、空いている所いっぱいに描く。ふつうの表示は、画面の画素にぴったり合わせて置く
         let look = self.look.active(s.vr);
-        let pic = if look { area } else { egui::Rect::from_center_size(area.center(), egui::vec2(w, w / aspect)) };
+        let (pic, shown) = if look { (area, (0, 0)) } else { preview_size::place(area, aspect, ppp) };
         self.preview_place = Some(pic);
         let painter = ui.painter().clone();
         // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
         painter.rect_filled(area, 0.0, Pal::of(ui).gray(12));
-        // 表示する大きさに合わせて合成する。プロキシ (640x360) は 1280 幅までで十分。
-        // オリジナル画質の確認 (プロキシ OFF) は、画面の実際の画素数で作る (シーケンスの解像度まで。8K モニターなら 8K まで)。
-        // 大きさが変わると読み込みを開き直すので、128 画素ごとにそろえる（ウィンドウの大きさを変えている間に何度も開き直さない）
-        // プロキシのない素材は ON でも元素材で読むので、1280 までに抑えるのは映像の素材すべてを実際にプロキシで読むときだけ
-        // (プロキシがないときに ON のまま 1280 までで元素材を読み、大きく表示すると粗くなっていた)。
+        // 画面に表示する大きさとちょうど同じ画素数で合成する (`preview_size`)。上限はタイムライン設定の解像度で、環境設定でそれを超えられる。
+        // プロキシで見ているときも、文字などは細かいまま。内蔵 GPU と CPU で合成するときだけは、再生が遅れないように抑える
+        // (映像の素材すべてを実際にプロキシで読むとき。プロキシのない素材は ON でも元素材で読むので、抑えると粗くなる)。
         // 元素材が見つからずプロキシで代わりに読む素材 (プロキシだけを受け取った PC) は、OFF でもプロキシとして数える
         let media = &doc.editor.project.media;
         let has_proxy = media.iter().any(|m| m.proxy.is_some());
@@ -2844,15 +3007,24 @@ impl App {
                 v
             }
         };
-        let ppp = ui.ctx().pixels_per_point();
-        let cap = if proxy_view { 1280.0 } else { s.width as f32 };
-        // 見回す表示では絵の一部を広げて見るので、その分だけ大きく合成する
-        // (16K・32K のタイムラインでも、1 枚の合成が重くなりすぎない 8K まで)
-        let (need, unit) = if look { (self.look.need_width(s.vr, pic.size() * ppp).min(8192.0), 512.0) } else { (pic.width() * ppp, 128.0) };
-        let want = need.min(cap).max(160.0);
-        let want = if proxy_view { want } else { ((want / unit).ceil() * unit).min(cap) };
-        let rw = (want as u32) & !1;
-        let rh = ((rw as f32 / aspect) as u32).max(2) & !1;
+        let over = self.prefs.preview_over_timeline;
+        let fast = self.prefs.gpu_compose && self.gpu.is_some() && doc.preview.gpu_error().is_none() && !lemonteavideo_media::hw::integrated_gpu();
+        let limit = if proxy_view { preview_size::proxy_limit(fast) } else { u32::MAX };
+        let (rw, rh) = if look {
+            // 見回す表示では絵の一部を広げて見るので、その分だけ大きく合成する
+            // (16K・32K のタイムラインでも、1 枚の合成が重くなりすぎない 8K まで。プロキシで見ているときは 4K まで。
+            // 大きさが変わると開き直すので、512 画素ごと)
+            let cap = preview_size::cap(s.width, over, if proxy_view { limit.min(4096) } else { limit }) as f32;
+            let want = self.look.need_width(s.vr, pic.size() * ppp).min(8192.0).min(cap).max(160.0);
+            let rw = (((want / 512.0).ceil() * 512.0).min(cap) as u32) & !1;
+            (rw, ((rw as f32 / aspect) as u32).max(2) & !1)
+        } else {
+            let (size, more) = self.preview_fit.size(shown, preview_size::cap(s.width, over, limit), (s.width, s.height), ui.input(|i| i.time), doc.playing);
+            if more {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(preview_size::REST));
+            }
+            size
+        };
         if std::env::var_os("LEMONTEAVIDEO_DEBUG_VIEW").is_some() && self.debug_view != Some((rw, rh, proxy_view)) {
             self.debug_view = Some((rw, rh, proxy_view));
             eprintln!("preview {rw}x{rh} (表示 {:.0}x{:.0} 画素, ppp {ppp}) proxy_view={proxy_view} use_proxy={} has_proxy={has_proxy}", pic.width() * ppp, pic.height() * ppp, doc.use_proxy);
@@ -2881,43 +3053,17 @@ impl App {
             // 音の読み先: 環境設定（既定はプロキシの ON / OFF に合わせる）
             a.set_proxy_audio(lemonteavideo_playback::audio::PreviewAudioSource::from_str(&self.prefs.preview_audio_source).use_proxy(doc.use_proxy));
         }
-        if let Some(f) = doc.preview.latest() {
-            let key = (f.revision, f.t, f.w, f.h, f.serial);
-            // 装置が切り替わる前に、前の装置で合成したフレームは貼れない (CPU で合成し直したものを待つ)
-            let old = f.gpu.is_some() && (self.gpu.is_none() || self.gpu_recover.stale());
-            if self.shown != Some(key) && !old {
-                match (&f.gpu, &self.wgpu) {
-                    // GPU で合成した画像は、GPU に置いたまま画面に貼る
-                    (Some(img), Some(rs)) => {
-                        let mut r = rs.renderer.write();
-                        let filter = lemonteavideo_render::gpu::wgpu::FilterMode::Linear;
-                        match self.monitor_gpu {
-                            Some(id) => r.update_egui_texture_from_wgpu_texture(&rs.device, &img.view, filter, id),
-                            None => self.monitor_gpu = Some(r.register_native_texture(&rs.device, &img.view, filter)),
-                        }
-                        self.monitor_gpu_img = Some(img.clone());
-                    }
-                    _ => {
-                        let img = egui::ColorImage::from_rgba_premultiplied([f.w as usize, f.h as usize], &f.rgba);
-                        match &mut self.monitor {
-                            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                            None => self.monitor = Some(ui.ctx().load_texture("monitor", img, egui::TextureOptions::LINEAR)),
-                        }
-                        self.monitor_gpu_img = None;
-                    }
-                }
-                self.shown = Some(key);
-                self.shown_proxy = f.proxy;
-                self.preview_updates += 1;
-            }
-        }
+        self.take_preview(ui.ctx());
+        let Some(doc) = self.doc.as_mut() else { return };
         // 透明な所の背景 (環境設定)。黒は書き出しと同じ見え方
         if if doc.seq().kind == lemonteavideo_core::SequenceKind::Timeline { self.prefs.checker_timeline } else { self.prefs.checker_group } {
             lemonteavideo_ui::paint_checker(ui, pic);
         } else {
             painter.rect_filled(pic, 0.0, Color32::BLACK);
         }
-        let shown_tex = if self.monitor_gpu_img.is_some() { self.monitor_gpu } else { self.monitor.as_ref().map(|t| t.id()) };
+        // 作画の画面から戻った直後は、紙に敷いていた映像がまだ残っているので出さない
+        let shown_tex = self.preview_tex().filter(|_| self.shown.is_none_or(|k| !draw::is_below(k.0)));
+        let doc = self.doc.as_mut().expect("開いているプロジェクト");
         if look {
             let size = self.shown.map_or([rw as usize, rh as usize], |(_, _, w, h, _)| [w as usize, h as usize]);
             self.look.show(ui, pic, s.vr, shown_tex.map(|id| (id, size)));
@@ -3051,7 +3197,7 @@ impl App {
                 let fps = s.frame_rate.as_f64();
                 ui.monospace(format!("{} / {}", timeline_ui::fmt_tc(pos, fps), timeline_ui::fmt_tc(doc.duration(), fps)));
                 // 数字は等幅の字で、決まった桁数の欄に右寄せ (桁数が変わっても後ろの表記の位置が動かない)
-                let stats = stats_job(ui, &[(tr!("プレビュー "), false), (&format!("{:>9}", format!("{rw}x{rh}")), true), (tr!("  合成 "), false), (&fixed3(doc.preview.last_ms()), true), (" ms  UI ", false), (&fixed3(self.ui_fps), true), (" fps", false)]);
+                let stats = stats_job(ui, &[(tr!("プレビュー "), false), (&format!("{:>9}", format!("{rw}x{rh}")), true), (tr!("  合成 "), false), (&fixed4(doc.preview.last_ms()), true), (" ms  UI ", false), (&fixed4(self.ui_fps), true), (" fps", false)]);
                 // 幅が足りないとき (マルチカメラ画面を並べたときなど) は、確認用の数字を出さない (ボタンと時刻を先に)
                 let g = ui.painter().layout_job(stats);
                 if g.size().x + 16.0 <= ui.available_width() {
@@ -3106,6 +3252,7 @@ impl App {
         // 前のプロジェクトの写し・ID を持っている画面
         (self.vr_cut, self.vr_cameras) = (None, None);
         self.package.leave_project();
+        self.html.leave_project();
         self.relink.leave_project();
         self.export.leave_project();
         self.seq_settings = None;
@@ -3118,6 +3265,7 @@ impl App {
         self.timeline.leave_project();
         self.grade.leave_project();
         self.transform.leave_project();
+        self.draw.leave_project();
         self.meter = Default::default();
         self.cross_drop = None;
         self.ghost_probe = None;
@@ -3224,7 +3372,7 @@ impl App {
     /// 最小化している間は画面を描かない (`ui` が呼ばれない) ので、`logic` から呼ぶ。最小化していたら窓を元に戻して確認を見せる
     /// 閉じると途中で終わってしまう裏の作業があるか
     fn jobs_busy(&self) -> bool {
-        self.export.busy() || self.proxies.busy() || self.package.busy() || self.transcript.busy()
+        self.export.busy() || self.proxies.busy() || self.package.busy() || self.html.busy() || self.transcript.busy()
     }
 
     fn guard_close(&mut self, ctx: &egui::Context) {
@@ -3279,6 +3427,7 @@ impl App {
         self.export.cancel();
         self.proxies.cancel();
         self.package.cancel();
+        self.html.cancel();
         self.transcript.cancel_all();
         self.closing = Some(Instant::now());
         ctx.request_repaint();
@@ -3301,7 +3450,7 @@ impl App {
         }
         egui::Modal::new(egui::Id::unique("close-confirm")).show(ctx, |ui| {
             ui.heading(tr!("終了の確認"));
-            if self.export.busy() {
+            if self.export.busy() || self.html.busy() {
                 ui.label(tr!("書き出し中です。終了すると書き出しは中止されます。"));
             }
             if self.proxies.busy() {
@@ -3360,6 +3509,10 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
+        if at.start.is_none() && at.opened.get_or_insert_with(Instant::now).elapsed().as_secs_f64() < at.play_after {
+            ctx.request_repaint();
+            return;
+        }
         at.frames += 1;
         let start = *at.start.get_or_insert_with(|| {
             if let Some(a) = &doc.audio {
@@ -4041,6 +4194,52 @@ impl App {
                     at.stage = 12;
                 }
                 _ => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if !at.animation.is_empty() || at.stage == 900 {
+            use draw::auto::Step;
+            if at.stage == 0 {
+                doc.set_playing(false);
+                doc.seek(at.at);
+                // 空の台本: 始めから、人が動かしたマウスとキーを受け付けない
+                at.play(Vec::new());
+                at.stage = 1;
+            } else if at.stage == 900 {
+                // 最後の画面を撮り終えた
+                if at.done.load(std::sync::atomic::Ordering::Acquire) {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else if el > at.memo.first().copied().unwrap_or(1.0) && at.script_done(0.12) && self.draw.auto_ready() && (at.stage != 2 || at.done.swap(false, std::sync::atomic::Ordering::AcqRel)) {
+                at.memo = vec![0.0];
+                at.stage = 1;
+                if let Some(s) = at.animation.pop_front() {
+                    match &s {
+                        Step::Do(f) => f(&mut self.draw, doc, &mut self.prefs.draw),
+                        Step::Panel(p) => self.layout.pending_focus = Some(*p),
+                        Step::Reveal(name) => self.fx.reveal = Some(*name),
+                        Step::Wait(t) => {
+                            at.memo = vec![*t];
+                            at.start = Some(Instant::now());
+                        }
+                        Step::Shot(name) => {
+                            println!("autotest: [作画] {name}: {} / 画面 {:.0} fps", self.draw.auto_say(doc), self.ui_fps);
+                            let out = if name.is_empty() { at.out.clone() } else { at.out.with_file_name(format!("{}_{name}.png", at.out.file_stem().unwrap_or_default().to_string_lossy())) };
+                            let done = at.done.clone();
+                            ctx.request_screenshot(move |img| {
+                                save_png(&out, &img);
+                                done.store(true, std::sync::atomic::Ordering::Release);
+                            });
+                            at.stage = if at.animation.is_empty() { 900 } else { 2 };
+                        }
+                        s => {
+                            let t = self.draw.auto_input(doc, s);
+                            at.play(t);
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
             return;
@@ -5636,6 +5835,13 @@ impl App {
         }
         if at.collab {
             if package_ui::autotest_step(ctx, doc, &mut self.package, &mut at.stage, &mut at.memo, el, &at.out, &at.done) {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if let Some(pictures) = &at.html {
+            if html_ui::autotest_step(ctx, doc, &mut self.html, &mut at.stage, &mut at.memo, el, &at.out, &at.done, pictures) {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -9932,6 +10138,11 @@ impl App {
             }
             let undo_ok = doc.undo() && doc.undo();
             println!("autotest: 2 回元に戻す {undo_ok}、クリップ {}", doc.seq().tracks.iter().map(|t| t.clips.len()).sum::<usize>());
+            if at.select {
+                let t = doc.position();
+                let hit = doc.seq().tracks.iter().rev().filter(|t| t.kind == lemonteavideo_core::TrackKind::Video).flat_map(|t| &t.clips).find(|c| c.start.as_f64() <= t && t < c.end().as_f64());
+                doc.selected = hit.map(|c| c.id.clone()).into_iter().collect();
+            }
         }
         if at.stage == 1 && el > at.play + 1.0 + at.settle {
             at.stage = 2;
@@ -9984,7 +10195,7 @@ impl App {
                     lemonteavideo_core::SequenceKind::Group => icons::Icon::Group,
                     lemonteavideo_core::SequenceKind::Timeline => icons::Icon::Timeline,
                 };
-                let current = id == doc.seq_id;
+                let current = id == doc.seq_id && !self.draw.is_open();
                 let text = RichText::new(&sq.name);
                 let r = ui.selectable_label(current, (icons::atom(icon), if current { text.strong() } else { text })).on_hover_text(tr!("開いているタイムライン・グループを切り替える (中クリックで閉じる)"));
                 if r.clicked() {
@@ -9998,8 +10209,14 @@ impl App {
                 }
                 ui.separator();
             }
+            match self.draw.tabs(ui, doc) {
+                Some(draw::TabAct::Open(id)) => self.draw.open(doc, &id, None),
+                Some(draw::TabAct::Close(id)) => self.draw.close(doc, &id),
+                None => {}
+            }
         });
         if let Some(id) = switch {
+            self.draw.to_timeline(doc);
             doc.switch_seq(&id);
         }
         if let Some(id) = close {
@@ -10689,6 +10906,9 @@ impl App {
                         });
                         ui.label(RichText::new(tr!("透明な所とクリップのない所の見え方です (プレビューだけ。書き出しでは黒になります)")).small().weak());
                         ui.add_space(8.0);
+                        ui.checkbox(&mut self.prefs.preview_over_timeline, tr!("プレビューを、タイムライン設定を超えた高解像度で表示する"));
+                        ui.label(RichText::new(tr!("プレビューをタイムライン設定の解像度より大きく表示しているときも、表示の大きさに合わせて描きます。文字などの輪郭がくっきりしますが、書き出した動画より細かく見えることがあり、大きく表示するほど重くなります。オフのときは、タイムライン設定の解像度までで描きます (書き出した動画と同じ細かさ)。書き出しには影響しません")).small().weak());
+                        ui.add_space(8.0);
                         ui.checkbox(&mut self.prefs.update_check, tr!("起動時に新しい版を確かめる"));
                         ui.label(RichText::new(tr!("起動したときに入手先のページへ最新の版を問い合わせ、起動時の選択画面と、編集の画面の下の行の右端に結果を出します (6 時間に 1 回まで。つながらないときは何も出しません)。送るのはこのアプリの版だけです")).small().weak());
                         ui.add_space(8.0);
@@ -11356,71 +11576,9 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                 ui.end_row();
                 ui.label(tr!("フレームレート"));
                 let rate_before = s.frame_rate;
-                let rates = labels::fps_presets();
-                // 一覧から選ぶ / 直接入力 (`fps_input` が Some のあいだ)。入力は Enter か欄を離れたときに読み、読めなければ値は変えない
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        match fps_input.as_mut() {
-                            None => {
-                                egui::ComboBox::from_id_salt("fps").width(200.0).selected_text(labels::fps_label(s.frame_rate)).show_ui(ui, |ui| {
-                                    for r in rates {
-                                        ui.selectable_value(&mut s.frame_rate, r, labels::fps_label(r));
-                                    }
-                                    // 一覧にない値 (素材に合わせた・直接入力した) も選ばれたまま見せる
-                                    if !rates.contains(&s.frame_rate) {
-                                        let _ = ui.selectable_label(true, labels::fps_label(s.frame_rate));
-                                    }
-                                });
-                                if ui.button(tr!("直接入力")).on_hover_text(tr!("一覧にないフレームレートを整数・小数・分数で入れます (例: 60、12.5、30/1.001)")).clicked() {
-                                    *fps_input = Some((labels::fps_text(s.frame_rate), None));
-                                }
-                            }
-                            Some((text, err)) => {
-                                let r = ui.add(egui::TextEdit::singleline(text).desired_width(120.0)).on_hover_text(
-                                    tr!("整数・小数・分数 (1〜1000 fps) で入れます。例: 60、12.5、30000/1001、30/1.001。29.97 などの NTSC のフレームレートは分数 (30/1.001) で入れると正確です"),
-                                );
-                                ui.label("fps");
-                                if r.lost_focus() || r.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    match labels::parse_fps(text) {
-                                        Ok(v) => {
-                                            s.frame_rate = v;
-                                            *err = None;
-                                        }
-                                        Err(e) => *err = Some(e),
-                                    }
-                                }
-                                if ui.button(tr!("一覧から選ぶ")).clicked() {
-                                    *fps_input = None;
-                                }
-                            }
-                        }
-                    });
-                    match &fps_input {
-                        Some((_, Some(e))) => {
-                            ui.label(RichText::new(tf!("{e} (今の値 {} のまま)", labels::fps_label(s.frame_rate))).small().color(ui.visuals().error_fg_color));
-                        }
-                        Some((_, None)) => {
-                            ui.label(RichText::new(tf!("今の値: {}", labels::fps_label(s.frame_rate))).small().weak());
-                        }
-                        None => {}
-                    }
-                    // NTSC のフレームレートを小数で入れたとき (29.97 など): 分数に直すよう勧める
-                    if let Some(f) = labels::ntsc_hint(s.frame_rate) {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(ui.visuals().warn_fg_color, tf!("{} は {} のことですか?", labels::fps_decimal(s.frame_rate), labels::fps_fraction(f).unwrap_or_default()));
-                            if ui
-                                .button(tf!("{} にする", labels::fps_fraction(f).unwrap_or_default()))
-                                .on_hover_text(tf!("小数の {} は {} とわずかに違い、長い時間では時刻がずれます", labels::fps_decimal(s.frame_rate), labels::fps_label(f)))
-                                .clicked()
-                            {
-                                s.frame_rate = f;
-                                if let Some((text, err)) = fps_input.as_mut() {
-                                    *text = labels::fps_text(f);
-                                    *err = None;
-                                }
-                            }
-                        });
-                    }
+                    ui.horizontal(|ui| fps_ui::pick(ui, "fps", &mut s.frame_rate, fps_input, &labels::fps_presets(), 200.0, ""));
+                    fps_ui::notes(ui, &mut s.frame_rate, fps_input, true);
                 });
                 ui.end_row();
                 // レートを変えたら、タイムコードは既定 (ドロップフレームが定義されたレートならドロップフレーム) に戻す
@@ -11699,6 +11857,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
             if s.vr.is_vr() && vr_media {
                 cmds.extend(vr_space::undecided(&doc.editor.project, doc.seq(), &s).into_iter().map(|media_id| lemonteavideo_core::command::Command::SetMediaVr { media_id, vr: Some(s.vr) }));
             }
+            let before = doc.shared();
             match doc.apply_batch(cmds) {
                 Ok(r) if r.is_empty() => {
                     *msg = Some(tr!("タイムライン設定に変更はありません").into());
@@ -11717,6 +11876,14 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                         if s.edit_extended { tr!(" 編集拡張") } else { "" },
                         if !lemonteavideo_core::time::drop_frame_rate(s.frame_rate) { "" } else if s.drop_frame() { " DF" } else { " NDF" }
                     ));
+                    // 同期しているアニメーションも、一緒に変わった
+                    let n = doc.editor.project.animations.iter().filter(|a| a.follows() == Some(doc.seq_id.as_str())).count();
+                    if n > 0 && (s.width, s.height, s.frame_rate) != (orig.width, orig.height, orig.frame_rate) {
+                        msg.get_or_insert_default().push_str(&tf!("。同期しているアニメーション {n} 個も合わせました"));
+                    }
+                    if let Some(m) = animation_ui::slowed(&before, &doc.editor.project) {
+                        msg.get_or_insert_default().push_str(&format!(" / {m}"));
+                    }
                     self.shown = None;
                     open = false;
                 }
@@ -11730,6 +11897,34 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
         self.seq_adjust = open.then_some(adj);
         self.seq_fps_input = if open { fps_input.take() } else { None };
         self.seq_name = open.then_some(seq_name);
+    }
+}
+
+impl App {
+    /// 落とした、保存したアニメーション（`.ltvanim`。プロジェクトへ）と、自作のトランジション・文字の出し方（`.ltvtrans`・`.ltvtext`。エフェクトの一覧へ）を取り込む
+    fn drop_animations(&mut self, files: &[PathBuf]) {
+        let Some(doc) = self.doc.as_mut() else { return };
+        let (own, rest): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|p| own_tr::Sort::ALL.iter().any(|s| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(s.extension()))));
+        let mut say = Vec::new();
+        if !own.is_empty() {
+            say.push(fx_ui::import(&own).unwrap_or_else(|e| e));
+            self.layout.pending_focus = Some(layout::Panel::Effects);
+        }
+        if !rest.is_empty() {
+            say.push(animation_ui::import(&rest, doc.fps(), &doc.seq_id).and_then(|(c, say)| doc.apply_batch(c).map(|_| say)).unwrap_or_else(|e| e));
+        }
+        self.message = say.join(" / ");
+    }
+}
+
+/// HTML に書き出すもの: 作画の画面を出しているときは、そのアニメーション（自作のトランジション・文字の出し方は、それだけでは動かないので除く）。ほかは今のタイムライン
+fn html_target(doc: &Doc) -> lemonteavideo_render::html::HtmlTarget {
+    use lemonteavideo_core::animation::AnimationKind;
+    use lemonteavideo_render::html::HtmlTarget;
+    let p = &doc.editor.project;
+    match doc.drawing.as_ref().filter(|id| p.animation(id).is_some_and(|a| a.kind == AnimationKind::Animation)) {
+        Some(id) => HtmlTarget::Animation(id.clone()),
+        None => HtmlTarget::Timeline(doc.seq_id.clone()),
     }
 }
 
@@ -12023,10 +12218,7 @@ impl eframe::App for App {
         }
         let now = Instant::now();
         if let Some(l) = self.last_frame {
-            let dt = now.duration_since(l).as_secs_f64();
-            if dt > 0.0 {
-                self.ui_fps = self.ui_fps * 0.9 + 0.1 / dt;
-            }
+            self.ui_fps = average_fps(self.ui_fps, now.duration_since(l).as_secs_f64());
         }
         self.last_frame = Some(now);
         // 別窓で離した物は、離したフレームの次の 1 フレームだけ受け付ける
@@ -12037,9 +12229,11 @@ impl eframe::App for App {
         }
         self.experience_dialog(ctx);
         if self.launcher {
-            let dropped: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvproj"))));
-            if let Some(p) = dropped {
+            let dropped = |ext: &str| ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))));
+            if let Some(p) = dropped("ltvproj") {
                 self.open(&p);
+            } else if let Some(p) = dropped("ltvsong") {
+                self.to_audio(ctx, Some(&p));
             }
             if self.autosaves.is_none() {
                 // 自己テストでは探さない (環境変数 LTV_AUTOSAVE_TEST_DIR があればそこだけ見る)
@@ -12082,6 +12276,8 @@ impl eframe::App for App {
                     }
                 }
                 launcher::Action::Discard(i) => self.discard_ask = autosaves.get(i).cloned(),
+                launcher::Action::Audio => self.to_audio(ctx, None),
+                launcher::Action::Record => self.to_audio(ctx, Some(Path::new("--record"))),
                 launcher::Action::Fast => match launch_sibling("lemonteavideo-fast.exe", None) {
                     Ok(()) => {
                         self.allow_close = true;
@@ -12157,7 +12353,7 @@ impl eframe::App for App {
             None
         };
         // ドラッグ中は素材パネルからのドラッグと同じく、置くクリップの長さの枠を出す（プロジェクトのファイルは落とすと開くので出さない）
-        let is_proj = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvproj"));
+        let is_proj = |p: &PathBuf| p.extension().is_some_and(|e| ["ltvproj", "ltvanim", "ltvtrans", "ltvtext"].iter().any(|x| e.eq_ignore_ascii_case(x)));
         self.timeline.file_hover = file_pos.filter(|_| !hovered.is_empty() && !hovered.iter().any(is_proj));
         if self.timeline.file_hover.is_some() {
             self.timeline.file_ghost = Some(self.file_ghost(&hovered, ctx));
@@ -12169,6 +12365,8 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             if let Some(p) = dropped.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvproj"))) {
                 self.replace_doc(Replace::Open(p.clone()));
+            } else if dropped.iter().all(is_proj) {
+                self.drop_animations(&dropped);
             } else {
                 let target = file_pos.and_then(|p| self.timeline.geom.as_ref().and_then(|g| g.drop_at(p)));
                 match target {
@@ -12189,7 +12387,19 @@ impl eframe::App for App {
             self.last_project = pk;
             file_check::invalidate();
         }
+        if let Some(doc) = self.doc.as_mut() {
+            if let Some((id, clip)) = doc.open_animation.take() {
+                self.draw.open(doc, &id, clip.as_deref());
+            }
+            self.draw.tick(ctx, doc);
+        }
         self.keyboard(ctx);
+        if let Some(m) = self.draw.take_message() {
+            self.message = m;
+        }
+        if self.draw.take_changed(ctx) && self.autotest.is_none() {
+            self.prefs.save();
+        }
         // シーケンスを切り替えたら（タブ・素材パネル・クリップから）、マルチカメラ画面の表示を合わせる
         if let Some(id) = self.doc.as_ref().map(|d| d.seq_id.clone()) {
             if id != self.last_seq {
@@ -12384,7 +12594,15 @@ impl eframe::App for App {
                 self.prefs.save();
             }
             self.package.show(ctx, &mut self.message);
+            (self.html.use_gpu, self.html.export_dir) = (self.export.use_gpu, self.export.export_dir.clone());
+            if let Some(m) = doc.open_html.take().and_then(|t| self.html.open(doc, t)) {
+                self.message = m;
+            }
+            self.html.show(ctx, doc, &mut self.message);
             self.relink.show(ctx, doc, &mut self.message);
+            if self.autotest.is_none() {
+                self.songs.show(ctx, doc, &mut self.relink, &mut self.message);
+            }
             self.chapters.show(ctx, doc, &mut self.message);
             self.markers.show(ctx, doc, &mut self.message);
             self.silence.show(ctx, doc, &mut self.message);
@@ -12419,6 +12637,7 @@ impl eframe::App for App {
         self.source_dialog(ctx);
         self.auto_proxy_step();
         // プラグイン: 起動のあと一度だけ変わったファイルを探す（自己テストでは探さない）
+        self.plugins.prepare = Some(lemonteavideo_render::init_threads);
         if self.autotest.is_none() {
             self.plugins.start_once();
         }
@@ -12570,6 +12789,31 @@ fn seq_changes(a: &lemonteavideo_core::SequenceSettings, b: &lemonteavideo_core:
 }
 
 /// 別のプロジェクトに替えたとき、前のプロジェクトの裏の作業の結果・画面が混ざらないか
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    /// 欄の幅は、いつも 4 桁。1000 Hz のモニターの FPS もそのまま出る
+    #[test]
+    fn four_digits_fit() {
+        assert_eq!([0.0, 9.6, 60.0, 144.2, 999.4, 1000.0, 9999.0, 12345.0, -1.0].map(fixed4), ["   0", "  10", "  60", " 144", " 999", "1000", "9999", "9999", "   0"]);
+    }
+
+    /// 間隔が揺れても、平均は実際のリフレッシュレート
+    #[test]
+    fn fps_is_not_inflated_by_jitter() {
+        for hz in [60.0, 144.0, 1000.0] {
+            let mut fps = 0.0;
+            for i in 0..400 {
+                fps = average_fps(fps, (1.0 + if i % 2 == 0 { 0.4 } else { -0.4 }) / hz);
+            }
+            assert!((fps / hz - 1.0).abs() < 0.05, "{hz} Hz: {fps:.1}");
+            // 止めている間 (描き直さない間) を挟んでも変わらない
+            assert_eq!(average_fps(fps, 5.0), fps);
+        }
+    }
+}
+
 #[cfg(test)]
 mod project_switch_tests {
     use super::*;

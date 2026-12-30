@@ -47,7 +47,7 @@ fn main() {
                     region: None,
                     push: 0.0,
                     over: None,
-                    reveal: Vec::new(),
+                    reveal: Vec::new(), own: None,
                     color: None,
                     key: None,
                     grade_ctx: Default::default(),

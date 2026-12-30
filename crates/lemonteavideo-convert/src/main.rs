@@ -63,7 +63,7 @@ impl Setup {
             ($($($f:ident).+),+) => { $(if before.$($f).+ != after.$($f).+ { self.$($f).+ = after.$($f).+; })+ };
         }
         take!(
-            want.purpose, want.site.site, want.site.account, want.site.short, want.site.high_quality, want.site.dither, want.site.no_audio, want.any_preset, want.web_preset, want.any_size, want.web_size, want.quality,
+            want.purpose, want.site.site, want.site.account, want.site.short, want.site.high_quality, want.site.dither, want.site.no_audio, want.any_preset, want.web_preset, want.vp9_cpu, want.any_size, want.web_size, want.quality,
             want.no_audio, want.multipass, want.keep, want.container, want.audio, want.sound, want.custom.container, want.custom.video, want.custom.audio, want.custom.size, want.custom.video_args, want.custom.audio_args, want.vr, letterbox, fix_auto, aac
         );
         for (k, f) in self.want.fps.iter_mut().enumerate() {
@@ -211,8 +211,13 @@ struct Running {
     handle: Option<std::thread::JoinHandle<()>>,
     /// この回に始めたもの（`items` の番号）
     jobs: Vec<usize>,
+    /// そのうち、マルチパスで作るもの
+    twice: Vec<usize>,
     /// 今のファイルの、今の回を始めた時刻: ((ファイルの番号, 作り直した回数), 時刻)
     since: ((usize, usize), Instant),
+    eta: lemonteavideo_media::eta::Eta,
+    /// 今のファイルの残り（秒）
+    left: Option<f64>,
 }
 
 /// (映像, 音声) のエンコーダーの、名前と表示
@@ -333,7 +338,7 @@ impl Options {
                 "--no-audio" | "--remake" => o.rest.push((a, String::new())),
                 // すること: site / legacy / web / custom / remux / audio
                 "--purpose"
-                // 動画サイト（niconico,premium,hq など）・web と legacy の形式 (webm / mp4 / mpg)・解像度 (original / 240 / 360 / 480 / 720 / 2k / 2.5k / 4k)・コマの数 (original / 60 / 60000/1001)・
+                // 動画サイト（niconico,premium,hq など）・web と legacy の形式 (webm / vp9 / vp9-cpu / mp4 / avi / mpg)・解像度 (original / 240 / 360 / 480 / 720 / 2k / 2.5k / 4k)・コマの数 (original / 60 / 60000/1001)・
                 // 画質 (fine / standard / small)・上限 (MB)・古い映像の直し (auto / manual)・レターボックス (on / off)
                 | "--site" | "--format" | "--size" | "--fps" | "--quality" | "--limit" | "--fix" | "--letterbox" | "--video-args" | "--audio-args" | "--vr"
                 // カスタムのコンテナ (mp4 / mkv など) と映像 (`make::VideoMode::id`。hevc / h264 / copy / none など)
@@ -363,8 +368,10 @@ impl Options {
                 "--purpose" => w.purpose = Purpose::from_id(v).unwrap_or(w.purpose),
                 "--site" => w.site = lemonteavideo_media::sites::Options::parse(v).unwrap_or(w.site),
                 "--format" => {
-                    if let (Some(p), Some(now)) = (w.purpose.presets().iter().copied().find(|p| p.id() == v), w.preset_mut()) {
+                    let (name, cpu) = v.strip_suffix("-cpu").map_or((v, false), |n| (n, true));
+                    if let (Some(p), Some(now)) = (w.purpose.presets().iter().copied().find(|p| p.id() == name), w.preset_mut()) {
                         *now = p;
+                        w.vp9_cpu = cpu;
                     }
                 }
                 "--size" => {
@@ -827,6 +834,7 @@ impl App {
         let fdk = self.fdk_path();
         let inputs: Vec<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
         let numbers: Vec<usize> = jobs.iter().map(|j| j.item).collect();
+        let twice = jobs.iter().filter(|j| matches!(&j.work, Work::Make(m, _) if m.two_passes())).map(|j| j.item).collect();
         // 見込みを測るのはやめて、動いている 1 か所が終わってから始める (GPU のエンコードを重ねない。CPU だけで作る形式は、すぐ止まる)
         let measuring = self.measuring.take().inspect(Measuring::stop);
         let first = numbers[0];
@@ -876,7 +884,7 @@ impl App {
                 }));
             }
         });
-        self.running = Some(Running { cancel, progress, results, handle: Some(handle), jobs: numbers, since: ((first, 0), Instant::now()) });
+        self.running = Some(Running { cancel, progress, results, handle: Some(handle), jobs: numbers, twice, since: ((first, 0), Instant::now()), eta: Default::default(), left: None });
         self.message.clear();
     }
 
@@ -892,6 +900,12 @@ impl App {
         if r.since.0 != now {
             r.since = (now, Instant::now());
         }
+        let t = r.since.1.elapsed().as_secs_f64();
+        let k = exec::round_of(p).1;
+        // マルチパスの前半と後半は、速さが大きく違う
+        let half = k >= 0.5 && r.twice.contains(&i);
+        r.eta.update(&format!("{now:?} {half}"), t, k, 1.0);
+        r.left = r.eta.left(t);
         // 終わったかを先に見る（見たあとに最後の結果が届いて、受け取らずに捨てることがないように）
         let finished = r.handle.as_ref().is_some_and(|h| h.is_finished());
         for (i, s) in r.results.lock().unwrap().drain(..) {

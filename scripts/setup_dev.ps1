@@ -85,6 +85,11 @@ $ffok = (Test-Path (Join-Path $ffdir 'include\libavcodec')) -and (Test-Path $ffe
 $ffver = if ($ffok) { (& $ffexe -hide_banner -version | Select-Object -First 1) } else { 'deps\ffmpeg がありません' }
 Report 'FFmpeg (deps\ffmpeg)' $ffok $ffver 'pwsh scripts/fetch_ffmpeg.ps1 で展開する'
 
+# ---- 音声編集の GM の音色 (なければ OS のもので鳴る。配布物には要る)
+$gm = Join-Path $repo 'deps\gm\MuseScore_General.sf3'
+$gmOk = Test-Path $gm
+Report 'GM の音色 (deps\gm)' $gmOk ($(if ($gmOk) { $gm } else { 'ありません (OS に入っている音色で鳴る)' })) 'pwsh scripts/fetch_gm.ps1 で取る' $false
+
 # ---- Python (ライセンスの一覧・配布物)
 $py = Find-Exe 'py'
 Report 'Python (py)' ([bool]$py) ($(if ($py) { (& $py -V 2>&1 | Out-String).Trim() } else { '見つかりません' })) 'Python 3 を入れる (scripts/make_licenses.py・配布物を作るときに使う)' $false

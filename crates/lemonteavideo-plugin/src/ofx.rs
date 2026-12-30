@@ -1299,6 +1299,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
             has_gui: false,
             channels: (0, 0),
             latency: 0,
+            ara: false,
             details: vec![(nt!("API の版").into(), pl.apiVersion.to_string())],
             file_params: Vec::new(), language: String::new(), translations: Default::default(),
         };

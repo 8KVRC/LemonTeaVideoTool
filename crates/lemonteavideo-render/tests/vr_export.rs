@@ -28,6 +28,7 @@ fn spec(s: &str, out: PathBuf, args: &str) -> ExportSpec {
         gpu: None,
         frame_rate: None,
         sdr: false,
+        alpha: Default::default(),
     }
 }
 

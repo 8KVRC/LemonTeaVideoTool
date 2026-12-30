@@ -1,0 +1,34 @@
+[package]
+name = "lemonteavideo-daw"
+description = "音声編集 (作曲・録音・ミックス) の画面"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lemonteavideo-daw"
+path = "src/main.rs"
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
+lemonteavideo-link.workspace = true
+lemonteavideo-song.workspace = true
+lemonteavideo-sound.workspace = true
+lemonteavideo-ui.workspace = true
+lemonteavideo-media.workspace = true
+lemonteavideo-playback.workspace = true
+lemonteavideo-plugin.workspace = true
+lemonteavideo-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe = "0.38"
+egui = "0.38"
+png = "0.18"
+rfd = "0.18"
+rayon = "1"
+
+[build-dependencies]
+embed-resource = "3.0.12"

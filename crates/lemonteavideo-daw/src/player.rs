@@ -1,0 +1,1098 @@
+//! 聞くための再生。作るスレッド（エンジン）→ 輪の形のバッファー → 機器のコールバック、の順に音が流れる。
+//!
+//! - 少し先まで作って溜めておくので、重い曲でも途切れにくい。溜める長さは `Ahead`
+//! - 機器には「マスター x 聞く音量 + 自分だけの音」を渡す。マスターの音量も、書き出しも、聞く音量では変わらない
+//! - 曲の差し替え・再生・移動は、コマンドとして作るスレッドに送る（画面は待たない）
+
+use crate::recorder::Timer;
+use crate::second::{self, Second};
+use lemonteavideo_playback::output::{self, Output, OutputSettings, Preference};
+use lemonteavideo_playback::speaker::{Clock, Speaker};
+use lemonteavideo_song::Song;
+use lemonteavideo_song::model::Processing;
+use lemonteavideo_sound::bank::{Bank, Guard};
+use lemonteavideo_sound::engine::{Engine, Lag, Meter, Out};
+use lemonteavideo_sound::event::Kind;
+use lemonteavideo_sound::sampler::tables::{PHASES, Table};
+use lemonteavideo_sound::sing::{Hold, Holding};
+use lemonteavideo_sound::src::Resampler;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// 先に作って溜める長さ
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Ahead {
+    /// 途切れにくい（重い曲を聞くとき）
+    Stable,
+    #[default]
+    Normal,
+    /// 鍵盤を弾くとき・録音するとき
+    Quick,
+}
+
+impl Ahead {
+    pub const ALL: [Ahead; 3] = [Ahead::Stable, Ahead::Normal, Ahead::Quick];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ahead::Stable => tr!("安定"),
+            Ahead::Normal => tr!("標準"),
+            Ahead::Quick => tr!("低遅延"),
+        }
+    }
+
+    pub fn ms(self) -> f64 {
+        match self {
+            Ahead::Stable => 160.0,
+            Ahead::Normal => 50.0,
+            Ahead::Quick => 12.0,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Ahead::Stable => "stable",
+            Ahead::Normal => "normal",
+            Ahead::Quick => "quick",
+        }
+    }
+}
+
+/// 1 フレーム = マスターの左右と、自分だけの音の左右
+const LANES: usize = 4;
+/// 1 回に作る長さ
+const STEP: usize = 256;
+
+/// 作るスレッドと、機器のコールバックの間
+pub struct Link {
+    pub rate: u32,
+    ring: Box<[AtomicU32]>,
+    /// 読んだ・書いたフレームの数
+    pub head: AtomicU64,
+    pub tail: AtomicU64,
+    /// ここまでは捨てる（移ったとき・止めたとき）
+    pub skip: AtomicU64,
+    /// 前のコールバックの時刻（`started` からのナノ秒）と、そのときの読み始め
+    stamp: AtomicU64,
+    from: AtomicU64,
+    started: Instant,
+    /// 機器に渡したフレームの数（足りずに無音にした分も）と、前のコールバックの頭での、読んだ数との差
+    out: AtomicU64,
+    slip: AtomicI64,
+    /// 足りなかった回数（再生中だけ数える）
+    short: AtomicU64,
+    busy: AtomicBool,
+    /// 少し溜まるまで、鳴らさずに待つ（鳴らし始め・移ったとき。溜まる前に鳴らすと、すぐに途切れる）
+    hold: AtomicBool,
+    /// 機器が 1 回に取りに来る長さ
+    ask: AtomicU64,
+    volume: AtomicU32,
+}
+
+const FRAMES: usize = 1 << 16;
+
+impl Link {
+    pub fn new(rate: u32, volume: f32) -> Link {
+        Link { rate, ring: (0..FRAMES * LANES).map(|_| AtomicU32::new(0)).collect(), head: 0.into(), tail: 0.into(), skip: 0.into(), stamp: 0.into(), from: 0.into(), started: Instant::now(), out: 0.into(), slip: 0.into(), short: 0.into(), busy: false.into(), hold: false.into(), ask: 0.into(), volume: volume.to_bits().into() }
+    }
+
+    fn waiting(&self) -> u64 {
+        self.tail.load(Relaxed).saturating_sub(self.head.load(Acquire).max(self.skip.load(Relaxed)))
+    }
+
+    pub fn push(&self, x: [&[f64]; LANES]) {
+        let t = self.tail.load(Relaxed);
+        for i in 0..x[0].len() {
+            let k = (t as usize + i) % FRAMES * LANES;
+            for (c, x) in x.iter().enumerate() {
+                self.ring[k + c].store((x[i] as f32).to_bits(), Relaxed);
+            }
+        }
+        self.tail.store(t + x[0].len() as u64, Release);
+    }
+
+    /// 溜めてある音の、小数の位置のマスターの左右（`cue` なら、自分だけの音も混ぜる）
+    pub fn read(&self, at: f64, t: &Table, cue: bool) -> [f32; 2] {
+        let i = at.floor();
+        let f = (at - i) * PHASES as f64;
+        let (p, f) = (f as usize, f.fract() as f32);
+        let (a, b) = (t.row(p), t.row((p + 1).min(PHASES)));
+        let first = i as i64 - (t.taps as i64 / 2 - 1);
+        let mut out = [0f32; 2];
+        for k in 0..t.taps {
+            let n = first + k as i64;
+            if n >= 0 {
+                let w = a[k] + (b[k] - a[k]) * f;
+                let o = n as usize % FRAMES * LANES;
+                let v = |c: usize| f32::from_bits(self.ring[o + c].load(Relaxed));
+                for (c, out) in out.iter_mut().enumerate() {
+                    *out += w * if cue { v(c) + v(c + 2) } else { v(c) };
+                }
+            }
+        }
+        out
+    }
+
+    /// 機器の代わりに、読んだ所を進める（試験用）
+    #[cfg(test)]
+    pub fn at(&self, head: u64) {
+        self.from.store(head, Relaxed);
+        self.head.store(head + self.rate as u64 / 10, Release);
+        self.stamp.store(self.started.elapsed().as_nanos() as u64, Release);
+    }
+
+    /// 今、耳に届いているフレームの番号
+    pub fn heard(&self) -> f64 {
+        // 時刻を読んだあとにコールバックが来ると、印の方が新しいことがある
+        let stamp = self.stamp.load(Acquire);
+        let past = (self.started.elapsed().as_nanos() as u64).saturating_sub(stamp);
+        let n = self.head.load(Relaxed) as f64;
+        (self.from.load(Relaxed) as f64 + past as f64 * 1e-9 * self.rate as f64).min(n)
+    }
+}
+
+/// 機器の側: 取り出して、音量を掛けて混ぜる
+struct Reader {
+    link: Arc<Link>,
+    vol: f32,
+    /// 音が飛ぶ所の段を、なめらかに消していく分
+    step: [f32; 2],
+    last: [f32; 2],
+}
+
+impl Reader {
+    fn new(link: Arc<Link>) -> Reader {
+        Reader { vol: f32::from_bits(link.volume.load(Relaxed)), link, step: [0.0; 2], last: [0.0; 2] }
+    }
+
+    fn fill(&mut self, buf: &mut [f32], channels: usize) {
+        let l = &self.link;
+        let n = buf.len() / channels.max(1);
+        let mut head = l.head.load(Relaxed);
+        let skip = l.skip.load(Acquire);
+        let mut jumped = skip > head;
+        head = head.max(skip);
+        let hold = l.hold.load(Acquire);
+        let have = if hold { 0 } else { l.tail.load(Acquire).saturating_sub(head).min(n as u64) as usize };
+        l.ask.store(n as u64, Relaxed);
+        l.from.store(head, Relaxed);
+        l.stamp.store(l.started.elapsed().as_nanos() as u64, Release);
+        let given = l.out.load(Relaxed);
+        l.slip.store(given as i64 - head as i64, Relaxed);
+        let to = f32::from_bits(l.volume.load(Relaxed));
+        let (glide, fall) = (200.0 / l.rate as f32, 1.0 - 400.0 / l.rate as f32);
+        for i in 0..n {
+            let mut out = [0f32; 2];
+            if i < have {
+                let k = (head as usize + i) % FRAMES * LANES;
+                let v = |c: usize| Some(f32::from_bits(l.ring[k + c].load(Relaxed))).filter(|v| v.is_finite()).unwrap_or(0.0);
+                self.vol += (to - self.vol) * glide;
+                out = [v(0) * self.vol + v(2), v(1) * self.vol + v(3)];
+            }
+            // 飛んだ所・足りなくなった所
+            if jumped || i == have {
+                self.step = [self.last[0] - out[0], self.last[1] - out[1]];
+                jumped = false;
+            }
+            for c in 0..2 {
+                out[c] += self.step[c];
+                self.step[c] *= fall;
+            }
+            self.last = out;
+            let f = &mut buf[i * channels..(i + 1) * channels];
+            if channels == 1 {
+                f[0] = (out[0] + out[1]) * 0.5;
+            } else {
+                f.fill(0.0);
+                f[..2].copy_from_slice(&out);
+            }
+        }
+        if have < n && !hold && l.busy.load(Relaxed) {
+            l.short.fetch_add(1, Relaxed);
+        }
+        l.out.store(given + n as u64, Relaxed);
+        l.head.store(head + have as u64, Release);
+    }
+}
+
+/// 書いた音の、曲の中での位置
+#[derive(Clone, Copy)]
+struct Mark {
+    frame: u64,
+    pos: f64,
+    /// 1 フレームごとの進み（止まっていれば 0）
+    step: f64,
+}
+
+/// 録音のための流し方。位置は、曲の頭からのサンプル
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Roll {
+    /// 流し始める所（曲の頭より前なら負。その間は、カウントの音だけ）
+    pub from: i64,
+    /// 録り始める所
+    pub at: i64,
+    /// `at` より前から、曲も流す
+    pub song: bool,
+    /// カウントの音（位置, 小節の頭か）。`at` より前のもの
+    pub clicks: Vec<(i64, bool)>,
+}
+
+/// 録り始めるまでの、カウント
+struct Lead {
+    /// 次に作る所
+    at: i64,
+    /// 曲を流し始める所と、録り始める所
+    start: i64,
+    until: i64,
+    clicks: VecDeque<(i64, bool)>,
+    /// 鳴っている音: (経過, 高さ, 大きさ)
+    on: Vec<(i64, f64, f64)>,
+}
+
+/// 曲の `at` サンプル目が鳴った時刻を答える時計（録音の頭をそろえるのに使う）
+pub struct SongClock {
+    clock: Clock,
+    link: Arc<Link>,
+    shared: Arc<Shared>,
+    at: f64,
+    /// 機器に渡した音の、何フレーム目か（渡したあとで決まる）
+    found: std::sync::OnceLock<f64>,
+}
+
+impl SongClock {
+    fn frame(&self) -> Option<f64> {
+        if let Some(f) = self.found.get() {
+            return Some(*f);
+        }
+        let f = {
+            let m = self.shared.marks.lock().unwrap();
+            let k = m.iter().find(|m| m.step > 0.0)?;
+            k.frame as f64 + (self.at - k.pos) / k.step
+        };
+        // まだ渡していなければ、途中で途切れてずれるかもしれないので、待つ
+        if (self.link.head.load(Acquire) as f64) <= f {
+            return None;
+        }
+        Some(*self.found.get_or_init(|| f + self.link.slip.load(Relaxed) as f64))
+    }
+
+    fn at(&self, zero: Option<i64>) -> Option<i64> {
+        Some(zero? + (self.frame()? / self.link.rate as f64 * 1e7).round() as i64)
+    }
+}
+
+impl Timer for SongClock {
+    fn zero(&self) -> Option<i64> {
+        self.at(self.clock.zero())
+    }
+
+    fn late(&self) -> Option<i64> {
+        self.at(self.clock.steady())
+    }
+}
+
+enum Cmd {
+    Bank(Bank),
+    Song(Arc<Song>),
+    Link(Arc<Link>),
+    Play(bool, Option<i64>),
+    Roll(Roll),
+    Seek(i64),
+    Cycle(Option<(i64, i64)>),
+    Send(String, Kind),
+    /// 歌の 1 音を、この高さで鳴らし続ける（None なら離す）
+    Hold(Option<(Arc<Hold>, f64)>),
+    Ahead(Ahead),
+}
+
+/// 作るスレッドが、画面に見せるもの
+#[derive(Default)]
+struct Shared {
+    marks: Mutex<VecDeque<Mark>>,
+    playing: AtomicBool,
+    /// 作るのに掛かった時間の割合（1000 分の 1）
+    load: AtomicU32,
+    info: Mutex<Info>,
+}
+
+#[derive(Clone, Default)]
+pub struct Info {
+    pub meters: HashMap<String, Arc<Meter>>,
+    pub lags: Vec<Lag>,
+    /// 全体の遅れ（サンプル）
+    pub latency: u32,
+    /// エフェクトの下げ幅（トラック, エフェクトの番号, dB）
+    pub reductions: Vec<(String, u32, f64)>,
+}
+
+pub struct Player {
+    tx: Sender<Cmd>,
+    shared: Arc<Shared>,
+    link: Arc<Link>,
+    output: Option<Output>,
+    /// 録音の間だけ使う、鳴った時刻の分かる出力
+    timed: Option<Speaker>,
+    /// その機器の名前
+    timed_name: String,
+    silent: Option<Arc<AtomicBool>>,
+    bank: Bank,
+    _guard: Guard,
+    gm: Option<PathBuf>,
+    volume: f32,
+    ahead: Ahead,
+    song: Arc<Song>,
+    /// 音を出さない（自己テスト）
+    mute: bool,
+    settings: OutputSettings,
+    /// わざと閉じている（機器の遅れを測っている間）
+    shut: bool,
+    /// 機器がないときに、最後に探した時刻
+    looked: Instant,
+    /// マスターの音を、もう 1 つの機器にも流す
+    pub second: Second,
+    /// 本体の窓（プラグインの画面を、その上に置く）
+    pub window: usize,
+}
+
+impl Player {
+    pub fn new(song: &Arc<Song>, gm: Option<PathBuf>, volume: f32, ahead: Ahead, mute: bool) -> Player {
+        let (tx, rx) = channel();
+        let shared: Arc<Shared> = Arc::default();
+        let bank = Bank::new(song.settings.sample_rate, song.settings.audio_processing, gm.clone());
+        bank.sync(song);
+        let link = Arc::new(Link::new(song.settings.sample_rate, volume));
+        let (s, b, l, first) = (shared.clone(), bank.clone(), link.clone(), song.clone());
+        std::thread::Builder::new().name("sound-engine".into()).spawn(move || work(rx, s, b, l, first, ahead)).expect("thread");
+        let guard = bank.guard();
+        let second = Second::new(if mute { Default::default() } else { second::Set::load() }, link.clone());
+        let mut p = Player { tx, shared, link, output: None, timed: None, timed_name: String::new(), silent: None, bank, _guard: guard, gm, volume, ahead, song: song.clone(), mute, settings: OutputSettings::load(), shut: false, looked: Instant::now(), second, window: 0 };
+        p.open();
+        p
+    }
+
+    /// 機器を離す（同じ機器を、ほかの形で開くとき）。`open` で戻す
+    pub fn close(&mut self) {
+        (self.output, self.timed, self.shut) = (None, None, true);
+    }
+
+    /// `close` で閉じたままか
+    pub fn closed(&self) -> bool {
+        self.shut
+    }
+
+    /// 機器を開く（選び直したとき・使えなくなったときも）
+    pub fn open(&mut self) {
+        (self.output, self.timed, self.shut) = (None, None, false);
+        if let Some(s) = self.silent.take() {
+            s.store(true, Relaxed);
+        }
+        let slot: Arc<Mutex<Option<Arc<Link>>>> = Arc::default();
+        let volume = self.volume;
+        let make = {
+            let slot = slot.clone();
+            move |rate: u32, channels: usize| -> output::Callback {
+                let l = Arc::new(Link::new(rate, volume));
+                *slot.lock().unwrap() = Some(l.clone());
+                let mut r = Reader::new(l);
+                Box::new(move |buf: &mut [f32]| r.fill(buf, channels))
+            }
+        };
+        self.settings = OutputSettings::load();
+        if !self.mute {
+            let pref = Preference { rate: Some(self.song.settings.sample_rate), ..Default::default() };
+            self.output = output::open(&self.settings, &pref, &make);
+        }
+        let link = match slot.lock().unwrap().take().filter(|_| self.output.is_some()) {
+            Some(l) => l,
+            None => {
+                // 音の出る機器がない: 時計だけで進める
+                let l = Arc::new(Link::new(self.song.settings.sample_rate, volume));
+                let stop = Arc::new(AtomicBool::new(false));
+                self.silent = Some(stop.clone());
+                let mut r = Reader::new(l.clone());
+                std::thread::Builder::new().name("silent-output".into()).spawn(move || {
+                    let (t, mut done) = (Instant::now(), 0u64);
+                    let mut buf = Vec::new();
+                    while !stop.load(Relaxed) {
+                        let want = (t.elapsed().as_secs_f64() * r.link.rate as f64) as u64;
+                        buf.resize((want - done).min(8192) as usize * 2, 0.0);
+                        r.fill(&mut buf, 2);
+                        done = want;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+                .ok();
+                l
+            }
+        };
+        self.link = link.clone();
+        self.second.follow(link.clone());
+        self.tx.send(Cmd::Link(link)).ok();
+    }
+
+    /// 録音の間の出力に替える: 同じ機器を、鳴った時刻の分かる形（共有モードか、出力のプラグイン）で開き直す
+    pub fn open_timed(&mut self) -> Result<(), String> {
+        if self.mute {
+            return Err(tr!("音の出る機器がありません").into());
+        }
+        self.timed_name = self.output.take().map(|o| o.device_name).or_else(lemonteavideo_playback::output::default_device_name).unwrap_or_default();
+        if let Some(s) = self.silent.take() {
+            s.store(true, Relaxed);
+        }
+        let slot: Arc<Mutex<Option<Arc<Link>>>> = Arc::default();
+        let (put, volume) = (slot.clone(), self.volume);
+        let r = Speaker::live(&self.device(), self.song.settings.sample_rate, move |rate, channels| {
+            let l = Arc::new(Link::new(rate, volume));
+            *put.lock().unwrap() = Some(l.clone());
+            let mut r = Reader::new(l);
+            Box::new(move |buf: &mut [f32]| r.fill(buf, channels))
+        });
+        match (r, slot.lock().unwrap().take()) {
+            (Ok(s), Some(l)) => {
+                (self.timed, self.link) = (Some(s), l.clone());
+                self.second.follow(l.clone());
+                self.tx.send(Cmd::Link(l)).ok();
+                Ok(())
+            }
+            (r, _) => {
+                self.open();
+                Err(r.err().unwrap_or_else(|| tr!("音声のスレッドが止まりました").into()))
+            }
+        }
+    }
+
+    /// 録音が終わったので、いつもの出力に戻す
+    pub fn close_timed(&mut self) {
+        if self.timed.is_some() {
+            self.open();
+        }
+    }
+
+    /// 録音の間に使う出力の機器（空なら Windows の既定）
+    pub fn device(&self) -> String {
+        self.settings.device.clone()
+    }
+
+    /// 録音の間の出力が使えなくなった
+    pub fn timed_lost(&self) -> bool {
+        self.timed.as_ref().is_some_and(Speaker::lost)
+    }
+
+    /// 録音の間に、音が途切れた回数
+    pub fn breaks(&self) -> u64 {
+        self.dropouts() + self.timed.as_ref().map_or(0, Speaker::breaks)
+    }
+
+    /// 曲の `at` サンプル目が鳴った時刻を答える時計（`open_timed` のあと、`roll` の前に作る）
+    pub fn clock(&self, at: i64) -> Option<SongClock> {
+        Some(SongClock { clock: self.timed.as_ref()?.clock(), link: self.link.clone(), shared: self.shared.clone(), at: at as f64, found: Default::default() })
+    }
+
+    /// 録音のために流す
+    pub fn roll(&self, r: Roll) {
+        self.shared.playing.store(true, Relaxed);
+        self.tx.send(Cmd::Roll(r)).ok();
+    }
+
+    /// 機器が使えなくなっていたら開き直す（ときどき呼ぶ）。開き直したら true
+    pub fn recover(&mut self) -> bool {
+        // 録音の間は、録音の方で見る
+        if self.timed.is_some() || self.shut {
+            return false;
+        }
+        if !self.mute {
+            self.second.tick();
+        }
+        let changed = !self.mute && self.settings != OutputSettings::load();
+        // 機器が 1 つもなければ、つながるのを待つ
+        let back = !self.mute && self.output.is_none() && self.looked.elapsed() > Duration::from_secs(3) && {
+            self.looked = Instant::now();
+            !output::list_devices().is_empty()
+        };
+        let lost = changed || back || self.output.as_ref().is_some_and(Output::lost);
+        if lost {
+            self.open();
+        }
+        lost && self.output.is_some()
+    }
+
+    pub fn output(&self) -> Option<&Output> {
+        self.output.as_ref()
+    }
+
+    /// 今鳴っている機器の名前と形式（録音の間の出力も）。音の出る機器がなければ None
+    pub fn sounding(&self) -> Option<String> {
+        let timed = || self.timed.as_ref().map(|s| format!("{} / {}", self.timed_name, lemonteavideo_playback::output::rate_label(s.rate)));
+        self.output.as_ref().map(|o| format!("{} / {}", o.device_name, o.format)).or_else(timed)
+    }
+
+    /// 曲を渡す（変わるたびに）
+    pub fn set_song(&mut self, song: &Arc<Song>) {
+        let (a, b) = (&self.song.settings, &song.settings);
+        let other = a.sample_rate != b.sample_rate || a.audio_processing != b.audio_processing;
+        let rate = a.sample_rate != b.sample_rate;
+        self.song = song.clone();
+        if other {
+            self.bank = Bank::new(b.sample_rate, b.audio_processing, self.gm.clone());
+            self._guard = self.bank.guard();
+            self.tx.send(Cmd::Bank(self.bank.clone())).ok();
+        }
+        self.bank.sync(song);
+        if let Some(r) = self.bank.rack() {
+            r.set_main(self.window);
+        }
+        self.tx.send(Cmd::Song(song.clone())).ok();
+        if rate && self.settings.mode == output::OutputMode::Exclusive {
+            self.open();
+        }
+    }
+
+    pub fn bank(&self) -> &Bank {
+        &self.bank
+    }
+
+    pub fn set_gm(&mut self, gm: Option<PathBuf>) {
+        self.gm = gm.clone();
+        self.bank.set_gm(gm);
+        self.tx.send(Cmd::Song(self.song.clone())).ok();
+    }
+
+    /// `from` は、始める所（サンプル。None なら今の所から）
+    pub fn play(&self, on: bool, from: Option<i64>) {
+        self.shared.playing.store(on, Relaxed);
+        self.tx.send(Cmd::Play(on, from)).ok();
+    }
+
+    pub fn playing(&self) -> bool {
+        self.shared.playing.load(Relaxed)
+    }
+
+    pub fn seek(&self, pos: i64) {
+        self.tx.send(Cmd::Seek(pos)).ok();
+    }
+
+    pub fn cycle(&self, c: Option<(i64, i64)>) {
+        self.tx.send(Cmd::Cycle(c)).ok();
+    }
+
+    /// 鍵盤などから、今すぐ鳴らす
+    pub fn send(&self, track: &str, k: Kind) {
+        self.tx.send(Cmd::Send(track.into(), k)).ok();
+    }
+
+    /// 歌の 1 音を、高さ `key` で鳴らし続ける（自分にだけ聞こえる）。None で離す
+    pub fn hold(&self, h: Option<(Arc<Hold>, f64)>) {
+        self.tx.send(Cmd::Hold(h)).ok();
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// 聞く音量（倍率）
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v;
+        self.link.volume.store(v.to_bits(), Relaxed);
+    }
+
+    pub fn set_ahead(&mut self, a: Ahead) {
+        self.ahead = a;
+        self.tx.send(Cmd::Ahead(a)).ok();
+    }
+
+    /// 今聞こえている所（曲の頭からのサンプル）。まだ作り始めていなければ None
+    pub fn position(&self) -> Option<f64> {
+        let at = self.link.heard();
+        let m = self.shared.marks.lock().unwrap();
+        let i = m.partition_point(|m| m.frame as f64 <= at);
+        let k = m.get(i.max(1) - 1)?;
+        Some(k.pos + (at - k.frame as f64).max(0.0) * k.step)
+    }
+
+    /// 作るのに掛かっている時間の割合（1 = 間に合うぎりぎり）
+    pub fn load(&self) -> f32 {
+        self.shared.load.load(Relaxed) as f32 / 1000.0
+    }
+
+    /// 音が足りなくなった回数
+    pub fn dropouts(&self) -> u64 {
+        self.link.short.load(Relaxed)
+    }
+
+    pub fn info(&self) -> Info {
+        self.shared.info.lock().unwrap().clone()
+    }
+
+    /// 先に作って溜める長さ（ミリ秒）
+    pub fn ahead_ms(&self) -> f64 {
+        self.ahead.ms()
+    }
+
+    /// 溜めている分と機器の遅れを合わせた、弾いてから聞こえるまでの長さ（ミリ秒）の目安
+    pub fn output_ms(&self) -> f64 {
+        self.ahead.ms() + self.output.as_ref().map_or(if self.timed.is_some() { 60.0 } else { 0.0 }, |o| o.latency_frames() as f64 / o.sample_rate.max(1) as f64 * 1000.0)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if let Some(s) = &self.silent {
+            s.store(true, Relaxed);
+        }
+    }
+}
+
+fn work(rx: Receiver<Cmd>, shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) {
+    // 波形の下ごしらえ（共通の並列処理）に待たされないように、専用のスレッドの組で作る
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 12);
+    match rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("sound-engine-{i}")).build() {
+        Ok(p) => p.install(|| Maker::new(shared, bank, link, song, ahead).run(rx)),
+        Err(_) => Maker::new(shared, bank, link, song, ahead).run(rx),
+    }
+}
+
+/// 作るスレッドの中身
+struct Maker {
+    shared: Arc<Shared>,
+    bank: Bank,
+    link: Arc<Link>,
+    song: Arc<Song>,
+    ahead: Ahead,
+    engine: Engine,
+    seen: u64,
+    /// 曲のサンプリングレート → 機器の
+    convert: Option<[Resampler; 2]>,
+    buf: [Vec<f64>; LANES],
+    /// 鳴らし続けている歌の音（離して、消えていく途中のものも）
+    holds: Vec<Holding>,
+    /// 録り始めるまでの間
+    lead: Option<Lead>,
+    /// 音が出ていないまま作った長さ（秒）。止まっていて静かなら、作るのを休む
+    quiet: f64,
+    told: Instant,
+}
+
+impl Maker {
+    fn new(shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) -> Maker {
+        let engine = Engine::new(bank.rate() as f64, bank.processing());
+        let mut m = Maker { shared, bank, link, song, ahead, engine, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), lead: None, quiet: 0.0, told: Instant::now() };
+        m.refresh();
+        m.relink();
+        m
+    }
+
+    /// 曲・音源を渡し直す
+    fn refresh(&mut self) {
+        self.seen = self.bank.version();
+        let old = self.engine.map().clone();
+        self.engine.set_song(&self.song, &self.bank.view(&self.song));
+        let new = self.engine.map();
+        if old != *new {
+            // テンポが変わると、同じ拍のサンプルの位置も変わる: 先に作って溜めた分の目印も直す
+            let rate = self.engine.rate();
+            self.shared.marks.lock().unwrap().iter_mut().for_each(|m| m.pos = new.secs(old.tick(m.pos / rate)) * rate);
+        }
+        let mut i = self.shared.info.lock().unwrap();
+        (i.meters, i.lags, i.latency) = (self.engine.meters().clone(), self.engine.lags(), self.engine.latency());
+        self.quiet = 0.0;
+    }
+
+    fn relink(&mut self) {
+        let (a, b) = (self.engine.rate() as u32, self.link.rate);
+        self.convert = (a != b).then(|| [Resampler::quick(a, b), Resampler::quick(a, b)]);
+        self.shared.marks.lock().unwrap().clear();
+        self.link.busy.store(self.engine.playing(), Relaxed);
+    }
+
+    /// 溜めた音を捨てて、すぐ次の音に移る
+    fn flush(&mut self) {
+        self.link.hold.store(true, Release);
+        self.link.skip.store(self.link.tail.load(Relaxed), Release);
+        self.quiet = 0.0;
+    }
+
+    /// 今聞こえている、曲の位置
+    fn heard(&self) -> Option<i64> {
+        let at = self.link.heard();
+        let m = self.shared.marks.lock().unwrap();
+        let k = m.get(m.partition_point(|m| m.frame as f64 <= at).max(1) - 1)?;
+        Some((k.pos + (at - k.frame as f64).max(0.0) * k.step).round() as i64)
+    }
+
+    fn command(&mut self, c: Cmd) {
+        match c {
+            Cmd::Bank(b) => {
+                let (pos, on) = (self.engine.pos() as f64 / self.engine.rate(), self.engine.playing());
+                self.engine = Engine::new(b.rate() as f64, b.processing());
+                self.engine.seek((pos * b.rate() as f64).round() as i64);
+                self.engine.play(on);
+                self.bank = b;
+                self.relink();
+            }
+            Cmd::Song(s) => {
+                self.song = s;
+                self.refresh();
+            }
+            Cmd::Link(l) => {
+                self.link = l;
+                self.relink();
+            }
+            Cmd::Play(on, from) => {
+                // 止めたら、聞こえていた所に止まる
+                let at = from.or_else(|| if on { None } else { self.heard() });
+                self.lead = None;
+                if !on {
+                    self.engine.play(false);
+                }
+                if let Some(p) = at {
+                    self.engine.seek(p.max(0));
+                }
+                self.engine.play(on);
+                self.link.busy.store(on, Relaxed);
+                self.flush();
+            }
+            Cmd::Roll(r) => {
+                self.engine.play(false);
+                let start = if r.song { r.from.clamp(0, r.at) } else { r.at };
+                // 曲は、1 回に作る長さの切れ目で始める（始まりの前を、その分だけ長くする）
+                let wait = start - r.from.min(start);
+                let from = start - (wait + STEP as i64 - 1) / STEP as i64 * STEP as i64;
+                // メトロノームが鳴っていれば、曲を流している間のカウントは、そちらに任せる
+                let own = self.song.cue.click.on;
+                self.lead = Some(Lead { at: from, start, until: r.at, clicks: r.clicks.into_iter().filter(|c| !(own && c.0 >= start)).collect(), on: Vec::new() });
+                self.engine.seek(start);
+                self.engine.play(from == start);
+                self.link.busy.store(true, Relaxed);
+                self.flush();
+            }
+            Cmd::Seek(p) => {
+                self.engine.seek(p.max(0));
+                self.flush();
+            }
+            Cmd::Cycle(c) => self.engine.set_cycle(c),
+            Cmd::Send(t, k) => {
+                self.engine.send(&t, k);
+                // 止まっているときは、溜めた無音を待たずに鳴らす
+                if !self.engine.playing() && self.quiet > 0.2 {
+                    self.flush();
+                }
+                self.quiet = 0.0;
+            }
+            Cmd::Hold(h) => {
+                let same = h.as_ref().and_then(|(h, _)| self.holds.iter().rposition(|x| x.same(h)));
+                for (i, x) in self.holds.iter_mut().enumerate() {
+                    if Some(i) != same {
+                        x.stop();
+                    }
+                }
+                let Some((hold, key)) = h else { return };
+                match same {
+                    Some(i) => self.holds[i].set(key),
+                    None => self.holds.push(Holding::new(hold, key)),
+                }
+                if !self.engine.playing() && self.quiet > 0.2 {
+                    self.flush();
+                }
+                self.quiet = 0.0;
+            }
+            Cmd::Ahead(a) => self.ahead = a,
+        }
+    }
+
+    fn make(&mut self) {
+        let t = Instant::now();
+        if self.lead.as_ref().is_some_and(|l| l.at == l.start) && !self.engine.playing() {
+            self.engine.play(true);
+        }
+        // 曲の頭より前か、曲を流さないカウントの間
+        let waiting = !self.engine.playing() && self.lead.is_some();
+        let pos = if waiting { self.lead.as_ref().map_or(0, |l| l.at) } else { self.engine.pos() };
+        let [a, b, c, d] = &mut self.buf;
+        self.engine.process(Out { master: [a, b], cue: [c, d] });
+        if !self.holds.is_empty() {
+            let mut x = [0f64; STEP];
+            self.holds.retain_mut(|h| h.add(&mut x));
+            for b in &mut self.buf[2..] {
+                b.iter_mut().zip(&x).for_each(|(b, x)| *b += x);
+            }
+        }
+        self.count(pos, waiting);
+        let loud = self.buf.iter().any(|x| x.iter().any(|v| v.abs() > 1e-7));
+        let step = if self.engine.playing() || waiting { self.engine.rate() / self.link.rate as f64 } else { 0.0 };
+        // サンプリングレートを変えるときは、先の分が届くまで作れない
+        let held = self.convert.as_ref().map_or(0, |c| c[0].wait());
+        {
+            let head = self.link.head.load(Relaxed);
+            let mut m = self.shared.marks.lock().unwrap();
+            while m.len() > 2 && m[1].frame < head {
+                m.pop_front();
+            }
+            m.push_back(Mark { frame: self.link.tail.load(Relaxed), pos: pos as f64 - if step > 0.0 { self.engine.latency() as f64 + held as f64 } else { 0.0 }, step });
+        }
+        match &mut self.convert {
+            None => self.link.push(std::array::from_fn(|c| &self.buf[c][..])),
+            Some([m, q]) => {
+                let (mut x, mut y) = ([vec![], vec![]], [vec![], vec![]]);
+                m.push([&self.buf[0], &self.buf[1]], &mut x);
+                q.push([&self.buf[2], &self.buf[3]], &mut y);
+                self.link.push([&x[0], &x[1], &y[0], &y[1]]);
+            }
+        }
+        // 鳴らし始めは、機器が何回か取りに来る分が溜まってから
+        if self.link.hold.load(Relaxed) {
+            let enough = if self.link.busy.load(Relaxed) { (self.link.rate as u64 * 3 / 100).max(self.link.ask.load(Relaxed) * 3 / 2) } else { STEP as u64 };
+            if self.link.waiting() >= enough.min((self.ahead.ms() / 1000.0 * self.link.rate as f64) as u64) {
+                self.link.hold.store(false, Release);
+            }
+        }
+        let secs = STEP as f64 / self.engine.rate();
+        self.quiet = if loud || self.engine.playing() || waiting { 0.0 } else { self.quiet + secs };
+        let used = (t.elapsed().as_secs_f64() / secs * 1000.0) as u32;
+        // 上がるときはすぐ、下がるときはゆっくり
+        let old = self.shared.load.load(Relaxed);
+        self.shared.load.store(used.max((old * 63 + used) / 64), Relaxed);
+    }
+
+    /// カウントの音を、自分だけの音に足す（曲と同じだけ遅らせる）
+    fn count(&mut self, pos: i64, waiting: bool) {
+        let Some(l) = &mut self.lead else { return };
+        let (rate, late) = (self.engine.rate(), self.engine.latency() as i64);
+        let gain = 10f64.powf(self.song.cue.click.gain_db / 20.0);
+        while let Some((at, head)) = l.clicks.front().copied().filter(|c| c.0 < pos + STEP as i64) {
+            l.clicks.pop_front();
+            l.on.push((pos - at - late, if head { 1760.0 } else { 1175.0 }, if head { 1.0 } else { 0.7 } * gain));
+        }
+        for (age, hz, g) in &mut l.on {
+            for i in 0..STEP {
+                if *age >= 0 {
+                    let s = *age as f64 / rate;
+                    let v = (std::f64::consts::TAU * *hz * s).sin() * (-s * 90.0).exp() * *g * 0.8;
+                    self.buf[2][i] += v;
+                    self.buf[3][i] += v;
+                }
+                *age += 1;
+            }
+        }
+        l.on.retain(|x| x.0 < (rate * 0.12) as i64);
+        if waiting {
+            l.at += STEP as i64;
+        }
+        if pos >= l.until && l.clicks.is_empty() && l.on.is_empty() {
+            self.lead = None;
+        }
+    }
+
+    fn run(mut self, rx: Receiver<Cmd>) {
+        lemonteavideo_media::cpu::place_thread_once(lemonteavideo_media::cpu::Work::Foreground);
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(c) => self.command(c),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(_) => return,
+                }
+            }
+            if self.bank.version() != self.seen {
+                self.refresh();
+            }
+            if self.told.elapsed() > Duration::from_millis(33) {
+                self.told = Instant::now();
+                let r: Vec<(String, u32, f64)> = self.song.tracks.iter().map(|t| (t.id.as_str(), &t.channel)).chain([("master", &*self.song.master)]).flat_map(|(id, c)| c.inserts.iter().filter(|i| i.on).map(move |i| (id, i.id))).filter_map(|(t, i)| Some((t.to_string(), i, self.engine.reduction(t, i)?))).collect();
+                self.shared.info.lock().unwrap().reductions = r;
+            }
+            let want = (self.ahead.ms() / 1000.0 * self.link.rate as f64) as u64;
+            let have = self.link.waiting();
+            // 止まっていて、しばらく静かなら作らない（プラグインの画面が開いていれば、画面の鍵盤や試しの音が鳴るように、続ける）
+            let rest = self.quiet > 3.0 && !self.bank.rack().is_some_and(|r| r.any_open());
+            if have < want.max(STEP as u64) && !rest {
+                self.make();
+                continue;
+            }
+            let ms = if rest { 20 } else { ((have - want.min(have)) as f64 / self.link.rate as f64 * 1000.0).clamp(1.0, 10.0) as u64 };
+            match rx.recv_timeout(Duration::from_millis(ms)) {
+                Ok(c) => self.command(c),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// 音声の内部処理の説明
+pub fn processing_tip(p: Processing) -> &'static str {
+    match p {
+        Processing::Float32 => tr!("トラック・エフェクト・バス・マスターの間を流れる音を 32-bit float で持ちます (はじめの値)。軽く動きます"),
+        Processing::Float64 => tr!("トラック・エフェクト・バス・マスターの間を流れる音を 64-bit float で持ちます。64-bit float の素材もそのままの精度で読み、64-bit float の WAV と AIFF に書き出せます。メモリと CPU を多く使います"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemonteavideo_song::model::{Click, Cue, Source, Track};
+    use lemonteavideo_song::{Clip, Editor, Note, Op, TICKS};
+
+    fn wait(f: impl Fn() -> bool, what: &str) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn plays_seeks_and_stops() {
+        let mut e = Editor::new(Song::default());
+        let t = Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, clips: vec![Arc::new(Clip::notes(0, TICKS * 400, vec![Note::new(0, TICKS * 400, 60, 100)]))], ..Default::default() };
+        let id = e.apply(Op::AddTrack { track: t, index: None }).unwrap().created[0].clone();
+        e.apply(Op::SetCue { cue: Cue { click: Click { on: true, ..Default::default() }, ..Default::default() } }).unwrap();
+        let mut p = Player::new(e.song(), None, 0.5, Ahead::Normal, true);
+        assert!(!p.playing());
+        p.play(true, Some(48000));
+        wait(|| p.position().is_some_and(|x| x > 48000.0 + 9600.0), "進む");
+        let peak = || p.info().meters.get(&id).map_or(0.0, |m| m.take()[0]);
+        wait(|| peak() > 0.01, "鳴る");
+        // 進む速さは、時計と合う
+        let (a, t0) = (p.position().unwrap(), Instant::now());
+        std::thread::sleep(Duration::from_millis(400));
+        let (b, dt) = (p.position().unwrap(), t0.elapsed().as_secs_f64());
+        assert!(((b - a) / 48000.0 - dt).abs() < 0.05, "{} {dt}", (b - a) / 48000.0);
+        p.seek(480_000);
+        wait(|| p.position().is_some_and(|x| (480_000.0..520_000.0).contains(&x)), "移る");
+        p.play(false, None);
+        std::thread::sleep(Duration::from_millis(100));
+        let a = p.position().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(p.position().unwrap() == a && a >= 480_000.0, "止まった所にいる: {a}");
+        // サンプリングレートと内部処理を変えても、続けて使える
+        let mut s = (**e.song()).clone();
+        (s.settings.sample_rate, s.settings.audio_processing) = (96000, Processing::Float64);
+        p.set_song(&Arc::new(s));
+        p.play(true, Some(0));
+        p.info().meters.values().for_each(|m| { m.take(); });
+        wait(|| p.info().meters.get(&id).map_or(0.0, |m| m.take()[0]) > 0.01, "鳴る (96 kHz・64-bit)");
+        assert_eq!(p.bank().rate(), 96000);
+    }
+
+    /// つかんだ歌の音は、自分にだけ聞こえて、離すと止まる
+    #[test]
+    fn a_held_note_is_heard_only_by_me() {
+        use lemonteavideo_sound::sing::Study;
+        let x: Vec<f32> = (0..48000).map(|i| { let p = i as f64 / 48000.0 * 220.0 * std::f64::consts::TAU; (1..12).map(|h| (p * h as f64).cos() / h as f64).sum::<f64>() as f32 * 0.1 }).collect();
+        let s = Study::new(&x, 48000, &AtomicBool::new(false)).unwrap();
+        let hold = Arc::new(Hold::new(&s, &[x], &s.split()[0]).unwrap());
+        let song: Arc<Song> = Arc::default();
+        let bank = Bank::new(48000, Processing::Float32, None);
+        let link = Arc::new(Link::new(48000, 1.0));
+        let mut m = Maker::new(Arc::default(), bank, link, song, Ahead::Normal);
+        let peak = |m: &mut Maker, n: usize| {
+            let mut p = [0f64; 2];
+            for _ in 0..n {
+                m.make();
+                for (i, p) in p.iter_mut().enumerate() {
+                    *p = m.buf[i * 2].iter().fold(*p, |a, v| a.max(v.abs()));
+                }
+            }
+            p
+        };
+        m.command(Cmd::Hold(Some((hold.clone(), 60.0))));
+        let p = peak(&mut m, 100);
+        assert!(p[0] == 0.0 && p[1] > 0.1, "{p:?}");
+        m.command(Cmd::Hold(Some((hold, 64.0))));
+        assert_eq!(m.holds.len(), 1);
+        m.command(Cmd::Hold(None));
+        peak(&mut m, 40);
+        assert!(m.holds.is_empty() && peak(&mut m, 5) == [0.0; 2]);
+    }
+
+    /// 録音のための流し方: カウントのあと、決めた所からぴったり始まって、鳴った時刻が分かる
+    #[test]
+    fn counting_in_starts_the_song_on_time() {
+        // 1 秒目に、頭だけ鳴る音
+        let mut e = Editor::new(Song::default());
+        let t = Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, clips: vec![Arc::new(Clip::notes(0, TICKS * 40, vec![Note::new(TICKS * 2, TICKS * 8, 69, 127)]))], ..Default::default() };
+        e.apply(Op::AddTrack { track: t, index: None }).unwrap();
+        for (rate, roll) in [(48000, Roll { from: -24100, at: 48000, song: true, clicks: vec![(-24000, true), (0, true)] }), (48000, Roll { from: 24000, at: 48000, song: false, clicks: vec![(24000, false)] }), (96000, Roll { from: 20000, at: 48000, song: true, clicks: vec![] })] {
+            let link = Arc::new(Link::new(rate, 1.0));
+            let shared: Arc<Shared> = Arc::default();
+            let mut m = Maker::new(shared.clone(), Bank::new(48000, Processing::Float32, None), link.clone(), e.song().clone(), Ahead::Normal);
+            let mut r = Reader::new(link.clone());
+            let clock = SongClock { clock: Clock::fixed(5_000_000, 5_000_000), link: link.clone(), shared: shared.clone(), at: roll.at as f64, found: Default::default() };
+            let (mut heard, mut b) = (Vec::new(), vec![0f32; 480 * 2]);
+            // 流す前にも、機器は音を取りに来る（無音のまま進む）
+            for _ in 0..3 {
+                r.fill(&mut b, 2);
+                heard.extend(b.chunks(2).map(|c| c[0]));
+            }
+            let clicks = roll.clicks.len();
+            m.command(Cmd::Roll(roll.clone()));
+            while heard.len() < rate as usize * 3 {
+                while link.waiting() < rate as u64 / 20 {
+                    m.make();
+                }
+                r.fill(&mut b, 2);
+                heard.extend(b.chunks(2).map(|c| c[0]));
+            }
+            let zero = clock.zero().unwrap();
+            let at = ((zero - 5_000_000) as f64 / 1e7 * rate as f64).round() as usize;
+            // その時刻の前は静かで、すぐあとに音が始まる（カウントの音を除いて）
+            let top = |a: usize, b: usize| heard[a..b].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let k = rate as usize / 1000;
+            assert!(top(at - 40 * k, at - k / 2) < 0.002, "{roll:?} {rate}: 前 {}", top(at - 40 * k, at - k / 2));
+            assert!(top(at, at + 12 * k) > 0.05, "{roll:?} {rate}: 後 {}", top(at, at + 12 * k));
+            assert_eq!(heard[..at - 40 * k].windows(k * 30).step_by(k * 30).filter(|w| w.iter().any(|v| v.abs() > 0.2)).count() >= clicks, true, "カウント {clicks}");
+        }
+    }
+
+    /// 鳴らし始め: 重い曲でも、少し溜まってから鳴り始めて、頭に穴が開かない
+    #[test]
+    fn playing_starts_without_a_hole() {
+        let mut e = Editor::new(Song::default());
+        let t = Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, clips: vec![Arc::new(Clip::notes(0, TICKS * 40, vec![Note::new(0, TICKS * 40, 69, 127)]))], ..Default::default() };
+        e.apply(Op::AddTrack { track: t, index: None }).unwrap();
+        let link = Arc::new(Link::new(48000, 1.0));
+        let mut m = Maker::new(Arc::default(), Bank::new(48000, Processing::Float32, None), link.clone(), e.song().clone(), Ahead::Normal);
+        let mut r = Reader::new(link.clone());
+        let mut b = vec![0f32; 480 * 2];
+        r.fill(&mut b, 2);
+        m.command(Cmd::Play(true, Some(0)));
+        // 機器が 1 回取りに来る間に、半分しか作れない
+        let mut heard = Vec::new();
+        for _ in 0..40 {
+            m.make();
+            r.fill(&mut b, 2);
+            heard.extend(b.chunks(2).map(|c| c[0]));
+            if heard.iter().any(|v| *v != 0.0) {
+                (0..3).for_each(|_| m.make());
+            }
+        }
+        let first = heard.iter().position(|v| *v != 0.0).unwrap();
+        let hole = heard[first + 100..].windows(40).any(|w| w.iter().all(|v| v.abs() < 1e-6));
+        assert!(!hole && link.short.load(Relaxed) == 0 && first < 4800, "{first} {}", link.short.load(Relaxed));
+    }
+
+    /// 機器が取り出す所: 音量は自分だけの音に掛からない。飛ぶ所に段がない
+    #[test]
+    fn the_reader_mixes_and_smooths() {
+        let l = Arc::new(Link::new(48000, 0.5));
+        let mut r = Reader::new(l.clone());
+        let on = |m: f64, c: f64, n: usize| l.push([&vec![m; n], &vec![m; n], &vec![c; n], &vec![c; n]]);
+        on(0.8, 0.1, 4096);
+        let mut b = vec![0f32; 4096 * 2];
+        r.fill(&mut b, 2);
+        assert!((b[8000] - 0.5).abs() < 1e-3, "{}", b[8000]);
+        on(0.8, 0.1, 4096);
+        l.skip.store(l.tail.load(Relaxed), Relaxed);
+        on(-0.8, 0.0, 4096);
+        r.fill(&mut b, 2);
+        assert!((b[8000] + 0.4).abs() < 1e-3 && b.chunks(2).map(|c| c[0]).collect::<Vec<_>>().windows(2).all(|w| (w[1] - w[0]).abs() < 0.02), "{}", b[8000]);
+        // 足りなければ、なめらかに無音へ
+        l.busy.store(true, Relaxed);
+        r.fill(&mut b, 2);
+        assert!(b[0] < -0.3 && b[8000].abs() < 1e-3 && l.short.load(Relaxed) == 1);
+    }
+}

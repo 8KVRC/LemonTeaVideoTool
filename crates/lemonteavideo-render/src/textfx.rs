@@ -33,7 +33,7 @@ pub fn unit_kind(fx: &[VideoEffect]) -> Option<u32> {
     let path = fx.iter().any(|e| e.kind == EffectKind::TextPath);
     match anim {
         Some(a) => Some(a.get("unit").round().clamp(0.0, 2.0) as u32),
-        None => crate::textshow::unit(fx).or(path.then_some(0)),
+        None => crate::textown::phase(fx).map(|p| p.unit).or_else(|| crate::textshow::unit(fx)).or(path.then_some(0)),
     }
 }
 
@@ -194,15 +194,20 @@ fn layout_ctx<'a>(units: &'a [TextUnit], fx: &'a [VideoEffect], unit: f64) -> Pl
     let anim = fx.iter().find(|e| e.kind == EffectKind::TextAnimate);
     let path = fx.iter().find(|e| e.kind == EffectKind::TextPath);
     let n = units.len();
-    // 並び順（アニメーションの順番）
-    let order: Vec<f64> = match anim.map(|a| a.get("order").round() as u32) {
-        Some(1) => (0..n).map(|i| (n - 1 - i) as f64).collect(),
-        Some(2) => {
+    let order = order_of(n, anim.map_or(0, |a| a.get("order").round() as u32), anim.map_or(0, |a| a.get("seed") as u32));
+    let max_order = order.iter().cloned().fold(0.0, f64::max);
+    Placer { units, anim, path, unit, order, max_order, spans: line_spans(units) }
+}
+
+/// `n` 個のまとまりの、動く順番（0 = 前から、1 = 後ろから、2 = 真ん中から、3 = ばらばら）
+pub(crate) fn order_of(n: usize, kind: u32, seed: u32) -> Vec<f64> {
+    match kind {
+        1 => (0..n).map(|i| (n - 1 - i) as f64).collect(),
+        2 => {
             let mid = (n as f64 - 1.0) / 2.0;
             (0..n).map(|i| (i as f64 - mid).abs().floor()).collect()
         }
-        Some(3) => {
-            let seed = anim.map_or(0, |a| a.get("seed") as u32);
+        3 => {
             let mut idx: Vec<usize> = (0..n).collect();
             idx.sort_by(|a, b| rnd(seed, *a, 99).total_cmp(&rnd(seed, *b, 99)));
             let mut o = vec![0.0; n];
@@ -212,9 +217,7 @@ fn layout_ctx<'a>(units: &'a [TextUnit], fx: &'a [VideoEffect], unit: f64) -> Pl
             o
         }
         _ => (0..n).map(|i| i as f64).collect(),
-    };
-    let max_order = order.iter().cloned().fold(0.0, f64::max);
-    Placer { units, anim, path, unit, order, max_order, spans: line_spans(units) }
+    }
 }
 
 /// 行ごとの (左端, 右端)（パスの長さ）

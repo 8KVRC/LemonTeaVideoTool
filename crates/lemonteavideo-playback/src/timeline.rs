@@ -1221,6 +1221,13 @@ fn note_paths(seen: &mut std::collections::HashMap<String, String>, p: &Project)
     moved
 }
 
+/// シェーダーができるのを待つ長さ。ふつうの PC では、この間にできて、そのまま GPU で合成できる（CPU の分のデコーダーを開かずに済む。
+/// 開いて頭出しするのにも、同じくらいかかる）
+const PIPE_WAIT: Duration = Duration::from_millis(1000);
+
+/// 再生していく先の、シェーダーを先に作っておく長さと、見る間隔（秒）
+const PIPE_AHEAD: (f64, f64) = (4.0, 0.25);
+
 fn preview_worker(s: Arc<PreviewShared>) {
     // プレビューの合成は前面の計算（ここで開くデコーダーのスレッドも前面の候補に載る。載せ分けをするときだけ）
     lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Foreground);
@@ -1236,6 +1243,12 @@ fn preview_worker(s: Arc<PreviewShared>) {
     let mut outs: Vec<Arc<OutImage>> = Vec::new();
     // GPU での合成に失敗した（装置を渡し直した回数）。渡し直すまで CPU で合成する
     let mut gpu_failed: Option<u64> = None;
+    // 飾りのあるトランジションなどのシェーダーが間に合わなかったので、全部そろうまで CPU で合成している（始めた時刻）
+    let mut no_shader: Option<Instant> = None;
+    // 最後に CPU で合成した 1 枚にかかった時間（ミリ秒）
+    let mut cpu_ms = 0.0;
+    // 確かめ用: 1 枚ごとに、何で合成して何ミリ秒かかったかを書く
+    let debug = std::env::var_os("LEMONTEAVIDEO_DEBUG_PREVIEW").is_some();
     let mut buf = Vec::new();
     // 素材ごとにプロキシで読むか (プロジェクトの版と use_proxy ごとに作り直す。ファイルの有無の確認をフレームごとに繰り返さない)
     let mut uses_proxy: (u64, bool, std::collections::HashMap<String, bool>) = (u64::MAX, true, Default::default());
@@ -1273,6 +1286,9 @@ fn preview_worker(s: Arc<PreviewShared>) {
         let cs: Look = (view.sequence().settings.color_space, view.sequence().settings.bit_depth, req.project.color_extended(&req.seq_id));
         let up = req.use_proxy;
         let t0 = Instant::now();
+        // 確かめ用: シェーダーができるのを待った時間と、合成の内訳（素材の読み込み・命令作り・GPU の完了待ち）
+        let (mut waited, mut wait_ms) = (t0, 0.0);
+        let (mut prof, mut draws) = ([0.0; 3], [0; 2]);
         let frames = view.frame_at(req.t);
         let pkey = req.revision;
         if uses_proxy.0 != pkey || uses_proxy.1 != up {
@@ -1285,7 +1301,7 @@ fn preview_worker(s: Arc<PreviewShared>) {
         let (gpu, gen_) = s.gpu.lock().unwrap().clone();
         let mut done = false;
         if let Some(g) = gpu.filter(|_| gpu_failed != Some(gen_)) {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Arc<OutImage>> {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Option<Arc<OutImage>>> {
                 if !matches!(&gcomp, Some((_, w, h, sw, c, u, gg)) if *w == req.w && *h == req.h && *sw == (seq_w, seq_h) && *c == cs && *u == up && *gg == gen_) {
                     gcomp = None;
                     let cur = current.clone();
@@ -1294,6 +1310,35 @@ fn preview_worker(s: Arc<PreviewShared>) {
                 }
                 let gc = &mut gcomp.as_mut().unwrap().0;
                 gc.set_view(s.view.lock().unwrap().clone());
+                // シェーダーを裏で作っておく。飾りのあるトランジション・色補正などの、今要るものがまだなら少しだけ待って、だめなら、この先の
+                // 数秒で要るものがそろうまで CPU で合成する（1 枚ごとに行き来すると、そのたびに両方のデコーダーが頭出しし直す）。
+                // CPU では重い絵（VR など）なら、今要るものがそろった所で GPU に戻る
+                gc.warm_up();
+                let mut ahead = false;
+                if !gc.pipes_done() {
+                    for i in 0..=(PIPE_AHEAD.0 / PIPE_AHEAD.1) as usize {
+                        ahead |= gc.lacks_pipes(&view.frame_at(req.t + i as f64 * PIPE_AHEAD.1), false);
+                    }
+                }
+                waited = Instant::now();
+                if no_shader.is_none() && gc.lacks_pipes(&frames, true) {
+                    let t = Instant::now();
+                    while gc.lacks_pipes(&frames, true) {
+                        if t.elapsed() > PIPE_WAIT {
+                            no_shader = Some(t);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                }
+                wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
+                if let Some(t) = no_shader {
+                    if gc.lacks_pipes(&frames, true) || (ahead && cpu_ms < 250.0) {
+                        return Ok(None);
+                    }
+                    eprintln!("プレビュー: シェーダーの準備に {:.1} 秒かかりました (その間は CPU で合成)", t.elapsed().as_secs_f64());
+                    no_shader = None;
+                }
                 // 画面が持っていない出力の画像を使い回す（大きさが変わったものは捨てる）
                 outs.retain(|o| o.w == req.w && o.h == req.h);
                 let out = match outs.iter().find(|o| Arc::strong_count(o) == 1) {
@@ -1304,13 +1349,15 @@ fn preview_worker(s: Arc<PreviewShared>) {
                         o
                     }
                 };
+                let before = (gc.prof, gc.draws());
                 lemonteavideo_media::cursor::with_live(req.live, || gc.render_to(&frames, &out, true))?;
-                // 最初の 1 枚を出したら、まだ使っていないパイプライン（色補正・エフェクト）を裏で作っておく（1 回だけ）
-                gc.warm_up();
-                Ok(out)
+                prof = std::array::from_fn(|i| (gc.prof[i] - before.0[i]) * 1000.0);
+                draws = std::array::from_fn(|i| gc.draws()[i] - before.1[i]);
+                Ok(Some(out))
             }));
             match r {
-                Ok(Ok(out)) => {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(out))) => {
                     *s.error.lock().unwrap() = None;
                     s.used_gpu.store(true, Ordering::Release);
                     // スコープ用に、間引いて読み戻す（頼まれたときだけ）
@@ -1318,6 +1365,8 @@ fn preview_worker(s: Arc<PreviewShared>) {
                     let scope = if s.readback.load(Ordering::Acquire) { out.read_sparse(&g, step).ok().map(Arc::new) } else { None };
                     *s.out.lock().unwrap() = Some(PreviewFrame { t: req.t, revision: req.revision, w: req.w, h: req.h, rgba: Arc::default(), scope, gpu: Some(out), proxy, serial: s.serial.fetch_add(1, Ordering::AcqRel) });
                     done = true;
+                    // CPU の合成の分のデコーダーは、もう要らない
+                    comp = None;
                 }
                 Ok(Err(e)) if !lemonteavideo_render::gpu::is_gpu_failure(&e) => {
                     // 素材がない・読めないなど GPU 以外の失敗: CPU でも同じなので、GPU のまま理由を出す
@@ -1338,7 +1387,9 @@ fn preview_worker(s: Arc<PreviewShared>) {
                 }
             }
         }
+        let mut fresh = false;
         if !done {
+            fresh = !matches!(&comp, Some((_, w, h, sw, c, u)) if *w == req.w && *h == req.h && *sw == (seq_w, seq_h) && *c == cs && *u == up);
             if !matches!(&comp, Some((_, w, h, sw, c, u)) if *w == req.w && *h == req.h && *sw == (seq_w, seq_h) && *c == cs && *u == up) {
                 let cur = current.clone();
                 comp = Some((Compositor::new(req.w, req.h, seq_w, true, Box::new(move |id: &str| preview_path_ex(&cur.lock().unwrap(), id, up))).with_seq_height(seq_h).with_color(cs.0).with_depth(cs.1).with_tap(), req.w, req.h, (seq_w, seq_h), cs, up));
@@ -1354,7 +1405,15 @@ fn preview_worker(s: Arc<PreviewShared>) {
                 Err(e) => *s.error.lock().unwrap() = Some(format!("{e:#}")),
             }
         }
-        *s.last_ms.lock().unwrap() = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        *s.last_ms.lock().unwrap() = ms;
+        // シェーダーを待った時間と、デコーダーを開いた 1 枚目は、CPU で合成する速さに数えない
+        if !done && !fresh {
+            cpu_ms = ms - wait_ms;
+        }
+        if debug {
+            eprintln!("[プレビュー] {:.2} 秒: {} {ms:.0} ms (シェーダー待ち {wait_ms:.0}、読み込み {:.0}、命令 {:.0}、GPU {:.0}、{}x{}、描いた数 {} 切り替え {})", req.t, if done { "GPU" } else { "CPU" }, prof[0], prof[1] - prof[0], prof[2], req.w, req.h, draws[0], draws[1]);
+        }
         if let Some(w) = s.waker.lock().unwrap().as_ref() {
             w();
         }
@@ -1626,7 +1685,7 @@ mod edit_tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
-                vr: Default::default(), turn: Default::default(),
+                vr: Default::default(), turn: Default::default(), fill: None,
             }),
             audio: vec![AudioInfo { stream_index: 0, codec: "pcm_s16le".into(), channels: 2, sample_rate: SR, title: None }],
         }

@@ -7,10 +7,15 @@
 //! エフェクト・トランジションを足すときは、色を変えるものならそこで true を返すだけで出し分けられる
 //! （トランジションは core の `TransitionKind::changes_color`、映像のエフェクトは `EffectKind::changes_color`。置くときの確かめもそちらで行う）。
 
+use crate::own_tr::{self, Entry, Sort};
 use crate::prefs::Prefs;
+use crate::state::Doc;
 use eframe::egui::{self, RichText};
+use lemonteavideo_core::animation::AnimationKind;
+use lemonteavideo_core::command::Command;
 use lemonteavideo_core::TransitionKind;
 use lemonteavideo_core::effects::{EffectKind, KINDS, TEXT_SHOWS};
+use lemonteavideo_core::name::Name;
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::Pal;
 
@@ -35,6 +40,8 @@ pub enum Fx {
     Video(EffectKind),
     /// 文字の出し方・消し方（星くず・ネオンなど。`TEXT_SHOWS` の番号）。文字のクリップの登場と退場の両方に 1 回で付く
     TextShow(usize),
+    /// 自作の文字の出し方・消し方（`own_tr`）
+    OwnText(Name),
 }
 
 impl Fx {
@@ -42,7 +49,7 @@ impl Fx {
     pub fn is_video(self) -> bool {
         match self {
             Fx::Transition(k) => k.is_video(),
-            Fx::Stabilize | Fx::Color | Fx::ChromaKey | Fx::Vr | Fx::Deinterlace | Fx::Video(_) | Fx::TextShow(_) => true,
+            Fx::Stabilize | Fx::Color | Fx::ChromaKey | Fx::Vr | Fx::Deinterlace | Fx::Video(_) | Fx::TextShow(_) | Fx::OwnText(_) => true,
             Fx::Loudness => false,
         }
     }
@@ -56,7 +63,7 @@ impl Fx {
             // ノイズ・走査線・ブラーなど質感・形を変えるものは色拡張がオフでも使える
             Fx::Video(k) => k.changes_color(),
             // クロマキーは透明にするだけ（スピル除去は色拡張がオンのときだけインスペクターに出す）
-            Fx::Stabilize | Fx::ChromaKey | Fx::Vr | Fx::Loudness | Fx::Deinterlace | Fx::TextShow(_) => false,
+            Fx::Stabilize | Fx::ChromaKey | Fx::Vr | Fx::Loudness | Fx::Deinterlace | Fx::TextShow(_) | Fx::OwnText(_) => false,
         }
     }
 
@@ -71,12 +78,15 @@ impl Fx {
             Fx::Deinterlace => tr!("インターレース解除"),
             Fx::Video(k) => k.label(),
             Fx::TextShow(i) => TEXT_SHOWS.get(i).map_or("", |s| lemonteavideo_i18n::tr(s.label)),
+            Fx::OwnText(n) => own_tr::label(n),
         }
     }
 
     /// お気に入りに保存する名前
     pub fn key(self) -> String {
         match self {
+            // 自作のものは、名前で覚える（プロジェクトのもの・登録したもので同じ）
+            Fx::Transition(k) if k.own().is_some() => format!("transition:own:{}", k.label()),
             Fx::Transition(k) => format!("transition:{}", serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()),
             Fx::Stabilize => "effect:stabilize".into(),
             Fx::Color => "effect:color".into(),
@@ -86,6 +96,7 @@ impl Fx {
             Fx::Deinterlace => "source:deinterlace".into(),
             Fx::Video(k) => format!("video:{}", k.key()),
             Fx::TextShow(i) => format!("text_show:{}", TEXT_SHOWS.get(i).map_or("", |s| s.id)),
+            Fx::OwnText(_) => format!("text_show:own:{}", self.label()),
         }
     }
 
@@ -100,6 +111,7 @@ impl Fx {
             Fx::Transition(TransitionKind::GlassShatter) => tr!("ガラス 割れる 破片 粉砕 アニメーション glass shatter break"),
             Fx::Transition(TransitionKind::ConstantPower) => tr!("クロスフェード フェード 音 crossfade fade"),
             Fx::Transition(TransitionKind::ConstantGain) => tr!("クロスフェード フェード 直線 音 crossfade fade linear"),
+            Fx::Transition(TransitionKind::Animation(_)) => tr!("自作 オリジナル 手描き アニメーション own custom animation"),
             Fx::Transition(k) => decor_words(k),
             Fx::Stabilize => tr!("スタビライザー 揺れ ブレ 補正 stabilize"),
             Fx::Color => tr!("カラー コレクション グレーディング 露出 明るさ コントラスト 彩度 色温度 ホワイトバランス 色かぶり color correction grading exposure"),
@@ -109,6 +121,7 @@ impl Fx {
             Fx::Deinterlace => tr!("インターレース 解除 横じま くし フィールド TFF BFF IVTC Bob 縦横比 比率 クロップ deinterlace interlace field"),
             Fx::Video(k) => video_words(k),
             Fx::TextShow(i) => show_words(i),
+            Fx::OwnText(_) => tr!("自作 オリジナル 手描き アニメーション own custom animation"),
         }
     }
 
@@ -122,6 +135,7 @@ impl Fx {
         }
         match self {
             Fx::Transition(TransitionKind::GlassShatter) => tr!("殴られたようにガラスが割れ、破片が前の映像ごと落ちて、後ろから次の映像が現れます\nクリップの端 (前後にクリップがない所) では、黒い画面が割れて現れる / 映像が割れて消える"),
+            Fx::Transition(TransitionKind::Animation(_)) => tr!("アニメーションで作ったトランジションです。クリップの切れ目か端へドラッグして置きます (端では、片方の映像がないまま動きます)"),
             Fx::Transition(k) if k.is_video() => tr!("クリップの切れ目か端へドラッグして置きます (端ではフェードイン・フェードアウト)"),
             Fx::Transition(_) => tr!("音声のクリップの切れ目か端へドラッグして置きます"),
             Fx::Stabilize => tr!("映像のクリップへドラッグして付けます。最初に動きの解析が必要です"),
@@ -131,6 +145,7 @@ impl Fx {
             Fx::Loudness => tr!("音声のクリップへドラッグして付けます (目標 -14 LUFS。インスペクターで変えられます)"),
             Fx::Deinterlace => tr!("動画の素材のクリップへドラッグすると、その素材の映像の設定 (インターレース解除・フィールドの順・比率・クロップ) を開きます\nエフェクトとしては付かず、その素材を使うすべてのクリップに効きます (フレームレートが変わることがあります)\n文字・画像・グループのクリップには使えません"),
             Fx::Video(k) if k.is_text() => tr!("文字のクリップへドラッグして付けます。インスペクターの「エフェクト」で調整し、値にキーフレームを打てます"),
+            Fx::OwnText(_) => tr!("アニメーションで作った文字の出し方・消し方です。文字のクリップへドラッグすると、登場と退場の両方に付きます (片方は逆に動きます)"),
             Fx::Video(_) | Fx::TextShow(_) => tr!("映像のクリップへドラッグして付けます。インスペクターの「エフェクト」で調整し、値にキーフレームを打てます (上から順に掛けます)"),
         }
         .into()
@@ -146,6 +161,7 @@ pub fn deinterlace_media(p: &lemonteavideo_core::Project, c: &lemonteavideo_core
             None => Err(tr!("映像のない素材のクリップ")),
         },
         lemonteavideo_core::ClipSource::Text { .. } => Err(tr!("文字のクリップ")),
+        lemonteavideo_core::ClipSource::Animation { .. } => Err(tr!("アニメーションのクリップ")),
         lemonteavideo_core::ClipSource::Sequence { .. } => Err(tr!("グループ・タイムラインのクリップ")),
     }
 }
@@ -428,14 +444,63 @@ pub struct FxUi {
     pub headers: Vec<(&'static str, egui::Rect)>,
     /// 次のフレームで見える所まで送る見出し・分類 (自己テスト)
     pub(crate) reveal: Option<&'static str>,
+    /// 自作のものの一覧（`Sort` の順）と、作ったときのプロジェクト・登録したものの版
+    own: Option<((usize, u64), [Vec<Entry>; 2])>,
+}
+
+/// 自作のものの見出し
+pub fn own_name(s: Sort) -> &'static str {
+    match s {
+        Sort::Transition => tr!("自作のトランジション"),
+        Sort::Text => tr!("自作の文字の出し方・消し方"),
+    }
+}
+
+/// 自作のもの 1 つを、一覧の行に
+pub fn own_fx(s: Sort, n: Name) -> Fx {
+    match s {
+        Sort::Transition => Fx::Transition(TransitionKind::Animation(n)),
+        Sort::Text => Fx::OwnText(n),
+    }
+}
+
+/// 自作のものの一覧でした操作
+enum Act {
+    New(AnimationKind),
+    /// ファイルを選んで、一覧に加える
+    Import(Sort),
+    /// 登録したもののフォルダを開く
+    Folder(Sort),
+    /// 開いて描く
+    Open(Name),
+    /// 一覧に登録する
+    Register(Name),
+    Unregister(Name),
+    /// プロジェクトから消す
+    Remove(String),
+    Save(Name),
 }
 
 impl FxUi {
+    /// 自作のものの一覧（変わっていなければ、前に作ったもの）
+    fn own(&mut self, doc: &Doc) -> [Vec<Entry>; 2] {
+        own_tr::beside(doc.path.as_deref());
+        let p = doc.shared();
+        let at = (std::sync::Arc::as_ptr(&p) as usize, own_tr::rev());
+        if self.own.as_ref().is_none_or(|o| o.0 != at) {
+            self.own = Some((at, Sort::ALL.map(|s| own_tr::entries(&p, s))));
+        }
+        self.own.as_ref().map(|o| o.1.clone()).unwrap_or_default()
+    }
+
     /// 一覧を描く。環境設定（既定・お気に入り）を変えたら true。
-    /// `color_ext` は今のタイムラインの「色拡張」（オフなら色を変えるものは灰色で、ドラッグできない）。タイムライン設定を開くときは `open_settings` を true にする
-    pub fn ui(&mut self, ui: &mut egui::Ui, prefs: &mut Prefs, color_ext: bool, open_settings: &mut bool) -> bool {
+    /// 今のタイムラインの「色拡張」がオフなら、色を変えるものは灰色で、ドラッグできない
+    pub fn ui(&mut self, ui: &mut egui::Ui, prefs: &mut Prefs, doc: &mut Doc, msg: &mut Option<String>) -> bool {
         let pal = Pal::of(ui);
-        let mut changed = false;
+        let set = &doc.seq().settings;
+        let (color_ext, edit_ext, vr) = (set.color_extended, set.edit_extended, set.vr.is_vr());
+        let own = self.own(doc);
+        let (mut act, mut changed) = (None, false);
         let reveal = self.reveal.take();
         ui.horizontal(|ui| {
             // 右端から並べ、残りの幅を探す欄にする (言葉の長さが言語で変わっても、パネルの外に出ないように)
@@ -456,21 +521,32 @@ impl FxUi {
         let filter_key = filtering.then(|| format!("{}|{}", self.search.trim(), self.only_fav));
         let filter_key = filter_key.as_deref();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let shown: Vec<Group<(Fx, bool)>> = groups(color_ext)
+            let mut all = groups(color_ext);
+            // 自作のものは、ビデオトランジションの次に。1 つもなくても、作る・加えるためのボタンを出す
+            for s in Sort::ALL {
+                let after = if s == Sort::Transition { tr!("ビデオトランジション") } else { tr!("文字のエフェクト") };
+                let at = all.iter().position(|g| g.name == after).map_or(all.len(), |i| i + 1);
+                all.insert(at, Group::plain(own_name(s), own[s as usize].iter().map(|e| (own_fx(s, e.name), s == Sort::Text || !vr)).collect()));
+            }
+            let shown: Vec<Group<(Fx, bool)>> = all
                 .into_iter()
                 .map(|g| g.filter(|(f, _)| matches(*f, &self.search) && (!self.only_fav || prefs.fx_favorites.contains(&f.key()))))
-                .filter(|g| !g.is_empty())
+                .filter(|g| !g.is_empty() || (!filtering && Sort::ALL.iter().any(|s| g.name == own_name(*s))))
                 .collect();
             for g in shown {
                 any = true;
+                let mut rows = Rows { prefs: &mut *prefs, pal: &pal, rects: &mut rects, own: &own, act: &mut act, changed: false };
                 let r = header(g.name, false, filter_key).show(ui, |ui| {
+                    if let Some(s) = Sort::ALL.into_iter().find(|s| g.name == own_name(*s) && !filtering) {
+                        own_head(ui, rows.act, s, edit_ext, vr, own[s as usize].is_empty());
+                    }
                     for (fx, usable) in g.items {
-                        changed |= row(ui, prefs, fx, usable, &pal, &mut rects);
+                        rows.row(ui, fx, usable);
                     }
                     for (name, items) in g.subs {
                         let r = header(name, true, filter_key).show(ui, |ui| {
                             for (fx, usable) in items {
-                                changed |= row(ui, prefs, fx, usable, &pal, &mut rects);
+                                rows.row(ui, fx, usable);
                             }
                         });
                         heads.push((name, r.header_response.rect));
@@ -479,7 +555,11 @@ impl FxUi {
                         }
                     }
                 });
+                changed |= rows.changed;
                 heads.push((g.name, r.header_response.rect));
+                if reveal == Some(g.name) {
+                    r.header_response.scroll_to_me(Some(egui::Align::Center));
+                }
             }
             if !any {
                 ui.label(RichText::new(if self.only_fav { tr!("当てはまるお気に入りはありません (名前の横の星の印で加えます)") } else { tr!("当てはまるものはありません") }).weak());
@@ -490,78 +570,241 @@ impl FxUi {
                 ui.add_space(6.0);
                 ui.label(RichText::new(tf!("灰色のもの ({locked} 個。色補正・色を変えるエフェクト) は、タイムライン設定の「色拡張」をオンにすると使えます")).small().weak());
                 if ui.small_button(tr!("タイムライン設定を開く")).clicked() {
-                    *open_settings = true;
+                    doc.show_seq_settings = true;
                 }
             }
         });
         self.rows = rects;
         self.headers = heads;
+        if let Some(a) = act {
+            if let Err(e) = self.run(a, prefs, doc, msg, &mut changed) {
+                *msg = Some(e);
+            }
+        }
         changed
+    }
+
+    /// 自作のトランジションの一覧でした操作を行う
+    fn run(&mut self, a: Act, prefs: &mut Prefs, doc: &mut Doc, msg: &mut Option<String>, changed: &mut bool) -> Result<(), String> {
+        let find = |doc: &Doc, k| own_tr::get(&doc.editor.project, k).ok_or(tr!("アニメーションがありません"));
+        match a {
+            Act::New(k) => crate::animation_ui::create(doc, k)?,
+            Act::Import(s) => {
+                let (title, what) = match s {
+                    Sort::Transition => (tr!("一覧に加えるトランジション"), tr!("自作のトランジション (.ltvtrans)")),
+                    Sort::Text => (tr!("一覧に加える文字の出し方・消し方"), tr!("自作の文字の出し方・消し方 (.ltvtext)")),
+                };
+                let Some(files) = rfd::FileDialog::new().set_title(title).add_filter(what, &[s.extension()]).pick_files() else { return Ok(()) };
+                *msg = Some(import(&files)?);
+            }
+            Act::Folder(s) => {
+                if let Some(d) = own_tr::folder(s) {
+                    crate::plugin_trust_ui::open_folder(&d);
+                }
+            }
+            Act::Open(k) => {
+                doc.open_animation = Some((doc.adopt(k)?.as_str().into(), None));
+            }
+            Act::Register(k) => {
+                let k = own_tr::register(&find(doc, k)?)?;
+                *msg = Some(tf!("「{}」を一覧に登録しました。ほかのプロジェクトでも使えます", own_tr::label(k)));
+            }
+            Act::Unregister(k) => {
+                own_tr::unregister(k)?;
+                if prefs.default_video_transition == TransitionKind::Animation(k) {
+                    prefs.default_video_transition = TransitionKind::CrossDissolve;
+                    *changed = true;
+                }
+                *msg = Some(tf!("「{}」を一覧から外しました (ファイルは、ごみ箱に入れました)", own_tr::label(k)));
+            }
+            Act::Remove(id) => drop(doc.apply(Command::RemoveAnimation { animation_id: id })?),
+            Act::Save(k) => {
+                if let Some(m) = crate::animation_ui::save(&find(doc, k)?) {
+                    *msg = Some(m);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// 1 行: お気に入りの星・名前（ドラッグできる。`usable` が false なら灰色でドラッグできない）・既定の印
-fn row(ui: &mut egui::Ui, prefs: &mut Prefs, fx: Fx, usable: bool, pal: &Pal, rects: &mut Vec<(Fx, egui::Rect)>) -> bool {
-    let mut changed = false;
-    let key = fx.key();
-    let fav = prefs.fx_favorites.contains(&key);
-    let default = match fx {
-        Fx::Transition(k) if k.is_video() => prefs.default_video_transition == k,
-        Fx::Transition(k) => prefs.default_audio_transition == k,
-        _ => false,
-    };
-    ui.horizontal(|ui| {
-        let star = ui.add(egui::Button::new(icons::atom_col(if fav { Icon::Star } else { Icon::StarOutline }, if fav { pal.warn() } else { pal.gray(150) })).frame(false));
-        if star.on_hover_text(if fav { tr!("お気に入りから外す") } else { tr!("お気に入りに加える") }).clicked() {
-            toggle_fav(prefs, &key);
-            changed = true;
-        }
-        let text = if default { RichText::new(fx.label()).strong() } else { RichText::new(fx.label()) };
-        let text = if usable { text } else { text.color(pal.gray(110)) };
-        let r = ui.add(egui::Label::new(text).sense(if usable { egui::Sense::click_and_drag() } else { egui::Sense::click() }).selectable(false));
-        if !usable {
-            ui.label(RichText::new(tr!("色拡張")).small().color(pal.gray(110))).on_hover_text(tr!("タイムライン設定の「色拡張」をオンにすると使えます"));
-        }
-        if default {
-            ui.label(RichText::new(tr!("既定")).small().color(pal.accent()));
-        }
-        rects.push((fx, r.rect));
-        let r = if usable { r.on_hover_text(fx.hint()) } else { r.on_hover_text(tf!("色を変えるので、タイムライン設定の「色拡張」をオンにすると使えます\n{}", fx.hint())) };
-        if usable && r.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        if r.dragged() {
-            r.dnd_set_drag_payload(FxDrag(fx));
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(p) = ui.ctx().pointer_hover_pos() {
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("fx-drag")));
-                let galley = painter.layout_no_wrap(fx.label().to_string(), egui::FontId::proportional(13.0), egui::Color32::WHITE);
-                let rect = egui::Rect::from_min_size(p + egui::vec2(14.0, 10.0), galley.size() + egui::vec2(10.0, 6.0));
-                painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(110, 80, 170, 225));
-                painter.galley(rect.min + egui::vec2(5.0, 3.0), galley, egui::Color32::WHITE);
+/// ファイルを、自作のものの一覧に加える。知らせる文を返す
+pub fn import(files: &[std::path::PathBuf]) -> Result<String, String> {
+    let mut last = "";
+    for f in files {
+        last = own_tr::label(own_tr::import(f).map_err(|e| format!("{}: {e}", f.file_name().unwrap_or_default().to_string_lossy()))?);
+    }
+    Ok(if files.len() == 1 { tf!("「{last}」を、エフェクトの一覧に加えました") } else { tf!("{} 個を、エフェクトの一覧に加えました", files.len()) })
+}
+
+/// 自作のものの見出しの下の、ボタンと説明
+fn own_head(ui: &mut egui::Ui, act: &mut Option<Act>, sort: Sort, edit_ext: bool, vr: bool, empty: bool) {
+    let text = sort == Sort::Text;
+    ui.horizontal_wrapped(|ui| {
+        let new: &[(AnimationKind, &str, &str)] = if text {
+            &[
+                (AnimationKind::TextIn, tr!("+ 出し方"), tr!("新しい文字の出し方を作って、描き始める (字がはずんで現れるひな形から)")),
+                (AnimationKind::TextOut, tr!("+ 消し方"), tr!("新しい文字の消し方を作って、描き始める (字がはじけて消えるひな形から)")),
+            ]
+        } else {
+            &[(AnimationKind::Transition, tr!("+ 新規"), tr!("新しいトランジションを作って、描き始める (丸い窓が開くひな形から)"))]
+        };
+        for (k, name, tip) in new {
+            if ui.add_enabled(edit_ext, egui::Button::new(*name).small()).on_hover_text(*tip).on_disabled_hover_text(tr!("タイムライン設定の「編集拡張」をオンにすると、作れます")).clicked() {
+                *act = Some(Act::New(*k));
             }
         }
-        r.context_menu(|ui| {
-            if let Fx::Transition(k) = fx {
-                let what = if k.is_video() { tr!("映像") } else { tr!("音声") };
-                if ui.add_enabled(!default, egui::Button::new(tf!("{what}のトランジションの既定にする"))).on_hover_text(tr!("タイムラインの「+」で足すトランジションになります")).clicked() {
-                    if k.is_video() {
-                        prefs.default_video_transition = k;
-                    } else {
-                        prefs.default_audio_transition = k;
+        if ui.small_button(tr!("+ ファイル")).on_hover_text(if text { tr!("ほかの人の作った文字の出し方・消し方 (.ltvtext) を、一覧に加える") } else { tr!("ほかの人の作ったトランジション (.ltvtrans) を、一覧に加える") }).clicked() {
+            *act = Some(Act::Import(sort));
+        }
+        if own_tr::folder(sort).is_some() && ui.small_button(tr!("フォルダを開く")).on_hover_text(tr!("登録したファイルの場所を、エクスプローラーで開く")).clicked() {
+            *act = Some(Act::Folder(sort));
+        }
+    });
+    let mut note = |t: &str| drop(ui.label(RichText::new(t).small().weak()));
+    if empty {
+        note(if text { tr!("1 文字分の動きと飾りを描くと、文字のクリップの 1 文字ずつに、少しずつずれて掛かります。作ったものは、ファイルにしてほかの人に渡せます") } else { tr!("絵を描いて、前の映像から次の映像へ切り替わる動きを作れます。作ったものは、ファイルにしてほかの人に渡せます") });
+    }
+    if vr && !text {
+        note(tr!("VR のタイムラインでは使えません"));
+    }
+    for (name, why) in own_tr::bad(sort) {
+        note(&tf!("読めないファイル: {name} ({why})"));
+    }
+}
+
+/// 名前のドラッグで `fx` を運ぶ
+pub fn drag(ui: &egui::Ui, r: &egui::Response, fx: Fx) {
+    if !r.dragged() {
+        return;
+    }
+    r.dnd_set_drag_payload(FxDrag(fx));
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    if let Some(p) = ui.ctx().pointer_hover_pos() {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("fx-drag")));
+        let galley = painter.layout_no_wrap(fx.label().to_string(), egui::FontId::proportional(13.0), egui::Color32::WHITE);
+        let rect = egui::Rect::from_min_size(p + egui::vec2(14.0, 10.0), galley.size() + egui::vec2(10.0, 6.0));
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(110, 80, 170, 225));
+        painter.galley(rect.min + egui::vec2(5.0, 3.0), galley, egui::Color32::WHITE);
+    }
+}
+
+/// 一覧の行を描くのに要るもの
+struct Rows<'a> {
+    prefs: &'a mut Prefs,
+    pal: &'a Pal,
+    rects: &'a mut Vec<(Fx, egui::Rect)>,
+    own: &'a [Vec<Entry>; 2],
+    act: &'a mut Option<Act>,
+    changed: bool,
+}
+
+impl Rows<'_> {
+    /// 1 行: お気に入りの星・名前（ドラッグできる。`usable` が false なら灰色でドラッグできない）・既定の印
+    fn row(&mut self, ui: &mut egui::Ui, fx: Fx, usable: bool) {
+        let (prefs, pal) = (&mut *self.prefs, self.pal);
+        let mut changed = false;
+        let key = fx.key();
+        let fav = prefs.fx_favorites.contains(&key);
+        let name = match fx {
+            Fx::Transition(TransitionKind::Animation(n)) | Fx::OwnText(n) => Some(n),
+            _ => None,
+        };
+        let sort = if matches!(fx, Fx::OwnText(_)) { Sort::Text } else { Sort::Transition };
+        let own = name.and_then(|n| self.own[sort as usize].iter().find(|e| e.name == n));
+        // 既定にするときの名前: 自作のものは、登録したもの（どのプロジェクトでも同じ）
+        let named = match fx {
+            Fx::Transition(k) if k.own().is_some() => own.and_then(|e| e.lib).map(TransitionKind::Animation),
+            Fx::Transition(k) => Some(k),
+            _ => None,
+        };
+        let default = named.is_some_and(|k| k == if k.is_video() { prefs.default_video_transition } else { prefs.default_audio_transition });
+        ui.horizontal(|ui| {
+            let star = ui.add(egui::Button::new(icons::atom_col(if fav { Icon::Star } else { Icon::StarOutline }, if fav { pal.warn() } else { pal.gray(150) })).frame(false));
+            if star.on_hover_text(if fav { tr!("お気に入りから外す") } else { tr!("お気に入りに加える") }).clicked() {
+                toggle_fav(prefs, &key);
+                changed = true;
+            }
+            let text = if default { RichText::new(fx.label()).strong() } else { RichText::new(fx.label()) };
+            let text = if usable { text } else { text.color(pal.gray(110)) };
+            let r = ui.add(egui::Label::new(text).sense(if usable { egui::Sense::click_and_drag() } else { egui::Sense::click() }).selectable(false));
+            if !usable && own.is_none() {
+                ui.label(RichText::new(tr!("色拡張")).small().color(pal.gray(110))).on_hover_text(tr!("タイムライン設定の「色拡張」をオンにすると使えます"));
+            }
+            if default {
+                ui.label(RichText::new(tr!("既定")).small().color(pal.accent()));
+            }
+            if own.is_some_and(|e| e.gift) {
+                ui.label(RichText::new(tr!("受け取ったもの")).small().weak()).on_hover_text(tr!("プロジェクトと一緒に受け取ったもの。このプロジェクトでは、そのまま使えます。ほかのプロジェクトでも使うには、右クリックして「一覧に登録」を選びます"));
+            } else if own.is_some_and(|e| e.lib.is_none()) {
+                ui.label(RichText::new(tr!("このプロジェクトだけ")).small().weak()).on_hover_text(tr!("ほかのプロジェクトでも使うには、右クリックして「一覧に登録」を選びます"));
+            }
+            self.rects.push((fx, r.rect));
+            let r = if usable || own.is_some() { r.on_hover_text(fx.hint()) } else { r.on_hover_text(tf!("色を変えるので、タイムライン設定の「色拡張」をオンにすると使えます\n{}", fx.hint())) };
+            if usable && r.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if usable {
+                drag(ui, &r, fx);
+            }
+            if own.is_some() && r.double_clicked() {
+                *self.act = own.map(|e| Act::Open(e.name));
+            }
+            r.context_menu(|ui| {
+                if let Some(e) = own {
+                    if ui.button(tr!("開いて描く")).on_hover_text(if e.id.is_some() { "" } else { tr!("このプロジェクトに写して開きます。一覧のものは、描き直して「一覧に登録」を選ぶまで変わりません") }).clicked() {
+                        *self.act = Some(Act::Open(e.name));
+                        ui.close();
                     }
+                    ui.separator();
+                }
+                if let Fx::Transition(k) = fx {
+                    let what = if k.is_video() { tr!("映像") } else { tr!("音声") };
+                    if ui.add_enabled(!default && named.is_some(), egui::Button::new(tf!("{what}のトランジションの既定にする"))).on_hover_text(tr!("タイムラインの「+」で足すトランジションになります")).on_disabled_hover_text(if default { "" } else { tr!("「一覧に登録」すると、既定にできます") }).clicked() {
+                        match named {
+                            Some(k) if k.is_video() => prefs.default_video_transition = k,
+                            Some(k) => prefs.default_audio_transition = k,
+                            None => {}
+                        }
+                        changed = true;
+                        ui.close();
+                    }
+                }
+                if ui.button(if fav { tr!("お気に入りから外す") } else { tr!("お気に入りに加える") }).clicked() {
+                    toggle_fav(prefs, &key);
                     changed = true;
                     ui.close();
                 }
-            }
-            if ui.button(if fav { tr!("お気に入りから外す") } else { tr!("お気に入りに加える") }).clicked() {
-                toggle_fav(prefs, &key);
-                changed = true;
-                ui.close();
-            }
+                let Some(e) = own else { return };
+                ui.separator();
+                if e.lib.is_none() {
+                    let old = own_tr::registered(sort, fx.label());
+                    let text = if old { tf!("登録した「{}」を、これに置き換える", fx.label()) } else { tr!("一覧に登録").into() };
+                    if ui.button(text).on_hover_text(if old { tr!("名前を変えると、別のものとして登録できます") } else { tr!("ほかのプロジェクトでも使えるように、このパソコンに登録します") }).clicked() {
+                        *self.act = Some(Act::Register(e.name));
+                        ui.close();
+                    }
+                }
+                if ui.button(tr!("ファイルに保存…")).on_hover_text(tr!("1 つのファイルにします。受け取った人は、エフェクトの一覧の「+ ファイル」で加えられます")).clicked() {
+                    *self.act = Some(Act::Save(e.name));
+                    ui.close();
+                }
+                if let Some(k) = e.lib {
+                    if ui.button(tr!("一覧から外す")).on_hover_text(tr!("登録したファイルを、ごみ箱に入れます。もうプロジェクトで使っているものは、そのまま使えます")).clicked() {
+                        *self.act = Some(Act::Unregister(k));
+                        ui.close();
+                    }
+                }
+                if let Some(id) = &e.id {
+                    if ui.button(tr!("プロジェクトから削除")).on_hover_text(tr!("クリップに付けているものは削除できません。元に戻す (Ctrl+Z) で戻せます")).clicked() {
+                        *self.act = Some(Act::Remove(id.clone()));
+                        ui.close();
+                    }
+                }
+            });
         });
-    });
-    changed
+        self.changed |= changed;
+    }
 }
 
 fn toggle_fav(prefs: &mut Prefs, key: &str) {

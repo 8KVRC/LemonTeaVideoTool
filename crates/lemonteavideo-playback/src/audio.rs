@@ -154,6 +154,11 @@ impl AudioEngine {
     /// 音声デバイスが使えない場合は None を返す（映像は壁時計で再生する）
     pub fn new(srcs: Vec<AngleAudioSrc>) -> Option<Self> {
         // 高速編集は常に WASAPI 共有モード・既定のデバイス（出力の方式を選べるのは動画編集だけ）
+        Self::new_on(srcs, &crate::output::OutputSettings::default())
+    }
+
+    /// 出力先を選んで開く
+    pub fn new_on(srcs: Vec<AngleAudioSrc>, to: &crate::output::OutputSettings) -> Option<Self> {
         let offsets: Vec<f64> = srcs.iter().map(|s| s.offset).collect();
         let slot: Mutex<Option<Arc<Inner>>> = Mutex::new(None);
         let make = |sr: u32, channels: usize| -> crate::output::Callback {
@@ -237,7 +242,7 @@ impl AudioEngine {
                 cb.played.fetch_add(frames as u64, Ordering::AcqRel);
             })
         };
-        let output = crate::output::open(&crate::output::OutputSettings::default(), &crate::output::Preference::default(), &make)?;
+        let output = crate::output::open(to, &crate::output::Preference::default(), &make)?;
         let inner = slot.lock().unwrap().take()?;
         let workers = srcs
             .into_iter()

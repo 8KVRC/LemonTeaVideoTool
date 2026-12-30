@@ -574,6 +574,20 @@ mod tests {
         assert!(clip(&d, &c[1]).vr.is_none());
     }
 
+    /// 足した文字の大きさは、置く枠（VR では幅 60 度の画面）に対していつも同じ割合。両目を上下に並べる立体や、正方形のタイムラインでも
+    #[test]
+    fn new_text_looks_the_same_in_every_vr() {
+        for (vr, width, height) in [(Vr::Flat, 3840, 2160), (Vr::Full, 7680, 3840), (Vr::HalfLeftRight, 8192, 4096), (Vr::FullTopBottom, 8192, 8192), (Vr::Half, 4096, 4096)] {
+            let mut d = Doc::new_empty();
+            let settings = lemonteavideo_core::SequenceSettingsPatch { vr: Some(vr), width: Some(width), height: Some(height), ..Default::default() };
+            d.apply(Command::PatchTimelineSettings { timeline_id: d.seq_id.clone(), settings, adjust: None }).unwrap();
+            d.add_text().unwrap();
+            let size = d.seq().tracks.iter().flat_map(|t| &t.clips).find_map(|c| if let ClipSource::Text { style, .. } = &c.source { Some(style.size) } else { None }).unwrap();
+            let (w, h) = d.seq().settings.flat_frame();
+            assert!((size / h as f64 - 96.0 / 1080.0).abs() < 1e-3 && (w as f64 / h as f64 - 16.0 / 9.0).abs() < 1e-3, "{vr:?}: {size} / {w}x{h}");
+        }
+    }
+
     /// トランジションの欄: 動きを見せるものを選んでいるときだけ、VR のタイムラインで出る。瞳孔間距離は、立体のときだけ。変えるとタイムラインの設定が変わる
     #[test]
     fn transition_notes_and_eye_distance() {

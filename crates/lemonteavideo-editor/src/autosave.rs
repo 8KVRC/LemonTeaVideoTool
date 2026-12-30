@@ -186,6 +186,9 @@ pub struct AutoSaver {
     dirty_since: Option<Instant>,
     last_write: Option<Instant>,
     job: Option<std::thread::JoinHandle<Result<(), String>>>,
+    /// 保存したあとの片付け（試験で、終わるのを待つため）
+    #[cfg(test)]
+    sweep: Option<std::thread::JoinHandle<()>>,
     /// 書けなかったときの知らせ（1 回だけ出す）
     pub error: Option<String>,
     error_shown: bool,
@@ -313,7 +316,9 @@ impl AutoSaver {
         let at = doc.saved_at();
         if std::mem::replace(&mut self.saved_at, at) != at && !doc.editor.dirty {
             if let (Some(p), Some(_)) = (doc.path.clone().filter(|_| !std::mem::take(&mut self.opened)), at) {
-                std::thread::spawn(move || forget(&p));
+                let _sweep = std::thread::spawn(move || forget(&p));
+                #[cfg(test)]
+                (self.sweep = Some(_sweep));
             }
         }
         self.opened = false;
@@ -587,6 +592,8 @@ mod tests {
         doc.save_as(path2.clone()).unwrap();
         s.tick_secs(&doc, Some(0));
         assert!(!file.exists());
+        // 裏の片付けが遅れて、このあとで作るものまで消さないように
+        s.sweep.take().unwrap().join().unwrap();
         // 前に落ちた動画編集が残した、同じプロジェクトの古い自動保存: 保存すると消える。ほかのプロジェクトのものは残る
         let stale = |name: &str, source: &Path| {
             let f = dir.join(DIR_NAME).join(name);

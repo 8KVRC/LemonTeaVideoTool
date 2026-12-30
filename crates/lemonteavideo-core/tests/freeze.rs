@@ -23,7 +23,7 @@ fn setup() -> T {
     let v2 = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V2".into() }).unwrap().created[0].clone();
     let info = MediaInfo { video_tracks: Vec::new(),
         duration: r(100),
-        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(60), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None , scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }),
+        video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(60), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None , scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None }),
         audio: vec![],
     };
     let m = ed.apply(Command::AddMedia { path: "x.mov".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
@@ -101,4 +101,29 @@ fn above_places_on_upper_track() {
     assert_eq!(spans(&t, &nt).last().unwrap(), &(r(22), r(24), r(4), true));
     // 範囲の外は断る
     assert!(freeze(&mut t, &a, 10, FreezePlacement::Above).is_err());
+}
+
+/// 割り切れない、とても細かい時刻でも落ちない（分けた後も、計算の誤差でまたぐことがある）。とても大きなトラックの番号への貼り付けは断る
+#[test]
+fn odd_numbers_do_not_crash() {
+    let big = [i64::MAX, i64::MAX - 24, i64::MAX - 164, 9_007_199_254_740_881];
+    for (i, a) in big.iter().enumerate() {
+        for b in &big[i + 1..] {
+            let mut t = setup();
+            let (v1, v2) = (t.v1.clone(), t.v2.clone());
+            let src = ClipSource::Media { media_id: t.m.clone(), stream_index: None };
+            let mut put = |track: &str, start: Rational, dur: Rational| t.ed.apply(Command::AddClip { timeline_id: t.s.clone(), track_id: track.into(), source: src.clone(), start, source_in: r(0), duration: dur, link: None }).unwrap().created[0].clone();
+            let c = put(&v1, r(0), r(10));
+            put(&v2, Rational::new(1, *a), Rational::new(7, 3));
+            let _ = t.ed.apply(Command::InsertFreezeFrame { timeline_id: t.s.clone(), clip_id: c, at: Rational::new(*b / 5, *b), duration: Rational::new(1, *a), placement: FreezePlacement::Insert });
+        }
+    }
+    let mut t = setup();
+    let v1 = t.v1.clone();
+    let id = add(&mut t, &v1, 0, 0, 5);
+    let clip = seq(&t).find_clip(&id).map(|(a, b)| seq(&t).tracks[a].clips[b].clone()).unwrap();
+    let paste = |track: usize| Command::PasteClips { timeline_id: t.s.clone(), at: r(20), clips: vec![command::PastedClip { kind: TrackKind::Video, track, clip: clip.clone(), color_group: None }] };
+    let (far, near) = (paste(1_000_000), paste(3));
+    assert!(t.ed.apply(far).is_err());
+    assert!(t.ed.apply(near).is_ok() && seq(&t).tracks.len() == 4);
 }

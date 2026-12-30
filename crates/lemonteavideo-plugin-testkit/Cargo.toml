@@ -9,3 +9,14 @@ publish.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+# エンジンで使う試験 (tests/engine.rs)
+[dev-dependencies]
+lemonteavideo-core.workspace = true
+lemonteavideo-plugin.workspace = true
+lemonteavideo-song.workspace = true
+lemonteavideo-sound.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

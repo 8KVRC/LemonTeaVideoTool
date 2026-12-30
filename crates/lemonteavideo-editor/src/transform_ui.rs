@@ -75,6 +75,7 @@ fn picture_size(p: &lemonteavideo_core::Project, c: &lemonteavideo_core::Clip, a
             let g = &p.sequence(timeline_id)?.settings;
             Some((g.width as f64, g.height as f64))
         }
+        ClipSource::Animation { animation_id, .. } => p.animation(animation_id).map(|a| (a.width as f64, a.height as f64)),
         ClipSource::Text { .. } => None,
     }
     .filter(|(w, h)| *w > 0.0 && *h > 0.0)
@@ -112,7 +113,7 @@ impl TransformUi {
                             .unwrap_or(1.0);
                         ((w * z, h * z), (0.0, 0.0))
                     }
-                    ClipSource::Sequence { .. } => (source_size(p, c, at)?, (0.0, 0.0)),
+                    ClipSource::Sequence { .. } | ClipSource::Animation { .. } => (source_size(p, c, at)?, (0.0, 0.0)),
                     ClipSource::Text { text, style } => {
                         // 枠の大きさは再生位置の文字の値（大きさ・縁取りなどのキーフレーム）で測る
                         let animated = c.text_look_at(c.local_time(at).as_f64()).unwrap_or_else(|| style.clone());

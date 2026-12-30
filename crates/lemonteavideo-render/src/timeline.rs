@@ -55,6 +55,8 @@ pub enum LayerContent {
     /// 画面に収めた大きさの何倍か（`lemonteavideo_core::native_ratio`）。合成はこの倍率までは細かく読む
     Media { media_id: String, time: f64, still: bool, native: f64 },
     Text { text: String, style: TextStyle },
+    /// アニメーション（`crate::vector`）の、この時刻の絵。`media` は使う画像の素材の元の大きさ
+    Animation { scene: std::sync::Arc<lemonteavideo_core::animation::Scene>, media: Vec<(String, (u32, u32))> },
     /// 単色（黒を経由するトランジション用）。RGBA
     Solid([u8; 4]),
     /// ネストしたシーケンスの内容（合成してから 1 枚の画像として重ねる）。width / height はネストしたシーケンスの解像度
@@ -128,6 +130,8 @@ pub struct Layer {
     pub blend: lemonteavideo_core::BlendMode,
     /// クリップの中の時刻（秒。エフェクトの動き）
     pub local: f64,
+    /// 自作の文字の出し方・消し方の途中（文字のレイヤーだけ）
+    pub own: Option<std::sync::Arc<crate::textown::Own>>,
 }
 
 /// クリップに付いた外部プラグインのエフェクト（映像・音声）。`key` は実体を使い回すための鍵（クリップ ID と番号）、
@@ -387,15 +391,16 @@ fn video_rt(t: f64, fps: Rational) -> Rational {
 }
 
 /// クリップ i が時刻 t に出す重み（0 なら出ない）と、ランプ中かどうか。
-/// `video` があれば（1 フレームの長さ）transition_in/out、None なら audio_transition_in/out を使う。
-fn clip_weight(track: &Track, i: usize, t: Rational, video: Option<Rational>) -> (f32, bool) {
+/// `video` があれば（1 フレームの長さ）transition_in/out、None なら audio_transition_in/out を使う。`whole` の種類のトランジションでは、
+/// 重みを付けない（どちらの映像も、そのまま渡すもの）
+fn clip_weight(track: &Track, i: usize, t: Rational, video: Option<Rational>, whole: &dyn Fn(TransitionKind) -> bool) -> (f32, bool) {
     let c = &track.clips[i];
     let (video, frame) = (video.is_some(), video.unwrap_or(Rational::ZERO));
     let tin = |c: &Clip| if video { c.transition_in } else { c.audio_transition_in };
     let tout = |c: &Clip| if video { c.transition_out } else { c.audio_transition_out };
     let prev_adj = i > 0 && track.clips[i - 1].end() == c.start;
     let next_adj = i + 1 < track.clips.len() && track.clips[i + 1].start == c.end();
-    let half = |tr: &Transition| Rational::new(tr.duration.num(), tr.duration.den() * 2);
+    let half = |tr: &Transition| tr.duration / Rational::integer(2);
 
     // 有効区間
     let mut from = c.start;
@@ -422,7 +427,9 @@ fn clip_weight(track: &Track, i: usize, t: Rational, video: Option<Rational>) ->
             ramp = true;
             // 接するクリップのない端の最初の 1 フレームは出さない（クリップの頭がフレームの区切りにそろっていなくても）
             let p = if video && !prev_adj && t < c.start + frame { 0.0 } else { p };
-            w *= curve_in(tr.kind, p, prev_adj);
+            if !whole(tr.kind) {
+                w *= curve_in(tr.kind, p, prev_adj);
+            }
         }
     }
     // 末尾（次のクリップのトランジション、なければ自分のフェードアウト）
@@ -443,7 +450,9 @@ fn clip_weight(track: &Track, i: usize, t: Rational, video: Option<Rational>) ->
                 true => (p + (frame.as_f64() / tr.duration.as_f64()) as f32).min(1.0),
                 false => p,
             };
-            w *= curve_out(tr.kind, p, cross);
+            if !whole(tr.kind) {
+                w *= curve_out(tr.kind, p, cross);
+            }
         }
     }
     (w, ramp)
@@ -515,7 +524,7 @@ fn clip_phase(track: &Track, i: usize, t: Rational, pick: fn(TransitionKind) -> 
     let c = &track.clips[i];
     let prev_adj = i > 0 && track.clips[i - 1].end() == c.start;
     let next_adj = i + 1 < track.clips.len() && track.clips[i + 1].start == c.end();
-    let half = |tr: &Transition| Rational::new(tr.duration.num(), tr.duration.den() * 2);
+    let half = |tr: &Transition| tr.duration / Rational::integer(2);
     let tf = t.as_f64();
     if let Some(tr) = c.transition_in.filter(|x| pick(x.kind)) {
         let a = if prev_adj { (c.start - half(&tr)).as_f64() } else { c.start.as_f64() };
@@ -534,19 +543,24 @@ fn clip_phase(track: &Track, i: usize, t: Rational, pick: fn(TransitionKind) -> 
     None
 }
 
-/// 飾りのあるトランジションの途中なら、その切り分け（`Layer::reveal`）。接するクリップのない端の最後の 1 フレーム（長さ `frame`）では、
-/// 進み具合を 1 にして消しきる（`clip_weight` と同じ）
+/// 飾りのあるトランジションの途中なら、その切り分け（`Layer::reveal`）
 fn clip_reveals(track: &Track, i: usize, t: Rational, frame: Rational) -> Vec<Reveal> {
+    clip_parts(track, i, t, frame, TransitionKind::is_decor).into_iter().map(|(kind, p, incoming)| Reveal { kind, p, incoming, view: None }).collect()
+}
+
+/// `pick` に当てはまる映像のトランジションの途中なら (種類, 進み具合 0→1, 入ってくる側か)。短いクリップでは、頭と末尾の 2 つになることがある。
+/// 接するクリップのない端の最後の 1 フレーム（長さ `frame`）では、進み具合を 1 にして消しきる（`clip_weight` と同じ）
+fn clip_parts(track: &Track, i: usize, t: Rational, frame: Rational, pick: fn(TransitionKind) -> bool) -> Vec<(TransitionKind, f32, bool)> {
     let c = &track.clips[i];
     let prev_adj = i > 0 && track.clips[i - 1].end() == c.start;
     let next = track.clips.get(i + 1).filter(|n| n.start == c.end());
-    let half = |tr: &Transition| Rational::new(tr.duration.num(), tr.duration.den() * 2);
+    let half = |tr: &Transition| tr.duration / Rational::integer(2);
     let tf = t.as_f64();
     let mut out = Vec::new();
     let mut push = |tr: Transition, a: f64, incoming: bool, edge: bool| {
         let d = tr.duration.as_f64();
         let mut p = ((tf - a) / d) as f32;
-        if !tr.kind.is_decor() || !(0.0..1.0).contains(&p) {
+        if !pick(tr.kind) || !(0.0..1.0).contains(&p) {
             return;
         }
         if edge && !incoming {
@@ -554,7 +568,7 @@ fn clip_reveals(track: &Track, i: usize, t: Rational, frame: Rational) -> Vec<Re
         } else if edge && t < c.start + frame {
             p = 0.0;
         }
-        out.push(Reveal { kind: tr.kind, p, incoming, view: None });
+        out.push((tr.kind, p, incoming));
     };
     if let Some(tr) = c.transition_in {
         push(tr, if prev_adj { (c.start - half(&tr)).as_f64() } else { c.start.as_f64() }, true, !prev_adj);
@@ -745,6 +759,11 @@ impl<'a> TimelineView<'a> {
                 LayerContent::Nested { frames, width: inner.seq.settings.width, height: inner.seq.settings.height }
             }
             // 文字の値（大きさ・色・縁取り・影など）のキーフレームは、この時刻の値
+            ClipSource::Animation { animation_id, play, snap_frames } => {
+                let a = self.project.animation(animation_id)?;
+                let size = |id: &str| self.project.media(id).and_then(|m| m.stream_out(None)).map(|v| (id.to_string(), (v.width, v.height)));
+                LayerContent::Animation { scene: std::sync::Arc::new(a.scene(a.clip_frame(local, *play, *snap_frames))), media: a.media_ids().into_iter().filter_map(size).collect() }
+            }
             ClipSource::Text { text, style } => LayerContent::Text { text: text.clone(), style: c.text_look_at(local.as_f64()).unwrap_or_else(|| style.clone()) },
         };
         // VR の映像: 普通のタイムラインでは、このタイムラインの大きさの画面に切り出したもの（クリップの `vr`）、VR のタイムラインでは、
@@ -776,6 +795,7 @@ impl<'a> TimelineView<'a> {
             _ if globe.is_some() => globe.unwrap_or(1.0),
             LayerContent::Media { native, .. } => *native,
             LayerContent::Nested { width, height, .. } => lemonteavideo_core::native_ratio(*width, *height, self.seq.settings.width, self.seq.settings.height),
+            LayerContent::Animation { scene, .. } => lemonteavideo_core::native_ratio(scene.width, scene.height, self.seq.settings.width, self.seq.settings.height),
             _ => 1.0,
         };
         // キーフレーム（編集拡張）のある値は、この時刻の値
@@ -823,6 +843,7 @@ impl<'a> TimelineView<'a> {
         let grade_ctx = lemonteavideo_core::grade::GradeContext { frame: (lf * fps).round().max(0.0) as u64, ..lemonteavideo_core::grade::GradeContext::of(self.outer) };
         let groups = |g: &lemonteavideo_core::ColorCorrection| if self.outer.color_groups.iter().any(|x| x.id == g.group) { &self.outer.color_groups } else { &self.seq.settings.color_groups };
         let layer = Layer { content, transform, weight, clip_id: c.id.clone(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: c.color_at(lf).map(|g| lemonteavideo_core::grade::with_group(&g, groups(&g))).filter(|g| !g.is_identity()), key: c.chroma_key_at(lf).map(|k| k.params()), grade_ctx, plugins,
+            own: if matches!(c.source, ClipSource::Text { .. }) { crate::textown::Own::at(&c.effects_at(lf), self.project) } else { None },
             fx: c.effects_at(lf),
             blend: c.blend,
             local: lf,
@@ -924,7 +945,7 @@ impl<'a> TimelineView<'a> {
                 // 下の映像を読む文字は、貼ったあとの絵で、下のトラックを読む
                 let (below, fx) = std::mem::take(&mut l.fx).into_iter().partition(|e| e.kind == lemonteavideo_core::effects::EffectKind::TextBackdrop);
                 l.fx = fx;
-                let outer = Layer { content: LayerContent::Solid([0; 4]), transform: None, weight, clip_id: l.clip_id.clone(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: l.grade_ctx.clone(), plugins: Vec::new(), fx: below, blend, local: l.local };
+                let outer = Layer { content: LayerContent::Solid([0; 4]), transform: None, weight, clip_id: l.clip_id.clone(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: l.grade_ctx.clone(), plugins: Vec::new(), fx: below, blend, local: l.local };
                 let inner = LayerContent::Nested { frames: vec![TrackFrame { track_id: String::new(), layers: vec![l], matte: None }], width: size.0, height: size.1 };
                 Layer { content: LayerContent::Sphere { inner: Box::new(inner), map: crate::sphere::Map::Screen { canvas: canvas.0, ipd: st.vr_ipd }, view, onto: st.vr, size }, ..outer }
             })
@@ -956,6 +977,7 @@ impl<'a> TimelineView<'a> {
             push: 0.0,
             over: None,
             reveal: Vec::new(),
+            own: None,
             color: None,
             key: None,
             grade_ctx: lemonteavideo_core::grade::GradeContext::of(self.outer),
@@ -1030,12 +1052,19 @@ impl<'a> TimelineView<'a> {
         let mut shards: Vec<Layer> = Vec::new();
         // 飾りのあるトランジションの光と粒（切り分けた映像の上に重ねるので、いちばん最後に足す）
         let mut decor: Vec<Reveal> = Vec::new();
+        // 自作のトランジションに差し込む映像（種類・進み具合・次の映像か・クリップの合成モード）
+        let mut inputs: Vec<(TransitionKind, f32, bool, Layer)> = Vec::new();
         for i in lo..hi {
             // 無効のクリップは映さない（置いてある場所は空きと同じ。前後のクリップのトランジションは何もないところへのフェードになる）
             if track.clips[i].disabled {
                 continue;
             }
-            let (w, ramp) = clip_weight(track, i, t, Some(self.frame));
+            // 自作のトランジション: 重みで混ぜず、どちらの映像もそのまま渡す（`own_layer`）。アニメーションがない・VR のタイムラインでは、
+            // 重みのとおりのクロスディゾルブになる
+            let own = clip_parts(track, i, t, self.frame, |k| k.own().is_some()).into_iter().find(|o| !self.seq.settings.vr.is_vr() && o.0.own().is_some_and(|id| self.project.animation(id).is_some()));
+            // もう片方の端のフェードなどは、重なっていれば効かせる
+            let whole = |k: TransitionKind| own.is_some() && k.own().is_some_and(|id| self.project.animation(id).is_some());
+            let (w, ramp) = clip_weight(track, i, t, Some(self.frame), &whole);
             if w <= 0.0 && !ramp {
                 continue;
             }
@@ -1048,6 +1077,10 @@ impl<'a> TimelineView<'a> {
             if w > 0.0 {
                 if let Some(mut l) = self.clip_layer(c, t, w) {
                     black_gap += w;
+                    if let Some((kind, p, incoming)) = own {
+                        inputs.push((kind, p, incoming, l));
+                        continue;
+                    }
                     // ワイプ・プッシュ
                     if let Some((kind, p, incoming)) = clip_geometry(track, i, t) {
                         l.region = wipe_region(kind, p, incoming);
@@ -1070,7 +1103,7 @@ impl<'a> TimelineView<'a> {
                             let prev_adj = i > 0 && track.clips[i - 1].end() == c.start;
                             if !prev_adj {
                                 // 合成モードはクリップのもの (トラックの合成モードは重みの一番大きいレイヤーのものなので、通常にすると途中で切り替わる)
-                                shards.push(Layer { content: LayerContent::Solid([0, 0, 0, 255]), transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: c.blend, local: 0.0 });
+                                shards.push(Layer { content: LayerContent::Solid([0, 0, 0, 255]), transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: c.blend, local: 0.0 });
                             }
                         } else {
                             l.over = over;
@@ -1092,7 +1125,7 @@ impl<'a> TimelineView<'a> {
         // クリップの端 (接するクリップがない側) の黒 / 白を経由: フェードで足りない分をその色で埋める
         if black_gap < 1.0 && layers.len() <= 1 {
             if let Some((col, blend)) = edge_dip(track, t) {
-                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
+                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
                 dip = None;
             }
         }
@@ -1101,24 +1134,123 @@ impl<'a> TimelineView<'a> {
             let cut = track.clips.windows(2).find(|w| {
                 w[0].end() == w[1].start
                     && w[1].transition_in.is_some_and(|x| {
-                        let h = Rational::new(x.duration.num(), x.duration.den() * 2);
+                        let h = x.duration / Rational::integer(2);
                         x.kind == kind && t >= w[1].start - h && t < w[1].start + h
                     })
             });
             if let (Some(w), Some(col)) = (cut, kind.dip_color()) {
                 // 合成モードは今見えている側のクリップのもの (トラックの合成モードが途中で通常に切り替わらないように)
                 let blend = if t < w[1].start { w[0].blend } else { w[1].blend };
-                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
+                layers.push(Layer { content: LayerContent::Solid(col), transform: None, weight: 1.0 - black_gap, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend, local: 0.0 });
+            }
+        }
+        while let Some((kind, p, ..)) = inputs.first() {
+            let (kind, p) = (*kind, *p);
+            let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut inputs).into_iter().partition(|i| (i.0, i.1) == (kind, p));
+            inputs = rest;
+            let (mut from, mut to) = (None, None);
+            for (_, _, incoming, l) in own {
+                *if incoming { &mut to } else { &mut from } = Some(l);
+            }
+            if let Some(a) = kind.own().and_then(|id| self.project.animation(id)) {
+                layers.push(self.own_layer(a, p, from, to));
             }
         }
         layers.extend(shards);
         for r in decor {
-            layers.push(Layer { content: LayerContent::Decor { kind: r.kind, p: r.p, view: r.view }, transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 });
+            layers.push(Layer { content: LayerContent::Decor { kind: r.kind, p: r.p, view: r.view }, transform: None, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 });
         }
         if self.seq.settings.vr.is_vr() && !layers.is_empty() {
             layers = self.onto_sphere(&track.clips[lo..hi], layers);
         }
         layers
+    }
+
+    /// 自作のトランジションの、進み具合 `p` の絵: 前の映像 `from`・次の映像 `to` と、アニメーションの絵を、アニメーションのレイヤーの順に
+    /// 重ねたもの。クリップ 1 枚の絵として返す（中は、グループと同じく合成してから重ねる）
+    fn own_layer(&self, a: &lemonteavideo_core::animation::Animation, p: f32, from: Option<Layer>, to: Option<Layer>) -> Layer {
+        use lemonteavideo_core::animation::{InputKind, Mat, SheetKind, geom};
+        let (tw, th) = (self.seq.settings.width, self.seq.settings.height);
+        let (w, h) = (tw as f64, th as f64);
+        // 縦横比が違えば、画面を埋める大きさに（形を保ったまま、はみ出した所は切れる）。レイヤーの拡大 1 は、画面に収めた大きさ
+        let (kx, ky) = (w / a.width.max(1) as f64, h / a.height.max(1) as f64);
+        let (k, scale) = (kx.max(ky), kx.max(ky) / kx.min(ky));
+        let fit: Mat = [k, 0.0, 0.0, k, (w - k * a.width as f64) / 2.0, (h - k * a.height as f64) / 2.0];
+        let back = geom::invert(&fit).unwrap_or(geom::IDENTITY);
+        let size = |id: &str| self.project.media(id).and_then(|m| m.stream_out(None)).map(|v| (id.to_string(), (v.width, v.height)));
+        let media: Vec<(String, (u32, u32))> = a.media_ids().into_iter().filter_map(size).collect();
+        let plain = |content: LayerContent, transform: Option<Transform>| Layer { content, transform, weight: 1.0, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 };
+        let picture = |s: lemonteavideo_core::animation::Scene, opacity: f32| plain(LayerContent::Animation { scene: std::sync::Arc::new(s), media: media.clone() }, Some(Transform { x: 0.0, y: 0.0, scale, rotation_deg: 0.0, opacity: opacity as f64, aspect_x: 1.0, aspect_y: 1.0 }));
+        let one = to.as_ref().or(from.as_ref());
+        let (clip_id, blend, local) = one.map_or((String::new(), Default::default(), 0.0), |l| (l.clip_id.clone(), l.blend, l.local));
+        let mut frames = Vec::new();
+        for (i, sheet) in a.sheets(p as f64 * a.length() as f64).into_iter().enumerate() {
+            let mut layer = match sheet.kind {
+                SheetKind::Picture(s) => picture(s, sheet.opacity),
+                SheetKind::Input { which, m } => {
+                    let input = match which {
+                        InputKind::From => &from,
+                        InputKind::To => &to,
+                        // 文字の出し方から使い道を変えたときに残ったもの: 何も描かない
+                        InputKind::Text => continue,
+                    };
+                    let Some(l) = input else { continue };
+                    let mut l = self.moved_layer(l.clone(), &geom::mul(&fit, &geom::mul(&m, &back)));
+                    l.weight *= sheet.opacity;
+                    l
+                }
+            };
+            layer.blend = sheet.blend;
+            let matte = sheet.mask.map(|(s, outside)| (vec![picture(s, 1.0)], if outside { MatteMode::AlphaInverted } else { MatteMode::Alpha }));
+            frames.push(TrackFrame { track_id: format!("own-{i}"), layers: vec![layer], matte });
+        }
+        Layer { clip_id, blend, local, ..plain(LayerContent::Nested { frames, width: tw, height: th }, None) }
+    }
+
+    /// タイムラインに置いたレイヤー `l` を、画面ごと変形 `m`（タイムラインの画素）で動かしたもの。裏返しは表せないので、裏返さない
+    fn moved_layer(&self, mut l: Layer, m: &lemonteavideo_core::animation::Mat) -> Layer {
+        use lemonteavideo_core::animation::geom;
+        let (tw, th) = (self.seq.settings.width, self.seq.settings.height);
+        if m.iter().zip(geom::IDENTITY).all(|(a, b)| (a - b).abs() < 1e-6) {
+            return l;
+        }
+        // 裏返した分は捨てる: 横の向きと縦の向きの、どちらかから取った角度のうち、傾きの小さい方（左右の反転で、上下がさかさまにならないように）
+        let (a, b) = (m[1].atan2(m[0]), (-m[2]).atan2(m[3]));
+        let turn = if m[0].hypot(m[1]) <= 1e-9 { 0.0 } else if m[0] * m[3] - m[1] * m[2] < 0.0 && b.abs() < a.abs() { b } else { a };
+        let (sx, sy, turn) = (m[0].hypot(m[1]), m[2].hypot(m[3]), turn.to_degrees());
+        let (cx, cy) = (tw as f64 / 2.0, th as f64 / 2.0);
+        // 縦横とも同じ倍率で、素材をそのまま置いただけのクリップ: 置き方に掛け合わせる（大きくしても、素材の細かさで読める）。色補正の「形」は、
+        // 画面の位置で掛かるので、あれば、掛けたあとの絵を動かす
+        let bare = matches!(l.content, LayerContent::Media { .. } | LayerContent::Nested { .. } | LayerContent::Animation { .. }) && l.fx.is_empty() && l.plugins.is_empty() && l.region.is_none() && l.push == 0.0 && l.over.is_none() && l.reveal.is_empty() && !l.color.as_ref().is_some_and(crate::eyes::windows);
+        let own = l.transform.clone().unwrap_or(Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+        if bare && sx > 1e-6 && (sx - sy).abs() < sx * 1e-4 {
+            let [x, y] = geom::apply(m, [cx + own.x, cy + own.y]);
+            l.transform = Some(Transform { x: x - cx, y: y - cy, scale: own.scale * sx, rotation_deg: own.rotation_deg + turn, ..own });
+            return l;
+        }
+        // ほかは、画面 1 枚に合成してから動かす
+        let [x, y] = geom::apply(m, [cx, cy]);
+        let (weight, clip_id, local) = (std::mem::replace(&mut l.weight, 1.0), l.clip_id.clone(), l.local);
+        l.blend = Default::default();
+        let inner = vec![TrackFrame { track_id: "own-input".into(), layers: vec![l], matte: None }];
+        Layer {
+            content: LayerContent::Nested { frames: inner, width: tw, height: th },
+            transform: Some(Transform { x: x - cx, y: y - cy, scale: 1.0, rotation_deg: turn, opacity: 1.0, aspect_x: sx, aspect_y: sy }),
+            weight,
+            clip_id,
+            region: None,
+            push: 0.0,
+            over: None,
+            reveal: Vec::new(),
+            own: None,
+            color: None,
+            key: None,
+            grade_ctx: Default::default(),
+            plugins: Vec::new(),
+            fx: Vec::new(),
+            blend: Default::default(),
+            local,
+        }
     }
 
     /// 時刻 t の映像: ビデオトラックごとの内容（下のトラックから順）。
@@ -1218,7 +1350,7 @@ impl<'a> TimelineView<'a> {
             if c.muted || c.disabled || only_link.is_some_and(|l| c.link.as_deref() != Some(l)) {
                 continue;
             }
-            let (w, ramping) = clip_weight(track, i, tr, None);
+            let (w, ramping) = clip_weight(track, i, tr, None, &|_| false);
             // フェードの頭（重みがちょうど 0）は、鳴り始めるので数える
             if w <= 0.0 && !ramping {
                 continue;
@@ -1507,7 +1639,7 @@ mod tests {
                 alpha: None,
                 still: false,
                 color_space: None, scan: None, sample_aspect: None, hdr: None,
-                vr: Default::default(), turn: Default::default(),
+                vr: Default::default(), turn: Default::default(), fill: None,
             }),
             audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
         }
@@ -2417,5 +2549,121 @@ mod tests {
         assert!(s.track(&v2).is_none());
         assert!(s.track(&vt).unwrap().matte.is_none());
         assert!(ed.apply(Command::RemoveTrack { timeline_id: seq.clone(), track_id: v2.clone() }).is_err());
+    }
+
+    /// アニメーションのクリップ: 素材の中の時刻のフレームの絵。大きさはグループと同じ決まり（拡大 100% は、座標の 1 がタイムラインの 1 画素）
+    #[test]
+    fn animation_clips_show_their_frame() {
+        use lemonteavideo_core::animation::{AnimLayer, Cel, ClipPlay, Item, Items, PathData, Seg, Shape, Symbol, Tween};
+        let mut ed = Editor::new(Project::new("t", SequenceSettings { width: 3840, height: 2160, ..Default::default() }));
+        let dot = |x: f64| {
+            let mut i = Item::new(Shape::Path { d: PathData(vec![Seg::Move([0.0, 0.0]), Seg::Line([9.0, 9.0])]), fill: None, line: None, rule: Default::default() });
+            (i.id, i.x) = (Some("a".into()), x);
+            Items::new(vec![i])
+        };
+        let cels = vec![Cel { tween: Some(Tween::default()), ..Cel::new(0, dot(0.0)) }, Cel::new(24, dot(240.0))];
+        let symbols = vec![Symbol::new("r", "", 48, vec![AnimLayer { cels, ..AnimLayer::new("l", "") }])];
+        let id = ed.apply(Command::CreateAnimation { timeline_id: None, name: "a".into(), kind: None, width: Some(1920), height: Some(1080), frame_rate: None, length: None, root: None, symbols }).unwrap().created[0].clone();
+        let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
+        let v = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind: TrackKind::Video, name: "V1".into() }).unwrap().created[0].clone();
+        let source = ClipSource::Animation { animation_id: id.clone(), play: ClipPlay::Loop, snap_frames: false };
+        let c = ed.apply(Command::AddClip { timeline_id: s.clone(), track_id: v, source, start: Rational::integer(10), source_in: Rational::ZERO, duration: Rational::integer(4), link: None }).unwrap().created[0].clone();
+        // 見えているものの横の位置
+        let x = |ed: &Editor, t: Rational| {
+            let f = TimelineView::new(&ed.project, &s).unwrap().frame_at_r(t);
+            let LayerContent::Animation { scene, .. } = &f.first()?.layers[0].content else { panic!("{f:?}") };
+            let lemonteavideo_core::animation::Node::Draw(d) = &scene.nodes[0] else { panic!() };
+            Some((d.m[4] * 1e6).round() / 1e6)
+        };
+        let r = Rational::new;
+        assert_eq!([r(9, 1), r(10, 1), r(105, 10), r(10 * 60 + 1, 60), r(11, 1), r(125, 10)].map(|t| x(&ed, t)), [None, Some(0.0), Some(120.0), Some(4.0), Some(240.0), Some(120.0)]);
+        // 4K のタイムラインに置いた 1920x1080 は、拡大 100% で画面の半分の大きさ
+        let l = TimelineView::new(&ed.project, &s).unwrap().frame_at(10.0).remove(0).layers.remove(0);
+        assert_eq!(l.transform.map(|t| t.scale), Some(0.5));
+        // コマに合わせる・1 回だけ・速度・静止画
+        let set = |ed: &mut Editor, play, snap| ed.apply(Command::SetClipAnimation { timeline_id: s.clone(), clip_id: c.clone(), animation_id: None, play: Some(play), snap_frames: Some(snap) }).unwrap();
+        set(&mut ed, ClipPlay::Once, true);
+        assert_eq!([r(10 * 60 + 1, 60), r(10 * 60 + 3, 60), r(135, 10)].map(|t| x(&ed, t)), [Some(0.0), Some(10.0), Some(240.0)]);
+        set(&mut ed, ClipPlay::Loop, false);
+        ed.apply(Command::SetClipSpeed { timeline_id: s.clone(), clip_ids: vec![c.clone()], speed: r(1, 2), change_pitch: false, ripple: false, keep_duration: true, linked: true }).unwrap();
+        assert_eq!(x(&ed, r(11, 1)), Some(120.0));
+        ed.apply(Command::SetClipSpeed { timeline_id: s.clone(), clip_ids: vec![c.clone()], speed: r(1, 1), change_pitch: false, ripple: false, keep_duration: true, linked: true }).unwrap();
+        ed.apply(Command::InsertFreezeFrame { timeline_id: s.clone(), clip_id: c.clone(), at: r(105, 10), duration: r(2, 1), placement: Default::default() }).unwrap();
+        assert_eq!([r(106, 10), r(12, 1), r(130, 10)].map(|t| x(&ed, t)), [Some(120.0), Some(120.0), Some(240.0)]);
+    }
+
+    /// 赤と青の画面を、自作のトランジション `own` で切り替えたもの（頭 1 秒。1 本目は 0〜4 秒、2 本目は 4〜6 秒）
+    fn switched(own: serde_json::Value, length: i64) -> (Editor, String, [String; 2]) {
+        use serde_json::json;
+        let mut ed = Editor::new(Project::new("t", SequenceSettings { width: 640, height: 360, ..Default::default() }));
+        let make = |ed: &mut Editor, v: serde_json::Value| -> String {
+            let a: lemonteavideo_core::animation::Animation = serde_json::from_value(v).unwrap();
+            ed.apply(Command::CreateAnimation { timeline_id: None, name: a.name, kind: Some(a.kind), width: Some(a.width), height: Some(a.height), frame_rate: None, length: None, root: Some(a.root), symbols: a.symbols }).unwrap().created[0].clone()
+        };
+        let sheet = |kind: &str, layers: serde_json::Value| json!({ "id": "", "name": "", "kind": kind, "width": 640, "height": 360, "frame_rate": "24", "root": "s", "symbols": [{ "id": "s", "length": 24, "layers": layers }] });
+        let flat = |c: &str| sheet("animation", json!([{ "id": "l", "cels": [{ "at": 0, "items": [{ "type": "path", "d": "M 0 0 H 320 V 360 H 0 Z", "fill": c }] }] }]));
+        let own = make(&mut ed, sheet("transition", own));
+        let tl = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
+        let v = ed.apply(Command::AddTrack { timeline_id: tl.clone(), kind: TrackKind::Video, name: "V1".into() }).unwrap().created[0].clone();
+        let clips = [("#ff0000", 0, 4), ("#0000ff", 4, length)].map(|(c, start, len)| {
+            let animation_id = make(&mut ed, flat(c));
+            ed.apply(Command::AddClip { timeline_id: tl.clone(), track_id: v.clone(), source: ClipSource::Animation { animation_id, play: Default::default(), snap_frames: false }, start: Rational::integer(start), source_in: Rational::ZERO, duration: Rational::integer(len), link: None }).unwrap().created[0].clone()
+        });
+        let tr = Transition { kind: TransitionKind::Animation(lemonteavideo_core::name::Name::new(&own)), duration: Rational::integer(2) };
+        ed.apply(Command::SetClipTransition { timeline_id: tl.clone(), clip_id: clips[1].clone(), edge: lemonteavideo_core::command::TransitionEdge::In, audio: false, transition: Some(tr) }).unwrap();
+        (ed, tl, clips)
+    }
+
+    fn colours(ed: &Editor, tl: &str, t: f64, at: &[(usize, usize)]) -> Vec<[u8; 4]> {
+        let mut out = Vec::new();
+        crate::compose::Compositor::new(640, 360, 640, false, Box::new(|_| None)).render_rgba(&TimelineView::new(&ed.project, tl).unwrap().frame_at(t), &mut out).unwrap();
+        at.iter().map(|(x, y)| { let i = (y * 640 + x) * 4; out[i..i + 4].try_into().unwrap() }).collect()
+    }
+
+    /// 自作のトランジション: 映像の左右の反転で上下がさかさまにならず、消しゴムは映像にも効き、使い道を変えたあとに残った文字は描かない
+    #[test]
+    fn own_transitions_place_the_videos() {
+        use serde_json::json;
+        // 前の映像を左右に反転（紙の右端を軸に）。上の線は残る
+        let (ed, tl, _) = switched(json!([{ "id": "f", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "from", "scale_x": -1, "origin": [320, 180] }] }] }]), 4);
+        let l = &TimelineView::new(&ed.project, &tl).unwrap().frame_at(3.5)[0].layers[0];
+        let LayerContent::Nested { frames, .. } = &l.content else { panic!() };
+        assert!(frames[0].layers[0].transform.as_ref().is_none_or(|t| t.rotation_deg.abs() < 1e-6), "{:?}", frames[0].layers[0].transform);
+        // 消しゴム: 前の映像の真ん中を消すと、下の次の映像が見える
+        let (ed, tl, _) = switched(json!([
+            { "id": "t", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "to" }] }] },
+            { "id": "f", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "from" }, { "type": "path", "d": "M 100 100 H 200 V 200 H 100 Z", "fill": "#000000", "erase": true }] }] },
+            { "id": "x", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "text", "x": 100, "y": 100 }] }] }
+        ]), 4);
+        assert_eq!(colours(&ed, &tl, 3.5, &[(150, 150), (50, 150), (300, 300), (500, 100)]), [[0, 0, 255, 255], [255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0]]);
+        assert!(matches!(&TimelineView::new(&ed.project, &tl).unwrap().frame_at(3.5)[0].layers[0].content, LayerContent::Nested { frames, .. } if frames.len() == 2), "文字は、描かない");
+    }
+
+    /// 自作のトランジションと、反対の端のフェードが重なっても、濃さが跳ばない
+    #[test]
+    fn own_transitions_keep_the_fade_of_the_other_edge() {
+        use serde_json::json;
+        let (mut ed, tl, clips) = switched(json!([{ "id": "t", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "to" }] }] }]), 2);
+        // 2 本目は 4〜6 秒。頭は 5 秒まで、終わりのフェードは 4.5 秒から
+        let fade = Transition { kind: TransitionKind::CrossDissolve, duration: Rational::new(3, 2) };
+        ed.apply(Command::SetClipTransition { timeline_id: tl.clone(), clip_id: clips[1].clone(), edge: lemonteavideo_core::command::TransitionEdge::Out, audio: false, transition: Some(fade) }).unwrap();
+        let blue = |t: f64| colours(&ed, &tl, t, &[(100, 100)])[0][3] as i32;
+        let v: Vec<i32> = (0..=20).map(|i| blue(4.3 + i as f64 * 0.05)).collect();
+        assert!(v[0] == 255 && v.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] < 25), "{v:?}");
+        assert!(v[13] < 200, "5 秒の手前でも、もう薄くなっている: {v:?}");
+    }
+
+    /// 色補正の「形」は、自作のトランジションで動く映像に付いていく
+    #[test]
+    fn windows_move_with_the_video() {
+        use serde_json::json;
+        let slide = |x: f64| json!([{ "id": "v", "type": "input", "which": "from", "x": x }]);
+        let (mut ed, tl, clips) = switched(json!([{ "id": "f", "cels": [{ "at": 0, "tween": {}, "items": slide(0.0) }, { "at": 24, "items": slide(640.0) }] }]), 4);
+        let frames = |ed: &Editor| match TimelineView::new(&ed.project, &tl).unwrap().frame_at(3.5).remove(0).layers.remove(0).content { LayerContent::Nested { frames, .. } => frames[0].layers[0].content.clone(), _ => panic!() };
+        assert!(!matches!(frames(&ed), LayerContent::Nested { .. }), "形がなければ、置き方に掛け合わせる");
+        let color: lemonteavideo_core::ColorCorrection = serde_json::from_value(json!({ "exposure": 1.0, "windows": [{ "x": 0.5, "y": 0.5, "w": 0.4, "h": 0.4 }] })).unwrap();
+        assert!(crate::eyes::windows(&color), "{color:?}");
+        ed.project.sequences.iter_mut().find(|s| s.id == tl).unwrap().tracks[0].clips.iter_mut().find(|c| c.id == clips[0]).unwrap().color = Some(color);
+        assert!(matches!(frames(&ed), LayerContent::Nested { .. }), "形があれば、掛けたあとの絵を動かす");
     }
 }

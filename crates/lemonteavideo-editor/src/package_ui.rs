@@ -39,6 +39,9 @@ struct Dialog {
     to_folder: bool,
     /// 動画素材の本体も入れる（渡すときだけ。ZIP でもフォルダでも）
     originals: bool,
+    /// 登録した自作のトランジション・文字の出し方も入れるか、その名前・ファイル・入れるか
+    own: bool,
+    list: Vec<(String, PathBuf, bool)>,
     project: Project,
     bundle: Bundle,
     /// 中のプロジェクトのファイル名
@@ -51,6 +54,8 @@ impl Dialog {
             self.bundle = collab::handover(&self.project, self.originals);
             crate::plugin_trust_ui::bundle_ai_plugins(&mut self.bundle, &self.project, false);
         }
+        let own: Vec<PathBuf> = self.list.iter().filter(|x| self.own && x.2).map(|x| x.1.clone()).collect();
+        self.bundle.add_transitions(&own);
     }
 
     fn stem(&self) -> String {
@@ -107,7 +112,8 @@ impl PackageUi {
         // AI が作ったプラグインはソースコードと一緒に入れる (返すときは足したものだけ)
         crate::plugin_trust_ui::bundle_ai_plugins(&mut bundle, &project, which == Which::GiveBack);
         let project_name = doc.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr!("プロジェクト.ltvproj").into());
-        self.dialog = Some(Dialog { which, to_folder: false, originals: false, project, bundle, project_name });
+        let list = crate::own_tr::files().into_iter().map(|(name, file)| (name, file, true)).collect();
+        self.dialog = Some(Dialog { which, to_folder: false, originals: false, own: false, list, project, bundle, project_name });
         None
     }
 
@@ -116,6 +122,8 @@ impl PackageUi {
         if let Some(d) = &mut self.dialog {
             d.to_folder = to_folder;
             d.originals = originals;
+            // 登録した自作のトランジションがあれば、選ぶ欄も開く
+            d.own = originals;
             d.rebuild();
         }
     }
@@ -204,10 +212,26 @@ impl PackageUi {
                 changed |= ui.radio_value(&mut d.to_folder, false, tr!("ZIP を作る")).on_hover_text(tr!("圧縮はしません (動画はほとんど小さくならないので、速さを優先)")).changed();
                 changed |= ui.radio_value(&mut d.to_folder, true, tr!("指定フォルダにコピー")).changed();
             });
-            if d.which == Which::Handover {
+            if d.which == Which::Handover || !d.list.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(tr!("入れるもの")).strong());
+            }
+            if d.which == Which::Handover {
                 changed |= ui.checkbox(&mut d.originals, tr!("プロキシがある場合でも、動画素材の本体も入れる")).on_hover_text(tr!("プロキシのある動画の、元の素材も入れる (ZIP でもフォルダでも。大きくなります)")).changed();
+                ui.label(RichText::new(tr!("書き出しも協力者に行ってもらう場合は、オンにしてください。オフのままだと、協力者の PC では、プロキシの画質で書き出されます")).small().weak());
+            }
+            if !d.list.is_empty() {
+                changed |= ui.checkbox(&mut d.own, tf!("登録した自作のトランジション・文字の出し方も入れる ({} 個)", d.list.len())).on_hover_text(tr!("このパソコンに登録したもののファイルも入れます。受け取った人は、開いたプロジェクトのエフェクトの一覧から使えます。プロジェクトで使っているものは、入れなくても渡ります")).changed();
+                if d.own {
+                    egui::ScrollArea::vertical().id_salt("package_transitions").max_height(150.0).show(ui, |ui| {
+                        for (name, _, on) in &mut d.list {
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                changed |= ui.checkbox(on, name.as_str()).changed();
+                            });
+                        }
+                    });
+                }
             }
             if changed {
                 d.rebuild();
@@ -268,6 +292,11 @@ impl PackageUi {
                     ui.label(tf!("{} ({}・ソースコード付き)", b.ai_plugins.join(tr!("、")), fmt_size(b.count(FileKind::Plugin).1)));
                     ui.end_row();
                 }
+                if b.count(FileKind::Transition).0 > 0 {
+                    ui.label(tr!("自作のトランジション・文字の出し方"));
+                    ui.label(count(FileKind::Transition));
+                    ui.end_row();
+                }
                 ui.label(RichText::new(tr!("予想サイズ")).strong());
                 ui.label(RichText::new(fmt_size(b.total_size())).strong());
                 ui.end_row();
@@ -305,6 +334,9 @@ impl PackageUi {
                 (Which::GiveBack, ..) => tr!("元の PC でこのプロジェクトを開くと、渡された素材は元の場所に戻ります。足した素材は ZIP (フォルダ) の中から使います"),
             };
             ui.label(RichText::new(note).small().weak());
+            if d.which == Which::Handover && d.project.media.iter().any(|m| lemonteavideo_plugin::song::original(m).is_some()) {
+                ui.label(RichText::new(tr!("作曲プロジェクトは、代わりの音声 (WavPack) を入れます。返してもらったプロジェクトを元の PC で開くと、元の作曲プロジェクトにつながります")).small().weak());
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 create = ui.button(if d.to_folder { tr!("コピー先のフォルダを選んで作成...") } else { tr!("ZIP の保存先を選んで作成...") }).clicked();
@@ -333,7 +365,7 @@ impl PackageUi {
 }
 
 /// 大きさの表示（1 GB 以上は GB、それより小さければ MB）
-fn fmt_size(b: u64) -> String {
+pub fn fmt_size(b: u64) -> String {
     if b >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{:.1} MB", b as f64 / 1e6) }
 }
 

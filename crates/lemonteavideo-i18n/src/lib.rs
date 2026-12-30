@@ -140,6 +140,15 @@ pub fn original(shown: &str) -> &'static str {
     r.get(shown).map_or("", |s| s.as_str())
 }
 
+/// 専門の言葉 `ja` の、やさしい言い換え。ふつうの日本語の画面で、つまみの名前などの説明に出す。
+/// 言い換えのない言葉と、ほかの言語の画面では None
+pub fn plain(ja: &str) -> Option<&'static str> {
+    if index() != 0 {
+        return None;
+    }
+    table(EASY).get(ja).map(|s| s.as_str())
+}
+
 /// 同じ日本語でも場所によって訳を変える文。表の鍵は `文@場所`
 pub fn tr_at(ja: &'static str, key: &'static str) -> &'static str {
     match index() {

@@ -135,6 +135,8 @@
   同じ版の FFmpeg のソース (コミット 0cad0744d7) を、GitHub のリリース `deps-ffmpeg-n9.1-20261210` に添付し、`scripts/fetch_ffmpeg.ps1` の
   `$PinnedUrl`・`$PinnedSha256` を埋めた。リポジトリが Private のあいだは認証が要るので、環境変数 `GITHUB_TOKEN` / `GH_TOKEN` があれば
   それで取るようにした (2026-12-23。CI は自動で渡す)。更新の確認 (`releases/latest`) がこれをアプリの版と取り違えないよう、このリリースはプレリリースにした
+- 済み (2026-12-30、1.1.0): 音声編集の GM の音色 (`deps/gm/MuseScore_General.sf3`、MIT) も、FFmpeg と同じように GitHub のリリース (プレリリース `deps-gm-musescore-general-0.2`) に添付して、
+  `scripts/fetch_gm.ps1` の `$Urls` の先頭に足した (元の場所は、新しい版に替わると SHA-256 が合わなくなる)
 - 済み (2026-12-23): GUI の 5 言語 (日・簡中・繁中・韓・英)。訳は AI が作ったもので、それぞれの言語を母語とする人の確認はまだ
 - 直した (2026-12-24): LICENSE を Unlicense の全文だけにした (GitHub が種類を判別できる)。ほかの部品の説明は THIRD_PARTY.md に移し、FFmpeg のライセンスを
   同梱のビルドに合わせた (LGPL 2.1 以降 → 3.0 以降)
@@ -161,7 +163,12 @@
    ```
    1.0.0 を公開したあとは `v1.0.0/` を作り直さない。**1.0.1 以降を公開するときは**、版 (`Cargo.toml` の version) を上げてから、
    `LTV_FREEZE_V1_FORCE` を付けずに同じ手順を行い、その版のフォルダ (`tests/fixtures/v<版>/`) を足す。
-   互換の試験 (`compat_v1`) は、あるすべての版のフォルダを確かめる
+   1.1.0 からは、作曲プロジェクト (`.ltvsong`) と、内蔵のエフェクト・音色の値も一緒に凍結する (あるファイルは上書きしない):
+   ```powershell
+   cargo test -p lemonteavideo-song --test compat freeze -- --ignored
+   cargo test -p lemonteavideo-sound --test compat freeze -- --ignored
+   ```
+   互換の試験 (`compat_v1`・`compat`) は、あるすべての版のフォルダを確かめる。足した項目を見本に入れ忘れると、`every_struct_can_be_frozen`・`songs_can_be_frozen` が知らせる
 2. 作者とコミュニティのリンクを決める。exe に入るので、配布物を作る前に直す: `crates/lemonteavideo-core/src/about.rs` の `AUTHOR_LINKS`・
    README.md・AGENTS.md・`scripts/dist/readme_ja.txt` の 4 か所 (同じかは core の試験 `docs_list_the_same_links` が確かめる)
 3. 版を決めて `Cargo.toml` の `[workspace.package] version` と CHANGELOG.md (日付も) を書き、公開用のリポジトリに写す

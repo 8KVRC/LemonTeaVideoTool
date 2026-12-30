@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use lemonteavideo_core::command::Editor;
 use lemonteavideo_core::{MulticamAudioMode, Project, Rational, SequenceKind, io};
-use lemonteavideo_mcp::link::{self, Client};
+use lemonteavideo_mcp::link::{self, Client, Kind};
 use lemonteavideo_mcp::ops;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - trim_clips {timeline_id, trims: [{clip_id, start?, source_in?, duration?}, ..]}  複数のクリップをまとめてトリム (すべて変えてから重なりを確かめる。隣り合うクリップの境目を動かすときに: 片方を伸ばし、もう片方を同じだけ削る)
 - set_clip_transform {timeline_id, clip_id, transform: {x, y, scale, rotation_deg, opacity, aspect_x?, aspect_y?} | null}  x,y は画面中央からのピクセル、scale 1 は素材の解像度どおり (素材の 1 画素 = タイムラインの 1 画素)。aspect_x・aspect_y は表示比率 (横・縦の倍率。scale に掛ける。0〜100、省略は 1。横だけ・縦だけ伸び縮みさせる。文字は比率の形で文字そのものを描くのでにじまない。0 で見えない)。1 つだけ変えるなら set_clip_values (例 [["aspect_y", 0.2]])。文字のクリップの scale は style の size・outline_width に繰り入れて 1 にする (文字の大きさは set_clip_text の size で)
 - set_clip_transition {timeline_id, clip_id, edge: "in"|"out", audio: false|true, transition: {kind, duration} | null}
+    自作のトランジションは kind: {"animation": "an1"} (作り方は animation_guide)
     映像 kind: cross_dissolve / dip_to_black / dip_to_white / wipe_right / wipe_left / wipe_down / wipe_up / push_left / push_right / glass_shatter (ガラスが割れる。2 秒くらいが見やすい)、飾りのあるもの (2 秒くらいが見やすい) shooting_star (流れ星) / cat (猫) / hearts (ハート) / paw_prints (肉球) / sakura (桜吹雪) / glitter (きらめき) / bubbles (シャボン玉) / fireworks (花火) / ribbons (リボン) / snow_crystals (雪の結晶) / music_notes (音符) / rainbow (にじ) / penlights (ペンライト) / kaleidoscope (万華鏡) / magic_circle (魔法陣) / watercolor (水彩) / lemon (レモン) / orange (オレンジ) / apple (りんご) / grapes (ぶどう) / pineapple (パイナップル) / peach (桃) / cherries (さくらんぼ) / carrot (にんじん)、前の映像が形になるもの (2 秒くらいが見やすい) page_turn (ページめくり) / curtain (カーテン) / zipper (ファスナー) / puzzle (パズル)、音声 kind: constant_power / constant_gain。
     頭(in)は直前のクリップと隣接していれば切れ目を中心に切り替え、なければフェードイン。out はフェードアウト (後ろにクリップが接している所の out は、次のクリップの in として付く)。長さはクリップ (切れ目では前後の短い方) まで
 - 文字: add_clip の source に {"type":"text","text":"本文","style":{size, color:"#FFFFFF", outline_color, outline_width, align, v_center: "line"|"ink", x, y, font, shadow: {color:"#000000", blur, opacity, distance, angle}, brightness, vertical, parts, underline}} (brightness は HDR のタイムラインでの文字の白の明るさ nits。省略は 203) (v_center は縦の中心: line = 行の高さの真ん中 (既定) / ink = 描かれた字の上端〜下端の真ん中。数字・大文字だけを真ん中に置くとき) (font はフォントのフォルダのファイル名か絶対パス。.ttc の 2 つ目以降の書体は "YuGothM.ttc#1" のように #番号。空なら既定)
@@ -55,10 +56,12 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
 - set_clip_text {timeline_id, clip_id, text?, style?}  style は書式全体の置き換え (省いた項目は既定の値に戻る。フォント・位置・縁取り・シャドウも)。一部だけ変えるなら patch_clip_text
 - patch_clip_text {timeline_id, clip_id, text?, style?: {変える項目だけ}}  (MCP からの操作だけの書き方) 今の書式 (get_timeline の「書式」) に style の項目を重ねる。null の項目は既定に戻す (例 {"shadow": null} でシャドウを外す)。parts は配列全体の置き換えで、書かなければ残る (text を変えると、変わった所に合わせて範囲がずれる)
 - 画像: 素材として登録した PNG / JPEG を add_clip (長さは自由)
+- アニメーション (線と塗りのベクターの絵を、データだけで作って動かす。キャラクター・図解・タイトル・自作のトランジションなど): 書き方と見本は animation_guide で見てから、create_animation / set_animation / duplicate_animation / remove_animation / set_symbol / remove_symbol / set_layer / remove_layer / set_cel / remove_cel / edit_items / set_clip_animation。絵は view_animation で見て直せる。置くのは add_clip の source に {"type":"animation","animation_id":"an1"}
+- set_html_settings {settings: {limit_fps?: false (false = 見る人の画面の更新に合わせてなめらかに、true = 設定の FPS に制限), repeat?: true|false|null (終わりまで来たらくり返すか。null はアニメーションならくり返し、タイムラインなら止まる), paper?: アニメーションの紙の色 "#ffffff" (null は透明), around?: 絵のまわりの色 (null は透明), empty?: タイムラインの何も置いていない所の色 "#000000" (透過のある素材の後ろにも見える。null は透明), image_cap?: 画像の長い辺の上限 (省略・null はタイムライン設定かアニメーションの解像度まで、0 は元のまま), images?: {素材の ID: {format?: "auto"|"avif"|"webp_lossless"|"jxl"|"jxl_lossless", cap?: 上限}}, video?: "av1"|"vp9" (vp9 は AV1 を GPU で作れない古い PC 向け。透過のまま重ねる動画は、どちらでも VP9 になる), video_cap?: 動画の長い辺の上限 (省略・null はタイムライン設定の解像度まで、0 はソースに合わせる), videos?: {素材の ID: 上限}, opus_kbps?: 128|192, sound?: "opus" (すべて Opus)|"lossless" (ロスレスの素材だけロスレスのまま。24 ビット整数までは FLAC、32 ビット以上は WavPack), sounds?: {素材の ID: "opus"|"lossless"} (タイムライン全体に掛ける音の加工があるときは 1 本に混ぜるので、ID の代わりに "mix")} | null}  HTML への書き出し (画面の「HTML に書き出す」と export_html) の設定をプロジェクトに残す。丸ごと置き換え (省いた項目ははじめの値。null ではじめの設定に戻す)
 トラック:
 - set_track {timeline_id, track_id, name?, muted?, gain_db?}
 - set_track_lock {timeline_id, track_id, locked: true|false}  トラックのロック。ロックしたトラックのクリップは移動・削除・トリム・分割・入れ替えできず、クリップも足せない (失敗する)。ripple_delete・close_gap でも動かさない (たとえば BGM のトラックをロックして映像だけ詰める)
-- set_track_matte {timeline_id, track_id, matte: {track_id, mode: "alpha"|"alpha_inverted"|"luma"|"luma_inverted"|"luma_on_black"} | null}  luma_on_black = 黒い背景で録画した映像 (OBS の録画など) を、アルファマットの明るさで切り抜く。半透明の縁が暗くならないように、黒と混ざる前の色に戻す
+- set_track_matte {timeline_id, track_id, matte: {track_id, mode: "alpha"|"alpha_inverted"|"luma"|"luma_inverted"|"luma_on_black"|"luma_premultiplied"} | null}  luma_premultiplied = 透過を掛けた色で書き出した映像 (export_video の alpha: matte-on-black の本体など) を、アルファマットの明るさで切り抜く。半透明の縁の色はそのまま使う。luma_on_black = 黒い背景で録画した映像 (OBS の録画など) を、アルファマットの明るさで切り抜く。半透明の縁が暗くならないように、黒と混ざる前の色に戻す
 - patch_timeline_settings {timeline_id, settings: {変える項目だけ}, adjust?: fill|fit|width|frame}  タイムラインの設定の、書いた項目だけを変える (書かなかった項目は今のまま。こちらを使う)。項目の名前と今の値は get_timeline の「設定」(JSON):
     width, height, frame_rate ("60"・"30000/1001")、sample_rate、color_space: bt709|bt601|bt2020|bt2020_pq|bt2020_hlg、chroma: yuv420|yuv422|yuv444、bit_depth: "8"|"10"、
     vr: flat|180_lr|180|360|360_tb|360_lr (タイムラインの絵が VR の映像か、その種類。VR の映像は全体に貼り、文字・画像・普通の動画は空間に浮かぶ平らな画面になる。書き出しに、VR の動画と見分けるためのメタデータも付ける)、vr_ipd: 瞳孔間距離 (mm。0〜500、既定 64。立体の VR で、平らな絵とトランジションの飾りに付ける左右の目の視差)、
@@ -85,6 +88,7 @@ const COMMAND_REFERENCE: &str = r##"編集コマンドの配列を順に適用�
     kind と values の名前・範囲は list_effects で見る (例: blur {radius}、glow {threshold, radius, intensity, color}、gradient_map {dark, mid, light, use_mid, amount}、mask {shape, x, y, width, height, roundness, feather, invert}、
     transform_3d {rot_x, rot_y, distance, pivot_x, pivot_y}、tile {count_x, count_y, mirror, offset_x, offset_y}、noise、scanlines、mosaic、text_animate・text_path・text_karaoke {progress, color, edge, edge_color, feather, wipe_unit (0 滑らか / 1 1 文字ずつ / 2 単語ずつ), direction (0 左から / 1 右から), timing (0 キーフレーム / 1 クリップの長さに合わせる), lead_in, lead_out (秒)}・text_animate の timing・in_secs・out_secs・tint・tint_color・text_gradient {start_color, end_color, angle, span, target}・text_border {color, border}・text_show {show_in, in_secs, show_out, out_secs, unit, intensity, palette, color, seed} (文字のクリップだけ))。省いた値は既定の値。
     text_show は題名・曲名などの出し方・消し方 (キーフレームは要らない。クリップの頭と終わりに合わせて動く)。show_in (登場)・show_out (退場) は 0 なし / 1 星くず / 2 流れ星 / 3 光でなぞる / 4 ぷるん / 5 花びら / 6 にじみ / 7 きらめき / 8 ネオン / 9 水面 / 10 シャボン玉 / 11 音符 / 12 線から / 13 グリッチ / 14 折り紙 / 15 歩く猫 / 16 手書き / 17 タイプライター / 18 レモン / 19 オレンジ / 20 りんご / 21 ぶどう / 22 パイナップル / 23 桃 / 24 さくらんぼ / 25 にんじん、in_secs・out_secs は長さ (秒)、palette 1 で飾りを color の色にそろえる
+    自作のもの (アニメーションで作った文字の出し方・消し方) は、effects の項目に own_in・own_out (アニメーションの id) を書く (values の外。show_in・show_out は 0 に)。作り方と、order・spread の説明は animation_guide
     id はクリップの中で一意な 1〜65535 (0 なら付け直す)。キーフレームはエフェクトの id に付くので、並べ替えても付いたまま。外したエフェクトのキーフレームは消える
 - set_clip_blend {timeline_id, clip_id, blend}  合成モード: normal / add / screen / multiply / overlay / difference / lighten / darken (このクリップのトラックの絵を下のトラックに重ねるときの色の混ぜ方)
 - patch_clip_keyframes {timeline_id, clip_id, param, interp?, handles?, from?, to?}  値 param のキーフレームの、書いた項目だけを変える (時刻と値はそのまま。補間を変えるだけならこちら)。from〜to (素材の中の時刻、set_clip_keyframes の time と同じ基準。両端を含む。省くと端まで) にあるキーフレームから始まる区間を変える (最後のキーフレームは区間がないので変えない)。interp は set_clip_keyframes と同じ。bezier にしてハンドルがない区間には直線に沿うハンドルが付く。handles を書くとハンドルも置き換える。例 {"param": "x", "interp": "ease_in_out"} ですべての区間をイーズイン・アウトに
@@ -145,6 +149,9 @@ const READ_ONLY: &[&str] = &[
     "export_chapters",
     "editor_state",
     "get_frame",
+    "animation_guide",
+    "get_animation",
+    "view_animation",
     "list_ai_plugins",
     "get_plugin_source",
 ];
@@ -313,16 +320,69 @@ pub fn list() -> Vec<Value> {
             }}
         }),
         json!({
+            "name": "animation_guide",
+            "description": "アニメーション (ベクター) をデータだけで作るときの書き方: 座標・データの形・edit のコマンド・きれいに見せるこつ・小さな見本。アニメーションを作る・直す前に 1 回読む。",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "get_animation",
+            "description": "アニメーションのデータ (JSON。edit に送る形と同じ) を読む。手描きが多くて大きいものは、レイヤーと絵の並びだけを返すので、symbol_id・layer_id・フレームの範囲で絞る。",
+            "inputSchema": {"type": "object", "properties": {
+                "animation_id": {"type": "string", "description": "1 つしかなければ省略できる"},
+                "symbol_id": {"type": "string", "description": "このシンボルだけ"},
+                "layer_id": {"type": "string", "description": "このレイヤーだけ (symbol_id の省略はステージ)"},
+                "from": {"type": "integer", "description": "layer_id のとき: このフレームに見えている絵から"},
+                "to": {"type": "integer", "description": "layer_id のとき: このフレームまで"}
+            }}
+        }),
+        json!({
+            "name": "view_animation",
+            "description": "アニメーションの選んだフレームを、番号を付けて 1 枚の表に並べた画像で返す。描いた絵と動きを自分で見て、直してからまた見るのに使う。symbol_id で、部品だけを大きく見られる。",
+            "inputSchema": {"type": "object", "properties": {
+                "animation_id": {"type": "string", "description": "1 つしかなければ省略できる"},
+                "symbol_id": {"type": "string", "description": "この部品だけを見る (省略はステージ)"},
+                "frames": {"type": "array", "items": {"type": "number"}, "description": "見るフレーム (30 枚まで)。省略すると、from〜to を count 枚に分ける"},
+                "from": {"type": "number", "description": "既定 0"}, "to": {"type": "number", "description": "既定は最後まで"},
+                "count": {"type": "integer", "description": "枚数 (既定 12)"},
+                "width": {"type": "integer", "description": "1 枚の幅 (画素)。細かい所を見るときは、frames を 1 枚にして大きく"},
+                "background": {"type": "string", "description": "背景の色 (\"#RRGGBB\"。既定は白)"}
+            }}
+        }),
+        json!({
+            "name": "import_svg",
+            "description": "SVG を、アニメーションの部品 (線と塗り) として取り込む。色や形をあとから変えられ、部品ごとに動かせる。animation_id を書けばそのアニメーションの部品に、書かなければ新しいアニメーションになる。取り込めなかったもの (フィルターなど) は名前を返す。",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "SVG のファイルの絶対パス"},
+                "svg": {"type": "string", "description": "SVG の中身 (<svg ...>...</svg>)。path の代わり"},
+                "animation_id": {"type": "string"},
+                "symbol_id": {"type": "string", "description": "部品の id (省略すると svg1 など)"},
+                "name": {"type": "string"}
+            }}
+        }),
+        json!({
+            "name": "export_html",
+            "description": "アニメーションかタイムラインを、ブラウザーで見られるページのフォルダ (index.html と、画像・動画・音声のファイル) に書き出す。見るだけのもの (操作できるボタンなどは付かない)。線・塗り・文字は見る人の画面の解像度で描くので、大きくしても粗くならない。タイムラインでは、文字とアニメーションはそのまま描き、ほかの映像は WebM の動画に、音声は Opus (選べば FLAC・WavPack) にして入れる。上に動画が重なる文字・エフェクトの付いた文字などは動画に焼き込む (結果に出る)。フォントのファイルは入れず、使っている字の形だけを入れる。VR のタイムラインは書き出せない。",
+            "inputSchema": {"type": "object", "properties": {
+                "animation_id": {"type": "string", "description": "アニメーションを 1 つ書き出すとき (timeline_id とどちらか 1 つ)"},
+                "timeline_id": {"type": "string"},
+                "output": {"type": "string", "description": "フォルダの絶対パス (なければ作る)。空のフォルダか、前に書き出したフォルダだけ"},
+                "overwrite": {"type": "boolean", "description": "前に書き出したページを置き換える (既定 false)"},
+                "settings": {"type": "object", "description": "この書き出しだけで変える項目。省いた項目は、プロジェクトの設定 (edit の set_html_settings・画面で選んだもの) のまま。項目は set_html_settings の説明と同じ: limit_fps, repeat, paper, around, empty, image_cap, images, video, video_cap, videos, opus_kbps, sound, sounds"},
+                "use_proxy": {"type": "boolean", "description": "プロキシから書き出す (下書き用、速い)"}
+            }, "required": ["output"]}
+        }),
+        json!({
             "name": "export_video",
             "description": "タイムラインを動画に書き出す (時間がかかる。8K 素材 1 分で数分)。preset: master (HEVC+PCM, 既定) / legacy (古い機器向け。画質が落ちる可能性が高い。format で mp4 (H.264+AAC。2K (1920x1080) まで、既定)・avi (MPEG-4 Part 2+MP3。480・30 fps まで)・mpg (MPEG-1+MP2。240・30 fps まで) を選ぶ: size・frame_rate を省けば上限まで下げ、上限より大きい指定は断る。HDR は SDR にする) / web (AV1+Opus) / draft (既定 720) / wav (音声のみの WAV。映像は書き出さない。4 GB を超えるときは RF64。size・chroma・bit_depth・chapters は使わない)。size: 8k / 4k / 2.5k / fhd / 720 / 480 / 360 / 240 / timeline / WxH (タイムラインより大きい解像度は断る。呼び名とプリセットの既定は、その大きさの枠にタイムラインの縦横比で収めた大きさ。縦長のタイムラインなら縦の枠。画面の書き出しと同じ)。音声は画面の書き出しと同じ既定 (legacy は CoreAudio AAC が使えればそれ)。画面の書き出しのあとのプラグインは実行しない。手ブレ補正の解析が足りなければ結果に出る。",
             "inputSchema": {"type": "object", "properties": {
                 "timeline_id": {"type": "string"}, "output": {"type": "string", "description": "絶対パス"},
                 "overwrite": {"type": "boolean", "description": "output が既にあっても置き換える (既定 false。プロジェクトの素材には書けない)"},
                 "preset": {"type": "string"}, "size": {"type": "string"},
-                "format": {"type": "string", "enum": ["mp4", "avi", "mpg", "webm"], "description": "legacy・web の形式 (legacy は mp4 (既定) / avi / mpg、web は webm。ほかの preset では断る)。output の拡張子も合わせる"},
+                "format": {"type": "string", "enum": ["mp4", "avi", "mpg", "webm", "vp9", "vp9-cpu", "hevc", "prores-proxy", "prores-lt", "prores-422", "prores-hq", "prores-4444", "prores-4444xq", "ffv1"], "description": "形式。master は hevc (既定) / prores-proxy / prores-lt / prores-422 / prores-hq / prores-4444 / prores-4444xq / ffv1、legacy は mp4 (既定) / avi / mpg、web は webm (既定。AV1) / vp9 (WebM の VP9。AV1 を GPU で作れない古い PC 向け。Intel の GPU (QSV) で作り、作れなければ CPU で) / vp9-cpu (VP9 を CPU だけで作る) (ほかの preset では断る)。output の拡張子も合わせる (ffv1 は mkv、ほかの master は mov)"},
                 "from": time.clone(), "duration": time,
                 "use_proxy": {"type": "boolean", "description": "プロキシから書き出す (下書き用、速い)"},
                 "audio_codec": {"type": "string", "enum": ["pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_f64le"], "description": "音声の PCM の深度 (master・wav のみ。既定 pcm_s16le。16 ビット以下はディザを掛ける。pcm_f64le は音声の内部処理が 32-bit float のタイムラインでは断る。タイムラインがビットパーフェクトなら素材と同じ深度になる)"},
+                "alpha": {"type": "string", "enum": ["black", "inside", "matte", "matte-on-black"], "description": "透過 (何も置いていない所・半透明の所) の書き出し方 (preset master だけ)。black (既定) = 黒い背景に重ねる。inside = 動画の中に入れる (format が prores-4444 / prores-4444xq / ffv1 のとき)。matte = 黒い背景に白いシルエットの動画 (名前.alpha.mov) を同時に書き出す (format が hevc と prores-422 などのとき。本体の色は透過を掛ける前のままなので、合わせたときに縁が黒ずまない)。matte-on-black = 同じく。本体は黒い背景に重ねた絵 (本体だけでも見られる)"},
                 "multipass": {"type": "boolean", "description": "マルチパス: 最初から最後まで 2 回通して、ビットレートをうまく割り振る (既定 false。CPU のエンコーダーの一部だけで、対応していなければ断る。時間は 2 倍近く掛かる)"},
                 "no_audio": {"type": "boolean", "description": "音声なし: 音声トラックを入れずに、映像だけを書き出す (既定 false。wav では断る。audio_codec は使わない)"},
                 "decode": {"type": "string", "enum": ["cpu", "auto", "gpu"], "description": "動画の素材を何で読むか。auto (既定、書き出し画面と同じ): 素材を開くたびに GPU のメモリ (VRAM) の空きを確かめ、合成の分を残して足りる間は GPU のデコーダー、足りなくなったら CPU (空きが分からない環境では CPU)。cpu: すべて CPU。gpu: すべて GPU のデコーダー (8K などが多いと VRAM が足りず遅くなることがある)。どの素材をどちらで読んだかは結果に出る"},
@@ -336,7 +396,8 @@ pub fn list() -> Vec<Value> {
     ];
     // AI が作る LTV プラグイン (SDK・置く・信頼する・一覧・ソースを読む)
     v.extend(crate::plugins::list());
-    for t in v.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| READ_ONLY.contains(&n))) {
+    v.extend(crate::song::list());
+    for t in v.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| READ_ONLY.contains(&n) || crate::song::READ_ONLY.contains(&n))) {
         t["annotations"] = json!({"readOnlyHint": true, "openWorldHint": false});
     }
     v
@@ -364,6 +425,8 @@ pub struct Server {
     target: Option<Target>,
     /// 接続が切れた動画編集の画面 (プロセス ID, 開いていたプロジェクト)。同じ画面以外には、知らせずにつながない
     lost: Option<(u64, String)>,
+    /// 音声編集の曲
+    songs: crate::song::Songs,
 }
 
 /// ツールの結果（文字と、画像があれば PNG）
@@ -412,21 +475,23 @@ impl Server {
         match name {
             // プロジェクトを開いていなくても答える (作者の情報は起動時の選択画面と同じ core::about から)
             "about" => return Ok(about_text().into()),
+            "animation_guide" => return Ok(lemonteavideo_mcp::animation::guide().into()),
             "open_project" => return self.open_project(a).map(Into::into),
             "create_multicam_project" => return self.create_multicam(a).map(Into::into),
             "connect_editor" => return self.connect_editor(a).map(Into::into),
+            n if crate::song::has(n) => return self.songs.call(n, a).map(Into::into),
             // プラグインのツールはプロジェクトがなくても使える (画面は 1 秒ごとに読み直して確認の画面を出す)
             n if crate::plugins::TOOL_NAMES.contains(&n) => return crate::plugins::call(n, a).map(Into::into),
             _ => {}
         }
         // プラグインの一覧はこのプロセスでは最初に読んだままなので、画面で探し直した結果を読み直す (合成と一覧に使う)
-        if matches!(name, "list_plugins" | "export_video" | "get_frame") {
+        if matches!(name, "list_plugins" | "export_video" | "export_html" | "get_frame") {
             refresh_plugins();
         }
         // まだ何も開いていなければ、起動中の動画編集の画面につなぐ
         if self.target.is_none() {
             if let Some((pid, title)) = &self.lost {
-                match Client::connect(Some(*pid)) {
+                match Client::connect(Kind::Video, Some(*pid)) {
                     Ok(c) => self.target = Some(Target::Gui(c)),
                     Err(_) => bail!(
                         "操作していた動画編集の画面 (pid {pid} \"{title}\") との接続が切れています。{name} は実行していません。別の画面・ファイルのプロジェクトに掛けないように、connect_editor か open_project で相手を選び直し、project_summary で中身を確かめてください"
@@ -436,7 +501,7 @@ impl Server {
             }
         }
         if self.target.is_none() {
-            let c = Client::connect(None).map_err(|e| anyhow!("{e:#}\nプロジェクトファイルを直接編集するなら open_project か create_multicam_project を先に呼んでください"))?;
+            let c = Client::connect(Kind::Video, None).map_err(|e| anyhow!("{e:#}\nプロジェクトファイルを直接編集するなら open_project か create_multicam_project を先に呼んでください"))?;
             self.target = Some(Target::Gui(c));
         }
         let gui = matches!(self.target, Some(Target::Gui(_)));
@@ -470,6 +535,17 @@ impl Server {
                 let snap = snapshot(c)?;
                 Ok(ops::export_video(&snap.project, a)?.into())
             }
+            "export_html" => Ok(ops::export_html(&snapshot(c)?.project, a)?.into()),
+            "view_animation" => animation_view(&snapshot(c)?.project, a),
+            "import_svg" => {
+                let snap = snapshot(c)?;
+                let (cmds, say) = lemonteavideo_mcp::animation::import_svg(&snap.project, a)?;
+                let mut edit = json!({"commands": cmds});
+                if let Some(id) = snap.doc {
+                    edit["doc"] = json!(id);
+                }
+                Ok(format!("{say}\n{}", as_text(c.call("edit", &edit)?)).into())
+            }
             "get_frame" => {
                 let snap = snapshot(c)?;
                 let seq = ops::opt_s(a, "timeline_id").map(str::to_string).unwrap_or(snap.seq_id.clone());
@@ -500,6 +576,13 @@ impl Server {
                 Ok(format!("{note} ({})。get_transcript で内容を確認できます。未保存です。", r.created.join(",")).into())
             }
             "export_video" => Ok(ops::export_video(&o.editor.project, a)?.into()),
+            "export_html" => Ok(ops::export_html(&o.editor.project, a)?.into()),
+            "view_animation" => animation_view(&o.editor.project, a),
+            "import_svg" => {
+                let (cmds, say) = lemonteavideo_mcp::animation::import_svg(&o.editor.project, a)?;
+                let r = ops::edit(&mut o.editor, &json!({"commands": cmds}))?;
+                Ok(format!("{say}\n{r}(未保存。save_project で保存します)").into())
+            }
             "get_frame" => {
                 let p = o.editor.project.clone();
                 let seq = match ops::opt_s(a, "timeline_id") {
@@ -519,10 +602,10 @@ impl Server {
                 bail!("{} に未保存の変更があります。save_project で保存するか、discard_changes=true を指定してください", o.path.display());
             }
         }
-        let mut c = Client::connect(a.get("pid").and_then(Value::as_u64))?;
+        let mut c = Client::connect(Kind::Video, a.get("pid").and_then(Value::as_u64))?;
         let pid = c.pid();
         let state = as_text(c.call("editor_state", &json!({}))?);
-        let others: Vec<String> = link::running()
+        let others: Vec<String> = link::running(Kind::Video)
             .iter()
             .filter(|i| i.get("pid").and_then(Value::as_u64) != Some(pid))
             .map(|i| format!("pid {} \"{}\"", i["pid"], i.get("title").and_then(Value::as_str).unwrap_or("")))
@@ -647,6 +730,11 @@ fn refresh_plugins() {
     if cur.config != config {
         registry::set_config_unsaved(config);
     }
+}
+
+fn animation_view(p: &Project, a: &Value) -> Result<Reply> {
+    let (text, png) = lemonteavideo_mcp::animation::view(p, a)?;
+    Ok(Reply { text, png: Some(png) })
 }
 
 fn frame(p: Project, seq: &str, t: f64, a: &Value) -> Result<Reply> {

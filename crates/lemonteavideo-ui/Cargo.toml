@@ -18,6 +18,8 @@ bytemuck = "1"
 egui = { version = "0.38", default-features = false, features = ["bytemuck"] }
 lemonteavideo-media.workspace = true
 lemonteavideo-core.workspace = true
+# プラグインの管理と信頼の確認の画面 (動画編集と音声編集)
+lemonteavideo-plugin.workspace = true
 
 # 画面の装置を開き直せないときの知らせ (gpu_recover)
 rfd = "0.18"

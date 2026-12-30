@@ -872,6 +872,18 @@ mod tests {
         assert!(pith[2] > pulp[2] + 0.1 && pulp[2] > rind[2] + 0.05, "{pith:?} {pulp:?} {rind:?}");
     }
 
+    /// パイナップルの皮の溝は、大きく描いてもくっきり（縁が 3 画素ほどで変わる）
+    #[test]
+    fn pineapple_grooves_stay_sharp() {
+        let c = crate::fruit::paint::PINE;
+        for r in [200.0f32, 800.0, 1600.0] {
+            let s = Sprite::new(shape::PINE, 0.0, 0.0, r, 0.0, c[0], c[1], 1.0);
+            let line: Vec<f32> = (0..(0.7 * r) as i32).map(|i| sprite_px(&s, i as f32 - 0.35 * r, 0.32 * r + 0.4)[0]).collect();
+            let step = line.windows(4).map(|w| (w[0] - w[3]).abs()).fold(0.0, f32::max);
+            assert!(step > 0.20, "半径 {r}: {step}");
+        }
+    }
+
     /// 動かした粒は、動かす前の粒の同じ所と同じ色
     #[test]
     fn placed_moves_the_picture() {

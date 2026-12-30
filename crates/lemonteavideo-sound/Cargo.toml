@@ -1,0 +1,26 @@
+[package]
+name = "lemonteavideo-sound"
+description = "音声編集 (作曲とミックス) の音: サンプラー・内蔵の音源とエフェクト・音単位の編集・エンジン・書き出し"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lemonteavideo-i18n.workspace = true
+lemonteavideo-core.workspace = true
+lemonteavideo-song.workspace = true
+lemonteavideo-media.workspace = true
+lemonteavideo-plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon = "1"
+rustfft = "6"
+ebur128 = "0.1"
+# サンプラーの形式: XML (DecentSampler など) と、ZIP の中身 (.multisample・.dslibrary)
+roxmltree = "0.21"
+flate2 = "1"
+# 楽譜: 文字を字の形にする・絵にする (lemonteavideo-render の ttf-parser・resvg と同じ版)
+ttf-parser = "0.25"
+tiny-skia = "0.12"

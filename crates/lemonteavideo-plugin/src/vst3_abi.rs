@@ -58,6 +58,10 @@ pub const IID_IParameterChanges: TUID = iid(0xA4779663, 0x0BB64A56, 0xB44384A8, 
 pub const IID_IParamValueQueue: TUID = iid(0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA);
 pub const IID_IPlugView: TUID = iid(0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29);
 pub const IID_IPlugFrame: TUID = iid(0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3);
+pub const IID_IPlugViewContentScaleSupport: TUID = iid(0x65ED9690, 0x8AC44525, 0x8AADEF7A, 0x72EA703F);
+pub const IID_IEventList: TUID = iid(0x3A2C4214, 0x346349FE, 0xB2C4F397, 0xB9695A44);
+pub const IID_IMidiMapping: TUID = iid(0xDF0FF9F7, 0x49B74669, 0xB63AB732, 0x7ADBF5E5);
+pub const IID_IComponentHandler2: TUID = iid(0xF040B4B3, 0xA36045EC, 0xABCDC045, 0xB4D5A2CC);
 
 pub const kVstAudioEffectClass: &str = "Audio Module Class";
 pub const kPlatformTypeHWND: &[u8] = b"HWND\0";
@@ -67,7 +71,9 @@ pub const kEvent: i32 = 1;
 pub const kInput: i32 = 0;
 pub const kOutput: i32 = 1;
 pub const kMain: i32 = 0;
+pub const kDefaultActive: u32 = 1 << 0;
 pub const kSample32: i32 = 0;
+pub const kSample64: i32 = 1;
 pub const kRealtime: i32 = 0;
 pub const kOffline: i32 = 2;
 pub const kSpeakerStereo: u64 = 0x3;
@@ -344,6 +350,134 @@ pub struct IPlugViewVtbl {
 pub struct IPlugFrameVtbl {
     pub base: FUnknownVtbl,
     pub resizeView: unsafe extern "system" fn(this: *mut c_void, view: *mut c_void, r: *mut ViewRect) -> tresult,
+}
+
+// --- 音源（音符のイベント）と、曲の位置。64 ビットの Windows では 16 バイト境界の詰め方なので、C のままの並び ---
+
+pub const kNoteOnEvent: u16 = 0;
+pub const kNoteOffEvent: u16 = 1;
+pub const kPolyPressureEvent: u16 = 3;
+pub const kNoteExpressionValueEvent: u16 = 4;
+/// 今弾いた音（録ってあるものではない）
+pub const kIsLive: u16 = 1 << 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NoteOnEvent {
+    pub channel: i16,
+    pub pitch: i16,
+    /// セント
+    pub tuning: f32,
+    pub velocity: f32,
+    pub length: i32,
+    pub noteId: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NoteOffEvent {
+    pub channel: i16,
+    pub pitch: i16,
+    pub velocity: f32,
+    pub noteId: i32,
+    pub tuning: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union EventData {
+    pub noteOn: NoteOnEvent,
+    pub noteOff: NoteOffEvent,
+    /// 使わない種類の分の大きさ（NoteExpressionTextEvent: u32 x 3 と、文字の場所）
+    pub other: [u64; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub busIndex: i32,
+    pub sampleOffset: i32,
+    pub ppqPosition: f64,
+    pub flags: u16,
+    pub ty: u16,
+    pub data: EventData,
+}
+
+#[repr(C)]
+pub struct IEventListVtbl {
+    pub base: FUnknownVtbl,
+    pub getEventCount: unsafe extern "system" fn(this: *mut c_void) -> i32,
+    pub getEvent: unsafe extern "system" fn(this: *mut c_void, index: i32, e: *mut Event) -> tresult,
+    pub addEvent: unsafe extern "system" fn(this: *mut c_void, e: *mut Event) -> tresult,
+}
+
+pub const kPlaying: u32 = 1 << 1;
+pub const kCycleActive: u32 = 1 << 2;
+pub const kProjectTimeMusicValid: u32 = 1 << 9;
+pub const kTempoValid: u32 = 1 << 10;
+pub const kBarPositionValid: u32 = 1 << 11;
+pub const kCycleValid: u32 = 1 << 12;
+pub const kTimeSigValid: u32 = 1 << 13;
+pub const kContTimeValid: u32 = 1 << 17;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Chord {
+    pub keyNote: u8,
+    pub rootNote: u8,
+    pub chordMask: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameRate {
+    pub framesPerSecond: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessContext {
+    pub state: u32,
+    pub sampleRate: f64,
+    pub projectTimeSamples: i64,
+    pub systemTime: i64,
+    pub continousTimeSamples: i64,
+    pub projectTimeMusic: f64,
+    pub barPositionMusic: f64,
+    pub cycleStartMusic: f64,
+    pub cycleEndMusic: f64,
+    pub tempo: f64,
+    pub timeSigNumerator: i32,
+    pub timeSigDenominator: i32,
+    pub chord: Chord,
+    pub smpteOffsetSubframes: i32,
+    pub frameRate: FrameRate,
+    pub samplesToNextClock: i32,
+}
+
+pub const kAfterTouch: i16 = 128;
+pub const kPitchBend: i16 = 129;
+
+#[repr(C)]
+pub struct IMidiMappingVtbl {
+    pub base: FUnknownVtbl,
+    pub getMidiControllerAssignment: unsafe extern "system" fn(this: *mut c_void, bus: i32, channel: i16, controller: i16, id: *mut ParamID) -> tresult,
+}
+
+#[repr(C)]
+pub struct IComponentHandler2Vtbl {
+    pub base: FUnknownVtbl,
+    pub setDirty: unsafe extern "system" fn(this: *mut c_void, state: TBool) -> tresult,
+    pub requestOpenEditor: unsafe extern "system" fn(this: *mut c_void, name: *const c_char) -> tresult,
+    pub startGroupEdit: unsafe extern "system" fn(this: *mut c_void) -> tresult,
+    pub finishGroupEdit: unsafe extern "system" fn(this: *mut c_void) -> tresult,
+}
+
+#[repr(C)]
+pub struct IPlugViewContentScaleSupportVtbl {
+    pub base: FUnknownVtbl,
+    pub setContentScaleFactor: unsafe extern "system" fn(this: *mut c_void, factor: f32) -> tresult,
 }
 
 /// COM の形のオブジェクトの仮想関数表を引く

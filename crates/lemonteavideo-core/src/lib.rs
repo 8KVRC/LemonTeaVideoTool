@@ -5,6 +5,7 @@
 extern crate lemonteavideo_i18n;
 
 pub mod about;
+pub mod animation;
 pub mod chapters;
 pub mod collab;
 pub mod color;
@@ -18,6 +19,8 @@ pub mod io;
 pub mod keyframe;
 pub mod lengths;
 pub mod lyrics;
+pub mod html;
+pub mod name;
 pub mod plugin;
 pub mod project;
 pub mod relink;
@@ -32,10 +35,11 @@ pub mod transcript;
 pub mod unknown;
 pub mod vr;
 
+pub use animation::Animation;
 pub use command::{Command, Editor};
 pub use effects::{BlendMode, EffectKind, VideoEffect};
 pub use keyframe::{Interp, Keyframe};
-pub use plugin::{EffectUid, PluginChannels, PluginEffect};
+pub use plugin::{AraData, AraEdit, EffectUid, PluginChannels, PluginEffect};
 pub use project::*;
 pub use source::{Crop, Deinterlace, FieldOrder, QualityMethod, Scan, SourceFx, Turn};
 pub use time::Rational;

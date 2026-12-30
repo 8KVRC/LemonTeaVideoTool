@@ -663,6 +663,7 @@ pub(crate) mod tests {
             gpu: None,
             frame_rate: None,
             sdr: false,
+            alpha: Default::default(),
         };
         crate::export(project, &spec, |_| {}).map(|_| ())
     }
@@ -769,6 +770,7 @@ pub(crate) mod tests {
                 gpu: None,
                 frame_rate: None,
                 sdr: false,
+                alpha: Default::default(),
             };
             let rep = sites::export(&tl.ed.project, &spec, &o, |_| {}).unwrap_or_else(|e| panic!("{:?}: {e:#}", o.site));
             assert_eq!(rep.plan.audio, sites::Audio::Pcm("pcm_s24le"));
@@ -803,6 +805,7 @@ pub(crate) mod tests {
             gpu: None,
             frame_rate: None,
             sdr: false,
+            alpha: Default::default(),
         };
         let rep = sites::export(&t16.ed.project, &spec, &x, |_| {}).unwrap_or_else(|e| panic!("X: {e:#}"));
         assert_eq!(rep.plan.audio, sites::Audio::Pcm("pcm_s16le"));
@@ -1215,6 +1218,7 @@ pub(crate) mod tests {
                 gpu: None,
                 frame_rate: None,
                 sdr: false,
+                alpha: Default::default(),
             };
             crate::export(project, &spec, |_| {}).unwrap()
         };
@@ -1255,6 +1259,7 @@ pub(crate) mod tests {
             gpu: None,
             frame_rate: None,
             sdr: false,
+            alpha: Default::default(),
         };
         assert!(crate::export(&tl.ed.project, &spec, |_| {}).is_err());
         for (codec, bytes) in [("pcm_s16le", 2usize), ("pcm_s24le", 3), ("pcm_f32le", 4), ("pcm_f64le", 8)] {

@@ -155,6 +155,19 @@ pub fn reset_tip() -> &'static str {
     tr!("つまみをダブルクリックすると標準に戻ります")
 }
 
+/// となりに「`next`」のボタンを置く一覧（`usual` は、ふつうの幅）。ボタンが欄の外に出ないように、長い名前は途中で切って見せる
+pub fn combo_beside<R>(ui: &mut egui::Ui, next: &str, usual: f32, combo: egui::ComboBox, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let button = ui.painter().layout_no_wrap(next.into(), font, egui::Color32::WHITE).size().x + 2.0 * ui.spacing().button_padding.x;
+    let room = (ui.available_width() - button - ui.spacing().item_spacing.x).max(60.0);
+    // `ComboBox::width` は一番狭いときの幅で、名前を切るのは、置く所の幅
+    ui.scope(|ui| {
+        ui.set_max_width(room);
+        combo.width(usual.min(room)).truncate().show_ui(ui, add)
+    })
+    .inner
+}
+
 /// スライダー（表示しただけでは値を変えない）
 pub fn slider<N: Numeric>(v: &mut N, range: RangeInclusive<N>) -> egui::Slider<'_> {
     egui::Slider::new(v, range).clamping(egui::SliderClamping::Edits)
@@ -180,6 +193,33 @@ pub(crate) mod tests {
 
     fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    /// 名前が長くても、となりのボタンが欄の外に出ない（格子の中でも）
+    #[test]
+    fn a_long_name_leaves_room_for_the_button() {
+        let ctx = egui::Context::default();
+        let long = "とても長い名前".repeat(8);
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.clear();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 400.0));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let right = ui.max_rect().right();
+                let mut row = |ui: &mut egui::Ui, id: &str, name: &str| {
+                    let r = combo_beside(ui, "開いて描く", 100.0, egui::ComboBox::from_id_salt(id).selected_text(name), |_| {}).response.rect;
+                    got.push((r.width(), right - ui.button("開いて描く").rect.right()));
+                };
+                ui.horizontal(|ui| row(ui, "a", &long));
+                egui::Grid::new("g").num_columns(2).show(ui, |ui| {
+                    ui.label("登場");
+                    ui.horizontal(|ui| row(ui, "b", &long));
+                    ui.end_row();
+                });
+            });
+            out.drop_without_applying_deltas();
+        }
+        assert!(got.len() == 2 && got.iter().all(|(w, rest)| *w >= 60.0 && (-0.5..24.0).contains(rest)), "{got:?}");
     }
 
     type Ui<'a> = &'a mut dyn FnMut(&mut egui::Ui, &mut Doc);

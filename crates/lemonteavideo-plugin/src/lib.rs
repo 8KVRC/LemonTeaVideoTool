@@ -9,17 +9,22 @@
 extern crate lemonteavideo_i18n;
 
 pub mod ai;
+pub mod ara_abi;
 pub mod b64;
 pub mod clap;
 pub mod clap_abi;
 pub mod colour;
 mod dll;
+pub mod gm;
+pub mod outputs;
 pub mod import;
+pub mod live;
 pub mod ltv;
 pub mod ltv_abi;
 pub mod ofx;
 pub mod ofx_abi;
 pub mod registry;
+pub mod song;
 pub mod scan;
 pub mod threads;
 pub mod trust;
@@ -90,7 +95,7 @@ pub enum Kind {
     VideoEffect,
     /// 音声のエフェクト（クリップ・トラックに付ける）
     AudioEffect,
-    /// 音源（このアプリでは使わない。一覧には出す）
+    /// 音源（音声編集で使う）
     Instrument,
     /// 音声の出力（LTV）
     AudioOutput,
@@ -107,7 +112,7 @@ impl Kind {
         match self {
             Kind::VideoEffect => tr!("映像のエフェクト"),
             Kind::AudioEffect => tr!("音声のエフェクト"),
-            Kind::Instrument => tr!("音源 (使えません)"),
+            Kind::Instrument => tr!("音源 (音声編集で使います)"),
             Kind::AudioOutput => tr!("音声の出力"),
             Kind::PostExport => tr!("書き出しのあと"),
             Kind::MediaImport => tr!("素材の読み込み"),
@@ -234,6 +239,9 @@ pub struct PluginInfo {
     /// 遅れ（サンプル。調べたとき）
     #[serde(default)]
     pub latency: u32,
+    /// クリップの音声をまるごと渡して、クリップごとに編集できる（ARA2。`kind` が `Other` なら、それ専用）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ara: bool,
     /// そのほかの情報（画面の詳しい情報に並べる）
     #[serde(default)]
     pub details: Vec<(String, String)>,
@@ -260,6 +268,16 @@ pub(crate) fn translated<'a>(language: &str, translations: &'a BTreeMap<String, 
 }
 
 impl PluginInfo {
+    /// ARA2 専用（音声編集の音声のトラックで、クリップをまるごと渡すときだけ使える。流れてくる音に掛けるふつうのエフェクトとしては動かず、落ちるものもある）
+    pub fn ara_only(&self) -> bool {
+        self.ara && self.kind == Kind::Other
+    }
+
+    /// 画面に出す、種類の名前
+    pub fn kind_label(&self) -> &'static str {
+        if self.ara_only() { tr!("音声のエフェクト (ARA2 専用)") } else { self.kind.label() }
+    }
+
     /// 訳す文（名前・説明・値の名前・選択肢・単位）
     pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
         let params = self.params.iter().chain(&self.file_params);

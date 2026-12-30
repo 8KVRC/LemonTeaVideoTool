@@ -2,6 +2,7 @@
 //! タイムラインの選択の右のボタンで「動画サイト向け」の画面 (サイトと最低限の項目を選ぶだけで、投稿の上限に収まるように書き出す。
 //! `lemonteavideo_render::sites`) に切り替える。サイトの名前を出すのはその画面だけ。
 
+use lemonteavideo_media::eta::Eta;
 use crate::export_queue::{self, JobKind, JobSettings, JobState, QueueJob};
 use crate::state::Doc;
 use eframe::egui::{self, RichText};
@@ -10,6 +11,7 @@ use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_media::codecs::Codec;
 use lemonteavideo_media::coreaudio_aac as ca;
 use lemonteavideo_media::formats::{AudioFormat, Combo, Group, VIDEO_FORMATS, VideoFormat};
+use lemonteavideo_media::master::{Alpha, Kind, Master, Place, Prores};
 use lemonteavideo_media::passes;
 use lemonteavideo_render::{custom, finish};
 use lemonteavideo_media::vram::DecodeMode;
@@ -191,6 +193,22 @@ enum Range {
     InOut,
 }
 
+/// 経過と残り: 「経過 10 分、残り約 3 時間 20 分 (1.5 fps)」。`el` は、止めていた間を除いた経過（秒）
+pub(crate) fn time_text(p: &lemonteavideo_render::Progress, eta: &mut Eta, el: f64) -> String {
+    eta.update(p.phase, el, p.frame as f64, p.total_frames as f64);
+    let took = lemonteavideo_media::sites::duration_label(el);
+    if p.total_frames > 0 && p.frame >= p.total_frames {
+        return tf!("経過 {took}、仕上げています");
+    }
+    match (eta.left(el), eta.rate()) {
+        (Some(l), Some(fps)) if p.phase == tr!("映像 (マルチパス 1 回目)") => {
+            tf!("経過 {took}、1 回目の残り約 {} ({fps:.1} fps)。2 回目にかかる時間は、始まると分かります", lemonteavideo_media::eta::about(l))
+        }
+        (Some(l), Some(fps)) => tf!("経過 {took}、残り約 {} ({fps:.1} fps)", lemonteavideo_media::eta::about(l)),
+        _ => tf!("経過 {took}、残り時間を計算しています"),
+    }
+}
+
 struct Job {
     /// 書き出しのあとのプラグインの進み具合（説明, 0〜1。分からなければ負）
     post: Arc<Mutex<Option<(String, f64)>>>,
@@ -200,6 +218,7 @@ struct Job {
     result: Arc<Mutex<Option<Result<lemonteavideo_render::ExportReport, String>>>>,
     output: PathBuf,
     started: Instant,
+    eta: Mutex<Eta>,
     /// 書き出しているタイムライン（書き出しの間、動画編集では編集できない）と、そのプロジェクト（`Doc::id`）
     timeline_id: String,
     doc_id: u64,
@@ -215,6 +234,10 @@ pub struct ExportUi {
     /// legacy・web の形式 (「種類」)
     legacy: Combo,
     web: Combo,
+    /// master の種類 (H.265・ProRes・FFV1) と設定
+    master: Master,
+    /// master の透過の書き出し方 (選んだ種類で書き出せないものなら、黒い背景にする: `alpha_now`)
+    alpha: Alpha,
     size: Size,
     range: Range,
     split: u32,
@@ -245,7 +268,9 @@ pub struct ExportUi {
     pub last_message: Option<String>,
     /// 映像のエンコーダーの種類
     backend: Backend,
-    /// プリセットごとの、この PC で使えるエンコーダー（別スレッドで調べる。None なら確認中）
+    /// 同じく、web の VP9 で使うもの (作れるエンコーダーがほかの形式と違うので、別に覚える: `encoder`)
+    vp9: Backend,
+    /// プリセットごとの、この PC で使えるエンコーダー（別スレッドで調べる。None なら確認中）。いちばん後ろは web の VP9 の分 (`avail_index`)
     avail: Arc<Mutex<Option<Vec<Vec<Backend>>>>>,
     avail_started: bool,
     /// ビットパーフェクトのタイムラインの音声の入れ方（素材と同じ深度の PCM・FLAC・WavPack）
@@ -327,6 +352,11 @@ fn leave_auto(cur: AutoOpts, before: AutoOpts, set: AutoOpts) -> AutoOpts {
     (if cur.0 == set.0 { before.0 } else { cur.0 }, if cur.1 == set.1 { before.1 } else { cur.1 }, if cur.2 == set.2 { before.2 } else { cur.2 })
 }
 
+/// ビットレートの表示 (「880 Mbps」「7.0 Gbps」)
+fn rate_text(mbps: f64) -> String {
+    if mbps < 1000.0 { format!("{mbps:.0} Mbps") } else { format!("{:.1} Gbps", mbps / 1000.0) }
+}
+
 /// 保存先のファイル名（一覧に出す）
 fn file_name(output: &str) -> String {
     output.trim().rsplit(['\\', '/']).next().unwrap_or("").to_string()
@@ -340,6 +370,8 @@ impl Default for ExportUi {
             preset: 0,
             legacy: Combo::Mp4,
             web: Combo::Webm,
+            master: Master::default(),
+            alpha: Alpha::Black,
             size: Size::Sequence,
             range: Range::All,
             split: 0,
@@ -358,6 +390,7 @@ impl Default for ExportUi {
             exists: None,
             last_message: None,
             backend: Backend::Nvenc,
+            vp9: Backend::Qsv,
             avail: Arc::default(),
             avail_started: false,
             audio: 0,
@@ -393,10 +426,15 @@ impl Default for ExportUi {
 }
 
 impl ExportUi {
-    /// プリセットを ID で選ぶ（自己テストの画面の確認用。custom も。「legacy:avi」で種類も）
+    /// プリセットを ID で選ぶ（自己テストの画面の確認用。custom も。「legacy:avi」「master:prores-4444」で種類も。
+    /// 「master:hevc:matte」で透過の書き出し方も）
     pub fn select_preset(&mut self, id: &str) {
-        let (id, combo) = id.split_once(':').map_or((id, None), |(i, c)| (i, Combo::LEGACY.into_iter().find(|x| x.id() == c)));
-        self.legacy = combo.unwrap_or(self.legacy);
+        let (id, kind) = id.split_once(':').unwrap_or((id, ""));
+        let (kind, alpha) = kind.split_once(':').unwrap_or((kind, ""));
+        self.alpha = Alpha::by_id(alpha).unwrap_or(self.alpha);
+        self.legacy = Combo::LEGACY.into_iter().find(|x| x.id() == kind).unwrap_or(self.legacy);
+        self.web = Combo::WEB.into_iter().find(|x| x.id() == kind).unwrap_or(self.web);
+        self.master = Master::by_id(kind).unwrap_or(self.master);
         if let Some(i) = PRESETS.iter().position(|p| p.id == id).or((id == CUSTOM_ID).then_some(CUSTOM)) {
             self.preset = i;
             self.audio = 0;
@@ -412,6 +450,48 @@ impl ExportUi {
             Some(_) => presets::variant(p, self.legacy),
             None => p,
         })
+    }
+
+    /// web の VP9 を選んでいるか
+    fn is_vp9(&self) -> bool {
+        self.preset_ref().is_some_and(|p| p.combo == Some(Combo::Vp9))
+    }
+
+    /// 今の形式で使う、映像のエンコーダーの種類
+    fn encoder(&self) -> Backend {
+        if self.is_vp9() { self.vp9 } else { self.backend }
+    }
+
+    fn set_encoder(&mut self, b: Backend) {
+        *(if self.is_vp9() { &mut self.vp9 } else { &mut self.backend }) = b;
+    }
+
+    /// `avail` の中の、今の形式の番号
+    fn avail_index(&self) -> usize {
+        if self.is_vp9() { PRESETS.len() } else { self.preset }
+    }
+
+    /// master の、H.265 でない種類 (ProRes・FFV1) を選んでいれば、その設定
+    fn own_master(&self) -> Option<Master> {
+        self.preset_ref().filter(|p| p.id == "master" && self.master.kind != Kind::Hevc).map(|_| self.master)
+    }
+
+    /// 透過の書き出し方。master で、選んだ種類で書き出せるものだけ
+    fn alpha_now(&self) -> Alpha {
+        let ok = self.preset_ref().is_some_and(|p| p.id == "master") && self.master.alphas().contains(&self.alpha);
+        if ok { self.alpha } else { Alpha::Black }
+    }
+
+    /// アルファマットを書き出せない理由（`args` で書き出す大きさから。書き出せるなら None）
+    fn matte_refused(&self, doc: &Doc, args: &[String]) -> Option<&'static str> {
+        let ((w, h), _) = self.result(doc, args);
+        lemonteavideo_render::export_tile_grid(args, w, h).map(|_| tr!("GPU のエンコーダーで 1 本の映像にできない大きさ (8192 まで) では、アルファマットを書き出せません"))
+    }
+
+    /// 書き出しに使う、透過の書き出し方
+    fn alpha_for(&self, doc: &Doc, args: &[String]) -> Alpha {
+        let a = self.alpha_now();
+        if a.is_matte() && self.matte_refused(doc, args).is_some() { Alpha::Black } else { a }
     }
 
     /// 今の設定の映像が、大きさ・コマの数・色の決まっている古い形式か
@@ -449,14 +529,21 @@ impl ExportUi {
                 return Some(tf!("{} で作れるのは {} までです", c.label(), name));
             }
         }
+        // ffmpeg の 1 枚の上限 (32K は、H.265 のタイルに分けた書き出しだけ)
+        if let Some(m) = self.own_master().filter(|_| !lemonteavideo_media::tile_encode::ffmpeg_can_mux(w, h)) {
+            return Some(tf!("{} で作れるのは {} までです", m.kind.label(), "16K"));
+        }
         z.larger_than(seq).then(|| tf!("{w}x{h}: タイムラインより大きいので選べません"))
     }
 
     /// 一覧・履歴に出す、形式の名前 (「legacy AVI」など)
     fn format_name(&self) -> String {
-        match self.preset_ref().and_then(presets::old_combo) {
-            Some(c) => format!("{} {}", Self::preset_id(self.preset), c.id().to_ascii_uppercase()),
-            None => Self::preset_id(self.preset).to_string(),
+        let id = Self::preset_id(self.preset);
+        match (self.preset_ref().and_then(presets::old_combo), self.own_master()) {
+            (Some(c), _) => format!("{id} {}", c.id().to_ascii_uppercase()),
+            (_, Some(m)) => format!("{id} {}", m.label()),
+            _ if self.is_vp9() => format!("{id} VP9"),
+            _ => id.to_string(),
         }
     }
 
@@ -496,9 +583,10 @@ impl ExportUi {
         if self.site_mode {
             return SITE_EXT;
         }
-        match self.preset_ref() {
-            Some(p) => p.extension,
-            None => &self.cf.ext,
+        match (self.own_master(), self.preset_ref()) {
+            (Some(m), _) => m.extension(),
+            (_, Some(p)) => p.extension,
+            _ => &self.cf.ext,
         }
     }
 
@@ -549,7 +637,7 @@ impl ExportUi {
             return;
         };
         if let Some(b) = presets::backends(p).into_iter().find(|b| presets::encoder_name(p, *b) == enc) {
-            self.backend = b;
+            self.set_encoder(b);
         }
     }
 
@@ -631,7 +719,8 @@ impl ExportUi {
         // CoreAudio AAC: 画面で選んだモード・ビットレート・品質（既定なら -b:a 320k だけで、前と同じ）
         let aac_extra = (ac == "aac_at").then(|| self.aac.to_args());
         let aac_extra: Option<Vec<&str>> = aac_extra.as_ref().map(|v| v.iter().map(|x| x.as_str()).collect());
-        presets::build_with(p, self.backend, (self.split > 0).then_some(self.split), Some(ac), aac_extra.as_deref().unwrap_or(extra))
+        let a = presets::build_with(p, self.encoder(), (self.split > 0).then_some(self.split), Some(ac), aac_extra.as_deref().unwrap_or(extra));
+        self.own_master().map_or(a.clone(), |m| m.apply(&a, self.alpha_now() == Alpha::Inside))
     }
 
     /// 形式「custom」の引数（コンテナ・映像・音声のエンコーダーと、それぞれの引数）。`with_audio` が false なら音声なし
@@ -677,7 +766,8 @@ impl ExportUi {
         });
         std::thread::spawn(move || {
             let ff = lemonteavideo_media::builder::find_ffmpeg();
-            let v: Vec<Vec<Backend>> = PRESETS.iter().map(|p| presets::available(&ff, p)).collect();
+            let vp9 = presets::find("web").map(|p| presets::variant(p, Combo::Vp9));
+            let v: Vec<Vec<Backend>> = PRESETS.iter().chain(vp9).map(|p| presets::available(&ff, p)).collect();
             *avail.lock().unwrap() = Some(v);
         });
         // custom で選べるコンテナ・エンコーダーの一覧
@@ -818,7 +908,9 @@ impl ExportUi {
     fn output_exists(&mut self) -> bool {
         let name = self.output.trim();
         if !self.exists.as_ref().is_some_and(|(n, t, _)| n == name && t.elapsed().as_secs_f64() < 1.0) {
-            self.exists = Some((name.to_string(), Instant::now(), !name.is_empty() && std::path::Path::new(name).is_file()));
+            let p = std::path::Path::new(name);
+            let matte = self.alpha_now().is_matte() && lemonteavideo_core::io::alpha_matte_path(p).is_file();
+            self.exists = Some((name.to_string(), Instant::now(), !name.is_empty() && (p.is_file() || matte)));
         }
         self.exists.as_ref().is_some_and(|e| e.2) && self.job.is_none()
     }
@@ -881,7 +973,7 @@ impl ExportUi {
             }
         }
         self.detect();
-        let avail: Option<Vec<Backend>> = self.avail.lock().unwrap().as_ref().map(|v| v.get(self.preset).cloned().unwrap_or_default());
+        let avail: Option<Vec<Backend>> = self.avail.lock().unwrap().as_ref().map(|v| v.get(self.avail_index()).cloned().unwrap_or_default());
         if avail.is_none() || self.caps.lock().unwrap().is_none() || self.vram.lock().unwrap().is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
@@ -912,9 +1004,9 @@ impl ExportUi {
         // legacy の AVI・MPG は、いつも CPU で作る）
         let on_cpu = self.preset_ref().and_then(presets::old_combo).is_some();
         if let Some(av) = avail.as_ref().filter(|_| !self.is_custom() && !self.audio_only() && !on_cpu) {
-            if !av.contains(&self.backend) {
+            if !av.contains(&self.encoder()) {
                 if let Some(b) = av.first() {
-                    self.backend = *b;
+                    self.set_encoder(*b);
                 }
             }
         }
@@ -944,9 +1036,8 @@ impl ExportUi {
                 ui.add(egui::ProgressBar::new(frac).show_percentage().text(format!("{} {}/{}", p.phase, p.frame, p.total_frames)));
                 // 経過・残り・速さは止めていた間を除く
                 let el = (job.started.elapsed().saturating_sub(job.pause.paused_for())).as_secs_f64();
-                if p.phase.starts_with(tr!("映像")) && frac > 0.01 {
-                    let rest = el / frac as f64 - el;
-                    ui.label(RichText::new(tf!("経過 {:.0} 秒、残り約 {:.0} 秒 ({:.1} fps)", el, rest, p.frame as f64 / el.max(0.001))).small());
+                if p.phase.starts_with(tr!("映像")) {
+                    ui.label(RichText::new(time_text(&p, &mut job.eta.lock().unwrap(), el)).small());
                 }
                 ui.horizontal(|ui| {
                     let (label, hint) = if paused { (tr!("再開"), tr!("一時停止した所から書き出しを続けます")) } else { (tr!("一時停止"), tr!("書き出しを一時停止します (映像はおよそ 1 秒以内に止まります)。止めている間も中止できます")) };
@@ -1039,21 +1130,23 @@ impl ExportUi {
                     ui.label(RichText::new(lemonteavideo_i18n::tr(self.preset_ref().map(|p| p.description).unwrap_or(CUSTOM_DESC))).small().weak());
                     ui.end_row();
                     self.combo_row(ui);
-                    if let Some(p) = self.preset_ref().filter(|p| presets::old_combo(p).is_some()) {
+                    self.master_rows(ui, doc);
+                    if self.own_master().is_some() {
+                    } else if let Some(p) = self.preset_ref().filter(|p| presets::old_combo(p).is_some()) {
                         ui.label(tr!("エンコーダー"));
                         ui.label(presets::backend_label(p, Backend::Cpu));
                         ui.end_row();
                     } else if let Some(p) = self.preset_ref().filter(|p| !presets::is_audio_only(p)) {
                         ui.label(tr!("エンコーダー"));
                         ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("backend").width(230.0).selected_text(presets::backend_label(p, self.backend)).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("backend").width(230.0).selected_text(presets::backend_label(p, self.encoder())).show_ui(ui, |ui| {
                                 for b in presets::backends(p) {
                                     let ok = avail.as_ref().is_none_or(|av| av.contains(&b));
                                     let label = presets::backend_label(p, b);
-                                    let resp = ui.add_enabled(ok, egui::Button::selectable(self.backend == b, label));
-                                    let resp = if b == Backend::Cpu && !ok { resp.on_disabled_hover_text(tr!("この ffmpeg には H.264 / H.265 の CPU エンコーダー (x264 / x265) が入っていません。AV1 (web) は CPU でも書き出せます")) } else { resp.on_disabled_hover_text(tr!("この PC では使えません")) };
+                                    let resp = ui.add_enabled(ok, egui::Button::selectable(self.encoder() == b, label));
+                                    let resp = if b == Backend::Cpu && !ok && !self.is_vp9() { resp.on_disabled_hover_text(tr!("この ffmpeg には H.264 / H.265 の CPU エンコーダー (x264 / x265) が入っていません。AV1 (web) は CPU でも書き出せます")) } else { resp.on_disabled_hover_text(tr!("この PC では使えません")) };
                                     if resp.clicked() {
-                                        self.backend = b;
+                                        self.set_encoder(b);
                                     }
                                 }
                             });
@@ -1066,7 +1159,7 @@ impl ExportUi {
                                     ui.colored_label(Pal::of(ui).warn(), tr!("この形式はこの PC で書き出せません。別の形式を選んでください"));
                                 }
                                 _ => {
-                                    if matches!(self.backend, Backend::Amf | Backend::Qsv) {
+                                    if matches!(self.encoder(), Backend::Amf | Backend::Qsv) && !self.is_vp9() {
                                         ui.label(RichText::new(tr!("画質の設定は NVENC に合わせた目安です")).small().weak());
                                     }
                                 }
@@ -1159,12 +1252,18 @@ impl ExportUi {
                             // 古い形式は 4:2:0 の 8 bpc だけ: 決まった形で押せなくする (選んだ値は残す)
                             // MPEG-2 は 4:2:2 も書ける (放送用の MXF など)
                             let half = old == Some(Codec::H262);
-                            let why = if half { tr!("この形式で書けるのは、4:2:0 か 4:2:2 の 8 bpc だけです") } else { tr!("この形式で書けるのは、4:2:0 の 8 bpc だけです") };
+                            // ProRes は種類で決まる
+                            let fixed = lemonteavideo_media::master::fixed_colors(&self.encoder_args());
+                            let why = match fixed {
+                                Some((c, _)) => &tf!("この種類の ProRes は、{} の 10 bpc に決まっています", c.short()),
+                                None if half => tr!("この形式で書けるのは、4:2:0 か 4:2:2 の 8 bpc だけです"),
+                                None => tr!("この形式で書けるのは、4:2:0 の 8 bpc だけです"),
+                            };
                             ui.label(tr!("色差"));
                             ui.horizontal(|ui| {
                                 let seq_c = doc.seq().settings.chroma;
-                                let fits = |c: lemonteavideo_core::Chroma| old.is_none() || half && c != lemonteavideo_core::Chroma::Yuv444;
-                                let mut now = if old.is_none() || half && fits(self.chroma.unwrap_or(seq_c)) { self.chroma } else if half { Some(lemonteavideo_core::Chroma::Yuv422) } else { Some(lemonteavideo_core::Chroma::Yuv420) };
+                                let fits = |c: lemonteavideo_core::Chroma| fixed.is_none() && (old.is_none() || half && c != lemonteavideo_core::Chroma::Yuv444);
+                                let mut now = if let Some((c, _)) = fixed { Some(c) } else if old.is_none() || half && fits(self.chroma.unwrap_or(seq_c)) { self.chroma } else if half { Some(lemonteavideo_core::Chroma::Yuv422) } else { Some(lemonteavideo_core::Chroma::Yuv420) };
                                 let was = now;
                                 ui.add_enabled_ui(fits(seq_c), |ui| ui.radio_value(&mut now, None, tf!("タイムライン ({})", seq_c.label())).on_disabled_hover_text(why));
                                 for c in lemonteavideo_core::Chroma::ALL {
@@ -1178,18 +1277,20 @@ impl ExportUi {
                             ui.label(tr!("ビット深度"));
                             ui.horizontal(|ui| {
                                 let seq_d = doc.seq().settings.bit_depth;
-                                let mut now = if old.is_some() { Some(lemonteavideo_core::BitDepth::Eight) } else { self.bit_depth };
-                                ui.add_enabled_ui(old.is_none(), |ui| {
+                                let free = old.is_none() && fixed.is_none();
+                                let mut now = if let Some((_, d)) = fixed { Some(d) } else if old.is_some() { Some(lemonteavideo_core::BitDepth::Eight) } else { self.bit_depth };
+                                ui.add_enabled_ui(free, |ui| {
                                     ui.radio_value(&mut now, None, tf!("タイムライン ({})", seq_d.label())).on_disabled_hover_text(why);
                                     for d in lemonteavideo_core::BitDepth::ALL {
                                         ui.radio_value(&mut now, Some(d), d.label()).on_hover_text(crate::labels::depth_hint(d)).on_disabled_hover_text(why);
                                     }
                                 });
-                                if old.is_none() {
+                                if free {
                                     self.bit_depth = now;
                                 }
                             });
                             ui.end_row();
+                            self.alpha_row(ui, doc);
                             ui.label(tr!("マルチパス"));
                             ui.vertical(|ui| match passes::fit(&self.encoder_args()).why_not() {
                                 Some(why) => {
@@ -1206,7 +1307,7 @@ impl ExportUi {
                                 ui.label("");
                                 ui.label(RichText::new(tr!("HDR を普通の明るさの色に直します")).small().weak());
                                 ui.end_row();
-                            } else if st.color_space.is_hdr() && self.bit_depth.unwrap_or(st.bit_depth) == lemonteavideo_core::BitDepth::Eight {
+                            } else if st.color_space.is_hdr() && fixed.is_none() && self.bit_depth.unwrap_or(st.bit_depth) == lemonteavideo_core::BitDepth::Eight {
                                 ui.label("");
                                 ui.colored_label(Pal::of(ui).warn(), lemonteavideo_i18n::tr(crate::labels::HDR_8BIT_NOTE));
                                 ui.end_row();
@@ -1370,7 +1471,7 @@ impl ExportUi {
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new(RichText::new(tr!("詳細")).strong()).id_salt("export-detail").default_open(false).show(ui, |ui| {
                             egui::Grid::new("export-detail").num_columns(2).min_col_width(LABEL_W).spacing([12.0, 8.0]).show(ui, |ui| {
-                        if self.preset_ref().is_some_and(|p| p.split_encode) && self.backend == Backend::Nvenc && !audio_only {
+                        if self.preset_ref().is_some_and(|p| p.split_encode) && self.own_master().is_none() && self.backend == Backend::Nvenc && !audio_only {
                             ui.label(tr!("分割エンコード"));
                             // GPU の NVENC の数を確かめてから、使える分割の数だけ出す (足りない数を指定してもドライバーが黙って減らすため)
                             let nv = self.nvenc.lock().unwrap().clone();
@@ -1402,6 +1503,11 @@ impl ExportUi {
                                 }
                             });
                             ui.end_row();
+                            if self.alpha_now().is_matte() {
+                                ui.label("");
+                                ui.label(RichText::new(tr!("本体とアルファマットの両方を、この数に分けます")).small().weak());
+                                ui.end_row();
+                            }
                         }
                         ui.label("");
                         ui.checkbox(&mut self.use_proxy, tr!("プロキシから書き出す (低品質・確認用・速い)")).on_hover_text(tr!("プロキシのない素材は元素材から書き出します"));
@@ -1507,20 +1613,21 @@ impl ExportUi {
                             .on_hover_text(tr!("解析していない所は補正なしで書き出されます。クリップを選んでインスペクターの「解析する」で解析してください"));
                     }
                     let chroma = self.chroma.unwrap_or(doc.seq().settings.chroma);
+                    // (VP9 の 4:4:4 は作れるが、web では再生できない機器が多いので、AV1 と同じく 4:2:0 だけにする)
                     let av1_444 = chroma != lemonteavideo_core::Chroma::Yuv420
                         && match self.preset_ref() {
-                            Some(p) => p.args.iter().any(|a| a.contains("av1")),
+                            Some(p) => p.id == "web",
                             // custom: 書き出しの側で止める AV1 (NVENC) だけ（ほかの AV1 のエンコーダーは 4:4:4 なども受け取る）
                             None => self.encoder_args().iter().any(|a| a == "av1_nvenc"),
                         };
                     if av1_444 && self.is_custom() {
                         ui.colored_label(Pal::of(ui).warn(), tf!("AV1 (NVENC) は {} に対応していません。4:2:0 にするか、ほかのエンコーダーを選んでください", chroma.short()));
                     } else if av1_444 {
-                        ui.colored_label(Pal::of(ui).warn(), tf!("AV1 (web) は {} に対応していません。4:2:0 にするか master を選んでください", chroma.short()));
+                        ui.colored_label(Pal::of(ui).warn(), tf!("{} (web) は {} に対応していません。4:2:0 にするか master を選んでください", if self.is_vp9() { "VP9" } else { "AV1" }, chroma.short()));
                     } else if chroma != lemonteavideo_core::Chroma::Yuv420 && id == "legacy" && self.old_codec().is_none() {
                         ui.colored_label(Pal::of(ui).warn(), tf!("H.264 の {} は再生できる環境が限られます (レガシー向けなら 4:2:0 を推奨)", chroma.short()));
                     }
-                    let no_encoder = !self.custom && !self.is_custom() && !self.audio_only() && self.preset_ref().and_then(presets::old_combo).is_none() && avail.as_ref().is_some_and(|av| !av.contains(&self.backend));
+                    let no_encoder = !self.custom && !self.is_custom() && !self.audio_only() && self.own_master().is_none() && self.preset_ref().and_then(presets::old_combo).is_none() && avail.as_ref().is_some_and(|av| !av.contains(&self.encoder()));
                     // custom: 組み合わせを実際に書き出して確かめる（合わなければ書き出さない）
                     let custom_check = self.is_custom().then(|| {
                         let pending = self.cf.video.is_none() && !self.custom;
@@ -1590,7 +1697,8 @@ impl ExportUi {
         let mut rows: Vec<(&str, String)> = Vec::new();
         let fmt = match self.preset_ref() {
             Some(p) if presets::is_audio_only(p) => tf!("{} (音声のみ)", p.id),
-            Some(p) => format!("{}  {}", self.format_name(), presets::backend_label(p, if presets::old_combo(p).is_some() { Backend::Cpu } else { self.backend })),
+            Some(_) if self.own_master().is_some() => self.format_name(),
+            Some(p) => format!("{}  {}", self.format_name(), presets::backend_label(p, if presets::old_combo(p).is_some() { Backend::Cpu } else { self.encoder() })),
             None => {
                 let name = self.cf.video.as_deref().unwrap_or("AV1");
                 let video = self.cf.codec().map_or(name.to_string(), |c| format!("{} ({name})", c.label()));
@@ -1607,6 +1715,11 @@ impl ExportUi {
             let (name, size) = (crate::labels::resolution_label(w, h), format!("{w}x{h}"));
             let size = if name == size { size } else { format!("{name} ({size})") };
             rows.push((tr!("映像"), format!("{size}  {}\n{}  {}", crate::labels::fps_label(fps), chroma.short(), depth.label()) + &if passes::wanted(&args) { format!("\n{}", tr!("マルチパス")) } else { String::new() }));
+        }
+        match self.alpha_for(doc, &args) {
+            Alpha::Black => {}
+            Alpha::Inside => rows.push((tr!("透過"), tr!("動画の中に入れる").into())),
+            _ => rows.push((tr!("透過"), tr!("アルファマットを別のファイルに出す").into())),
         }
         if !audio_only && st.vr.is_vr() {
             let holds = lemonteavideo_media::vr::can_hold(self.extension());
@@ -1723,12 +1836,108 @@ impl ExportUi {
         }
     }
 
+    /// master の「種類」: H.265・ProRes・FFV1 と、ProRes・FFV1 の設定
+    fn master_rows(&mut self, ui: &mut egui::Ui, doc: &Doc) {
+        if self.preset_ref().is_none_or(|p| p.id != "master") {
+            return;
+        }
+        let was = self.extension().to_string();
+        let ((w, h), fps) = self.result(doc, &self.encoder_args());
+        let m = &mut self.master;
+        ui.label(tr!("種類"));
+        open_for_shot(ui, &self.open_list, "master-kind");
+        egui::ComboBox::from_id_salt("master-kind").width(300.0).selected_text(m.kind.label()).show_ui(ui, |ui| {
+            for k in Kind::ALL {
+                ui.selectable_value(&mut m.kind, k, k.label());
+            }
+        });
+        ui.end_row();
+        ui.label("");
+        ui.add(egui::Label::new(RichText::new(m.kind.hint()).small().weak()).wrap());
+        ui.end_row();
+        if m.kind == Kind::Prores {
+            ui.label("");
+            open_for_shot(ui, &self.open_list, "master-prores");
+            egui::ComboBox::from_id_salt("master-prores").width(300.0).selected_text(m.prores.label()).show_ui(ui, |ui| {
+                for p in Prores::ALL {
+                    let c = if p.is_444() { "4:4:4" } else { "4:2:2" };
+                    ui.selectable_value(&mut m.prores, p, tf!("{} ({c}、約 {})", p.label(), rate_text(p.estimate((w, h), fps.as_f64()))));
+                }
+            });
+            ui.end_row();
+            let mbps = m.prores.estimate((w, h), fps.as_f64());
+            ui.label("");
+            ui.label(RichText::new(tf!("この大きさでは約 {} (1 分で約 {:.1} GB)", rate_text(mbps), mbps * 60.0 / 8000.0)).small().weak());
+            ui.end_row();
+        }
+        if m.kind != Kind::Hevc {
+            ui.label(tr!("エンコーダー"));
+            egui::ComboBox::from_id_salt("master-place").width(230.0).selected_text(m.place.label()).show_ui(ui, |ui| {
+                for p in Place::ALL {
+                    ui.selectable_value(&mut m.place, p, p.label());
+                }
+            });
+            ui.end_row();
+        }
+        if self.extension() != was {
+            self.set_output_extension();
+        }
+    }
+
+    /// 「透過」: 黒い背景・動画の中に入れる・アルファマットを別のファイルに（master だけ）
+    fn alpha_row(&mut self, ui: &mut egui::Ui, doc: &Doc) {
+        if self.preset_ref().is_none_or(|p| p.id != "master") {
+            return;
+        }
+        let args = self.encoder_args();
+        let (now, refused, alphas) = (self.alpha_for(doc, &args), self.matte_refused(doc, &args), self.master.alphas());
+        let mut new = now;
+        ui.label(tr!("透過"));
+        ui.vertical(|ui| {
+            ui.radio_value(&mut new, Alpha::Black, tr!("使わない (黒い背景)")).on_hover_text(tr!("何も置いていない所・半透明の所は、黒い背景に重ねます"));
+            ui.add_enabled_ui(alphas.contains(&Alpha::Inside), |ui| {
+                ui.radio_value(&mut new, Alpha::Inside, tr!("動画の中に入れる"))
+                    .on_hover_text(tr!("透過を持てる動画として書き出します。ほかの映像の上に、そのまま重ねられます"))
+                    .on_disabled_hover_text(tr!("動画の中に透過を入れられるのは、ProRes 4444・4444 XQ と FFV1 だけです"));
+            });
+            ui.add_enabled_ui(alphas.contains(&Alpha::MatteOnBlack) && refused.is_none(), |ui| {
+                let on = now.is_matte();
+                let r = ui
+                    .radio(on, tr!("アルファマットを別のファイルに出す"))
+                    .on_hover_text(tr!("本体と同時に、黒い背景に白いシルエットの動画「名前.alpha.mov」を、同じ設定で書き出します。2 つを同じフォルダに置いて一緒にグループにすると、透明になります"))
+                    .on_disabled_hover_text(refused.unwrap_or(tr!("この種類は、動画の中に透過を入れられます")));
+                if r.clicked() && !on {
+                    new = Alpha::Matte;
+                }
+            });
+            if now.is_matte() {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new(tr!("本体の色")).small());
+                    ui.radio_value(&mut new, Alpha::Matte, tr!("透過を掛ける前のまま")).on_hover_text(tr!("アルファマットと合わせたときに、半透明の縁が黒ずみません。ほかの編集ソフトに渡すときも、こちらを選びます"));
+                    ui.radio_value(&mut new, Alpha::MatteOnBlack, tr!("黒い背景に重ねる")).on_hover_text(tr!("透過を使わないときと同じ絵なので、そのままでも見られます。このアプリで組にすると、半透明の所も元どおりに重なります"));
+                });
+                if now == Alpha::Matte {
+                    ui.add(egui::Label::new(RichText::new(tr!("本体だけを見ると、縁がギザギザで、フェードが効いていないように見えます。アルファマットと合わせると、元どおりになります")).small().weak()).wrap());
+                }
+                let name = lemonteavideo_core::io::alpha_matte_path(std::path::Path::new(self.output.trim()));
+                ui.add(egui::Label::new(RichText::new(tf!("一緒に書き出すファイル: {}", name.file_name().unwrap_or_default().to_string_lossy())).small().weak()).wrap());
+            } else if let Some(why) = refused.filter(|_| self.alpha_now().is_matte()) {
+                ui.add(egui::Label::new(RichText::new(why).small().weak()).wrap());
+            }
+        });
+        ui.end_row();
+        if new != now {
+            self.alpha = new;
+        }
+    }
+
     /// 解像度を、選べる範囲に戻す: タイムラインより大きければタイムラインに、プリセットの上限（legacy は 2K）を超えていればその上限に
     fn limit_size(&mut self, seq: (u32, u32)) {
         let old = self.old_codec();
         let best = Size::default_for(self.preset_ref());
-        // 選べる中で、いちばん近いもの: 形式の既定 (上限) → タイムラインのまま
-        if let Some(z) = [self.size, best, Size::Sequence].into_iter().find(|z| self.size_refused(*z, seq, old).is_none()) {
+        // 選べる中で、いちばん近いもの: 形式の既定 (上限) → タイムラインのまま → 大きい順
+        if let Some(z) = [self.size, best, Size::Sequence].into_iter().chain(Size::NAMED.into_iter().rev()).find(|z| self.size_refused(*z, seq, old).is_none()) {
             self.size = z;
         }
     }
@@ -1760,6 +1969,7 @@ impl ExportUi {
         };
         let ((pw, ph), fps) = self.result(doc, &args);
         let label = format!("{} → {} ({})", seq.name, file_name(&self.output), self.format_name());
+        let alpha = self.alpha_for(doc, &args);
         let s = JobSettings {
             timeline_id: seq.id.clone(),
             output: PathBuf::from(self.output.trim()),
@@ -1776,6 +1986,7 @@ impl ExportUi {
                 audio_only: self.audio_only(),
                 frame_rate: self.out_fps(doc),
                 sdr: self.to_sdr(),
+                alpha: alpha.id().into(),
             },
             timeline_name: seq.name.clone(),
             duration: range.map(|(a, b)| b - a).unwrap_or(doc.duration()),
@@ -1839,7 +2050,7 @@ impl ExportUi {
             }
             *r2.lock().unwrap() = Some(r);
         });
-        self.job = Some(Job { post, progress, cancel, pause, result, output, started: Instant::now(), timeline_id, doc_id: doc.id });
+        self.job = Some(Job { post, progress, cancel, pause, result, output, started: Instant::now(), eta: Mutex::default(), timeline_id, doc_id: doc.id });
         self.last_message = None;
     }
 
@@ -2630,6 +2841,45 @@ mod tests {
         assert_eq!(leave_auto((true, Some(Yuv444), Some(Ten)), before, set), (false, Some(Yuv444), Some(Ten)));
     }
 
+    /// master の種類: はじめは H.265 の MOV。FFV1 だけ MKV。ProRes は色差とビット深度が決まり、NVENC の設定は出ない
+    #[test]
+    fn master_kinds() {
+        let (seq, big) = ((7680, 4320), (30720, 17280));
+        let mut u = ExportUi { output: "D:/a/b.mov".into(), ..Default::default() };
+        assert_eq!((u.preset_ref().unwrap().id, u.extension(), u.format_name().as_str(), u.own_master()), ("master", "mov", "master", None));
+        assert!(u.encoder_args().contains(&"hevc_nvenc".to_string()) && u.size_refused(Size::Sequence, big, None).is_none());
+        for (id, ext, name, enc) in [
+            ("prores-hq", "mov", "master ProRes 422 HQ", "prores_ks_vulkan"),
+            ("prores-4444xq", "mov", "master ProRes 4444 XQ", "prores_ks_vulkan"),
+            ("ffv1", "mkv", "master FFV1", "ffv1_vulkan"),
+        ] {
+            u.select_preset(&format!("master:{id}"));
+            let a = u.encoder_args();
+            assert_eq!((u.extension(), u.format_name().as_str()), (ext, name));
+            assert!(a.contains(&enc.to_string()) && a.contains(&"-c:a".to_string()) && !a.iter().any(|x| x.contains("nvenc")), "{a:?}");
+            assert!(passes::fit(&a).why_not().is_some());
+            // 32K のタイムラインは、1 枚の絵の上限を超えるので 8K までに
+            assert!(u.size_refused(Size::Sequence, seq, None).is_none() && u.size_refused(Size::Sequence, big, None).unwrap().contains("16K"));
+            u.limit_size(big);
+            assert_eq!(u.size, Size::Uhd8k);
+        }
+        u.no_audio = true;
+        assert!(u.encoder_args().ends_with(&["-an".into()]));
+        // 透過: 種類で書き出せないものを選んでいたら、黒い背景に (選んだ値は残す)
+        u.select_preset("master:prores-4444:inside");
+        assert!(u.alpha_now() == Alpha::Inside && u.encoder_args().windows(2).any(|a| a == ["-alpha_bits", "16"]));
+        u.select_preset("master:prores-hq");
+        assert!(u.alpha_now() == Alpha::Black && u.encoder_args().windows(2).any(|a| a == ["-alpha_bits", "0"]));
+        u.select_preset("master:hevc:matte");
+        assert_eq!(u.alpha_now(), Alpha::Matte);
+        u.select_preset("web");
+        assert_eq!(u.alpha_now(), Alpha::Black);
+        // ほかのプリセットには効かない
+        u.select_preset("web");
+        assert_eq!((u.own_master(), u.extension()), (None, "webm"));
+        assert_eq!((rate_text(880.4), rate_text(7040.0)), ("880 Mbps".into(), "7.0 Gbps".into()));
+    }
+
     /// legacy の種類: AVI は 480 の 30 fps、MPG は 240 の 30 fps まで。大きさは昔の機器で再生できるものに
     #[test]
     fn legacy_kinds_have_their_limits() {
@@ -2666,6 +2916,26 @@ mod tests {
         u.preset = at("master");
         u.format_changed(prev);
         assert_eq!(u.size, Size::P360);
+    }
+
+    /// web の種類: はじめは AV1。VP9 で選んだエンコーダーは、ほかの形式に持ち越さない
+    #[test]
+    fn web_vp9_keeps_its_own_encoder() {
+        let mut u = ExportUi { backend: Backend::Nvenc, ..Default::default() };
+        u.select_preset("web");
+        assert_eq!((u.web, u.is_vp9(), u.encoder(), u.format_name().as_str(), u.extension()), (Combo::Webm, false, Backend::Nvenc, "web", "webm"));
+        let video = |u: &ExportUi| u.setting_args(true).iter().skip_while(|a| *a != "-c:v").nth(1).cloned().unwrap();
+        assert_eq!(video(&u), "av1_nvenc");
+        u.select_preset("web:vp9");
+        assert_eq!((u.is_vp9(), u.encoder(), u.format_name().as_str(), u.extension(), video(&u).as_str()), (true, Backend::Qsv, "web VP9", "webm", "vp9_qsv"));
+        u.select_encoder("libvpx-vp9");
+        assert_eq!((u.encoder(), u.backend, video(&u).as_str()), (Backend::Cpu, Backend::Nvenc, "libvpx-vp9"));
+        // 使えるエンコーダーは、AV1 と VP9 で別に調べたもの
+        assert_eq!(u.avail_index(), PRESETS.len());
+        u.select_preset("master");
+        assert_eq!((u.is_vp9(), u.encoder(), video(&u).as_str()), (false, Backend::Nvenc, "hevc_nvenc"));
+        u.select_preset("web:webm");
+        assert_eq!((u.encoder(), video(&u).as_str(), PRESETS[u.avail_index()].id), (Backend::Nvenc, "av1_nvenc", "web"));
     }
 
     /// custom: コンテナを選ぶと、入れられない映像・音声を、入れられる標準のものに替える。古い形式の大きさの上限

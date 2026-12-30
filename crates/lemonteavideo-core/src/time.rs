@@ -179,7 +179,7 @@ impl Div for Rational {
 impl Neg for Rational {
     type Output = Rational;
     fn neg(self) -> Rational {
-        Rational { num: -self.num, den: self.den }
+        Rational { num: self.num.checked_neg().unwrap_or(i64::MAX), den: self.den }
     }
 }
 

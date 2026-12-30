@@ -26,7 +26,7 @@ fn info(w: u32, h: u32) -> MediaInfo {
             color_space: None,
             scan: None,
             sample_aspect: None, hdr: None,
-            vr: Default::default(), turn: Default::default(),
+            vr: Default::default(), turn: Default::default(), fill: None,
         }),
         audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
     }

@@ -98,6 +98,8 @@ pub struct Prefs {
     /// プレビューの背景（透明な所・クリップのない所）を市松模様にする。オフは黒。タイムライン（既定は黒）と、グループ・マルチカメラを開いているとき（既定は市松模様）で別々
     pub checker_timeline: bool,
     pub checker_group: bool,
+    /// プレビューを、タイムライン設定の解像度を超えて、表示の大きさまで細かく描く（オフ (既定) なら、タイムライン設定の解像度まで = 書き出した動画と同じ細かさ）
+    pub preview_over_timeline: bool,
     /// 16K・32K の動画と、その解像度のものがあるプロジェクトを読み込む（ベータ。既定はどちらもオフ。`lemonteavideo_media::large` が設定ファイルから読む）
     pub load_16k: bool,
     pub load_32k: bool,
@@ -107,6 +109,8 @@ pub struct Prefs {
     pub auto_proxy: bool,
     /// `auto_proxy` のとき、インターレースの素材も作る（インターレース解除の設定が決まってから。既定はオフ）
     pub auto_proxy_interlaced: bool,
+    /// アニメーションの作画の、線・色などの設定
+    pub draw: crate::draw::Settings,
     /// 初めて起動したときに選んだ使い方（`Experience::as_str`。空ならまだ選んでいない: 起動時に選ぶ画面を出す。環境設定の初期化で空に戻る）
     pub experience: String,
     /// ほかの機能（変換など）が同じファイルに書いた項目。保存しても消さない
@@ -120,7 +124,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: "360".into(), proxy_audio: "compressed".into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), others: Default::default() }
+        Prefs { preview_over_timeline: false, proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: "360".into(), proxy_audio: "compressed".into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), draw: Default::default(), others: Default::default() }
     }
 }
 

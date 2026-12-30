@@ -24,9 +24,14 @@ fn fonts() -> &'static usvg::FontdbResolver {
 /// SVG のファイルを読む
 pub fn load(path: &Path) -> Result<usvg::Tree> {
     let data = std::fs::read(path)?;
-    let opt = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), ..Default::default() };
+    parse(&data, path.parent()).map_err(|e| MediaError::Other(format!("{} ({e})", tf!("SVG を読めません: {}", path.display()))))
+}
+
+/// SVG の中身を読む。`dir` は、中で指すほかのファイルのあるフォルダ（None なら読まない）
+pub fn parse(data: &[u8], dir: Option<&Path>) -> std::result::Result<usvg::Tree, usvg::Error> {
+    let opt = usvg::Options { resources_dir: dir.map(Path::to_path_buf), ..Default::default() };
     let resolvers = usvg::Resolvers { font: fonts(), ..Default::default() };
-    usvg::Tree::from_data(&data, &opt, &resolvers).map_err(|e| MediaError::Other(format!("{} ({e})", tf!("SVG を読めません: {}", path.display()))))
+    usvg::Tree::from_data(data, &opt, &resolvers)
 }
 
 /// 素材としての大きさ（画素）。`width`・`height` がなければ `viewBox` の大きさ（FFmpeg はこのとき 100x100 とする）。

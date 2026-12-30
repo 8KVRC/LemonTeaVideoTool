@@ -74,6 +74,14 @@ pub struct JobSettings {
     pub channels: u32,
 }
 
+impl JobSettings {
+    /// 書き出すファイル（アルファマットも出すときは、それも）
+    fn files(&self) -> Vec<PathBuf> {
+        let matte = matches!(&self.kind, JobKind::Normal { alpha, .. } if lemonteavideo_media::master::Alpha::by_id(alpha).is_ok_and(|a| a.is_matte()));
+        [Some(self.output.clone()), matte.then(|| lemonteavideo_core::io::alpha_matte_path(&self.output))].into_iter().flatten().collect()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobKind {
@@ -94,6 +102,9 @@ pub enum JobKind {
         /// HDR・広い色域のタイムラインを SDR にする（legacy）
         #[serde(default)]
         sdr: bool,
+        /// 透過の書き出し方 (`master::Alpha::id`。空なら黒い背景)
+        #[serde(default)]
+        alpha: String,
     },
     /// 動画サイト向け（`sites::Options::parse` の形: 「サイト,premium,short,hq,noaudio」）
     Site { options: String },
@@ -262,6 +273,7 @@ fn run_inner(
         gpu: None,
         frame_rate: None,
         sdr: false,
+        alpha: Default::default(),
     };
     let mut post_info = lemonteavideo_plugin::ltv::ExportInfo {
         output: s.output.clone(),
@@ -288,7 +300,8 @@ fn run_inner(
         pause.wait(cancel);
     };
     let r = match &s.kind {
-        JobKind::Normal { encoder_args, range, size, use_proxy, chroma, bit_depth, chapters, frame_rate, sdr, .. } => {
+        JobKind::Normal { encoder_args, range, size, use_proxy, chroma, bit_depth, chapters, frame_rate, sdr, alpha, .. } => {
+            spec.alpha = lemonteavideo_media::master::Alpha::by_id(alpha).unwrap_or_default();
             spec.frame_rate = *frame_rate;
             spec.sdr = *sdr;
             spec.encoder_args = encoder_args.clone();
@@ -428,17 +441,17 @@ impl Listing {
 /// 待っているもの・書き出し中のものの保存先（同じ保存先に番号を付けるため）
 pub fn taken_outputs() -> Vec<PathBuf> {
     /// 名前 → (更新日時と大きさ, 待っているものの保存先)。変わったファイルだけ読み直す
-    static SEEN: Mutex<std::collections::BTreeMap<PathBuf, (Stamp, Option<PathBuf>)>> = Mutex::new(std::collections::BTreeMap::new());
+    static SEEN: Mutex<std::collections::BTreeMap<PathBuf, (Stamp, Vec<PathBuf>)>> = Mutex::new(std::collections::BTreeMap::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let files = files();
     seen.retain(|p, _| files.iter().any(|(q, _)| q == p));
     for (p, st) in files {
         if seen.get(&p).is_none_or(|(s, _)| *s != st) {
-            let out = read(&p).filter(|j| j.waiting()).map(|j| j.settings.output);
+            let out = read(&p).filter(|j| j.waiting()).map(|j| j.settings.files()).unwrap_or_default();
             seen.insert(p, (st, out));
         }
     }
-    seen.values().filter_map(|(_, o)| o.clone()).collect()
+    seen.values().flat_map(|(_, o)| o.clone()).collect()
 }
 
 /// 1 件を書く（一時ファイルから置き換え）
@@ -486,7 +499,7 @@ pub fn unique_output(want: &Path, taken: &[PathBuf]) -> PathBuf {
                 None => format!("{stem} ({n})"),
             })
         })
-        .find(|p| !taken.contains(&key(p)) && !p.exists())
+        .find(|p| !taken.contains(&key(p)) && !p.exists() && !lemonteavideo_core::io::alpha_matte_path(p).exists())
         .unwrap_or_else(|| want.to_path_buf())
 }
 
@@ -535,7 +548,14 @@ mod tests {
         assert!(old.in_queue() && !old.direct && old.finished.is_empty());
         // 1.0.0 で入れたもの (HDR を SDR にする項目がない) は、今までどおりに書き出す
         let kind: JobKind = serde_json::from_str(r#"{"kind":"normal","encoder_args":["-c:v","h264_nvenc"],"range":null,"size":[1920,1080],"use_proxy":false,"chroma":null,"bit_depth":null,"chapters":true,"audio_only":false,"frame_rate":null}"#).unwrap();
-        assert!(matches!(kind, JobKind::Normal { sdr: false, chapters: true, size: Some((1920, 1080)), .. }));
+        assert!(matches!(&kind, JobKind::Normal { sdr: false, chapters: true, size: Some((1920, 1080)), alpha, .. } if alpha.is_empty()));
+        // アルファマットも出すときは、ファイルが 2 つ
+        let of = |alpha: &str| {
+            let JobKind::Normal { encoder_args, range, size, use_proxy, chroma, bit_depth, chapters, audio_only, frame_rate, sdr, .. } = kind.clone() else { unreachable!() };
+            let kind = JobKind::Normal { encoder_args, range, size, use_proxy, chroma, bit_depth, chapters, audio_only, frame_rate, sdr, alpha: alpha.into() };
+            JobSettings { kind, output: "C:/x/a.mov".into(), ..j.settings.clone() }.files()
+        };
+        assert_eq!((of("").len(), of("inside").len(), of("matte")), (1, 1, vec![PathBuf::from("C:/x/a.mov"), PathBuf::from("C:/x/a.alpha.mov")]));
         let h = QueueJob { history: true, ..j };
         assert!(!h.waiting() && !h.in_queue());
         assert_eq!(now_label().len(), "2026-12-22 15:30".len());

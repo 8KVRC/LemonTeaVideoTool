@@ -18,12 +18,16 @@ members = [
     "crates/lemonteavideo-ui",
     "crates/lemonteavideo-plugin",
     "crates/lemonteavideo-plugin-testkit",
+    "crates/lemonteavideo-song",
+    "crates/lemonteavideo-sound",
+    "crates/lemonteavideo-daw",
+    "crates/lemonteavideo-link",
     "plugins/ltv-samples",
 ]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.1.0"
 edition = "2024"
 license = "Unlicense"
 authors = ["LemonKaju"]
@@ -34,6 +38,7 @@ lemonteavideo-i18n = { path = "crates/lemonteavideo-i18n" }
 lemonteavideo-core = { path = "crates/lemonteavideo-core" }
 lemonteavideo-sync = { path = "crates/lemonteavideo-sync" }
 lemonteavideo-media = { path = "crates/lemonteavideo-media" }
+lemonteavideo-link = { path = "crates/lemonteavideo-link" }
 lemonteavideo-render = { path = "crates/lemonteavideo-render" }
 lemonteavideo-playback = { path = "crates/lemonteavideo-playback" }
 # CUDA・Vulkan の文字起こしは使う側 (editor・cli・mcp) の機能 cuda・vulkan で入れる (既定はどちらも入る)。
@@ -41,8 +46,11 @@ lemonteavideo-playback = { path = "crates/lemonteavideo-playback" }
 lemonteavideo-transcribe = { path = "crates/lemonteavideo-transcribe", default-features = false }
 lemonteavideo-ui = { path = "crates/lemonteavideo-ui" }
 lemonteavideo-plugin = { path = "crates/lemonteavideo-plugin" }
+lemonteavideo-song = { path = "crates/lemonteavideo-song" }
+lemonteavideo-sound = { path = "crates/lemonteavideo-sound" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# float_roundtrip: 小数を、書いたときとまったく同じ値に読む (なしだと、保存して開くたびに、最後の桁が変わることがある)
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 thiserror = "2"
 # ZIP の検査の値 (CRC-32)。HDD を読む速さの足を引っ張らないように、CPU の命令で計算するもの
 crc32fast = "1.5"

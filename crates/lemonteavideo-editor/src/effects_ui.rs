@@ -7,6 +7,7 @@ use crate::state::Doc;
 use eframe::egui::{self, Color32, RichText};
 use lemonteavideo_core::command::Command;
 use lemonteavideo_core::effects::{BlendMode, EffectKind, KINDS, TEXT_SHOWS, ValueKind, VideoEffect, key_index, key_spec, next_id};
+use lemonteavideo_core::name::Name;
 use lemonteavideo_core::keyframe::{Param, pack_rgba, unpack_rgba};
 use lemonteavideo_core::{Clip, ClipSource};
 
@@ -46,7 +47,7 @@ pub fn set_show(doc: &mut Doc, clip_id: &str, show: Option<usize>) -> Result<Str
             match list.iter_mut().find(|e| e.kind == EffectKind::TextShow) {
                 Some(e) => {
                     ["show_in", "show_out", "in_secs", "out_secs"].iter().for_each(|n| e.set(n, new.get(n)));
-                    e.off = false;
+                    (e.off, e.own) = (false, [None; 2]);
                 }
                 None => list.push(new),
             }
@@ -55,6 +56,63 @@ pub fn set_show(doc: &mut Doc, clip_id: &str, show: Option<usize>) -> Result<Str
     };
     doc.apply(Command::SetClipEffects { timeline_id: doc.seq_id.clone(), clip_id: clip_id.into(), effects: list })?;
     Ok(msg)
+}
+
+/// 文字のクリップに、自作の文字の出し方・消し方 `n`（登録したものなら、プロジェクトに写す）を、登場と退場の両方に付ける。
+/// もう付いていれば、種類・長さ・重なりだけを入れ替える。知らせる文を返す（1 回の「元に戻す」で戻る）
+pub fn set_own(doc: &mut Doc, clip_id: &str, n: Name) -> Result<String, String> {
+    let Some((ti, ci)) = doc.seq().find_clip(clip_id) else { return Err(tr!("クリップがありません").into()) };
+    let c = doc.seq().tracks[ti].clips[ci].clone();
+    let name = crate::own_tr::label(n);
+    let ClipSource::Text { text, .. } = &c.source else { return Err(tf!("「{name}」は文字のクリップに付けてください")) };
+    let secs = crate::own_tr::secs(&doc.editor.project, n).ok_or_else(|| tf!("自作の「{name}」が、一覧にありません"))?;
+    let mark = doc.editor.undo_mark();
+    let n = doc.adopt(n)?;
+    let mut list = c.effects.clone();
+    let old = list.iter().position(|e| e.kind == EffectKind::TextShow);
+    let unit = old.map_or(0.0, |i| list[i].get("unit"));
+    let new = VideoEffect::own_show(n, secs, pieces(text, unit), next_id(&list));
+    match old {
+        Some(i) => {
+            ["show_in", "show_out", "in_secs", "out_secs", "spread"].iter().for_each(|k| list[i].set(k, new.get(k)));
+            (list[i].own, list[i].off) = (new.own, false);
+        }
+        None => list.push(new),
+    }
+    let r = doc.apply(Command::SetClipEffects { timeline_id: doc.seq_id.clone(), clip_id: clip_id.into(), effects: list });
+    doc.editor.join_undo(mark);
+    r?;
+    Ok(tf!("「{name}」を登場と退場に付けました (長さ・順番・重なりは、インスペクターの「エフェクト」で変えられます)"))
+}
+
+/// エフェクト `i` の登場（`side` が 0）か退場（1）だけを、自作のもの `n` にする。長さは、描いたとおりの速さに
+fn take_own(doc: &mut Doc, clip: &Clip, mut list: Vec<VideoEffect>, i: usize, side: usize, n: Name) -> Result<(), String> {
+    let ClipSource::Text { text, .. } = &clip.source else { return Ok(()) };
+    let secs = crate::own_tr::secs(&doc.editor.project, n).ok_or_else(|| tf!("自作の「{}」が、一覧にありません", crate::own_tr::label(n)))?;
+    let mark = doc.editor.undo_mark();
+    let n = doc.adopt(n)?;
+    let e = &mut list[i];
+    let new = VideoEffect::own_show(n, secs, pieces(text, e.get("unit")), 0);
+    let (show, len) = [("show_in", "in_secs"), ("show_out", "out_secs")][side];
+    e.set(show, 0.0);
+    e.set(len, new.get(len));
+    // 重なりは、登場と退場で同じ値を使う
+    if e.own[1 - side].is_none() {
+        e.set("spread", new.get("spread"));
+    }
+    e.own[side] = Some(n);
+    let r = doc.apply(Command::SetClipEffects { timeline_id: doc.seq_id.clone(), clip_id: clip.id.clone(), effects: list });
+    doc.editor.join_undo(mark);
+    r.map(|_| ())
+}
+
+/// 文字の、動くまとまりの数（`unit` は、1 文字 / 単語 / 行）
+fn pieces(text: &str, unit: f64) -> usize {
+    match unit.round() as i32 {
+        1 => text.split_whitespace().count(),
+        2 => text.lines().filter(|l| !l.trim().is_empty()).count(),
+        _ => text.chars().filter(|c| !c.is_whitespace()).count(),
+    }
 }
 
 /// 文字のクリップに歌詞のスタイルを当てる（`lemonteavideo_core::text_looks`。1 回の取り消しで戻る）
@@ -132,6 +190,11 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
     }
     // 文字の出し方・消し方（文字のクリップだけ）: 登場と退場に 1 回で付ける
     let mut show = None;
+    let mut own = None;
+    if is_text {
+        crate::own_tr::beside(doc.path.as_deref());
+    }
+    let owns = if is_text { crate::own_tr::entries(&doc.editor.project, crate::own_tr::Sort::Text) } else { Vec::new() };
     if is_text {
         ui.menu_button(tr!("文字の出し方・消し方"), |ui| {
             ui.label(RichText::new(tr!("登場と退場の動きを、まとめて付けます (もう付いていれば入れ替えます)。種類と長さは、付けたあとに別々に変えられます")).small().weak());
@@ -141,6 +204,16 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
                 }
                 if ui.button(lemonteavideo_i18n::tr(s.label)).on_hover_text(crate::fx_ui::show_hint(i)).clicked() {
                     show = Some(Some(i));
+                    ui.close();
+                }
+            }
+            if !owns.is_empty() {
+                ui.separator();
+                ui.label(RichText::new(tr!("自作")).small().weak());
+            }
+            for e in &owns {
+                if ui.button(crate::own_tr::label(e.name)).clicked() {
+                    own = Some(e.name);
                     ui.close();
                 }
             }
@@ -156,6 +229,9 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
     }
     if let Some(s) = show {
         r = r.and(set_show(doc, &clip.id, s).map(|_| ()));
+    }
+    if let Some(n) = own {
+        r = r.and(set_own(doc, &clip.id, n).map(|_| ()));
     }
     if let Some(id) = look {
         r = r.and(apply_look(doc, &clip.id, id));
@@ -180,6 +256,9 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
     let mut remove = None;
     let mut reset = false;
     let mut swap = None;
+    // 選んだ自作の文字の出し方・消し方: (何番目のエフェクトか, 登場 0・退場 1, どれか)
+    let mut take: Option<(usize, usize, Name)> = None;
+    let mut open = None;
     let d: &Doc = doc;
     for i in 0..n {
         let e = list[i].clone();
@@ -228,7 +307,7 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
                 });
             });
             egui::Grid::new(("fx-grid", &clip.id, e.id)).num_columns(2).show(ui, |ui| {
-                for name in e.kind.value_names() {
+                for name in e.kind.value_names().filter(|n| e.uses(n)) {
                     let Some(spec) = key_spec(name) else { continue };
                     let Some(ki) = key_index(name) else { continue };
                     let param = Param::Fx(e.id as u16, ki);
@@ -249,6 +328,40 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
                                 let mut c = color32(v);
                                 if ui.color_edit_button_srgba(&mut c).changed() {
                                     v = pack_rgba(c.to_srgba_unmultiplied());
+                                }
+                            }
+                            ValueKind::Choice(items) if name == "show_in" || name == "show_out" => {
+                                let side = (name == "show_out") as usize;
+                                let (cur, text) = (e.own[side], v.round().max(0.0) as usize);
+                                let text = cur.map_or_else(|| items.get(text).map_or("", |s| lemonteavideo_i18n::tr(s)), crate::own_tr::label);
+                                let combo = egui::ComboBox::from_id_salt(("fx-choice", e.id, name)).height(360.0).selected_text(text);
+                                let menu = |ui: &mut egui::Ui| {
+                                    for (j, it) in items.iter().enumerate() {
+                                        if ui.selectable_label(cur.is_none() && v.round() as usize == j, lemonteavideo_i18n::tr(it)).clicked() {
+                                            list[i].own[side] = None;
+                                            v = j as f64;
+                                            structural = true;
+                                        }
+                                        // 自作のものは、「なし」のすぐ下に（数が少なく、よく使うので）
+                                        if j == 0 && !owns.is_empty() {
+                                            ui.separator();
+                                            for o in &owns {
+                                                if ui.selectable_label(cur == Some(o.name), crate::own_tr::label(o.name)).clicked() {
+                                                    take = Some((i, side, o.name));
+                                                }
+                                            }
+                                            ui.separator();
+                                        }
+                                    }
+                                };
+                                match cur {
+                                    Some(_) => crate::edit_widgets::combo_beside(ui, tr!("開いて描く"), 100.0, combo, menu),
+                                    None => combo.show_ui(ui, menu),
+                                };
+                                if let Some(id) = cur.filter(|n| d.editor.project.animation(n.as_str()).is_some()) {
+                                    if ui.small_button(tr!("開いて描く")).clicked() {
+                                        open = Some(id);
+                                    }
                                 }
                             }
                             ValueKind::Choice(items) => {
@@ -297,6 +410,13 @@ pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), Stri
     if let Some((a, b)) = swap {
         list.swap(a, b);
         structural = true;
+    }
+    if let Some(id) = open {
+        doc.open_animation = Some((id.as_str().into(), None));
+    }
+    if let Some((i, side, n)) = take {
+        ui.separator();
+        return r.and(take_own(doc, clip, list, i, side, n));
     }
     if reset {
         // 「元の値」: キーフレームを消すのと値を戻すのを、1 回の Undo で
@@ -663,5 +783,22 @@ mod tests {
         press(&mut doc, "文字の出し方・消し方", false);
         press(&mut doc, "外す", true);
         assert_eq!(kinds(&doc), []);
+        // 自作のもの: 同じ一覧から選べて、順番と重なりの欄が出る
+        crate::animation_ui::create(&mut doc, lemonteavideo_core::animation::AnimationKind::TextIn).unwrap();
+        press(&mut doc, "文字の出し方・消し方", false);
+        let v = press(&mut doc, "文字の出し方 1", false);
+        let own = Name::new(&doc.editor.project.animations[0].id);
+        assert_eq!((clip(&doc).effects[0].own, clip(&doc).effects[0].get("in_secs")), ([Some(own); 2], 1.04), "0.8 秒の字 2 つが、3 割ずつずれる");
+        assert!(["登場", "順番", "重なり", "開いて描く"].iter().all(|n| v.iter().any(|t| t.0 == *n)) && !v.iter().any(|t| t.0 == "飾りの色"), "{v:?}");
+        // 登場だけを、別のものに
+        press(&mut doc, "文字の出し方 1", false);
+        press(&mut doc, "流れ星", false);
+        let e = clip(&doc).effects[0].clone();
+        assert_eq!((e.own, e.get("show_in"), e.get("show_out")), ([None, Some(own)], 2.0, 0.0));
+        press(&mut doc, "流れ星", false);
+        press(&mut doc, "文字の出し方 1", true);
+        assert_eq!(clip(&doc).effects[0].own, [Some(own); 2]);
+        doc.undo();
+        assert_eq!(clip(&doc).effects[0].own, [None, Some(own)]);
     }
 }

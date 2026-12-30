@@ -81,6 +81,7 @@ pub struct clap_plugin {
 
 pub const CLAP_PROCESS_ERROR: i32 = 0;
 pub const CLAP_PROCESS_CONTINUE: i32 = 1;
+pub const CLAP_PROCESS_SLEEP: i32 = 4;
 
 #[repr(C)]
 pub struct clap_process {
@@ -115,7 +116,89 @@ pub struct clap_event_header {
 }
 
 pub const CLAP_CORE_EVENT_SPACE_ID: u16 = 0;
+pub const CLAP_EVENT_NOTE_ON: u16 = 0;
+pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
+pub const CLAP_EVENT_NOTE_CHOKE: u16 = 2;
+pub const CLAP_EVENT_NOTE_END: u16 = 3;
+pub const CLAP_EVENT_NOTE_EXPRESSION: u16 = 4;
 pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+pub const CLAP_EVENT_PARAM_GESTURE_BEGIN: u16 = 7;
+pub const CLAP_EVENT_PARAM_GESTURE_END: u16 = 8;
+pub const CLAP_EVENT_TRANSPORT: u16 = 9;
+pub const CLAP_EVENT_MIDI: u16 = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct clap_event_note {
+    pub header: clap_event_header,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    /// 0〜1
+    pub velocity: f64,
+}
+
+pub const CLAP_NOTE_EXPRESSION_TUNING: i32 = 2;
+pub const CLAP_NOTE_EXPRESSION_PRESSURE: i32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct clap_event_note_expression {
+    pub header: clap_event_header,
+    pub expression_id: i32,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    /// TUNING は半音（-120〜120）、PRESSURE は 0〜1
+    pub value: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct clap_event_midi {
+    pub header: clap_event_header,
+    pub port_index: u16,
+    pub data: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct clap_event_param_gesture {
+    pub header: clap_event_header,
+    pub param_id: clap_id,
+}
+
+/// 拍・秒の固定小数点（1 = 2^31）
+pub const CLAP_BEATTIME_FACTOR: f64 = 2147483648.0;
+pub const CLAP_SECTIME_FACTOR: f64 = 2147483648.0;
+
+pub const CLAP_TRANSPORT_HAS_TEMPO: u32 = 1 << 0;
+pub const CLAP_TRANSPORT_HAS_BEATS_TIMELINE: u32 = 1 << 1;
+pub const CLAP_TRANSPORT_HAS_SECONDS_TIMELINE: u32 = 1 << 2;
+pub const CLAP_TRANSPORT_HAS_TIME_SIGNATURE: u32 = 1 << 3;
+pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 1 << 4;
+pub const CLAP_TRANSPORT_IS_LOOP_ACTIVE: u32 = 1 << 6;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct clap_event_transport {
+    pub header: clap_event_header,
+    pub flags: u32,
+    pub song_pos_beats: i64,
+    pub song_pos_seconds: i64,
+    pub tempo: f64,
+    pub tempo_inc: f64,
+    pub loop_start_beats: i64,
+    pub loop_end_beats: i64,
+    pub loop_start_seconds: i64,
+    pub loop_end_seconds: i64,
+    pub bar_start: i64,
+    pub bar_number: i32,
+    pub tsig_num: u16,
+    pub tsig_denom: u16,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -162,6 +245,10 @@ pub const CLAP_EXT_AUDIO_PORTS: &[u8] = b"clap.audio-ports\0";
 pub const CLAP_EXT_GUI: &[u8] = b"clap.gui\0";
 pub const CLAP_EXT_LOG: &[u8] = b"clap.log\0";
 pub const CLAP_EXT_THREAD_CHECK: &[u8] = b"clap.thread-check\0";
+pub const CLAP_EXT_NOTE_PORTS: &[u8] = b"clap.note-ports\0";
+pub const CLAP_EXT_RENDER: &[u8] = b"clap.render\0";
+pub const CLAP_EXT_TAIL: &[u8] = b"clap.tail\0";
+pub const CLAP_EXT_TIMER_SUPPORT: &[u8] = b"clap.timer-support\0";
 pub const CLAP_EXT_SURROUND: &[u8] = b"clap.surround/4\0";
 pub const CLAP_EXT_SURROUND_COMPAT: &[u8] = b"clap.surround.draft/4\0";
 pub const CLAP_EXT_CONFIGURABLE_AUDIO_PORTS: &[u8] = b"clap.configurable-audio-ports/1\0";
@@ -232,6 +319,56 @@ pub struct clap_host_latency {
 }
 
 pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;
+pub const CLAP_AUDIO_PORT_SUPPORTS_64BITS: u32 = 1 << 1;
+pub const CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE: u32 = 1 << 3;
+
+pub const CLAP_NOTE_DIALECT_CLAP: u32 = 1 << 0;
+pub const CLAP_NOTE_DIALECT_MIDI: u32 = 1 << 1;
+
+#[repr(C)]
+pub struct clap_note_port_info {
+    pub id: clap_id,
+    pub supported_dialects: u32,
+    pub preferred_dialect: u32,
+    pub name: [c_char; CLAP_NAME_SIZE],
+}
+
+#[repr(C)]
+pub struct clap_plugin_note_ports {
+    pub count: Option<unsafe extern "C" fn(p: *const clap_plugin, is_input: bool) -> u32>,
+    pub get: Option<unsafe extern "C" fn(p: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_note_port_info) -> bool>,
+}
+
+#[repr(C)]
+pub struct clap_host_note_ports {
+    pub supported_dialects: Option<unsafe extern "C" fn(host: *const clap_host) -> u32>,
+    pub rescan: Option<unsafe extern "C" fn(host: *const clap_host, flags: u32)>,
+}
+
+pub const CLAP_RENDER_REALTIME: i32 = 0;
+pub const CLAP_RENDER_OFFLINE: i32 = 1;
+
+#[repr(C)]
+pub struct clap_plugin_render {
+    pub has_hard_realtime_requirement: Option<unsafe extern "C" fn(p: *const clap_plugin) -> bool>,
+    pub set: Option<unsafe extern "C" fn(p: *const clap_plugin, mode: i32) -> bool>,
+}
+
+#[repr(C)]
+pub struct clap_host_tail {
+    pub changed: Option<unsafe extern "C" fn(host: *const clap_host)>,
+}
+
+#[repr(C)]
+pub struct clap_plugin_timer_support {
+    pub on_timer: Option<unsafe extern "C" fn(p: *const clap_plugin, timer_id: clap_id)>,
+}
+
+#[repr(C)]
+pub struct clap_host_timer_support {
+    pub register_timer: Option<unsafe extern "C" fn(host: *const clap_host, period_ms: u32, timer_id: *mut clap_id) -> bool>,
+    pub unregister_timer: Option<unsafe extern "C" fn(host: *const clap_host, timer_id: clap_id) -> bool>,
+}
 
 #[repr(C)]
 pub struct clap_audio_port_info {
@@ -361,6 +498,8 @@ unsafe impl Sync for clap_plugin_params {}
 unsafe impl Sync for clap_plugin_state {}
 unsafe impl Sync for clap_plugin_latency {}
 unsafe impl Sync for clap_plugin_audio_ports {}
+unsafe impl Sync for clap_plugin_note_ports {}
+unsafe impl Sync for clap_plugin_gui {}
 unsafe impl Sync for clap_host_params {}
 unsafe impl Sync for clap_host_state {}
 unsafe impl Sync for clap_host_latency {}

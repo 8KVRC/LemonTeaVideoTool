@@ -14,6 +14,9 @@ vulkan = ["lemonteavideo-transcribe/vulkan"]
 
 [dependencies]
 lemonteavideo-core.workspace = true
+lemonteavideo-link.workspace = true
+lemonteavideo-song.workspace = true
+lemonteavideo-sound.workspace = true
 lemonteavideo-media.workspace = true
 lemonteavideo-render.workspace = true
 lemonteavideo-transcribe.workspace = true

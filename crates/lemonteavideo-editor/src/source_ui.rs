@@ -456,6 +456,8 @@ impl Review {
         // タイムライン設定も合わせる (地デジの 1440x1080 を 2 つ一緒に読み込んだら、16:9 にした 1920x1080 に)
         let only_video = p.media.iter().filter(|m| m.info.as_ref().and_then(|i| i.video.as_ref()).is_some_and(|v| !v.still)).count() <= 1;
         let only_video = only_video || v.is_some_and(|v| timeline_from(&doc.seq().settings, v));
+        // アニメーションがあるときは、自分で選んだときだけ (`Doc::keeps_settings`)
+        let only_video = only_video && !doc.keeps_settings();
         let mut r = Review {
             media_id: media_id.to_string(),
             name,
@@ -1183,7 +1185,7 @@ pub fn auto_fx(doc: &Doc, media_id: &str, d: &Detection) -> (SourceFx, bool) {
         let cur = &doc.seq().settings;
         (out.width, out.height, out.frame_rate) != (cur.width, cur.height, cur.frame_rate)
     });
-    (fx, only_video && changes)
+    (fx, only_video && changes && !doc.keeps_settings())
 }
 
 /// タイムライン設定が素材の処理前の形 (大きさ・フレームレート) か（読み込んだときに、この素材に合わせたもの）

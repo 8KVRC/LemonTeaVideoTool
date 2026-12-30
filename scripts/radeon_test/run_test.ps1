@@ -1,4 +1,4 @@
-﻿# LemonTea Video Tool の GPU の確かめ（Radeon など NVIDIA 以外の GPU 向け）。run_test.bat から呼ぶ。
+﻿# LemonTea Video Tool の GPU の確かめ（Radeon・Intel の内蔵 GPU など NVIDIA 以外の GPU 向け）。run_test.bat から呼ぶ。
 # Windows 標準の PowerShell 5.1 で動くように書く（PowerShell 7 の書き方は使わない）。
 #
 # 確かめること:
@@ -13,24 +13,46 @@
 #   デコードの行には、使った経路と GPU の名前を出す（GPU が 2 枚以上ある PC では、番号を選んでデコードする項もある）
 #   7. (2026-12-18 に追加) GPU が 2 枚以上の PC: タイルの素材をタイルごとに GPU を変えて読む (LEMONTEAVIDEO_TILE_GPUS)。
 #      NVIDIA の GPU が 2 枚以上なら、16K の書き出しを GPU ごとに帯を担当する形 (LEMONTEAVIDEO_EXPORT_GPUS) と 1 台で比べる
+#   8. (2026-12-30 に追加) 合成の試験のプログラム (gpu_check.exe。トランジション・文字の動き・エフェクト・VR などの全種を GPU と CPU で比べる)、
+#      新しい機能の版の書き出しと再生、VP9 と AV1 のデコード、書き出しの種類 (legacy・web・ProRes・FFV1・アルファマット)、変換、
+#      音声編集と録音の画面・100 トラックの曲の重さ。コアが 1 種類だけの CPU では「CPU の使い分け」を飛ばす
 #
 # 結果は RESULT.txt（と画像の RESULT_images.zip）にまとめる。
 # この PC の設定は変えない: ソフトの設定・キャッシュは展開したフォルダの work の中に作る（APPDATA / LOCALAPPDATA をこのスクリプトの中だけ差し替える）。
 
+param(
+    # GPU が 2 枚以上ある PC で、合成と画面の描画に使う GPU を名前の一部で選ぶ (例: run_test.bat -Gpu UHD)。省くと、アプリの普段の選び方
+    [string]$Gpu = '',
+    # シェーダーの準備の速さと、新しい機能の再生 (shader_check.ps1。run_shader_check.bat から)。ほかの項目はしない
+    [switch]$Shaders,
+    # -Shaders のとき: 合成の試験の全部を 1 つずつと、4K の書き出しも (10 分ほど増える)
+    [switch]$All
+)
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin'
-$media = Join-Path $root 'media'
+$media = Join-Path $root 'testmedia'
 $work = Join-Path $root 'work'
 $shots = Join-Path $work 'images'
+# 足りないファイル (展開が途中で終わった・中身だけを写した) があれば、始める前に知らせる。exe は DLL がないと何も言わずに終わる
+$missing = @('bin\lemonteavideo.exe', 'bin\gpu_check.exe', 'bin\avcodec-*.dll', 'bin\cublasLt64_*.dll', 'bin\msvcp140.dll', 'testmedia\cam1.mov', 'testmedia\Proxies\cam1_Proxy.mov', 'testmedia\compose_new.ltvproj') | Where-Object { -not (Test-Path (Join-Path $root $_)) }
+if ($missing) {
+    Write-Host ''
+    Write-Host '足りないファイルがあるので、確かめを始められません:' -ForegroundColor Yellow
+    $missing | ForEach-Object { Write-Host "  $_" }
+    Write-Host '7z をもう一度、空のフォルダに展開してください (展開が終わるまで待ってから始めてください)。'
+    exit 1
+}
 foreach ($d in @($work, $shots, "$work\appdata", "$work\localappdata", "$work\out")) { New-Item -ItemType Directory -Force $d | Out-Null }
 $env:APPDATA = "$work\appdata"
 $env:LOCALAPPDATA = "$work\localappdata"
 $env:PATH = "$bin;$env:PATH"
+$env:LTV_TEST_ROOT = $root  # gpu_check.exe が testmedia を探す所
 # インターネットから落とした ZIP を展開すると exe に「ブロック」の印が付くことがあるので外す（このフォルダの中だけ）
 Get-ChildItem -Recurse -File $root -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+if ($Gpu) { $env:LEMONTEAVIDEO_COMPOSE_GPU = $Gpu; $env:LEMONTEAVIDEO_SCREEN_GPU = $Gpu }
 
 # Windows の表示の倍率 (100% = 96 dpi)。動画編集の画面のプレビューの大きさが変わるので、結果に書き、100% 相当でも見比べる
 $uiScale = 100
@@ -39,7 +61,7 @@ try {
     if ($dpi -gt 0) { $uiScale = [int][Math]::Round($dpi * 100 / 96) }
 } catch {}
 
-$report = Join-Path $root 'RESULT.txt'
+$report = Join-Path $root $(if ($Shaders) { 'RESULT_shaders.txt' } else { 'RESULT.txt' })
 $lines = New-Object System.Collections.Generic.List[string]
 $utf8bom = New-Object System.Text.UTF8Encoding($true)
 function Log([string]$s) {
@@ -49,7 +71,7 @@ function Log([string]$s) {
 }
 $started = Get-Date
 $step = 0
-$steps = 18
+$steps = @(Select-String -LiteralPath $(if ($Shaders) { Join-Path $PSScriptRoot 'shader_check.ps1' } else { $PSCommandPath }) -Pattern '^Section ').Count
 function Section([string]$title) {
     $script:step++
     Log ''
@@ -112,6 +134,8 @@ function LogRun([string]$label, $r, [string]$filter = '') {
     foreach ($l in (CleanLines ($r.Out + "`n" + $r.Err))) {
         if ($l -match 'panicked') { $tail = 40; Log "   $l"; continue }
         if ($tail -gt 0) { $tail--; Log "   | $l"; continue }
+        # NVIDIA の GPU がない PC では、CUDA がないという ffmpeg のお知らせが何行も出る (それで正しい)
+        if ($filter -ne '' -and $l -match '\[CUDA @|nvcuda') { continue }
         if ($filter -eq '' -or $l -match $filter) { Log "   $l" }
     }
 }
@@ -131,8 +155,14 @@ $fxText = [IO.File]::ReadAllText((Join-Path $media 'compose_fx.ltvproj'), [Text.
 [IO.File]::WriteAllText($projFx, $fxText.Replace('__MEDIA__', $media.Replace('\', '/')), (New-Object Text.UTF8Encoding($false)))
 $fast = Join-Path $bin 'lemonteavideo-fast.exe'
 $convert = Join-Path $bin 'lemonteavideo-convert.exe'
+$daw = Join-Path $bin 'lemonteavideo-daw.exe'
+$gpuCheck = Join-Path $bin 'gpu_check.exe'
+$projNew = Join-Path $media 'compose_new.ltvproj'
+$projVr = Join-Path $media 'compose_vr.ltvproj'
+$song = Join-Path $media 'song_100.ltvsong'
 $seek = Join-Path $bin 'seek_check.exe'
 $ffprobe = Join-Path $bin 'ffprobe.exe'
+if ($Shaders) { . (Join-Path $PSScriptRoot 'shader_check.ps1'); return }
 
 # 2 つの動画を ffmpeg の PSNR で比べる (inf なら同じ。10-bit も)。フレーム数も
 function CompareVideo([string]$a, [string]$b) {
@@ -172,6 +202,7 @@ function VideoInfo([string]$f) {
 
 Log 'LemonTea Video Tool GPU の確かめの結果'
 Log ("開始 {0:yyyy-MM-dd HH:mm:ss}  フォルダ {1}" -f $started, $root)
+if ($Gpu) { Log "合成と画面の描画の GPU: 名前に「$Gpu」を含むもの (-Gpu)" }
 
 # ---------------------------------------------------------------------------
 Section 'この PC の情報'
@@ -193,15 +224,24 @@ try {
 
 # ---------------------------------------------------------------------------
 Section 'デコードの経路が使えるか (試験用の小さな動画で)'
-LogRun '経路の確かめ' (Run $check @())
+$r = Run $check @()
+LogRun '経路の確かめ' $r
+# コアの種類が 1 つだけの CPU (全部のコアが「前面の計算の候補」) では、あとの「CPU の使い分け」は比べても同じなので飛ばす
+$uniform = $false
+$mc = [regex]::Match($r.Out, '物理コア (\d+)')
+$mf = [regex]::Match($r.Out, '前面の計算の候補: \S+(?: コア)? (\d+) 個')
+if ($mc.Success -and $mf.Success) { $uniform = $mc.Groups[1].Value -eq $mf.Groups[1].Value }
 
 # ---------------------------------------------------------------------------
-Section '画面が起動するか (動画編集・高速編集・変換。画面の描画の GPU とテクスチャの上限)'
+Section '画面が起動するか (動画編集・高速編集・変換・音声編集・録音。画面の描画の GPU とテクスチャの上限)'
 # 画面の描画 (wgpu) は GPU の上限までテクスチャを使う。動画編集は起動時に「画面の描画: GPU の名前 (API)、テクスチャの上限 …」を出す
 LogRun '動画編集 (起動時の選択画面)' (Run $editor @('--autotest', (Join-Path $shots 'launcher.png'), '--autotest-launcher') @{} 120) '画面の描画|autotest|失敗|panicked|error'
 LogRun '高速編集 (4K HEVC 10 ビットを開いて、無劣化の切り出しまで)' (Run $fast @((Join-Path $media 'hevc10_4k.mov'), '--autotest', (Join-Path $shots 'fast.png')) @{} 180) '画面の描画|起動から|読み込みの大きさ|書き出し |失敗|panicked|error'
 LogRun '変換 (8K の素材を開くだけ。変換はしない)' (Run $convert @((Join-Path $media 'cam1.mov'), '--autotest', (Join-Path $shots 'convert.png')) @{} 120) '画面の描画|autotest|失敗|panicked|error'
-foreach ($f in @('launcher.png', 'fast.png', 'convert.png')) {
+# 音声編集は、曲を作る・描く・ミックスする画面を順に開く (音は出さない)。録音は画面を開くだけ (マイクの音の大きさを見るために数秒だけマイクを開く。録音はしない)
+LogRun '音声編集 (画面を順に開く)' (Run $daw @('--autotest', (Join-Path $shots 'daw.png')) @{} 300) '画面の描画|autotest: .*(秒|失敗|エラー)|失敗|panicked|error'
+LogRun '録音 (画面だけ)' (Run $daw @('--record', '--autotest', (Join-Path $shots 'record.png')) @{} 120) '画面の描画|失敗|panicked|error'
+foreach ($f in @('launcher.png', 'fast.png', 'convert.png', 'daw.png', 'record.png')) {
     if (-not (Test-Path (Join-Path $shots $f))) { Log "   画面の画像ができませんでした: $f" }
 }
 
@@ -211,6 +251,8 @@ $clips = @(
     @{ Name = '8K HEVC 4:2:0 8 ビット'; File = 'cam1.mov'; W = 960; H = 540 },
     @{ Name = '4K HEVC 4:2:0 10 ビット'; File = 'hevc10_4k.mov'; W = 960; H = 540 },
     @{ Name = '4K H.264 4:2:0'; File = 'h264_4k.mp4'; W = 960; H = 540 },
+    @{ Name = '4K VP9'; File = 'vp9_4k.webm'; W = 960; H = 540 },
+    @{ Name = '4K AV1 (第 11 世代までの Intel・RX 5000 までの Radeon は CPU で読むはず)'; File = 'av1_4k.mp4'; W = 960; H = 540 },
     @{ Name = '1080 HEVC 4:4:4 (D3D12VA・Vulkan では CPU で読むはず)'; File = 'i444.mov'; W = 960; H = 540 }
 )
 foreach ($c in $clips) {
@@ -395,6 +437,12 @@ foreach ($path in @('d3d12va', 'cpu')) {
 }
 
 # ---------------------------------------------------------------------------
+Section 'GPU の合成の試験 (トランジション・文字の動き・エフェクト・色補正・VR・アニメーションなどの全種を、GPU と CPU で比べる。数分)'
+# 開発で使っている試験のプログラムをそのまま動かす。全部のシェーダーを、この PC の GPU ごとに DirectX 12 と Vulkan の両方で作れるかも見る。
+# 「max」は 0〜255 の一番大きな差、「mean」は平均の差、「over」は差の大きい所の割合。落ちたものは名前と理由を出す
+LogRun '合成の試験' (Run $gpuCheck @('gpu::', '--test-threads', '2', '--nocapture') @{} 1500) 'パイプラインを作れた|^test .*FAILED|^test result|panicked|GPU がないので'
+
+# ---------------------------------------------------------------------------
 Section 'プレビューの合成の速さ (CPU と GPU)'
 LogRun 'プロキシ 1280x720' (Run $cbench @($proj, '1280', '4.5', '3', 'proxy')) 'CPU|GPU|panicked|error'
 LogRun 'プロキシ 3840x2160' (Run $cbench @($proj, '3840', '4.5', '3', 'proxy')) 'CPU|GPU|panicked|error'
@@ -405,40 +453,18 @@ Section 'CPU の使い分け (CPU Sets での載せ分け。CPU の構成は「�
 # 合成 (CPU) を、載せ分けなし / 前面の候補 (P コア・V-Cache の CCD・CCD0) だけに載せる、で比べる
 # (compose_bench の結果の行は「CPU (n フレーム): ...」。スレッドの数の最大と、載せ分けをするときは載り方 (前面 / 裏 / 指定なし) も出る)
 $cpuFilt = '^(CPU|GPU) \(|^CPU:|スレッドの数|載り方|panicked|error'
-LogRun '合成 3840x2160 プロキシ / 載せ分けなし' (Run $cbench @($proj, '3840', '4.5', '3', 'proxy') @{ LEMONTEAVIDEO_CPU_POLICY = 'off' }) $cpuFilt
-LogRun '合成 3840x2160 プロキシ / 合成を前面の候補だけに' (Run $cbench @($proj, '3840', '4.5', '3', 'proxy') @{ LEMONTEAVIDEO_CPU_POLICY = 'auto'; LEMONTEAVIDEO_COMPOSE_FOREGROUND = '1' }) $cpuFilt
-# 裏で CPU デコード (8K を 4 本) を走らせながら合成する。裏を載せ分けない / 裏を前面の候補の外に載せる / さらに合成を前面の候補に
-$bgCases = @(
-    @{ Name = '裏も合成も載せ分けなし'; Bg = ''; Fg = @{ LEMONTEAVIDEO_CPU_POLICY = 'off' } },
-    @{ Name = '裏を候補の外に'; Bg = 'background'; Fg = @{ LEMONTEAVIDEO_CPU_POLICY = 'off' } },
-    @{ Name = '裏を候補の外に、合成を候補に'; Bg = 'background'; Fg = @{ LEMONTEAVIDEO_CPU_POLICY = 'auto'; LEMONTEAVIDEO_COMPOSE_FOREGROUND = '1' } }
-)
-foreach ($c in $bgCases) {
-    Set-Item env:LEMONTEAVIDEO_DECODE_PATH 'cpu'
-    if ($c.Bg -ne '') { Set-Item env:LEMONTEAVIDEO_BENCH_CPUS $c.Bg }
-    $o = Join-Path $work 'bg_decode.txt'
-    $bg = Start-Process -FilePath $decode -ArgumentList ('"' + (Join-Path $media 'cam1.mov') + '" 640 360 yuv 400 4') -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError (Join-Path $work 'bg_decode.err.txt')
-    Remove-Item env:LEMONTEAVIDEO_DECODE_PATH -ErrorAction SilentlyContinue
-    Remove-Item env:LEMONTEAVIDEO_BENCH_CPUS -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    LogRun ("合成 3840x2160 プロキシ、裏で CPU デコード / {0}" -f $c.Name) (Run $cbench @($proj, '3840', '4.5', '3', 'proxy') $c.Fg) $cpuFilt
-    $bg.WaitForExit(900000) | Out-Null
-    $t = [IO.File]::ReadAllText($o, [Text.Encoding]::UTF8)
-    Log ("   裏のデコード: {0}" -f ([regex]::Match($t, '合計[^\r\n]*').Value))
-}
-
-# プレビューと同じ載せ方 (合成するスレッド・素材の先読みのスレッド・FFmpeg が作るデコードとフィルタのスレッドを前面に。
-# LEMONTEAVIDEO_BENCH_PREVIEW=1) で、8K を 4 層重ねたものを、載せ分けなし / あり で比べる。デコードは auto (画面と同じ選び方。内蔵 GPU なら CPU) と CPU。
-# 1 回 1 分ほど。止まっても 5 分で次へ進む
-$layers = Join-Path $media 'layers4.ltvproj'
-if (Test-Path $layers) {
-    foreach ($path in @('auto', 'cpu')) {
-        foreach ($pol in @('off', 'auto')) {
-            LogRun ("8K を 4 層 1920x1080 元素材 / デコード {0} / 載せ分け {1}" -f $path, $pol) (Run $cbench @($layers, '1920', '0', '3', 'original') @{ LEMONTEAVIDEO_CPU_POLICY = $pol; LEMONTEAVIDEO_BENCH_PREVIEW = '1'; LEMONTEAVIDEO_DECODE_PATH = $path } 300) $cpuFilt
-        }
-    }
-    # 裏で CPU デコード (8K を 4 本) を走らせながら: 載せ分けなし / 裏を候補の外に・プレビューを前面に
-    foreach ($c in @(@{ Name = '載せ分けなし'; Bg = ''; P = 'off' }, @{ Name = '裏を候補の外に、プレビューを前面に'; Bg = 'background'; P = 'auto' })) {
+if ($uniform) {
+    Log '-- コアの種類が 1 つだけの CPU なので飛ばします'
+} else {
+    LogRun '合成 3840x2160 プロキシ / 載せ分けなし' (Run $cbench @($proj, '3840', '4.5', '3', 'proxy') @{ LEMONTEAVIDEO_CPU_POLICY = 'off' }) $cpuFilt
+    LogRun '合成 3840x2160 プロキシ / 合成を前面の候補だけに' (Run $cbench @($proj, '3840', '4.5', '3', 'proxy') @{ LEMONTEAVIDEO_CPU_POLICY = 'auto'; LEMONTEAVIDEO_COMPOSE_FOREGROUND = '1' }) $cpuFilt
+    # 裏で CPU デコード (8K を 4 本) を走らせながら合成する。裏を載せ分けない / 裏を前面の候補の外に載せる / さらに合成を前面の候補に
+    $bgCases = @(
+        @{ Name = '裏も合成も載せ分けなし'; Bg = ''; Fg = @{ LEMONTEAVIDEO_CPU_POLICY = 'off' } },
+        @{ Name = '裏を候補の外に'; Bg = 'background'; Fg = @{ LEMONTEAVIDEO_CPU_POLICY = 'off' } },
+        @{ Name = '裏を候補の外に、合成を候補に'; Bg = 'background'; Fg = @{ LEMONTEAVIDEO_CPU_POLICY = 'auto'; LEMONTEAVIDEO_COMPOSE_FOREGROUND = '1' } }
+    )
+    foreach ($c in $bgCases) {
         Set-Item env:LEMONTEAVIDEO_DECODE_PATH 'cpu'
         if ($c.Bg -ne '') { Set-Item env:LEMONTEAVIDEO_BENCH_CPUS $c.Bg }
         $o = Join-Path $work 'bg_decode.txt'
@@ -446,27 +472,53 @@ if (Test-Path $layers) {
         Remove-Item env:LEMONTEAVIDEO_DECODE_PATH -ErrorAction SilentlyContinue
         Remove-Item env:LEMONTEAVIDEO_BENCH_CPUS -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
-        LogRun ("8K を 4 層、裏で CPU デコード / {0}" -f $c.Name) (Run $cbench @($layers, '1920', '0', '3', 'original') @{ LEMONTEAVIDEO_CPU_POLICY = $c.P; LEMONTEAVIDEO_BENCH_PREVIEW = '1' } 300) $cpuFilt
+        LogRun ("合成 3840x2160 プロキシ、裏で CPU デコード / {0}" -f $c.Name) (Run $cbench @($proj, '3840', '4.5', '3', 'proxy') $c.Fg) $cpuFilt
         $bg.WaitForExit(900000) | Out-Null
         $t = [IO.File]::ReadAllText($o, [Text.Encoding]::UTF8)
         Log ("   裏のデコード: {0}" -f ([regex]::Match($t, '合計[^\r\n]*').Value))
     }
-} else {
-    Log '-- 8K を 4 層: layers4.ltvproj がないので飛ばしました (古いキット)'
-}
 
-# CPU デコード (8K を 4 本) を、載せ分けなし / 前面の候補だけ / 候補の外だけ、で比べる (FFmpeg の中のスレッドもデコーダーを開いたスレッドと同じ集合に載る)
-foreach ($c in @(@{ Name = '載せ分けなし'; P = 'off'; T = '' }, @{ Name = '前面の候補だけ'; P = 'auto'; T = 'foreground' }, @{ Name = '候補の外だけ'; P = 'auto'; T = 'background' })) {
-    $r = Run $decode @((Join-Path $media 'cam1.mov'), '640', '360', 'yuv', '120', '4') @{ LEMONTEAVIDEO_DECODE_PATH = 'cpu'; LEMONTEAVIDEO_CPU_POLICY = $c.P; LEMONTEAVIDEO_BENCH_THREAD = $c.T }
-    LogRun ("CPU デコード 8K を 4 本 / {0}" -f $c.Name) $r '合計|panicked|error'
-}
-# CPU のエンコーダー (SVT-AV1) での書き出し: 載せ分けをすると、エンコードの ffmpeg を前面の候補の外に載せる
-$svtOut = Join-Path $work 'out\svt.mkv'
-foreach ($pol in @('off', 'auto')) {
-    foreach ($cc in @(@(), @('--cpu-compose'))) {
-        Remove-Item $svtOut -ErrorAction SilentlyContinue
-        $label = if ($cc.Count -gt 0) { 'CPU で合成' } else { 'GPU で合成' }
-        LogRun ("SVT-AV1 で書き出し (0〜4 秒) / {0} / 載せ分け {1}" -f $label, $pol) (Run $cli (@('export', $proj, '-o', $svtOut, '--from', '0', '--duration', '4', '--args', '-c:v libsvtav1 -preset 8 -crf 35 -an') + $cc) @{ LEMONTEAVIDEO_CPU_POLICY = $pol }) '書き出しました|失敗|Error|error|panicked'
+    # プレビューと同じ載せ方 (合成するスレッド・素材の先読みのスレッド・FFmpeg が作るデコードとフィルタのスレッドを前面に。
+    # LEMONTEAVIDEO_BENCH_PREVIEW=1) で、8K を 4 層重ねたものを、載せ分けなし / あり で比べる。デコードは auto (画面と同じ選び方。内蔵 GPU なら CPU) と CPU。
+    # 1 回 1 分ほど。止まっても 5 分で次へ進む
+    $layers = Join-Path $media 'layers4.ltvproj'
+    if (Test-Path $layers) {
+        foreach ($path in @('auto', 'cpu')) {
+            foreach ($pol in @('off', 'auto')) {
+                LogRun ("8K を 4 層 1920x1080 元素材 / デコード {0} / 載せ分け {1}" -f $path, $pol) (Run $cbench @($layers, '1920', '0', '3', 'original') @{ LEMONTEAVIDEO_CPU_POLICY = $pol; LEMONTEAVIDEO_BENCH_PREVIEW = '1'; LEMONTEAVIDEO_DECODE_PATH = $path } 300) $cpuFilt
+            }
+        }
+        # 裏で CPU デコード (8K を 4 本) を走らせながら: 載せ分けなし / 裏を候補の外に・プレビューを前面に
+        foreach ($c in @(@{ Name = '載せ分けなし'; Bg = ''; P = 'off' }, @{ Name = '裏を候補の外に、プレビューを前面に'; Bg = 'background'; P = 'auto' })) {
+            Set-Item env:LEMONTEAVIDEO_DECODE_PATH 'cpu'
+            if ($c.Bg -ne '') { Set-Item env:LEMONTEAVIDEO_BENCH_CPUS $c.Bg }
+            $o = Join-Path $work 'bg_decode.txt'
+            $bg = Start-Process -FilePath $decode -ArgumentList ('"' + (Join-Path $media 'cam1.mov') + '" 640 360 yuv 400 4') -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError (Join-Path $work 'bg_decode.err.txt')
+            Remove-Item env:LEMONTEAVIDEO_DECODE_PATH -ErrorAction SilentlyContinue
+            Remove-Item env:LEMONTEAVIDEO_BENCH_CPUS -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            LogRun ("8K を 4 層、裏で CPU デコード / {0}" -f $c.Name) (Run $cbench @($layers, '1920', '0', '3', 'original') @{ LEMONTEAVIDEO_CPU_POLICY = $c.P; LEMONTEAVIDEO_BENCH_PREVIEW = '1' } 300) $cpuFilt
+            $bg.WaitForExit(900000) | Out-Null
+            $t = [IO.File]::ReadAllText($o, [Text.Encoding]::UTF8)
+            Log ("   裏のデコード: {0}" -f ([regex]::Match($t, '合計[^\r\n]*').Value))
+        }
+    } else {
+        Log '-- 8K を 4 層: layers4.ltvproj がないので飛ばしました (古いキット)'
+    }
+
+    # CPU デコード (8K を 4 本) を、載せ分けなし / 前面の候補だけ / 候補の外だけ、で比べる (FFmpeg の中のスレッドもデコーダーを開いたスレッドと同じ集合に載る)
+    foreach ($c in @(@{ Name = '載せ分けなし'; P = 'off'; T = '' }, @{ Name = '前面の候補だけ'; P = 'auto'; T = 'foreground' }, @{ Name = '候補の外だけ'; P = 'auto'; T = 'background' })) {
+        $r = Run $decode @((Join-Path $media 'cam1.mov'), '640', '360', 'yuv', '120', '4') @{ LEMONTEAVIDEO_DECODE_PATH = 'cpu'; LEMONTEAVIDEO_CPU_POLICY = $c.P; LEMONTEAVIDEO_BENCH_THREAD = $c.T }
+        LogRun ("CPU デコード 8K を 4 本 / {0}" -f $c.Name) $r '合計|panicked|error'
+    }
+    # CPU のエンコーダー (SVT-AV1) での書き出し: 載せ分けをすると、エンコードの ffmpeg を前面の候補の外に載せる
+    $svtOut = Join-Path $work 'out\svt.mkv'
+    foreach ($pol in @('off', 'auto')) {
+        foreach ($cc in @(@(), @('--cpu-compose'))) {
+            Remove-Item $svtOut -ErrorAction SilentlyContinue
+            $label = if ($cc.Count -gt 0) { 'CPU で合成' } else { 'GPU で合成' }
+            LogRun ("SVT-AV1 で書き出し (0〜4 秒) / {0} / 載せ分け {1}" -f $label, $pol) (Run $cli (@('export', $proj, '-o', $svtOut, '--from', '0', '--duration', '4', '--args', '-c:v libsvtav1 -preset 8 -crf 35 -an') + $cc) @{ LEMONTEAVIDEO_CPU_POLICY = $pol }) '書き出しました|失敗|Error|error|panicked'
+        }
     }
 }
 
@@ -532,6 +584,78 @@ foreach ($c in $mCases) {
 }
 
 # ---------------------------------------------------------------------------
+Section '新しい機能の書き出し (トランジション・文字の出し方と消し方・アニメーション・VR の全種)'
+# GPU と CPU の絵を、書き出したファイルで比べる (1920x1080・毎秒 10 コマ・プロキシから)。トランジション 39 種を 0.9 秒ずつ、文字の動き 25 種を 1.3 秒ずつ、
+# 最後の 3 秒は 360 度の映像から普通の画面への切り出し。VR は 360 度のタイムライン (空間に置いた文字・ハートのトランジション)
+$nCases = @(
+    @{ Name = 'トランジション・文字・アニメーション・VR の切り出し'; Proj = $projNew; Tag = 'new'; Size = 'fhd'; Fps = '10' },
+    @{ Name = '360 度の VR のタイムライン'; Proj = $projVr; Tag = 'vr'; Size = '3840x1920'; Fps = '5' }
+)
+foreach ($c in $nCases) {
+    $g = Join-Path $work "out\match_$($c.Tag)_gpu.mkv"
+    $u = Join-Path $work "out\match_$($c.Tag)_cpu.mkv"
+    Remove-Item $g, $u -ErrorAction SilentlyContinue
+    $nArgs = @('export', $c.Proj, '--proxy', '--size', $c.Size, '--fps', $c.Fps, '--args', '-c:v ffv1 -level 3 -an')
+    LogRun ("{0} / GPU で合成" -f $c.Name) (Run $cli ($nArgs + @('-o', $g))) '^合成|書き出しました|切り替|失敗|Error|error|panicked'
+    LogRun ("{0} / CPU で合成" -f $c.Name) (Run $cli ($nArgs + @('-o', $u, '--cpu-compose'))) '^合成|書き出しました|失敗|Error|error|panicked'
+    $cmp = CompareVideo $g $u
+    Log ("   見比べ: {0}" -f $cmp)
+    KeepBadFrame $g $u $c.Tag $cmp
+    Remove-Item $g, $u -ErrorAction SilentlyContinue
+}
+# 大きな絵での速さと、GPU の 1 回の仕事が長くなりすぎて止まらないか (4K を毎秒 15 コマで、VR は 8K を 1 秒分)
+LogRun '新しい機能を 4K で (GPU で合成、エンコードなし)' (Run $cli @('export', $projNew, '-o', $nullOut, '--proxy', '--fps', '15', '--args', '-f null') @{ LEMONTEAVIDEO_PROFILE = '1' }) ($filt + '|切り替')
+LogRun 'VR を 8K で 1 秒分 (GPU で合成、エンコードなし)' (Run $cli @('export', $projVr, '-o', $nullOut, '--from', '1.5', '--duration', '1', '--args', '-f null') @{ LEMONTEAVIDEO_PROFILE = '1' }) ($filt + '|切り替')
+
+# ---------------------------------------------------------------------------
+Section '書き出しの種類 (legacy・web・master の全部の形式、1080、2 秒)'
+# 使えない GPU のエンコーダーは、使えるもの (なければ CPU) に替わる。「使ったエンコーダー」で分かる
+$fCases = @(
+    @{ Name = 'legacy MP4 (H.264 + AAC)'; Args = @('--preset', 'legacy'); Ext = 'mp4' },
+    @{ Name = 'legacy AVI (MPEG-4 + MP3)'; Args = @('--preset', 'legacy', '--format', 'avi'); Ext = 'avi'; Size = '480'; Fps = '30' },
+    @{ Name = 'legacy MPG (MPEG-1 + MP2)'; Args = @('--preset', 'legacy', '--format', 'mpg'); Ext = 'mpg'; Size = '240'; Fps = '30' },
+    @{ Name = 'web AV1 + Opus'; Args = @('--preset', 'web'); Ext = 'webm' },
+    @{ Name = 'web VP9 + Opus'; Args = @('--preset', 'web', '--format', 'vp9'); Ext = 'webm' },
+    @{ Name = 'master H.265'; Args = @('--preset', 'master'); Ext = 'mov' },
+    @{ Name = 'master H.265 とアルファマットの 2 本を同時に'; Args = @('--preset', 'master', '--alpha', 'matte'); Ext = 'mov'; Alpha = $true },
+    @{ Name = 'master ProRes 422 HQ'; Args = @('--preset', 'master', '--format', 'prores-hq'); Ext = 'mov' },
+    @{ Name = 'master ProRes 4444 (透過を中に入れる)'; Args = @('--preset', 'master', '--format', 'prores-4444', '--alpha', 'inside'); Ext = 'mov' },
+    @{ Name = 'master FFV1 (透過を中に入れる)'; Args = @('--preset', 'master', '--format', 'ffv1', '--alpha', 'inside'); Ext = 'mkv' }
+)
+$k = 0
+foreach ($c in $fCases) {
+    $k++
+    $o = Join-Path $work ("out\kind_{0}.{1}" -f $k, $c.Ext)
+    $a = Join-Path $work ("out\kind_{0}.alpha.{1}" -f $k, $c.Ext)
+    Remove-Item $o, $a -ErrorAction SilentlyContinue
+    $size = if ($c.Size) { $c.Size } else { 'fhd' }
+    $more = if ($c.Fps) { @('--fps', $c.Fps) } else { @() }
+    LogRun $c.Name (Run $cli (@('export', $proj, '-o', $o, '--from', '4', '--duration', '2', '--proxy', '--size', $size) + $more + $c.Args)) '使えないので|書き出しました|失敗|Error|error|panicked'
+    Log ("   形式: {0}" -f (VideoInfo $o))
+    if ($c.Alpha) { Log ("   アルファマット: {0}" -f (VideoInfo $a)) }
+    Remove-Item $o, $a -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------------------
+Section '変換 (4K の動画を、することごとに変換する。画面が開いて自動で閉じます)'
+$vCases = @(
+    @{ Name = '小さくして保存 (AV1)'; Args = @('--purpose', 'web'); File = 'h264_4k.mp4' },
+    @{ Name = '小さくして保存 (VP9)'; Args = @('--purpose', 'web', '--format', 'vp9'); File = 'h264_4k.mp4' },
+    @{ Name = 'どこでも再生 (H.264)'; Args = @('--purpose', 'legacy'); File = 'hevc10_4k.mov' },
+    @{ Name = '動画サイトに投稿'; Args = @('--purpose', 'site', '--site', 'niconico,premium'); File = 'hevc10_4k.mov' },
+    @{ Name = '地デジの録画に近い .ts を、どこでも再生に'; Args = @('--purpose', 'legacy'); File = 'mpeg2_1080i.ts' }
+)
+$k = 0
+foreach ($c in $vCases) {
+    $k++
+    $dir = Join-Path $work "convert$k"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    LogRun $c.Name (Run $convert (@((Join-Path $media $c.File), '--autotest', (Join-Path $shots "convert_$k.png"), '--autotest-run', '--out-dir', $dir) + $c.Args) @{} 600) '完了|失敗|変換できない|見込み|使えない|panicked|GPU のエラー'
+    foreach ($f in (Get-ChildItem -File $dir)) { Log ("   {0}: {1}" -f $f.Extension, (VideoInfo $f.FullName)) }
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------------------
 Section 'GPU のエンコーダーでの書き出し (AMF・QSV・NVENC、0〜2 秒、元素材 8K → 4K)'
 # 使えない GPU のエンコーダーは、ソフトが同じ形式の使えるエンコーダーに差し替えて書き出す (「使ったエンコーダー」と「差し替え」の行で分かる)。
 # Radeon なら AMF、Intel なら QSV、NVIDIA なら NVENC がそのまま使えるはず。できた動画は 120 フレームなら正しい。HEVC 10-bit は Main 10 になっているか
@@ -540,6 +664,7 @@ foreach ($v in @('amf', 'qsv', 'nvenc')) {
     foreach ($codec in @('h264', 'hevc', 'av1')) { $eCases += @{ Enc = "$($codec)_$v"; Depth = '8' } }
     $eCases += @{ Enc = "hevc_$v"; Depth = '10' }
 }
+$eCases += @{ Enc = 'vp9_qsv'; Depth = '8' }
 foreach ($c in $eCases) {
     $o = Join-Path $work ("out\enc_{0}_{1}.mp4" -f $c.Enc, $c.Depth)
     Remove-Item $o -ErrorAction SilentlyContinue
@@ -616,6 +741,10 @@ foreach ($v in @(@{ Name = '色拡張'; Proj = $projColor; Tag = 'color' }, @{ N
     LogRun ("{0} 4.5 秒 CPU" -f $v.Name) (Run $editor @($v.Proj, '--autotest', $c, '--autotest-still', '--at', '4.5', '--cpu-compose') @{} 180) 'autotest|失敗|panicked'
     if ((Test-Path $g) -and (Test-Path $c)) { Log ("   見比べ ({0}): {1}" -f $v.Name, [ImgDiff]::Compare($g, $c)) } else { Log '   画像ができませんでした' }
 }
+# 新しい画面: 作画 (アニメーション)・自作のトランジション・VR の見回し。画面ごとに何枚か撮る
+LogRun 'アニメーションの作画の画面' (Run $editor @($proj, '--autotest', (Join-Path $shots 'draw.png'), '--autotest-animation') @{} 240) '失敗|panicked|GPU のエラー|サーフェス'
+LogRun '自作のトランジションの画面' (Run $editor @($proj, '--autotest', (Join-Path $shots 'own.png'), '--autotest-own-transition') @{} 240) '失敗|panicked|GPU のエラー|サーフェス'
+LogRun 'VR のタイムラインを見回す' (Run $editor @($projVr, '--autotest', (Join-Path $shots 'vr.png'), '--autotest-look') @{} 240) '失敗|panicked|GPU のエラー|サーフェス'
 # 書き出しの画面から GPU で合成して書き出す
 $ge = Join-Path $work 'out\gui_export.mov'
 LogRun '画面からの書き出し (GPU で合成)' (Run $editor @($proj, '--autotest', (Join-Path $shots 'export.png'), '--autotest-still', '--at', '4.5', '--autotest-export', $ge) @{} 300) 'autotest|失敗|panicked'
@@ -624,6 +753,10 @@ LogRun '画面からの書き出し (GPU で合成)' (Run $editor @($proj, '--au
 Section '動画編集の画面: 再生の速さ (プロキシ、3 秒)'
 LogRun 'GPU で合成' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_gpu.png'), '--at', '4.0', '--play', '3', '--no-live-switch') @{} 180) '再生中のプレビュー|再生中のマルチカメラ|経過|panicked'
 LogRun 'CPU で合成' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_cpu.png'), '--at', '4.0', '--play', '3', '--no-live-switch', '--cpu-compose') @{} 180) '再生中のプレビュー|再生中のマルチカメラ|経過|panicked'
+# 新しい機能の再生 (GPU で合成): 飾りのあるトランジション (10〜13 秒)、形で切り替えるもの (24〜27 秒)、VR の切り出し (37〜40 秒)、VR のタイムライン
+foreach ($p in @(@{ Name = '飾りのあるトランジション'; Proj = $projNew; At = '10'; Tag = 'decor' }, @{ Name = '形で切り替えるトランジション'; Proj = $projNew; At = '24'; Tag = 'shape' }, @{ Name = 'VR から普通の画面への切り出し'; Proj = $projNew; At = '36.5'; Tag = 'cutout' }, @{ Name = 'VR のタイムライン'; Proj = $projVr; At = '0.5'; Tag = 'vr' })) {
+    LogRun ("{0} (GPU で合成)" -f $p.Name) (Run $editor @($p.Proj, '--autotest', (Join-Path $shots "play_$($p.Tag).png"), '--at', $p.At, '--play', '3', '--no-live-switch') @{} 180) '再生中のプレビュー|経過|panicked|GPU のエラー|サーフェス'
+}
 # 再生中に目盛りを押して、再生位置が動くまで・その位置の絵が出るまでの時間 (試験用の素材は 12 秒までなので、その中の、マーカーのない 11 秒を押す)
 LogRun '再生中のシークの反応' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_seek.png'), '--autotest-play-seek', '--at', '1', '--autotest-seek-to', '11') @{} 180) 'autotest|シーク|押して|ms|panicked|サーフェス|GPU のエラー'
 
@@ -631,6 +764,17 @@ LogRun '再生中のシークの反応' (Run $editor @($proj, '--autotest', (Joi
 Section '音声の出力 (WASAPI の排他モード → 共有モード、無音で 2 秒ずつ。音は出ません)'
 # 既定の出力デバイスを排他モードで開けるか (Windows の設定で排他モードを許可していなければ共有モードに戻るのが正しい)。この PC の設定は変えない
 LogRun '既定のデバイス' (Run $editor @($proj, '--autotest', (Join-Path $shots 'audio_output.png'), '--autotest-audio-output') @{} 180) 'autotest|出力|排他|共有|kHz|途切れ|注意|失敗|panicked'
+
+# ---------------------------------------------------------------------------
+Section '音声編集の重さ (100 トラックの曲を流しながら画面を動かす。音は聞こえない大きさにしてあります)'
+# 音声 50 本と楽器 50 本に、イコライザー・コンプレッサー・リバーブを掛けた曲。「エンジン」は音を作る計算が使った時間の割合 (100% に近いと途切れる)、
+# 「途切れ」は間に合わなかった回数。コマ/秒は画面の描画
+LogRun '再生しながら画面を動かす' (Run $daw @($song, '--autotest-bench') @{} 240) '画面の描画|^bench|失敗|panicked|GPU のエラー'
+$o = Join-Path $work 'out\song.wav'
+Remove-Item $o -ErrorAction SilentlyContinue
+LogRun '書き出し (1 分の曲を WAV に)' (Run $daw @('--render', $song, $o) @{} 300) '失敗|panicked|error|できません'
+if (Test-Path $o) { Log ("   できたファイル {0:N0} MB" -f ((Get-Item $o).Length / 1MB)) } else { Log '   ファイルができませんでした' }
+Remove-Item $o -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------------------
 Section 'まとめ'

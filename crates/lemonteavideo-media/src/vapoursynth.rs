@@ -90,7 +90,7 @@ pub fn find_vspipe() -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_file())
 }
 
-fn no_window(c: &mut Command) -> &mut Command {
+pub(crate) fn no_window(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

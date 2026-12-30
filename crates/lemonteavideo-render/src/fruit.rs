@@ -326,8 +326,11 @@ pub(crate) fn px(id: u32, u: f32, v: f32, soft: f32, c0: Rgb, c1: Rgb, k: [f32; 
             let e = 0.5 - p.abs().max(q.abs());
             let mut c = mix3(c0, c1, smooth(-0.45, 0.60, (v - 0.32) + 0.5 * u));
             c = mix3(c, mix3(c0, white, 0.35), 0.55 * smooth(0.05, 0.40, e) * smooth(0.1, -0.35, p + q));
-            c = mix3(c, dim(c1, 0.66), 0.85 * smooth(0.11, 0.03, e));
-            c = mix3(c, dim(c1, 0.72), 0.7 * smooth(0.13, 0.08, len(p, q)));
+            // 溝の近くはやわらかい影でふっくらと。溝と点の縁は、どの大きさでもくっきり（5.25 = 模様の細かさ）
+            let fine = 5.25 * soft;
+            c = mix3(c, dim(c1, 0.82), 0.45 * smooth(0.24, 0.065, e));
+            c = mix3(c, dim(c1, 0.60), 0.92 * cover(e - 0.065, fine));
+            c = mix3(c, dim(c1, 0.68), 0.85 * cover(len(p, q) - 0.105, fine));
             o = lay(o, c, cover(d, soft));
             shine(o, -0.24, 0.06, 0.07, 0.20, 0.95, 0.31, 0.42)
         }

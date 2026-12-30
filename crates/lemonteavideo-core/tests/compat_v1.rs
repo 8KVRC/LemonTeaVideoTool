@@ -8,15 +8,21 @@
 //! - `*.expanded.txt`: そのファイルをその版で開いた中身（`{:#?}`。省略した項目の既定値も入る）
 //! - `catalog.json`: エフェクトの種類・値・選択肢・既定値、キーフレームの名前、文字の値の一覧
 //! - `every_struct.*`・`catalog_more.json`: 上にない構造体・選ぶ値・値の範囲（あとから足した。`freeze_v1_added`）
+//! - `*.ltvanim`・`*.ltvtrans`・`*.ltvtext`: アニメーション 1 つだけのファイル（1.1.0 から）
+//!
+//! 作曲プロジェクト（`.ltvsong`）の方は、`lemonteavideo-song` の `tests/compat.rs`
 //!
 //! 今の版の凍結（公開の直前だけ）: `freeze_v1_fixtures`・`freeze_v1_added`（ふだんは飛ばす。`LTV_FREEZE_V1_SRC` に元のプロジェクトのフォルダ）
 
 #![recursion_limit = "256"]
 
+use lemonteavideo_core::html::{HtmlSound, HtmlVideo, ImageFormat};
+use lemonteavideo_core::animation::{Animation, AnimationKind, ClipPlay, file, Ease, FillRule, GradientKind, InputKind, Play, Shape};
 use lemonteavideo_core::effects::{self, BlendMode, EffectKind, ValueKind, VideoEffect};
 use lemonteavideo_core::keyframe::{Interp, Keyframe, Param};
 use lemonteavideo_core::*;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// 今の版を凍結するフォルダ
@@ -117,6 +123,9 @@ fn unknown_fields(p: &Project) -> Vec<String> {
     };
     note("プロジェクト".into(), &p.extra);
     note("プロジェクトの設定".into(), &p.settings.extra);
+    if let Some(h) = &p.html {
+        note("HTML への書き出しの設定".into(), &h.extra);
+    }
     for m in &p.media {
         // プラグインで読み込んだ素材の記録は、型の項目でなく `extra` に持つ決まり
         let extra: Map<String, Value> = m.extra.iter().filter(|(k, _)| *k != io::IMPORTED_FROM).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -124,6 +133,24 @@ fn unknown_fields(p: &Project) -> Vec<String> {
     }
     for t in &p.transcripts {
         note(format!("文字起こし {}", t.id), &t.extra);
+    }
+    for a in &p.animations {
+        note(format!("アニメーション {}", a.id), &a.extra);
+        for s in &a.symbols {
+            note(format!("シンボル {}/{}", a.id, s.id), &s.extra);
+            for l in &s.layers {
+                note(format!("レイヤー {}/{}/{}", a.id, s.id, l.id), &l.extra);
+                for c in &l.cels {
+                    note(format!("絵 {}/{}/{}/{}", a.id, s.id, l.id, c.at), &c.extra);
+                    c.items.iter().for_each(|i| note(format!("置いたもの {}/{}/{}/{} {:?}", a.id, s.id, l.id, c.at, i.id), &i.extra));
+                    for i in c.items.iter() {
+                        if let Shape::Other { kind, fields } = &i.shape {
+                            note(format!("種類 {kind}"), fields);
+                        }
+                    }
+                }
+            }
+        }
     }
     for s in &p.sequences {
         note(format!("タイムライン {}", s.id), &s.extra);
@@ -186,6 +213,55 @@ fn v1_files_mean_the_same() {
             panic!("{}: 開いた中身が、保存した版と違う (既定値・意味が変わった?): {at}", path.display());
         }
     }
+}
+
+/// アニメーション 1 つだけのファイルも、公開した版のものはどれも、同じ中身で開け、書き直しても項目と値が残る
+#[test]
+fn animation_files_are_kept() {
+    let mut seen = 0;
+    for path in dirs().iter().flat_map(|d| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path())) {
+        if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["ltvanim", "ltvtrans", "ltvtext"].contains(&e)) {
+            continue;
+        }
+        let name = path.display().to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut a = file::from_file(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = std::fs::read_to_string(path.with_extension("expanded.txt")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if let Err(at) = lines_kept(&want, &format!("{a:#?}\n")) {
+            panic!("{name}: 開いた中身が、保存した版と違う: {at}");
+        }
+        // 同期するものは、入れる側が、どのタイムラインと同期するかを決める
+        if a.kind == AnimationKind::Animation && a.timeline_id.is_none() {
+            a.timeline_id = Some("s1".into());
+        }
+        let mut diff = Vec::new();
+        superset(&serde_json::from_str(&text).unwrap(), &serde_json::from_str(&file::to_file(&a).unwrap()).unwrap(), "", &mut diff);
+        assert!(diff.is_empty(), "{name}: 書き直すと、その版の項目が変わる:\n{}", diff.join("\n"));
+        seen += 1;
+    }
+    assert!(seen >= 4, "凍結したファイルが足りない: {seen}");
+}
+
+/// `every_struct` のアニメーションを、1 つずつファイルにしたもの（名前と中身）
+fn animation_files(p: &Project) -> Vec<(String, String)> {
+    let one = |a: &Animation| {
+        // 画像の素材を使ったものはファイルにできないので、画像だけを外す
+        let mut v = serde_json::to_value(a).unwrap();
+        fn drop_images(v: &mut Value) {
+            match v {
+                Value::Object(m) => m.values_mut().for_each(drop_images),
+                Value::Array(a) => {
+                    a.retain(|x| x["type"] != "image");
+                    a.iter_mut().for_each(drop_images);
+                }
+                _ => {}
+            }
+        }
+        drop_images(&mut v);
+        let a: Animation = serde_json::from_value(v).unwrap();
+        (format!("{}.{}", a.id, file::extension(a.kind)), file::to_file(&a).unwrap())
+    };
+    p.animations.iter().map(one).collect()
 }
 
 fn kind_name(k: ValueKind) -> Value {
@@ -585,6 +661,51 @@ fn every_struct() -> Value {
                 "imported_from": { "files": ["D:\\rec\\game.bin"] }
             }
         ],
+        "animations": [{
+            "id": "an1", "name": "アニメーション", "width": 1280, "height": 720, "frame_rate": "24000/1001", "timeline_id": "s3", "root": "main",
+            "symbols": [
+                { "id": "main", "name": "ステージ", "length": 30, "layers": [
+                    { "id": "shape", "name": "窓の形", "cels": [{ "at": 0, "items": [{ "type": "path", "d": "M 0 0 L 640 0 L 640 360 Z", "fill": "#000000" }] }] },
+                    { "id": "draw", "name": "線と塗り", "opacity": 0.5, "blend": "multiply", "mask": "shape", "mask_invert": true, "hidden": true, "locked": true, "cels": [
+                        { "at": 0, "tween": { "ease": "in_out", "spin": 1 }, "items": [
+                            { "id": "fill", "type": "path", "d": "M 10 20 C 30 40 50 60 70 80 Q 90 100 110 120 Z", "rule": "evenodd", "line": { "color": "#112233", "width": 3 },
+                              "fill": { "type": "radial", "from": [10, 20], "to": [30, 40], "stops": [[0, "#ff0000"], [1, "#0000ff80"]] } },
+                            { "id": "pen", "type": "stroke", "points": "kE8oB2C0T0Ts7BwyB0TvG", "size": 12, "color": "#445566", "x": 5, "y": -5, "scale_x": 1.5, "scale_y": 0.5, "rotation": 30, "origin": [10, 20], "opacity": 0.75, "parent": "fill" },
+                            { "type": "stroke", "points": "kE8oB2C0T0Ts7B", "size": 8, "erase": true }
+                        ] },
+                        { "at": 12, "tween": { "ease": [0.25, 0.1, 0.25, 1] }, "items": [
+                            { "id": "eye", "type": "symbol", "symbol": "eye", "play": "once", "frame": 1, "speed": 2, "x": 100, "y": 50 },
+                            { "id": "word", "type": "text", "text": "文字", "style": { "font": "YuGothB.ttc", "size": 90.0, "color": "#112233", "outline_color": "#445566", "outline_width": 3.0, "align": "right", "x": 0.25, "y": 0.75 } },
+                            { "id": "pic", "type": "image", "media_id": "m1", "width": 320, "height": 180 }
+                        ] },
+                        { "at": 24, "items": [] }
+                    ] }
+                ] },
+                { "id": "eye", "name": "目", "length": 3, "layers": [{ "id": "la1", "name": "目", "cels": [
+                    { "at": 0, "tween": { "ease": "in" }, "items": [{ "id": "a", "type": "path", "d": "M 0 0 L 1.5 0 L 1.5 1 Z", "fill": { "type": "linear", "from": [0, 0.5], "to": [1.5, 0.5], "stops": [[0.25, "#ffffff"]] } }] },
+                    { "at": 1, "tween": { "ease": "out" }, "items": [{ "id": "a", "type": "symbol", "symbol": "dot", "play": "still", "frame": 2 }] }
+                ] }] },
+                { "id": "dot", "name": "点", "length": 1 }
+            ]
+        }, {
+            "id": "an2", "name": "自作のトランジション", "kind": "transition", "width": 1920, "height": 1080, "frame_rate": "24", "root": "stage",
+            "symbols": [{ "id": "stage", "name": "ステージ", "length": 24, "layers": [
+                { "id": "from", "name": "前の映像", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "from" }] }] },
+                { "id": "to", "name": "次の映像", "cels": [{ "at": 0, "tween": {}, "items": [{ "id": "v", "type": "input", "which": "to", "x": 1920 }] }, { "at": 24, "items": [{ "id": "v", "type": "input", "which": "to" }] }] }
+            ] }]
+        }, {
+            "id": "an3", "name": "自作の文字の出し方", "kind": "text_in", "width": 800, "height": 800, "frame_rate": "24", "root": "stage",
+            "symbols": [{ "id": "stage", "name": "ステージ", "length": 12, "layers": [
+                { "id": "text", "name": "文字", "cels": [{ "at": 0, "tween": { "ease": "out" }, "items": [{ "id": "t", "type": "input", "which": "text", "x": 400, "y": 700, "opacity": 0.0 }] }, { "at": 11, "items": [{ "id": "t", "type": "input", "which": "text", "x": 400, "y": 400 }] }] }
+            ] }]
+        }, {
+            "id": "an4", "name": "自作の文字の消し方", "kind": "text_out", "width": 800, "height": 800, "frame_rate": "24", "root": "stage",
+            "symbols": [{ "id": "stage", "name": "ステージ", "length": 12, "layers": [{ "id": "text", "name": "文字", "cels": [{ "at": 0, "items": [{ "id": "t", "type": "input", "which": "text", "x": 400, "y": 400 }] }] }] }]
+        }],
+        "html": {
+            "limit_fps": true, "repeat": false, "paper": null, "around": "#223344", "empty": "#11223380", "image_cap": 0, "images": { "m1": { "format": "webp_lossless", "cap": 7680 } },
+            "video": "vp9", "video_cap": 3840, "videos": { "m1": 1920 }, "opus_kbps": 192, "sound": "lossless", "sounds": { "m1": "opus" }
+        },
         "transcripts": [{
             "id": "tr1", "media_id": "m1", "stream_index": 1, "range_start": "1", "range_end": "10", "language": "ja", "model": "turbo",
             "segments": [{ "start": "1", "end": "2", "text": "こんにちは", "hidden": true }]
@@ -614,13 +735,15 @@ fn every_struct() -> Value {
                                 "video_plugins": [plugin("ofx:glow")]
                             },
                             { "id": "c2", "source": { "type": "media", "media_id": "m1" }, "start": "2", "source_in": "3", "duration": "2", "freeze": true },
-                            { "id": "c3", "source": { "type": "timeline", "timeline_id": "s2", "angle_id": "t1", "audio_mode": { "angle": "t2" } }, "start": "4", "source_in": "0", "duration": "2" }
+                            { "id": "c3", "source": { "type": "timeline", "timeline_id": "s2", "angle_id": "t1", "audio_mode": { "angle": "t2" } }, "start": "4", "source_in": "0", "duration": "2" },
+                            { "id": "c6", "source": { "type": "animation", "animation_id": "an1", "play": "once", "snap_frames": true }, "start": "6", "source_in": "1/2", "duration": "2", "transition_in": { "kind": { "animation": "an2" }, "duration": "1" } }
                         ]
                     },
                     {
                         "id": "t4", "kind": "video", "name": "V2",
                         "clips": [{
                             "id": "c4", "start": "0", "source_in": "0", "duration": "3",
+                            "effects": [{ "kind": "text_show", "id": 1, "own_in": "an3", "own_out": "an4", "values": { "show_in": 0.0, "show_out": 0.0, "in_secs": 1.5, "out_secs": 1.0, "order": 2.0, "spread": 50.0 } }],
                             "keyframes": { "part2.color": [{ "time": "0", "value": 4292346111.0 }, { "time": "1", "value": 255.0 }], "part2.end_color": [{ "time": "0", "value": 255.0 }], "part2.angle": [{ "time": "0", "value": 90.0 }] },
                             "source": { "type": "text", "text": "縦書き", "style": {
                                 "font": "YuGothB.ttc", "size": 90.0, "color": "#112233", "outline_color": "#445566", "outline_width": 3.0, "align": "right", "v_center": "ink", "x": 0.25, "y": 0.75,
@@ -650,7 +773,7 @@ fn catalog_more() -> Value {
     use lemonteavideo_core::source::{FieldOrder, Scan};
     json!({
         "enums": {
-            "matte_mode": enum_strings([MatteMode::Alpha, MatteMode::AlphaInverted, MatteMode::Luma, MatteMode::LumaInverted, MatteMode::LumaOnBlack]),
+            "matte_mode": enum_strings([MatteMode::Alpha, MatteMode::AlphaInverted, MatteMode::Luma, MatteMode::LumaInverted, MatteMode::LumaOnBlack, MatteMode::LumaPremultiplied]),
             "text_align": enum_strings([TextAlign::Left, TextAlign::Center, TextAlign::Right]),
             "text_v_center": enum_strings([TextVCenter::Line, TextVCenter::Ink]),
             "channel_map": enum_strings([ChannelMap::Auto, ChannelMap::Direct]),
@@ -669,6 +792,16 @@ fn catalog_more() -> Value {
             "field_order": enum_strings([FieldOrder::Tff, FieldOrder::Bff]),
             "scan": enum_strings([Scan::Progressive, Scan::Interlaced(None), Scan::Interlaced(Some(FieldOrder::Bff))]),
             "vr": enum_strings(lemonteavideo_core::vr::Vr::ALL),
+            "animation_clip_play": enum_strings([ClipPlay::Loop, ClipPlay::Once]),
+            "animation_play": enum_strings([Play::Loop, Play::Once, Play::Still]),
+            "animation_ease": enum_strings([Ease::Linear, Ease::In, Ease::Out, Ease::InOut]),
+            "animation_fill_rule": enum_strings([FillRule::NonZero, FillRule::EvenOdd]),
+            "animation_gradient": enum_strings([GradientKind::Linear, GradientKind::Radial]),
+            "animation_kind": enum_strings([AnimationKind::Animation, AnimationKind::Transition, AnimationKind::TextIn, AnimationKind::TextOut]),
+            "animation_input": enum_strings([InputKind::From, InputKind::To, InputKind::Text]),
+            "html_image": enum_strings(ImageFormat::ALL),
+            "html_video": enum_strings([HtmlVideo::Av1, HtmlVideo::Vp9]),
+            "html_sound": enum_strings([HtmlSound::Opus, HtmlSound::Lossless]),
         },
         "key_ranges": effects::KEYS.iter().map(|k| json!([k.name, k.lo, k.hi, k.unit])).collect::<Vec<_>>(),
         "param_ranges": Param::ALL.iter().map(|p| json!([p.key(), p.range().0, p.range().1])).collect::<Vec<_>>(),
@@ -715,6 +848,19 @@ fn check_catalog_more(want: &Value) {
     if want["enums"].get("vr").is_some() {
         each::<lemonteavideo_core::vr::Vr>(want, &mut seen, "vr");
     }
+    // 1.1.0 で足した一覧
+    if want["enums"].get("animation_play").is_some() {
+        each::<ClipPlay>(want, &mut seen, "animation_clip_play");
+        each::<Play>(want, &mut seen, "animation_play");
+        each::<Ease>(want, &mut seen, "animation_ease");
+        each::<FillRule>(want, &mut seen, "animation_fill_rule");
+        each::<GradientKind>(want, &mut seen, "animation_gradient");
+        each::<AnimationKind>(want, &mut seen, "animation_kind");
+        each::<InputKind>(want, &mut seen, "animation_input");
+        each::<ImageFormat>(want, &mut seen, "html_image");
+        each::<HtmlVideo>(want, &mut seen, "html_video");
+        each::<HtmlSound>(want, &mut seen, "html_sound");
+    }
     assert_eq!(seen.len(), want["enums"].as_object().unwrap().len(), "見ていない一覧がある");
     for list in ["key_ranges", "param_ranges"] {
         for w in want[list].as_array().unwrap() {
@@ -740,13 +886,38 @@ fn freeze_v1_added() {
     write("every_struct.ltvproj", &text);
     write("every_struct.expanded.txt", &expanded(&q));
     write("catalog_more.json", &(serde_json::to_string_pretty(&catalog_more()).unwrap() + "\n"));
+    for (name, text) in animation_files(&q) {
+        write(&format!("{}.expanded.txt", name.split('.').next().unwrap()), &format!("{:#?}\n", file::from_file(&text).unwrap()));
+        write(&name, &text);
+    }
 }
 
 /// 凍結に使う `every_struct` が、いつでも知らない項目なしで開け、書いた項目がそのまま残る（公開の直前に初めて落ちないように）
 #[test]
 fn every_struct_can_be_frozen() {
-    every_struct_saved();
+    let (_, p) = every_struct_saved();
+    assert_eq!(animation_files(&p).len(), 4);
+    // どの項目も `every_struct` に書いてある（型に足した項目を、入れ忘れないように）
+    fn keys(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, v)| {
+                out.insert(k.clone());
+                keys(v, out);
+            }),
+            Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+            _ => {}
+        }
+    }
+    let mut written = BTreeSet::new();
+    keys(&every_struct(), &mut written);
+    let text = expanded(&p);
+    let fields: BTreeSet<&str> = text.lines().filter_map(|l| l.trim().split_once(": ").map(|(k, _)| k)).filter(|k| k.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())).collect();
+    let missed: Vec<&str> = fields.into_iter().filter(|k| !written.contains(*k) && !NOT_FIELDS.contains(k)).collect();
+    assert!(missed.is_empty(), "every_struct に書いていない項目: {missed:?}");
 }
+
+/// ファイルの項目の名前ではないもの: 保存しない・知らない項目の置き場・別の名前で書く（own は own_in と own_out、sequences は timelines）・保存した版・1.0.0 より前の形
+const NOT_FIELDS: &[&str] = &["anim", "app_version", "extra", "legacy_angles", "legacy_audio_off", "min_app_version", "own", "sequences", "shift", "uid", "written_by"];
 
 fn every_struct_saved() -> (String, Project) {
     let src = every_struct();

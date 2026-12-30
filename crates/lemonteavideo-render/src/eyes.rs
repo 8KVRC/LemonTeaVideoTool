@@ -49,10 +49,14 @@ fn globe(c: &LayerContent) -> Option<&Layer> {
     (matches!(l.content, LayerContent::Sphere { map: Map::Globe, .. }) && l.transform.is_none() && l.fx.is_empty()).then_some(l)
 }
 
+/// 色補正に「形」（画面の位置で掛かる範囲）があるか
+pub(crate) fn windows(c: &lemonteavideo_core::ColorCorrection) -> bool {
+    !c.windows.is_empty() || c.nodes.iter().any(|n| !n.windows.is_empty())
+}
+
 /// 片目ずつに分けないと、両目の絵の境をまたぐ処理の掛かったレイヤーか
 fn needs(l: &Layer) -> bool {
     let moved = |t: &Transform| t.x != 0.0 || t.y != 0.0 || t.rotation_deg % 360.0 != 0.0 || [t.aspect_x, t.aspect_y].iter().any(|a| (t.scale * a - 1.0).abs() > 1e-6);
-    let windows = |c: &lemonteavideo_core::ColorCorrection| !c.windows.is_empty() || c.nodes.iter().any(|n| !n.windows.is_empty());
     let plugins = match globe(&l.content) {
         // 貼り直す前の素材に掛けるもの: 素材が立体のときだけ
         Some(g) => !g.plugins.is_empty() && matches!(&g.content, LayerContent::Sphere { view, .. } if view.kind.eyes() != Eyes::One),
@@ -72,7 +76,7 @@ fn needs(l: &Layer) -> bool {
 /// 両目の絵が並んだ中身を、`right` の目の分だけのものに
 fn one_eye(c: &LayerContent, eyes: Eyes, right: bool) -> LayerContent {
     match c {
-        LayerContent::Solid(_) | LayerContent::Decor { .. } | LayerContent::Text { .. } => c.clone(),
+        LayerContent::Solid(_) | LayerContent::Decor { .. } | LayerContent::Text { .. } | LayerContent::Animation { .. } => c.clone(),
         // 貼り直した絵は、この目の画面に直接貼る
         LayerContent::Nested { frames, width, height } if globe(c).is_some() => {
             let mut frames = frames.clone();
@@ -162,7 +166,7 @@ pub(crate) fn split(f: TrackFrame, st: &SequenceSettings) -> TrackFrame {
             region: None,
             push: 0.0,
             over: None,
-            reveal: Vec::new(),
+            reveal: Vec::new(), own: None,
             color: None,
             key: None,
             plugins: Vec::new(),
@@ -198,7 +202,7 @@ mod tests {
             region: None,
             push: 0.0,
             over: None,
-            reveal: Vec::new(),
+            reveal: Vec::new(), own: None,
             color: None,
             key: None,
             grade_ctx: Default::default(),

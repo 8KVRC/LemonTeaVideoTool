@@ -60,6 +60,36 @@ fn joined_avi_stays_in_sync() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// カバー画像の付いた音声は、映像のない音声と同じに、選んだ所からちょうど始まる
+#[test]
+fn covers_do_not_move_the_start_of_a_sound() {
+    if !ff("ffmpeg.exe").exists() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ltv_cut_cover_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tried = 0;
+    for (name, enc) in [("a.mp3", "-c:a libmp3lame -id3v2_version 3"), ("a.m4a", "-c:a aac"), ("a.flac", "-c:a flac")] {
+        let src = dir.join(name);
+        let ok = Command::new(ff("ffmpeg.exe"))
+            .args("-v error -y -f lavfi -i sine=440:r=48000:d=12 -f lavfi -i color=red:s=64x64:d=0.04 -map 0:a -map 1:v -frames:v 1 -c:v mjpeg -disposition:v attached_pic".split(' '))
+            .args(enc.split(' '))
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok || lemonteavideo_media::probe::probe(&src).is_ok_and(|i| i.video.is_some()) {
+            eprintln!("{name}: カバー付きで作れないので飛ばす");
+            continue;
+        }
+        tried += 1;
+        let kfs = cut::keyframes(&src).unwrap_or_default();
+        assert!(!cut::unsure(&src, &kfs), "{name}");
+        assert_eq!([0.0, 4.3, 9.9].map(|t| cut::real_start(&src, &kfs, t)), [0.0, 4.3, 9.9], "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(tried > 0);
+}
+
 #[test]
 fn cuts_start_on_the_shown_keyframe() {
     if !ff("ffmpeg.exe").exists() {

@@ -401,6 +401,7 @@ mod tests {
                 gpu: None,
                 frame_rate: None,
                 sdr: false,
+                alpha: Default::default(),
             };
             let r = crate::export(&ed.project, &spec, |_| {}).unwrap();
             let info = lemonteavideo_media::probe::probe(&out).unwrap();

@@ -71,28 +71,19 @@ pub fn default_video(avail_av1: &[Backend]) -> &'static str {
     avail_av1.iter().find(|b| **b != Backend::CpuAom).map(|b| presets::encoder_name(web, *b)).unwrap_or("libsvtav1")
 }
 
-/// エンコーダーの名前から (コーデック, 種類)。プリセットで使うエンコーダー（NVENC・AMF・QSV・x264・x265・SVT-AV1・libaom-av1）だけ
+/// エンコーダーの名前から (コーデック, 種類)。プリセットで使うエンコーダー（NVENC・AMF・QSV・x264・x265・SVT-AV1・libaom-av1・libvpx-vp9）だけ
 fn known_video(enc: &str) -> Option<(&'static str, Backend)> {
-    for codec in ["h264", "hevc", "av1"] {
-        for b in Backend::ALL {
-            if b == Backend::CpuAom && codec != "av1" {
-                continue;
-            }
-            if presets::encoder_name_for(codec, b) == enc {
-                return Some((codec, b));
-            }
-        }
-    }
-    None
+    ["h264", "hevc", "av1", "vp9"].into_iter().flat_map(|c| presets::backends_for(c).iter().map(move |b| (c, *b))).find(|(c, b)| presets::encoder_name_for(c, *b) == enc)
 }
 
 /// 映像の推奨の引数（`-c:v` の後ろ）。プリセットで使うエンコーダーは画質を決める引数（NVENC の -cq・-qp と同じくらいの画質。
-/// H.264 は legacy と同じ 21、HEVC は master と同じ 14、AV1 は 24）。それ以外は空（エンコーダーの既定）
+/// H.264 は legacy と同じ 21、HEVC は master と同じ 14、AV1 は 24、VP9 は「変換」のカスタムと同じ）。それ以外は空（エンコーダーの既定）
 pub fn recommended_video_args(enc: &str) -> String {
     let Some((codec, b)) = known_video(enc) else { return String::new() };
     let cq = match codec {
         "h264" => 21,
         "hevc" => 14,
+        "vp9" => Codec::Vp9.quality(Quality::Standard),
         _ => 24,
     };
     let a = presets::video_args_for(codec, cq, b);

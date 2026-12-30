@@ -5,7 +5,9 @@ extern crate lemonteavideo_i18n;
 
 pub mod audio;
 pub mod clock;
+pub mod input;
 pub mod output;
+pub mod speaker;
 pub mod timeline;
 pub mod turns;
 pub mod video;

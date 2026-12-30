@@ -16,6 +16,7 @@ LemonTea Video Tool への issue・PR を歓迎します。作り方・試験の
 ```powershell
 pwsh scripts/setup_dev.ps1                       # 足りないものを確かめる
 pwsh scripts/fetch_ffmpeg.ps1                    # FFmpeg (deps/ffmpeg)
+pwsh scripts/fetch_gm.ps1                        # 音声編集の GM の音色 (deps/gm。なくてもよい)
 cargo build --workspace --no-default-features    # 最小のビルド (文字起こしは CPU。CUDA・Vulkan なし)
 cargo test --workspace --no-default-features --exclude lemonteavideo-mcp
 ```
@@ -40,8 +41,8 @@ PR の前に、変えたクレートの試験を流してください。共通�
   - 解像度に「p」を付けない (720)。1080 以上は K (2K / 2.5K / 4K / 8K)。インターレースの素材だけは、走査線の数に「i」を付ける (480i・1080i)
   - 画面の用語は「タイムライン」(シーケンスではない)、「グループ」(ネストではない)、「キュー」。ファイル・編集コマンド・MCP・コマンドライン版など外に出る名前は timeline (timeline_id など)
   - ほかのサービス名・製品名を画面に出さない (「動画サイトへの投稿用」などと言い換える)。形式・コーデック・エンコーダーの名前と、書き出しの動画サイト向けと、変換の「動画サイトに投稿」の欄のサイトの名前 (YouTube・niconico・X) はよい
-- プロジェクトファイル (`.ltvproj`) は 1.0.0 から、この先の版でも読めるようにする。形式を変えるときは [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md) の「互換性のルール」に従い、
-  `crates/lemonteavideo-core/tests/compat_v1.rs` の試験が通ることを確かめる
+- プロジェクトファイル (`.ltvproj`) は 1.0.0 から、作曲プロジェクト (`.ltvsong`) は 1.1.0 から、この先の版でも読めるようにする。形式を変えるときは [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md) の「互換性のルール」に従い、
+  `crates/lemonteavideo-core/tests/compat_v1.rs` と、`lemonteavideo-song`・`lemonteavideo-sound` の `tests/compat.rs` の試験が通ることを確かめる
 - 新しい依存を足したら `crates/lemonteavideo-ui/src/credits.rs` にも足す
 
 ## issue

@@ -63,30 +63,9 @@ pub fn remember_dir(output: &Path, remembered: Option<&Path>, videos: Option<&Pa
     }
 }
 
-/// ユーザーのビデオフォルダ（既知のフォルダ FOLDERID_Videos）
-#[cfg(windows)]
+/// ユーザーのビデオフォルダ
 pub fn videos_dir() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath};
-    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-    // SAFETY: 成否にかかわらず、受け取ったバッファは CoTaskMemFree で返す
-    unsafe {
-        let hr = SHGetKnownFolderPath(&FOLDERID_Videos, 0, std::ptr::null_mut(), &mut p);
-        let r = if hr >= 0 && !p.is_null() {
-            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
-            Some(PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len))))
-        } else {
-            None
-        };
-        CoTaskMemFree(p as *const _);
-        r.filter(|d| !d.as_os_str().is_empty())
-    }
-}
-
-#[cfg(not(windows))]
-pub fn videos_dir() -> Option<PathBuf> {
-    None
+    lemonteavideo_media::folders::videos()
 }
 
 #[cfg(test)]

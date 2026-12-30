@@ -1,5 +1,5 @@
 //! 「変換」と、動画編集の書き出しで共通の、映像の形式 (`Codec`): 名前と説明・作れる大きさとコマの数・色・エンコーダーの引数。
-//! GPU で作る形式 (H.264・H.265・AV1) の引数は `presets`、そのほか (古い形式と、VP9・H.266) は `CpuJob`。
+//! GPU で作る形式 (H.264・H.265・AV1) の引数は `presets`、そのほか (古い形式と、VP9・H.266) は `CpuJob`。VP9 は、web だけ QSV でも作る (`presets`)。
 
 use crate::formats::Group;
 use crate::presets;
@@ -291,7 +291,7 @@ impl Codec {
         }
     }
 
-    /// いつも CPU で作るか (時間がかかる)
+    /// いつも CPU で作るか (時間がかかる。VP9 は、web だけ QSV でも作る)
     pub fn on_cpu(self) -> bool {
         !matches!(self, Codec::H264 | Codec::Hevc | Codec::Av1)
     }
@@ -415,7 +415,8 @@ impl Work {
                 format!("zscale=w={w}:h={h}:filter=lanczos"),
                 // 行列の印のない HDR (曲線だけを書いたもの) もあるので、元の色は、読むと決めたとおりに渡す
                 format!("zscale=matrixin=2020_ncl:rangein={}:matrix=gbr:range=full", if self.full_range { "full" } else { "limited" }),
-                "format=gbrp16le".into(),
+                // 透過のあるコマは、透過の面も残す
+                if pix_fmt.starts_with("yuva") { "format=gbrap16le" } else { "format=gbrp16le" }.into(),
                 format!("lut3d=file='{}':interp=tetrahedral", lut.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "'\\\\\\''")),
                 "setparams=color_primaries=bt709:color_trc=bt709:colorspace=gbr".into(),
                 format!("zscale=matrix={}:range=limited", if old { "170m" } else { "709" }),
@@ -510,6 +511,12 @@ pub fn inside((bw, bh): (u32, u32), (w, h): (u32, u32), grid: u32) -> (u32, u32)
 /// H.265 の、標準の画質 (-cq)。同じ録画で、legacy の H.264 の 21 と見た目 (VMAF) が同じで、4 割ほど小さい
 pub const HEVC_CQ: u32 = 23;
 
+/// CPU で作る VP9 (libvpx) の引数。`most` は、ビットレートの上限 (なければ、画質だけで決める)
+pub fn vp9_args(crf: u32, most: Option<u64>) -> Vec<String> {
+    let most = most.map_or("0".to_string(), |b| format!("{}k", (b / 1000).max(1)));
+    ["-c:v", "libvpx-vp9", "-crf", &crf.to_string(), "-b:v", &most, "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-tile-columns", "4", "-g", "250"].map(String::from).to_vec()
+}
+
 /// `presets` にない形式 (`Codec::on_cpu`) の、エンコーダーの引数を決めるもの
 #[derive(Clone, Debug)]
 pub struct CpuJob<'a> {
@@ -571,11 +578,8 @@ impl CpuJob<'_> {
                 };
                 Some([s(&["-c:v", "libvvenc", "-preset", "faster"]), rate, s(&["-vvenc-params", &format!("poc0idr=1:refreshsec={KEY_SECONDS}:ifp=1")])].concat())
             }
-            (Codec::Vp9, false) => {
-                // 平均は 1〜3 割超えることがあるので、少し低めに
-                let most = self.cap.map_or("0".to_string(), |(target, _)| k(target * 9 / 10));
-                Some(s(&["-c:v", "libvpx-vp9", "-crf", &q, "-b:v", &most, "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-tile-columns", "4", "-g", "250"]))
-            }
+            // 平均は 1〜3 割超えることがあるので、少し低めに
+            (Codec::Vp9, false) => Some(vp9_args(self.cq, self.cap.map(|(target, _)| target * 9 / 10))),
             (Codec::H263, false) => Some(old("h263p", &q)),
             (Codec::H261, false) => Some(old("h261", &q)),
             (Codec::Mpeg4, false) => {

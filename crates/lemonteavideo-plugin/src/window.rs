@@ -479,7 +479,8 @@ mod imp {
         }
         let mut rc = RECT { left: 0, top: 0, right: w, bottom: h };
         unsafe {
-            AdjustWindowRect(&mut rc, GetWindowLongW(hwnd as HWND, GWL_STYLE) as u32, 0);
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND);
+            windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, GetWindowLongW(hwnd as HWND, GWL_STYLE) as u32, 0, 0, if dpi == 0 { 96 } else { dpi });
             SetWindowPos(hwnd as HWND, std::ptr::null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }

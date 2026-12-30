@@ -323,7 +323,7 @@ pub fn resolve(p: &Project, src: &ClipSource, t: f64, depth: u32) -> Option<(Str
                 None => s.tracks.iter().rev().filter(|tr| tr.kind == TrackKind::Video && !tr.muted).find_map(in_track),
             }
         }
-        ClipSource::Text { .. } => None,
+        ClipSource::Text { .. } | ClipSource::Animation { .. } => None,
     }
 }
 
@@ -341,6 +341,7 @@ fn source_aspect(p: &Project, src: &ClipSource) -> Option<f32> {
                 .or_else(|| s.tracks.iter().rev().filter(|t| t.kind == TrackKind::Video && !t.muted).find_map(media))
                 .or_else(|| (s.settings.width > 0 && s.settings.height > 0).then(|| s.settings.width as f32 / s.settings.height as f32))
         }
+        ClipSource::Animation { animation_id, .. } => p.animation(animation_id).filter(|a| a.height > 0).map(|a| a.width as f32 / a.height as f32),
         ClipSource::Text { .. } => None,
     }
 }
@@ -956,7 +957,7 @@ mod tests {
         use lemonteavideo_core::command::{Command, Editor};
         use lemonteavideo_core::{MediaInfo, Rational, SequenceSettings, VideoInfo};
         let r = Rational::integer;
-        let info = MediaInfo { video_tracks: Vec::new(), duration: r(100), video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() }), audio: vec![] };
+        let info = MediaInfo { video_tracks: Vec::new(), duration: r(100), video: Some(VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "hevc".into(), width: 640, height: 360, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None }), audio: vec![] };
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let add_media = |ed: &mut Editor, path: &str| ed.apply(Command::AddMedia { path: path.into(), info: Some(info.clone()), proxy: None, fingerprint: None }).unwrap().created[0].clone();
         let (m1, m2) = (add_media(&mut ed, "a.mov"), add_media(&mut ed, "b.mov"));

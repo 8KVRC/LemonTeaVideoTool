@@ -52,7 +52,7 @@ pub fn speed_applies(p: &Project, c: &Clip) -> bool {
         _ if c.freeze => false,
         ClipSource::Text { .. } => false,
         ClipSource::Media { media_id, .. } => !p.media(media_id).and_then(|m| m.info.as_ref()).and_then(|i| i.video.as_ref()).is_some_and(|v| v.still),
-        ClipSource::Sequence { .. } => true,
+        ClipSource::Sequence { .. } | ClipSource::Animation { .. } => true,
     }
 }
 

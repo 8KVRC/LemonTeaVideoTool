@@ -33,6 +33,14 @@ pub fn dll_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// 試験用: DLL を使わずに、プラグインの一覧（`GetPluginFactory` の返すもの）を登録する（`path` は見かけの場所）
+///
+/// # Safety
+/// `factory` は、終わりまで生きている IPluginFactory
+pub unsafe fn register_factory(path: &Path, factory: *mut c_void) {
+    MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (Arc::new(Library::fake(path)), Factory(factory)));
+}
+
 fn module(path: &Path) -> Result<Factory> {
     let path = dll_path(path);
     if let Some((_, f)) = MODULES.lock().unwrap().get_or_insert_with(HashMap::new).get(&path) {
@@ -393,37 +401,102 @@ pub(crate) struct Edits {
     /// 値がまとめて変わった（画面でプリセットを選んだなど。kParamValuesChanged）
     pub values: bool,
     pub restart: bool,
+    /// 音声編集の実体（`crate::live`）: 変えた値を、順番のまま処理にも渡す
+    pub live: bool,
+    pub queue: Vec<(ParamID, f64)>,
+    /// 値のほかの状態が変わった（setDirty）
+    pub dirty: bool,
+    /// 画面でつかんでいるつまみの数
+    pub held: i32,
+    /// コントロールチェンジの割り当てが変わった
+    pub midi: bool,
+    /// 画面を開くよう求めた
+    pub open: bool,
 }
-pub(crate) type HandlerObj = Obj<IComponentHandlerVtbl, Mutex<Edits>>;
+
+/// プラグインから知らせを受ける物。`second` は、同じ知らせを受ける別の口（IComponentHandler2）
+pub(crate) struct Handler {
+    pub edits: Mutex<Edits>,
+    second: *mut Handler2Obj,
+}
+pub(crate) type HandlerObj = Obj<IComponentHandlerVtbl, Handler>;
+type Handler2Obj = Obj<IComponentHandler2Vtbl, *mut HandlerObj>;
+
+fn edits<'a>(this: *mut c_void) -> std::sync::MutexGuard<'a, Edits> {
+    unsafe { &*(this as *mut HandlerObj) }.data.edits.lock().unwrap()
+}
 
 unsafe extern "system" fn ch_qi(this: *mut c_void, iid: *const TUID, obj: *mut *mut c_void) -> tresult {
-    unsafe { qi(this, iid, obj, &[&IID_IComponentHandler], add_ref::<IComponentHandlerVtbl, Mutex<Edits>>) }
+    if unsafe { *iid } == IID_IComponentHandler2 {
+        let second = unsafe { &*(this as *mut HandlerObj) }.data.second as *mut c_void;
+        unsafe {
+            add_ref::<IComponentHandler2Vtbl, *mut HandlerObj>(second);
+            *obj = second;
+        }
+        return kResultOk;
+    }
+    unsafe { qi(this, iid, obj, &[&IID_IComponentHandler], add_ref::<IComponentHandlerVtbl, Handler>) }
 }
 unsafe extern "system" fn ch_add(this: *mut c_void) -> u32 {
-    unsafe { add_ref::<IComponentHandlerVtbl, Mutex<Edits>>(this) }
+    unsafe { add_ref::<IComponentHandlerVtbl, Handler>(this) }
 }
 unsafe extern "system" fn ch_release(this: *mut c_void) -> u32 {
-    unsafe { release::<IComponentHandlerVtbl, Mutex<Edits>>(this) }
+    unsafe { release::<IComponentHandlerVtbl, Handler>(this) }
 }
-unsafe extern "system" fn ch_begin(_this: *mut c_void, _id: ParamID) -> tresult {
+unsafe extern "system" fn ch_begin(this: *mut c_void, _id: ParamID) -> tresult {
+    edits(this).held += 1;
+    kResultOk
+}
+unsafe extern "system" fn ch_end(this: *mut c_void, _id: ParamID) -> tresult {
+    edits(this).held -= 1;
     kResultOk
 }
 unsafe extern "system" fn ch_perform(this: *mut c_void, id: ParamID, v: f64) -> tresult {
-    unsafe { &*(this as *mut HandlerObj) }.data.lock().unwrap().changed.insert(id, v);
+    let mut e = edits(this);
+    e.changed.insert(id, v);
+    if e.live {
+        e.queue.push((id, v));
+    }
     kResultOk
 }
 unsafe extern "system" fn ch_restart(this: *mut c_void, flags: i32) -> tresult {
     // 動かし直しが要るもの（kReloadComponent・kIoChanged・kLatencyChanged）だけ。値の名前の変化などでは止めない
     const NEEDS_RESTART: i32 = 1 | (1 << 1) | (1 << 3);
-    if flags & (1 << 2) != 0 {
-        unsafe { &*(this as *mut HandlerObj) }.data.lock().unwrap().values = true;
-    }
-    if flags & NEEDS_RESTART != 0 {
-        unsafe { &*(this as *mut HandlerObj) }.data.lock().unwrap().restart = true;
-    }
+    let mut e = edits(this);
+    e.values |= flags & (1 << 2) != 0;
+    e.restart |= flags & NEEDS_RESTART != 0;
+    e.midi |= flags & (1 << 5) != 0;
     kResultOk
 }
-static CH_VTBL: IComponentHandlerVtbl = IComponentHandlerVtbl { base: FUnknownVtbl { queryInterface: ch_qi, addRef: ch_add, release: ch_release }, beginEdit: ch_begin, performEdit: ch_perform, endEdit: ch_begin, restartComponent: ch_restart };
+unsafe extern "system" fn h2_qi(this: *mut c_void, iid: *const TUID, obj: *mut *mut c_void) -> tresult {
+    unsafe { ch_qi((*(this as *mut Handler2Obj)).data as *mut c_void, iid, obj) }
+}
+unsafe extern "system" fn h2_add(this: *mut c_void) -> u32 {
+    unsafe { add_ref::<IComponentHandler2Vtbl, *mut HandlerObj>(this) }
+}
+unsafe extern "system" fn h2_release(this: *mut c_void) -> u32 {
+    unsafe { release::<IComponentHandler2Vtbl, *mut HandlerObj>(this) }
+}
+/// 本体の口
+fn first(this: *mut c_void) -> *mut c_void {
+    unsafe { &*(this as *mut Handler2Obj) }.data as *mut c_void
+}
+unsafe extern "system" fn h2_dirty(this: *mut c_void, on: TBool) -> tresult {
+    edits(first(this)).dirty |= on != 0;
+    kResultOk
+}
+unsafe extern "system" fn h2_open(this: *mut c_void, _name: *const c_char) -> tresult {
+    edits(first(this)).open = true;
+    kResultOk
+}
+unsafe extern "system" fn h2_start(this: *mut c_void) -> tresult {
+    unsafe { ch_begin(first(this), 0) }
+}
+unsafe extern "system" fn h2_finish(this: *mut c_void) -> tresult {
+    unsafe { ch_end(first(this), 0) }
+}
+static H2_VTBL: IComponentHandler2Vtbl = IComponentHandler2Vtbl { base: FUnknownVtbl { queryInterface: h2_qi, addRef: h2_add, release: h2_release }, setDirty: h2_dirty, requestOpenEditor: h2_open, startGroupEdit: h2_start, finishGroupEdit: h2_finish };
+static CH_VTBL: IComponentHandlerVtbl = IComponentHandlerVtbl { base: FUnknownVtbl { queryInterface: ch_qi, addRef: ch_add, release: ch_release }, beginEdit: ch_begin, performEdit: ch_perform, endEdit: ch_end, restartComponent: ch_restart };
 
 // --- IPlugFrame（プラグインの画面が大きさの変更を頼む） ---
 
@@ -554,13 +627,30 @@ fn changes_queue(c: &mut Changes, id: ParamID) -> *mut QueueObj {
 }
 static PC_VTBL: IParameterChangesVtbl = IParameterChangesVtbl { base: FUnknownVtbl { queryInterface: pc_qi, addRef: pc_add, release: pc_release }, getParameterCount: pc_count, getParameterData: pc_get, addParameterData: pc_addq };
 
-struct ParamChanges(*mut ChangesObj);
+pub(crate) struct ParamChanges(*mut ChangesObj);
 unsafe impl Send for ParamChanges {}
 impl ParamChanges {
-    fn new() -> Self {
+    pub fn ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+    /// 時刻 `at`（サンプル）の値を足す（時刻の順に呼ぶ）
+    pub fn add_at(&mut self, id: ParamID, at: i32, v: f64) {
+        let q = changes_queue(cd(self.0 as *mut c_void), id);
+        let p = unsafe { &mut (*q).data.points };
+        match p.last_mut() {
+            Some(l) if l.0 == at => l.1 = v,
+            _ => p.push((at, v)),
+        }
+    }
+    /// 値ごとの、最後のもの
+    pub fn last(&self) -> Vec<(ParamID, f64)> {
+        let c = cd(self.0 as *mut c_void);
+        c.queues[..c.used].iter().filter_map(|&q| unsafe { Some(((*q).data.id, (*q).data.points.last()?.1)) }).collect()
+    }
+    pub fn new() -> Self {
         ParamChanges(Obj::boxed(&PC_VTBL, Changes { queues: Vec::new(), used: 0 }, false))
     }
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         cd(self.0 as *mut c_void).used = 0;
     }
     fn add(&mut self, id: ParamID, v: f64) {
@@ -568,6 +658,63 @@ impl ParamChanges {
         unsafe { (*q).data.points.push((0, v)) };
     }
 }
+// --- IEventList（音符） ---
+
+type EventsObj = Obj<IEventListVtbl, Vec<Event>>;
+
+unsafe extern "system" fn el_qi(this: *mut c_void, iid: *const TUID, obj: *mut *mut c_void) -> tresult {
+    unsafe { qi(this, iid, obj, &[&IID_IEventList], add_ref::<IEventListVtbl, Vec<Event>>) }
+}
+unsafe extern "system" fn el_add(this: *mut c_void) -> u32 {
+    unsafe { add_ref::<IEventListVtbl, Vec<Event>>(this) }
+}
+unsafe extern "system" fn el_release(this: *mut c_void) -> u32 {
+    unsafe { release::<IEventListVtbl, Vec<Event>>(this) }
+}
+fn ed<'a>(this: *mut c_void) -> &'a mut Vec<Event> {
+    unsafe { &mut (*(this as *mut EventsObj)).data }
+}
+unsafe extern "system" fn el_count(this: *mut c_void) -> i32 {
+    ed(this).len() as i32
+}
+unsafe extern "system" fn el_get(this: *mut c_void, i: i32, e: *mut Event) -> tresult {
+    match ed(this).get(i as usize) {
+        Some(x) => {
+            unsafe { *e = *x };
+            kResultOk
+        }
+        None => kInvalidArgument,
+    }
+}
+unsafe extern "system" fn el_push(this: *mut c_void, e: *mut Event) -> tresult {
+    let l = ed(this);
+    if l.len() < 4096 {
+        l.push(unsafe { *e });
+    }
+    kResultOk
+}
+static EL_VTBL: IEventListVtbl = IEventListVtbl { base: FUnknownVtbl { queryInterface: el_qi, addRef: el_add, release: el_release }, getEventCount: el_count, getEvent: el_get, addEvent: el_push };
+
+/// 処理に渡す音符の並び
+pub(crate) struct Events(*mut EventsObj);
+unsafe impl Send for Events {}
+impl Events {
+    pub fn new() -> Events {
+        Events(Obj::boxed(&EL_VTBL, Vec::new(), false))
+    }
+    pub fn ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+    pub fn list(&mut self) -> &mut Vec<Event> {
+        ed(self.0 as *mut c_void)
+    }
+}
+impl Drop for Events {
+    fn drop(&mut self) {
+        drop(unsafe { Box::from_raw(self.0) });
+    }
+}
+
 impl Drop for ParamChanges {
     fn drop(&mut self) {
         let b = unsafe { Box::from_raw(self.0) };
@@ -581,7 +728,7 @@ impl Drop for ParamChanges {
 // プラグインのインスタンス
 // ---------------------------------------------------------------------------
 
-unsafe fn query(obj: *mut c_void, iid: &TUID) -> Option<*mut c_void> {
+pub(crate) unsafe fn query(obj: *mut c_void, iid: &TUID) -> Option<*mut c_void> {
     if obj.is_null() {
         return None;
     }
@@ -589,7 +736,7 @@ unsafe fn query(obj: *mut c_void, iid: &TUID) -> Option<*mut c_void> {
     (unsafe { (vtbl::<FUnknownVtbl>(obj).queryInterface)(obj, iid, &mut out) } == kResultOk && !out.is_null()).then_some(out)
 }
 
-unsafe fn rel(obj: *mut c_void) {
+pub(crate) unsafe fn rel(obj: *mut c_void) {
     if !obj.is_null() {
         unsafe { (vtbl::<FUnknownVtbl>(obj).release)(obj) };
     }
@@ -609,6 +756,11 @@ unsafe impl Send for Instance {}
 
 impl Instance {
     pub fn new(path: &Path, cid: &TUID) -> Result<Instance> {
+        Self::with(path, cid, &mut |_| Ok(()))
+    }
+
+    /// `first` は、初期化のすぐあとの component に、ほかの何よりも先にすること（ARA2 の文書につなぐなど）
+    pub fn with(path: &Path, cid: &TUID, first: &mut dyn FnMut(*mut c_void) -> Result<()>) -> Result<Instance> {
         let f = module(path)?.0;
         let fv = unsafe { vtbl::<IPluginFactoryVtbl>(f) };
         let mut comp = std::ptr::null_mut();
@@ -619,6 +771,13 @@ impl Instance {
         if unsafe { (vtbl::<IComponentVtbl>(comp).base.initialize)(comp, host_app()) } != kResultOk {
             unsafe { rel(comp) };
             return Err(tr!("プラグインの初期化 (initialize) に失敗しました").into());
+        }
+        if let Err(e) = first(comp) {
+            unsafe {
+                (vtbl::<IComponentVtbl>(comp).base.terminate)(comp);
+                rel(comp);
+            }
+            return Err(e);
         }
         let processor = unsafe { query(comp, &IID_IAudioProcessor) }.unwrap_or(std::ptr::null_mut());
         // controller: 同じオブジェクトか、別のクラス
@@ -638,7 +797,9 @@ impl Instance {
                 }
             }
         }
-        let handler = Obj::boxed(&CH_VTBL, Mutex::new(Edits::default()), false);
+        let second = Obj::boxed(&H2_VTBL, std::ptr::null_mut(), false);
+        let handler = Obj::boxed(&CH_VTBL, Handler { edits: Mutex::default(), second }, false);
+        unsafe { (*second).data = handler };
         let mut inst = Instance { component: comp, processor, controller, separate, cps: None, handler };
         if !inst.controller.is_null() {
             unsafe { (vtbl::<IEditControllerVtbl>(inst.controller).setComponentHandler)(inst.controller, handler as *mut c_void) };
@@ -715,6 +876,18 @@ impl Instance {
         (unsafe { (vtbl::<IEditControllerVtbl>(self.controller).getParamStringByValue)(self.controller, id, v, s.as_mut_ptr()) } == kResultOk).then(|| utf16(&s))
     }
 
+    /// 文字 → 値（正規化）
+    pub fn value_of(&self, id: ParamID, text: &str) -> Option<f64> {
+        if self.controller.is_null() {
+            return None;
+        }
+        // 128 文字の入れ物を前提に読むプラグインがある
+        let mut t: String128 = [0; 128];
+        text.encode_utf16().take(127).enumerate().for_each(|(i, c)| t[i] = c);
+        let mut v = 0.0;
+        (unsafe { (vtbl::<IEditControllerVtbl>(self.controller).getParamValueByString)(self.controller, id, t.as_ptr(), &mut v) } == kResultOk).then_some(v)
+    }
+
     pub fn get_value(&self, id: ParamID) -> Option<f64> {
         (!self.controller.is_null()).then(|| unsafe { (vtbl::<IEditControllerVtbl>(self.controller).getParamNormalized)(self.controller, id) })
     }
@@ -776,8 +949,32 @@ impl Instance {
 
     /// 画面で変えた値（正規化）と、値がまとめて変わったと知らせがあったかを取り出す
     pub fn take_edits(&self) -> (HashMap<ParamID, f64>, bool) {
-        let mut d = unsafe { &*self.handler }.data.lock().unwrap();
+        let mut d = self.edits();
         (std::mem::take(&mut d.changed), std::mem::take(&mut d.values))
+    }
+
+    /// プラグインからの知らせ
+    pub fn edits(&self) -> std::sync::MutexGuard<'_, Edits> {
+        unsafe { &*self.handler }.data.edits.lock().unwrap()
+    }
+
+    /// `edits` で、ほかのスレッドが使っていれば待たない（音のスレッドから）
+    pub fn try_edits(&self) -> Option<std::sync::MutexGuard<'_, Edits>> {
+        unsafe { &*self.handler }.data.edits.try_lock().ok()
+    }
+
+    /// コントロールチェンジ（と、プレッシャー・ピッチベンド）に当たる値の番号
+    pub fn midi_map(&self) -> HashMap<i16, ParamID> {
+        let Some(m) = (unsafe { query(self.controller, &IID_IMidiMapping) }) else { return HashMap::new() };
+        let get = unsafe { vtbl::<IMidiMappingVtbl>(m).getMidiControllerAssignment };
+        let out = (0..=kPitchBend)
+            .filter_map(|c| {
+                let mut id = 0;
+                (unsafe { get(m, 0, 0, c, &mut id) } == kResultOk).then_some((c, id))
+            })
+            .collect();
+        unsafe { rel(m) };
+        out
     }
 
     /// 試験用: 画面が値を変えたときの知らせを送る
@@ -806,6 +1003,7 @@ impl Drop for Instance {
             rel(self.processor);
             (vtbl::<IComponentVtbl>(self.component).base.terminate)(self.component);
             rel(self.component);
+            drop(Box::from_raw((*self.handler).data.second));
             drop(Box::from_raw(self.handler));
         }
     }
@@ -841,7 +1039,10 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
                 sub = crate::fixed_str(&c2.subCategories);
             }
         }
-        let kind = if sub.split('|').any(|s| s == "Instrument") {
+        // ARA2 専用（kOnlyARA）のものは、ふつうのエフェクトとしては動かない
+        let kind = if sub.split('|').any(|s| s == "OnlyARA") {
+            Kind::Other
+        } else if sub.split('|').any(|s| s == "Instrument") {
             Kind::Instrument
         } else if sub.split('|').any(|s| s == "Fx") || sub.is_empty() {
             Kind::AudioEffect
@@ -862,6 +1063,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
             has_gui: false,
             channels: (0, 0),
             latency: 0,
+            ara: false,
             details: vec![(nt!("分類").into(), sub.clone()), (nt!("クラス ID").into(), cid_hex(&ci.cid))],
             file_params: Vec::new(), language: String::new(), translations: Default::default(),
         };
@@ -869,6 +1071,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
             Ok(inst) => {
                 info.params = inst.param_infos().into_iter().map(|(_, p)| p).collect();
                 info.channels = inst.main_channels();
+                info.ara = crate::live::ara::Factory::vst3(inst.component).is_some();
                 if !inst.controller.is_null() {
                     let v = unsafe { (vtbl::<IEditControllerVtbl>(inst.controller).createView)(inst.controller, c"editor".as_ptr()) };
                     if !v.is_null() {
@@ -1042,7 +1245,7 @@ impl AudioEffect for Vst3Audio {
     fn process(&mut self, buf: &mut [f32], channels: usize, values: &BTreeMap<String, f64>) {
         self.process_inner(buf, channels, values);
         // 値を変えて遅れが変わった（restartComponent）ら読み直す（ミキサーは遅れの変化を見て初期化し直す）
-        if std::mem::take(&mut unsafe { &*self.inst.handler }.data.lock().unwrap().restart) {
+        if std::mem::take(&mut self.inst.edits().restart) {
             self.restart();
         }
     }
@@ -1152,6 +1355,10 @@ impl Vst3Audio {
 
 /// 画面の窓（`crate::window`）から使う: インスタンスを作る
 pub(crate) fn instance(path: &Path, cid_hex_s: &str) -> Result<Instance> {
+    instance_with(path, cid_hex_s, &mut |_| Ok(()))
+}
+
+pub(crate) fn instance_with(path: &Path, cid_hex_s: &str, first: &mut dyn FnMut(*mut c_void) -> Result<()>) -> Result<Instance> {
     let cid = cid_from_hex(cid_hex_s).ok_or(tr!("VST3 のクラス ID が読めません"))?;
-    Instance::new(path, &cid)
+    Instance::with(path, &cid, first)
 }

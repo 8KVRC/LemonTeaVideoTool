@@ -16,18 +16,29 @@
 //! 決まっていれば `place_thread`・`enter` を呼ぶ。FFmpeg が中で作るスレッドは `with_new_threads_placed` で囲む。
 use std::sync::OnceLock;
 
+#[cfg(windows)]
+fn memory() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: 大きさを入れた構造体に書いてもらうだけ
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some(m)
+    }
+}
+
 /// 今から取れるメモリ（バイト。ページファイルも入れた、これから確保できる量）
 pub fn free_commit() -> Option<u64> {
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: 大きさを入れた構造体に書いてもらうだけ
-        unsafe {
-            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
-            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            (GlobalMemoryStatusEx(&mut m) != 0).then_some(m.ullAvailPageFile)
-        }
-    }
+    return memory().map(|m| m.ullAvailPageFile);
+    #[cfg(not(windows))]
+    None
+}
+
+/// この PC に載っているメモリ（バイト）
+pub fn total_memory() -> Option<u64> {
+    #[cfg(windows)]
+    return memory().map(|m| m.ullTotalPhys);
     #[cfg(not(windows))]
     None
 }
@@ -305,6 +316,64 @@ pub fn yield_to_ui() {
         // SAFETY: 今のスレッドの優先度を変えるだけ
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
+}
+
+/// スレッドの優先度（`set_priority`）。低いほうから
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+}
+
+/// 今のスレッドの ID（`set_priority` に渡す）
+pub fn this_thread() -> u32 {
+    #[cfg(windows)]
+    // SAFETY: 引数のない、失敗しない呼び出し
+    return unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    0
+}
+
+/// 今のスレッドが CPU を使った時間（待っていた時間は入らない。細かさは約 16 ミリ秒）。Windows 以外は None
+pub fn thread_cpu_time() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [a, b, k, u] = &mut t;
+        // SAFETY: 今のスレッドと、上の 4 つの入れ物を渡すだけ
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), a, b, k, u) } != 0;
+        let v = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+        ok.then(|| std::time::Duration::from_nanos((v(&t[2]) + v(&t[3])) * 100))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// このプロセスの、動いているスレッド `tid` の優先度を変える（Windows だけ。ほかの OS では何もしない）
+pub fn set_priority(tid: u32, p: Priority) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION};
+        let v = match p {
+            Priority::Low => THREAD_PRIORITY_BELOW_NORMAL,
+            Priority::Normal => THREAD_PRIORITY_NORMAL,
+            Priority::High => THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: 開いたハンドルを使って閉じるだけ
+        unsafe {
+            let h = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid);
+            if !h.is_null() {
+                SetThreadPriority(h, v);
+                CloseHandle(h);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (tid, p);
 }
 
 /// FFmpeg のフィルタのグラフ 1 つが使うスレッドの数（`AVFilterGraph::nb_threads`。0 = FFmpeg の自動 = 論理数 + 1）。

@@ -27,7 +27,7 @@ impl App {
         }
         crate::plugin_ui::save_mcp_trust(self.prefs.allow_ai, None);
         let c = ctx.clone();
-        match lemonteavideo_mcp::link::Host::start(move || c.request_repaint()) {
+        match lemonteavideo_mcp::link::Host::start(lemonteavideo_mcp::link::Kind::Video, move || c.request_repaint()) {
             Ok(mut h) => {
                 h.set_enabled(self.prefs.allow_ai);
                 self.ai = Some(h);

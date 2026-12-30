@@ -255,6 +255,10 @@ pub(crate) fn draw(dst: &mut [f32], w: u32, iw: u32, texel: impl Fn(usize) -> [f
             return [0.0; 4];
         }
         let (fx, fy) = (u.floor(), v.floor());
+        if s.taps >= crate::vrview::COARSE {
+            let (i, j) = (fx as i64, fy as i64);
+            return mix(mix(get(i, j), get(i + 1, j), u - fx), mix(get(i, j + 1), get(i + 1, j + 1), u - fx), v - fy).map(|c| c * cover);
+        }
         let (mut acc, mut sum) = ([0f32; 4], 0f32);
         for j in -1..=2i64 {
             let wy = crate::vrview::cubic(j as f32 - (v - fy));

@@ -54,7 +54,7 @@ pub fn apply(doc: &mut Doc, ids: &[String], act: Act) -> Result<String, String> 
     let picked = |m: &lemonteavideo_core::Media| ids.iter().any(|id| *id == m.id || p.media(id).is_some_and(|x| x.path == m.path));
     let list: Vec<_> = p.media.iter().filter(|m| picked(m) && m.info.as_ref().is_some_and(|i| i.video.is_some())).collect();
     let Some(one) = list.first() else { return Err(tr!("映像のない素材の向きは変えられません").into()) };
-    let (mut cmds, mut stale, mut tiled) = (Vec::new(), false, false);
+    let (mut cmds, mut stale, mut tiled, mut svg) = (Vec::new(), false, false, false);
     for m in &list {
         let old = m.fx.clone().unwrap_or_default();
         let turn = match act {
@@ -65,6 +65,10 @@ pub fn apply(doc: &mut Doc, ids: &[String], act: Act) -> Result<String, String> 
             Act::Plain => Turn::NONE,
         };
         if turn == old.turn {
+            continue;
+        }
+        if !turn.is_none() && lemonteavideo_media::svg::is_svg_path(Path::new(&m.path)) {
+            svg = true;
             continue;
         }
         // 映像トラックに分けたタイルは 1 枚につないで読むので、絵を作り変えられない（`source_ui::apply` と同じ）
@@ -78,6 +82,7 @@ pub fn apply(doc: &mut Doc, ids: &[String], act: Act) -> Result<String, String> 
     }
     let mut text = match cmds.len() {
         0 if tiled => return Err(tr!("この素材は映像がタイルに分かれているため、向きは変えられません").into()),
+        0 if svg => return Err(tr!("SVG の向きは変えられません。置いたクリップを回転してください").into()),
         0 if act == Act::File => return Ok(tr!("今の向きは、ファイルのメタデータと同じです").into()),
         0 => return Ok(tr!("向きは変わりませんでした").into()),
         1 => tf!("「{}」の向きを変えました", media_name(p, cmds.first().map_or(&one.id, |c| if let Command::SetMediaFx { media_id, .. } = c { media_id } else { &one.id }))),
@@ -96,7 +101,7 @@ mod tests {
     use lemonteavideo_core::{MediaInfo, Rational, VideoInfo};
 
     fn info(turn: Turn) -> MediaInfo {
-        let v = VideoInfo { stream_index: 0, audio_streams: vec![], codec: "mjpeg".into(), width: 4000, height: 3000, frame_rate: Rational::integer(25), pix_fmt: "yuvj420p".into(), vfr_suspected: false, alpha: None, still: true, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn };
+        let v = VideoInfo { stream_index: 0, audio_streams: vec![], codec: "mjpeg".into(), width: 4000, height: 3000, frame_rate: Rational::integer(25), pix_fmt: "yuvj420p".into(), vfr_suspected: false, alpha: None, still: true, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn, fill: None };
         MediaInfo { duration: Rational::integer(5), video: Some(v), audio: vec![], video_tracks: vec![] }
     }
 

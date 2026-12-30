@@ -18,7 +18,7 @@ use lemonteavideo_ui::look;
 /// 素材・グループの映像の種類（素材の印か、グループの設定。VR でなければ None）
 fn marked(p: &Project, s: &ClipSource) -> Option<Vr> {
     match s {
-        ClipSource::Text { .. } => None,
+        ClipSource::Text { .. } | ClipSource::Animation { .. } => None,
         s => Some(p.content_vr(s)).filter(|v| v.is_vr()),
     }
 }
@@ -38,9 +38,9 @@ fn guess(p: &Project, s: &Sequence, c: &Clip) -> Option<Vr> {
     marked(p, &c.source).or_else(others).or(Some(s.settings.vr).filter(|v| v.is_vr()))
 }
 
-/// VR の映像を切り出せるクリップか（映像のトラックの、文字でないもの）
+/// VR の映像を切り出せるクリップか（映像のトラックの、文字でもアニメーションでもないもの）
 fn usable(s: &Sequence, ti: usize, c: &Clip) -> bool {
-    s.tracks[ti].kind == TrackKind::Video && !matches!(c.source, ClipSource::Text { .. })
+    s.tracks[ti].kind == TrackKind::Video && !matches!(c.source, ClipSource::Text { .. } | ClipSource::Animation { .. })
 }
 
 /// クリップに切り出しを付けるコマンド。タイムラインが VR なら、普通の動画にする
@@ -100,7 +100,7 @@ fn eye_row(ui: &mut egui::Ui, right: &mut bool) {
 /// インスペクターの「VR の切り出し」。VR と関わりのないクリップには出さない
 pub fn section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip) -> Result<(), String> {
     let known = guess(&doc.editor.project, doc.seq(), clip);
-    if matches!(clip.source, ClipSource::Text { .. }) || (!clip.reframed() && known.is_none()) {
+    if matches!(clip.source, ClipSource::Text { .. } | ClipSource::Animation { .. }) || (!clip.reframed() && known.is_none()) {
         return Ok(());
     }
     let sid = doc.seq_id.clone();

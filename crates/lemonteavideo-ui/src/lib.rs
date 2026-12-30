@@ -22,9 +22,15 @@ pub mod icons;
 pub mod labels;
 pub mod lang;
 pub mod look;
+pub mod os_pointer;
+pub mod outputs;
+pub mod plugin_trust;
+pub mod plugins;
+pub mod range_bar;
 pub mod scroll;
 pub mod theme;
 pub mod vr;
+pub mod wave;
 
 use eframe::egui;
 
@@ -163,7 +169,9 @@ pub fn wgpu_backend(options: &mut eframe::NativeOptions) {
             let rank = |a: &wgpu::Adapter| {
                 let i = a.get_info();
                 let other = named.as_ref().is_some_and(|n| !i.name.to_lowercase().contains(n.as_str()));
-                let api = if i.backend == want {
+                let api = if i.backend == wgpu::Backend::Vulkan && lemonteavideo_media::hw::vulkan_crashes(i.vendor, &i.name) {
+                    3
+                } else if i.backend == want {
                     0
                 } else if i.backend == wgpu::Backend::Gl {
                     2

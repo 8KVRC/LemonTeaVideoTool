@@ -1424,6 +1424,7 @@ mod channel_tests {
                     gpu: None,
                     frame_rate: None,
                     sdr: false,
+                    alpha: Default::default(),
                 };
                 if codec == "flac" || codec.starts_with("pcm") {
                     let mut a = spec.encoder_args.clone();
@@ -2277,7 +2278,7 @@ mod edit_tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
-                vr: Default::default(), turn: Default::default(),
+                vr: Default::default(), turn: Default::default(), fill: None,
             }),
             audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
         }

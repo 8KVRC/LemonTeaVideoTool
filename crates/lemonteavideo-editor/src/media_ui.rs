@@ -8,6 +8,8 @@ use lemonteavideo_ui::theme::Pal;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use lemonteavideo_core::animation::AnimationKind;
+use lemonteavideo_render::html::HtmlTarget;
 use lemonteavideo_core::{ClipSource, MulticamAudioMode, SequenceKind};
 
 /// 素材パネルからタイムラインへドラッグするときの中身
@@ -27,11 +29,19 @@ fn drag_item(p: &lemonteavideo_core::Project, id: &str) -> Option<(ClipSource, f
         let has_video = sq.tracks.iter().any(|t| t.kind == lemonteavideo_core::TrackKind::Video);
         return Some((seq_source(sq), p.sequence_duration(sq).as_f64(), sq.name.clone(), has_video));
     }
+    if let Some(a) = p.animation(id) {
+        return Some((animation_source(id), a.duration().as_f64(), a.name.clone(), true));
+    }
     let m = p.media(id)?;
     let video = m.info.as_ref().and_then(|i| i.video.as_ref());
     let still = video.is_some_and(|v| v.still);
     let dur = if still { 5.0 } else { m.info.as_ref().map(|i| i.duration.as_f64()).unwrap_or(5.0) };
     Some((ClipSource::Media { media_id: id.to_string(), stream_index: None }, dur, media_name(p, id), video.is_some()))
+}
+
+/// アニメーション `id` を置くときの中身（くり返す・なめらかに動かす）
+fn animation_source(id: &str) -> ClipSource {
+    ClipSource::Animation { animation_id: id.to_string(), play: Default::default(), snap_frames: false }
 }
 
 /// `ids`（並べる順）をまとめて運ぶ中身。`grabbed` は掴んだ行
@@ -498,6 +508,8 @@ pub struct MediaUi {
     /// 最後にクリックしたのが素材パネルの中（Delete キーで選んだ素材を削除する）
     pub active: bool,
     thumbs: Thumbs,
+    /// アニメーションの小さな絵
+    pictures: crate::animation_ui::Pictures,
 }
 
 pub enum MediaAction {
@@ -526,6 +538,12 @@ pub enum MediaAction {
     SourceFx(String),
     /// 書き出しの画面を開く (タイムラインの一覧の「書き出し」)
     Export,
+    /// 新しいアニメーション・自作のトランジションを作って、作画の画面で開く
+    NewAnimation(AnimationKind),
+    /// SVG・アニメーションのファイルを選んで、取り込む
+    ImportAnimation,
+    /// アニメーションをファイルに保存する
+    SaveAnimation(String),
 }
 
 const ROW_H: f32 = 46.0;
@@ -652,6 +670,7 @@ impl MediaUi {
             .into_iter()
             .chain(sorted_seqs(false))
             .map(|s| s.id.clone())
+            .chain(p.animations.iter().map(|a| a.id.clone()))
             .chain(items.iter().filter_map(|it| match it {
                 Item::Media { index, .. } => Some(p.media[*index].id.clone()),
                 _ => None,
@@ -721,7 +740,7 @@ impl MediaUi {
                         None
                     }
                     .and_then(|m| self.thumbs.get(&ctx, &p, &m));
-                    let mut badges: Vec<(&str, Color32)> = if current { vec![(tr!("編集中"), Color32::from_rgb(120, 200, 255))] } else { vec![] };
+                    let mut badges: Vec<(&str, Color32)> = if current && doc.drawing.is_none() { vec![(tr!("編集中"), Color32::from_rgb(120, 200, 255))] } else { vec![] };
                     if doc.export_lock.contains(&sq.id) {
                         badges.push((tr!("書き出し中"), exporting_color));
                     }
@@ -791,8 +810,119 @@ impl MediaUi {
                             cmd = Some(lemonteavideo_core::command::Command::DuplicateTimeline { timeline_id: sq.id.clone(), name: tf!("{} のコピー", sq.name) });
                             ui.close();
                         }
+                        if timelines && ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("ブラウザーで見られるページのフォルダを作ります。文字とアニメーションは線と塗りのまま、ほかは動画と音にして入れます")).clicked() {
+                            doc.open_html = Some(HtmlTarget::Timeline(sq.id.clone()));
+                            ui.close();
+                        }
                         if ui.add_enabled(p.sequences.len() > 1, egui::Button::new(tr!("削除"))).on_hover_text(tr!("タイムラインに置かれているものは削除できません。元に戻す (Ctrl+Z) で戻せます")).clicked() {
                             cmd = Some(lemonteavideo_core::command::Command::DeleteTimeline { timeline_id: sq.id.clone() });
+                            ui.close();
+                        }
+                    });
+                }
+            }
+
+            // ---- アニメーション（編集拡張。もうあるものは、いつでも出す）----
+            let extended = doc.seq().settings.edit_extended;
+            if extended || !p.animations.is_empty() {
+                let mut placed: std::collections::HashSet<&str> = Default::default();
+                for c in p.sequences.iter().flat_map(|s| &s.tracks).flat_map(|t| &t.clips) {
+                    if let ClipSource::Animation { animation_id, .. } = &c.source {
+                        placed.insert(animation_id);
+                    }
+                    placed.extend([c.transition_in, c.transition_out].into_iter().flatten().filter_map(|t| t.kind.own()));
+                    placed.extend(c.effects.iter().flat_map(|e| e.own).flatten().map(|n| n.as_str()));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    header(ui, tr!("アニメーション"), p.animations.len());
+                    if extended && ui.small_button(tr!("+ 新規")).on_hover_text(tr!("新しいアニメーションを作って、描き始める")).clicked() {
+                        action = MediaAction::NewAnimation(AnimationKind::Animation);
+                    }
+                    if extended && ui.small_button(tr!("+ トランジション")).on_hover_text(tr!("新しいトランジションを作って、描き始める (丸い窓が開くひな形から)")).clicked() {
+                        action = MediaAction::NewAnimation(AnimationKind::Transition);
+                    }
+                    if extended && ui.small_button(tr!("+ 文字の出し方")).on_hover_text(tr!("新しい文字の出し方を作って、描き始める (字がはずんで現れるひな形から)")).clicked() {
+                        action = MediaAction::NewAnimation(AnimationKind::TextIn);
+                    }
+                    if extended && ui.small_button(tr!("+ ファイル")).on_hover_text(tr!("SVG の絵 (線と塗りのまま。大きくしても粗くならない) か、保存したアニメーションを取り込む")).clicked() {
+                        action = MediaAction::ImportAnimation;
+                    }
+                });
+                if p.animations.is_empty() {
+                    ui.label(RichText::new(tr!("線と塗りの絵を動かすアニメーション。自分で描くほか、SVG の絵を取り込んだり、AI に頼んで作ったりできます")).small().weak());
+                }
+                for a in &p.animations {
+                    let editing = self.renaming.as_ref().is_some_and(|r| r.0 == a.id);
+                    let thumb = self.pictures.get(&ctx, &p, a, crate::animation_ui::cover(a));
+                    let mut badges: Vec<(&str, Color32)> = if placed.contains(a.id.as_str()) { vec![] } else { vec![(tr!("未使用"), Color32::from_gray(150))] };
+                    if doc.drawing.as_ref() == Some(&a.id) {
+                        badges.insert(0, (tr!("編集中"), Color32::from_rgb(120, 200, 255)));
+                    }
+                    // 自作のトランジション・文字の出し方（クリップとしては置かない）
+                    let own = crate::own_tr::Sort::of(a.kind).map(|s| crate::fx_ui::own_fx(s, lemonteavideo_core::name::Name::new(&a.id)));
+                    let switch = own.is_some();
+                    let (r, title) = row(ui, self.selected.contains(&a.id), thumb.as_ref(), Icon::Animation, Color32::from_rgb(230, 130, 165), if editing { "" } else { &a.name }, &crate::animation_ui::detail(a), &badges);
+                    rects.push((a.id.clone(), r.rect));
+                    gutter.push(Rect::from_x_y_ranges(origin.x..=r.rect.left(), r.rect.y_range()));
+                    if let Some((rid, text)) = self.renaming.as_mut().filter(|_| editing) {
+                        let e = name_edit(ui, title, 14.0, rid, text);
+                        match rename_done(ui, &e, &mut self.rename_focus) {
+                            Some(true) if !text.trim().is_empty() && text.trim() != a.name => {
+                                cmd = Some(rename_animation(rid, text.trim()));
+                                self.renaming = None;
+                            }
+                            Some(_) => self.renaming = None,
+                            None => {}
+                        }
+                        continue;
+                    }
+                    // タイムラインがいくつもあるときは、同期している相手も
+                    let with = a.follows().filter(|_| p.sequences.iter().filter(|s| s.kind == SequenceKind::Timeline).count() > 1).and_then(|t| p.sequence(t)).map(|s| "\n".to_string() + &tf!("「{}」の設定と同期しています", s.name));
+                    let r = r.on_hover_text(if a.kind.is_text() { tr!("ダブルクリックで開いて描く。タイムラインの文字のクリップへドラッグで付ける") } else if switch { tr!("ダブルクリックで開いて描く。タイムラインのクリップの切れ目へドラッグで付ける") } else { tr!("ダブルクリックで開いて描く。タイムラインへドラッグで置く") }.to_string() + with.as_deref().unwrap_or(""));
+                    if r.clicked() {
+                        self.click(&a.id, &all_order, mods);
+                    }
+                    if r.double_clicked() {
+                        doc.open_animation = Some((a.id.clone(), None));
+                    }
+                    self.modifier_marquee(ui, &r, mods, origin);
+                    if let Some(fx) = own.filter(|_| self.marquee.is_none()) {
+                        crate::fx_ui::drag(ui, &r.interact(Sense::drag()), fx);
+                    } else if self.marquee.is_none() {
+                        self.drag_row(ui, &r, &a.id, &p, &all_order, &doc.seq_id);
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button(tr!("開いて描く")).clicked() {
+                            doc.open_animation = Some((a.id.clone(), None));
+                            ui.close();
+                        }
+                        if !switch && ui.button(tr!("再生位置に配置")).clicked() {
+                            self.select(Some(a.id.clone()));
+                            place = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(tr!("名前を変更")).clicked() {
+                            self.start_rename(a.id.clone(), a.name.clone());
+                            ui.close();
+                        }
+                        if ui.button(tr!("複製")).clicked() {
+                            cmd = Some(lemonteavideo_core::command::Command::DuplicateAnimation { animation_id: a.id.clone(), name: tf!("{} のコピー", a.name) });
+                            ui.close();
+                        }
+                        if a.kind.is_plain() {
+                            cmd = crate::animation_ui::sync_menu(ui, &p, a, &doc.seq_id).or(cmd.take());
+                        }
+                        if ui.button(tr!("ファイルに保存…")).on_hover_text(tr!("1 つのファイルにします。ほかのプロジェクトやほかの人が、「+ ファイル」で取り込めます")).clicked() {
+                            action = MediaAction::SaveAnimation(a.id.clone());
+                            ui.close();
+                        }
+                        if !switch && ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("ブラウザーで見られるページのフォルダを作ります。線と塗りは、見る人の画面の解像度で描くので、大きくしても粗くなりません")).clicked() {
+                            doc.open_html = Some(HtmlTarget::Animation(a.id.clone()));
+                            ui.close();
+                        }
+                        if ui.button(tr!("削除")).on_hover_text(tr!("タイムラインに置かれているものは削除できません。元に戻す (Ctrl+Z) で戻せます")).clicked() {
+                            cmd = Some(lemonteavideo_core::command::Command::RemoveAnimation { animation_id: a.id.clone() });
                             ui.close();
                         }
                     });
@@ -1248,8 +1378,8 @@ impl MediaUi {
             }
         }
         if let Some(c) = cmd {
-            if let Err(e) = doc.apply(c) {
-                *msg = Some(e);
+            if let Some(m) = doc.apply(c).map_or_else(Some, |_| crate::animation_ui::slowed(&p, &doc.editor.project)) {
+                *msg = Some(m);
             }
         }
         if let Some((ids, target, after)) = reorder {
@@ -1426,7 +1556,7 @@ impl MediaUi {
     pub fn delete_selected(&mut self, doc: &mut Doc) -> Result<String, String> {
         let ids: Vec<String> = doc.editor.project.media.iter().filter(|m| self.selected.contains(&m.id)).map(|m| m.id.clone()).collect();
         if ids.is_empty() {
-            return Err(tr!("タイムライン・グループは Delete キーでは削除しません (右クリックの「削除」で)").into());
+            return Err(tr!("タイムライン・グループ・アニメーションは Delete キーでは削除しません (右クリックの「削除」で)").into());
         }
         doc.apply(lemonteavideo_core::command::Command::RemoveMedia { media_ids: ids.clone() })?;
         self.selected.retain(|x| !ids.contains(x));
@@ -1454,10 +1584,15 @@ impl MediaUi {
         let [id] = self.selected.as_slice() else { return Ok(()) };
         let src = match doc.editor.project.sequence(id) {
             Some(sq) => seq_source(sq),
+            None if doc.editor.project.animation(id).is_some() => animation_source(id),
             None => ClipSource::Media { media_id: id.clone(), stream_index: None },
         };
         doc.place(src)
     }
+}
+
+fn rename_animation(id: &str, name: &str) -> lemonteavideo_core::command::Command {
+    lemonteavideo_core::command::Command::SetAnimation { timeline_id: None, animation_id: id.into(), name: Some(name.into()), kind: None, width: None, height: None, frame_rate: None, root: None }
 }
 
 /// 新しいフォルダの名前（「フォルダ 1」から空いている番号）
@@ -1637,7 +1772,7 @@ mod tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
-                vr: Default::default(), turn: Default::default(),
+                vr: Default::default(), turn: Default::default(), fill: None,
             }),
             audio: Vec::new(),
         };

@@ -1051,6 +1051,11 @@ impl VideoDecoder {
 
     /// `secs` に移動する。次の `next_frame` は `secs` を含むフレームから返す。
     /// 素材に透過があるか（YUV で読むと透過は消える）
+    /// 渡すフレームの形式（向きを直すときは、頼んだものと違うことがある）
+    pub fn out_format(&self) -> OutFormat {
+        self.fmt
+    }
+
     pub fn has_alpha(&self) -> bool {
         self.has_alpha
     }

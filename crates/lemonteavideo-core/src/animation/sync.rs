@@ -1,0 +1,255 @@
+//! アニメーションの解像度とフレームレートを、タイムライン設定と同期する（`Animation::timeline_id`）。
+//!
+//! 見た目は変えない: 絵の座標・線の太さ・文字の大きさは、どのシンボルの中も同じ倍率で直し、絵の替わる時刻は、いちばん近いフレームに割り直す。
+//! 縦横比が変わるときの倍率は、ほかのクリップの配置と同じ決め方（`LayoutAdjust`）
+
+use super::*;
+use crate::command::LayoutAdjust;
+use crate::keyframe::Param;
+use crate::project::{ClipSource, Project, Sequence, SequenceKind, TrackKind, Transform};
+use std::collections::{HashMap, HashSet};
+
+/// 小数を長くしない（座標・太さは 1/10000、拡大は 1/1000000 まで）
+fn tidy(v: f64, k: f64) -> f64 {
+    (v * k).round() / k
+}
+
+/// 画像の素材の ID → その大きさ
+type Sizes = HashMap<String, [f64; 2]>;
+
+impl Item {
+    /// まわりの座標を `k` 倍にしたとき、同じ見た目になるように直す
+    fn scale_space(&mut self, k: f64, sizes: &Sizes) {
+        let m = |v: &mut f64| *v = tidy(*v * k, 1e4);
+        // 中の座標も `k` 倍にするか（しないものは、置いたものの拡大で）
+        let inner = match &mut self.shape {
+            Shape::Stroke { points, size, .. } => {
+                *points = Points::new(points.iter().map(|p| [p[0] as f64 * k, p[1] as f64 * k, p[2] as f64]));
+                m(size);
+                true
+            }
+            Shape::Path { d, fill, line, .. } => {
+                *d = d.scaled(k as f32);
+                if let Some(Paint::Gradient(g)) = fill {
+                    g.from.iter_mut().chain(&mut g.to).for_each(m);
+                }
+                line.iter_mut().for_each(|l| m(&mut l.width));
+                true
+            }
+            Shape::Text(t) => {
+                t.style.scale_px(k);
+                (t.style.x, t.style.y) = (t.style.x * k, t.style.y * k);
+                true
+            }
+            // 大きさを書いていない画像は、画像の 1 画素が 1
+            Shape::Image { media_id, width, height } => match (&width, &height, sizes.get(media_id)) {
+                (None, None, None) => false,
+                (None, None, Some([w, h])) => {
+                    (*width, *height) = (Some(tidy(w * k, 1e4)), Some(tidy(h * k, 1e4)));
+                    true
+                }
+                _ => {
+                    width.iter_mut().chain(height).for_each(m);
+                    true
+                }
+            },
+            // 部品の中も、同じ倍率で直す
+            Shape::Symbol { .. } => true,
+            Shape::Input { .. } | Shape::Other { .. } => false,
+        };
+        if inner {
+            self.origin.iter_mut().for_each(m);
+            m(&mut self.x);
+            m(&mut self.y);
+        } else {
+            self.x = tidy(self.x * k + (k - 1.0) * self.origin[0], 1e4);
+            self.y = tidy(self.y * k + (k - 1.0) * self.origin[1], 1e4);
+            self.scale_x = tidy(self.scale_x * k, 1e6);
+            self.scale_y = tidy(self.scale_y * k, 1e6);
+        }
+    }
+}
+
+/// 前のフレーム → 割り直したフレーム（絵の替わり目と、シンボルの長さ。どちらも小さい順で、重ならない）
+struct Frames {
+    list: Vec<(u32, u32)>,
+    ratio: f64,
+}
+
+impl Frames {
+    fn of(s: &Symbol, ratio: f64) -> Frames {
+        let mut at: Vec<u32> = s.layers.iter().flat_map(|l| &l.cels).map(|c| c.at).chain([0, s.length]).collect();
+        at.sort_unstable();
+        at.dedup();
+        let mut next = 0;
+        let list = at.into_iter().map(|a| {
+            // 1 フレームより短くなる絵も、1 フレームは残す（描いたものをなくさない。後ろの空きで追い付く）
+            let n = ((a as f64 * ratio).round() as u32).max(next);
+            next = n.saturating_add(1);
+            (a, n)
+        });
+        Frames { list: list.collect(), ratio }
+    }
+
+    fn at(&self, f: u32) -> u32 {
+        self.list.binary_search_by_key(&f, |x| x.0).map_or((f as f64 * self.ratio).round() as u32, |i| self.list[i].1)
+    }
+
+    /// 途中のフレームも（部品の `frame`）
+    fn map(&self, f: f64) -> f64 {
+        let i = self.list.partition_point(|x| x.0 as f64 <= f + 1e-9);
+        let v = match (i.checked_sub(1).map(|k| self.list[k]), self.list.get(i)) {
+            (Some((a, m)), Some((b, n))) => m as f64 + (f - a as f64) * (n - m) as f64 / (b - a) as f64,
+            (Some((a, m)), None) => m as f64 + (f - a as f64) * self.ratio,
+            (None, _) => f * self.ratio,
+        };
+        tidy(v, 1e4)
+    }
+}
+
+impl Animation {
+    /// 解像度とフレームレートを合わせるタイムライン。同期しないなら None
+    pub fn follows(&self) -> Option<&str> {
+        self.timeline_id.as_deref().filter(|id| !id.is_empty() && self.kind.is_plain())
+    }
+
+    /// クリップとして、`s` に置いてあるか
+    fn placed_in(&self, s: &Sequence) -> bool {
+        s.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(&c.source, ClipSource::Animation { animation_id, .. } if *animation_id == self.id))
+    }
+
+    /// タイムライン `timeline_id` に関わるか: 同期している・置いてある（グループの中も）。まだどのタイムラインにも関わっていないもの（置く前のもの）も、
+    /// ここに置くかもしれないので、関わるとみなす
+    pub fn concerns(&self, p: &Project, timeline_id: &str) -> bool {
+        let mut placed = p.sequences.iter().filter(|s| self.placed_in(s)).map(|s| s.id.as_str()).peekable();
+        let free = self.follows().is_none() && placed.peek().is_none();
+        free || self.follows() == Some(timeline_id) || placed.any(|s| s == timeline_id || crate::command::contains_sequence(p, timeline_id, s, 0))
+    }
+
+    /// 広さを変えて、絵を `k` 倍にし、真ん中に置き直す
+    fn resize(&mut self, to: (u32, u32), k: f64, sizes: &Sizes) {
+        let d = [(to.0 as f64 - self.width as f64 * k) / 2.0, (to.1 as f64 - self.height as f64 * k) / 2.0];
+        (self.width, self.height) = to;
+        for s in &mut self.symbols {
+            let stage = s.id == self.root;
+            // `parent` のあるものは、相手と一緒に動く
+            let ids: HashSet<String> = if stage { s.items().filter_map(|i| i.id.clone()).collect() } else { HashSet::new() };
+            for c in s.layers.iter_mut().flat_map(|l| &mut l.cels).filter(|c| !c.items.is_empty()) {
+                for i in c.items.edit() {
+                    if k != 1.0 {
+                        i.scale_space(k, sizes);
+                    }
+                    if stage && i.parent.as_ref().is_none_or(|p| !ids.contains(p)) {
+                        (i.x, i.y) = (i.x + d[0], i.y + d[1]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// フレームレートを変える。絵の替わる時刻は変えずに、フレームを割り直す
+    pub(super) fn retime(&mut self, rate: Rational) {
+        let ratio = (rate / self.frame_rate).as_f64();
+        self.frame_rate = rate;
+        let maps: HashMap<String, Frames> = self.symbols.iter().map(|s| (s.id.clone(), Frames::of(s, ratio))).collect();
+        for s in &mut self.symbols {
+            let own = &maps[&s.id];
+            s.length = own.at(s.length).clamp(1, MAX_LENGTH);
+            for c in s.layers.iter_mut().flat_map(|l| &mut l.cels) {
+                c.at = own.at(c.at);
+                // 部品の始まりのずれ・止めておくフレームは、その部品のフレームで
+                let moves = |i: &Item| matches!(&i.shape, Shape::Symbol { frame, .. } if *frame != 0.0);
+                if c.items.iter().any(moves) {
+                    for i in c.items.edit() {
+                        if let Shape::Symbol { symbol, frame, .. } = &mut i.shape
+                            && let Some(m) = maps.get(symbol)
+                        {
+                            *frame = m.map(*frame);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 同期するタイムラインがあれば、アニメーション `id` をそれに合わせる。`mode` は縦横比が変わるときの倍率の決め方、
+/// `keep` は、置いたクリップの拡大を直さないタイムライン（配置を合わせないで解像度を変えたタイムライン。画面いっぱいのものは、いっぱいのまま）
+pub(crate) fn follow(p: &mut Project, id: &str, mode: LayoutAdjust, keep: Option<&str>) {
+    let Some(i) = p.animations.iter().position(|a| a.id == id) else { return };
+    let a = &p.animations[i];
+    let Some(s) = a.follows().and_then(|t| p.sequence(t)).map(|s| &s.settings) else { return };
+    let (from, to, rate) = ((a.width, a.height), (s.width.min(MAX_SIZE), s.height.min(MAX_SIZE)), s.frame_rate);
+    if a.frame_rate != rate {
+        p.animations[i].retime(rate);
+    }
+    if from == to {
+        return;
+    }
+    let sizes: Sizes = p.animations[i].media_ids().into_iter().filter_map(|m| p.media(m)?.stream_out(None).map(|v| (m.to_string(), [v.width as f64, v.height as f64]))).collect();
+    let k = mode.ratio(from, to);
+    p.animations[i].resize(to, k, &sizes);
+    rescale_clips(p, id, k, keep);
+}
+
+/// アニメーションの中身を `k` 倍にした分だけ、置いたクリップの拡大を割って、見た目の大きさを保つ
+fn rescale_clips(p: &mut Project, id: &str, k: f64, keep: Option<&str>) {
+    let div = |t: &mut Option<Transform>| {
+        let mut v = t.take().unwrap_or(Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+        v.scale = tidy(v.scale / k, 1e6);
+        *t = Some(v).filter(|v| (v.x, v.y, v.scale, v.rotation_deg, v.opacity) != (0.0, 0.0, 1.0, 0.0, 1.0) || v.has_aspect());
+    };
+    // VR のタイムラインでは、枠に収めた大きさが 100% なので、変わらない
+    for s in p.sequences.iter_mut().filter(|s| keep != Some(s.id.as_str()) && !s.settings.vr.is_vr()) {
+        for c in s.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video).flat_map(|t| &mut t.clips) {
+            if !matches!(&c.source, ClipSource::Animation { animation_id, .. } if animation_id == id) {
+                continue;
+            }
+            div(&mut c.transform);
+            if let Some(b) = &mut c.layout_base {
+                div(&mut b.transform);
+            }
+            for key in c.keyframes.get_mut(&Param::Scale).into_iter().flatten() {
+                key.value = Param::Scale.limit(key.value / k);
+                if let Some(h) = &mut key.handles {
+                    h[1] /= k;
+                    h[3] /= k;
+                }
+            }
+        }
+    }
+}
+
+/// タイムライン `timeline_id` の設定が変わった: 同期しているアニメーションを合わせる
+pub(crate) fn settings_changed(p: &mut Project, timeline_id: &str, adjust: Option<LayoutAdjust>) {
+    let ids: Vec<String> = p.animations.iter().filter(|a| a.follows() == Some(timeline_id)).map(|a| a.id.clone()).collect();
+    for id in ids {
+        // 配置を合わせないときは、解像度の比（比率だけを変えたなら 1 倍）で
+        follow(p, &id, adjust.unwrap_or(LayoutAdjust::Frame), adjust.is_none().then_some(timeline_id));
+    }
+}
+
+/// タイムライン `timeline_id` がなくなった: 同じ設定のタイムラインがほかにあれば、それと同期する。なければ、今の解像度とフレームレートのまま、同期をやめる
+pub(crate) fn timeline_gone(p: &mut Project, timeline_id: &str) {
+    let list = &p.sequences;
+    for a in p.animations.iter_mut().filter(|a| a.timeline_id.as_deref() == Some(timeline_id)) {
+        a.timeline_id = Some(partner(list, a));
+    }
+}
+
+/// 同期する相手が決まっていないときの相手: 同じ解像度・フレームレートのタイムライン（いくつもあれば、置いてあるものを先に）。なければ空の文字（同期しない）
+pub(super) fn partner(list: &[Sequence], a: &Animation) -> String {
+    let same = |s: &&Sequence| s.kind == SequenceKind::Timeline && (s.settings.width, s.settings.height, s.settings.frame_rate) == (a.width, a.height, a.frame_rate);
+    let of = |placed: bool| list.iter().filter(same).find(|s| !placed || a.placed_in(s));
+    of(true).or_else(|| of(false)).map(|s| s.id.clone()).unwrap_or_default()
+}
+
+/// 開いたとき: 同期するかが書いていないもの（1.1.0 を作っている途中の版のもの・手で書いたもの）と、なくなったタイムラインを指しているものの相手を決める
+pub(crate) fn settle(p: &mut Project) {
+    let list = &p.sequences;
+    for a in p.animations.iter_mut().filter(|a| a.kind.is_plain()) {
+        if a.timeline_id.as_ref().is_none_or(|t| !t.is_empty() && list.iter().all(|s| s.id != *t)) {
+            a.timeline_id = Some(partner(list, a));
+        }
+    }
+}

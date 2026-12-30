@@ -23,7 +23,7 @@ fn video(w: u32, h: u32) -> VideoInfo {
         color_space: Some(ColorSpace::Bt2020Hlg),
         scan: None,
         sample_aspect: None, hdr: None,
-        vr: Default::default(), turn: Default::default(),
+        vr: Default::default(), turn: Default::default(), fill: None,
     }
 }
 

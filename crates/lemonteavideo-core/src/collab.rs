@@ -9,6 +9,8 @@
 //! - どちらも、AI が作った LTV プラグインで使っているもの (返すときは足したもの) は、DLL・説明・ソースコードを `Plugins/<名前>/` に入れる
 //!   (`Bundle::add_plugin_files`。入れるものを選ぶのは画面の側 (プラグインのクレートを使う)。ソースコードのないものは入れない)。
 //!   受け取った側は開いたときに信頼するかを聞かれ、信頼したものだけを使う
+//! - どちらも、選んだ自作のトランジション (`.ltvtrans`)・文字の出し方と消し方 (`.ltvtext`) を `Transitions/` に入れられる (`Bundle::add_transitions`)。プロジェクトで使っているものは
+//!   プロジェクトの中にあるので、入れなくても渡る。受け取った側では、開いたプロジェクトの隣の `Transitions/` のものが、エフェクトの一覧に出る
 //!
 //! 中の並べ方は、プロジェクトが一番上で、素材はその下のフォルダ。プロジェクトの相対パスをそこに向けるので、
 //! 展開したフォルダ (またはコピーしたフォルダ) でそのまま開ける。絶対パスは元の PC のまま残すので、
@@ -36,10 +38,14 @@ pub enum FileKind {
     Lut,
     /// AI が作った LTV プラグイン（DLL・説明・ソースコード。`Plugins/`）
     Plugin,
+    /// 自作のトランジション・文字の出し方と消し方（`Transitions/`）
+    Transition,
 }
 
 /// AI が作った LTV プラグインを入れるフォルダ
 pub const PLUGIN_DIR: &str = "Plugins";
+/// 自作のトランジション・文字の出し方と消し方を入れるフォルダ
+pub const TRANSITION_DIR: &str = "Transitions";
 
 #[derive(Debug, Clone)]
 pub struct BundleFile {
@@ -102,6 +108,16 @@ impl Bundle {
         self.files.extend(add);
         self.ai_plugins.push(name.to_string());
         Ok(())
+    }
+
+    /// 自作のトランジション・文字の出し方と消し方のファイルを入れる（前に入れたものと入れ替える。なくなったファイルは飛ばす）
+    pub fn add_transitions(&mut self, files: &[PathBuf]) {
+        self.files.retain(|f| f.kind != FileKind::Transition);
+        let mut pl = Placer::default();
+        for f in files {
+            pl.place(f, TRANSITION_DIR, FileKind::Transition);
+        }
+        self.files.extend(pl.files);
     }
 }
 

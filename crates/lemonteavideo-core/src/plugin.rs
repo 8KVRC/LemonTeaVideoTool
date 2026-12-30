@@ -104,6 +104,39 @@ pub struct PluginEffect {
     pub uid: EffectUid,
 }
 
+/// クリップの音声をまるごと読んで編集するプラグイン（ARA2）の、クリップ 1 つの編集（音声編集）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct AraEdit {
+    /// 中身の形式（プラグインの決めた ID）
+    pub archive: String,
+    /// どの素材の編集か（`AraData::source` と同じ形）
+    pub source: String,
+    /// 中身の中での名前（保存したときのクリップの ID。分けた・写したクリップでは、今の ID と違う）
+    pub name: String,
+    /// 中身（zlib で縮めて、base64 にしたもの）
+    pub data: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// ARA2 のプラグインが、素材を調べた結果（と、プラグイン全体の設定）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct AraData {
+    pub archive: String,
+    /// 素材の ID（2 つ目からの音声なら「ID:番号」）。空なら、プラグイン全体の設定
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// 中身の中での名前
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// 調べた音声の中身の印（ファイルが書き換えられたら、調べ直してもらう）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stamp: String,
+    pub data: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// ステレオまでの音声のプラグインを 3ch 以上のタイムラインに掛ける方法（`PluginEffect::channel_mode`）
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 #[serde(rename_all = "snake_case")]

@@ -97,6 +97,10 @@ pub fn state(fx: &[VideoEffect]) -> Option<State> {
     let pick = |n: &str| (e.get(n).round().max(0.0) as usize).checked_sub(1).and_then(|i| STYLES.get(i.min(TEXT_SHOWS.len() - 1)).copied());
     let keep = pick("show_in") == Some(Style::Origami) && pick("show_out") == Some(Style::Origami);
     let (p, leave) = ((e.get("progress") / 100.0) as f32, (e.get("leave") / 100.0) as f32);
+    // 自作のもの（`crate::textown`）
+    if e.own[(leave > 0.0) as usize].is_some() {
+        return None;
+    }
     let (style, t, out) = if leave > 0.0 {
         (pick("show_out")?, leave.min(1.0), true)
     } else if p < 1.0 {
@@ -108,6 +112,43 @@ pub fn state(fx: &[VideoEffect]) -> Option<State> {
     };
     let color = (e.get("palette") >= 0.5).then(|| lemonteavideo_core::effects::rgb(e.get("color")));
     Some(State { style, t, out, keep, strength: (e.get("intensity") / 100.0).clamp(0.0, 4.0) as f32, color, seed: e.get("seed") as u32 })
+}
+
+impl Style {
+    /// 果物と野菜（`crate::fruit` の絵を使う）
+    fn is_fruit(self) -> bool {
+        matches!(self, Style::Lemon | Style::Orange | Style::Apple | Style::Grapes | Style::Pineapple | Style::Peach | Style::Cherries | Style::Carrot)
+    }
+}
+
+/// 登場・退場の途中なら、描く光や粒の形（`decor::shape`）の全部。途中でなければ空（GPU の合成が、要るシェーダーを先に作るため）。
+/// 抜けは `gpu` の試験が見つける
+pub fn shapes(fx: &[VideoEffect]) -> &'static [u32] {
+    use shape::*;
+    match state(fx).map(|s| s.style) {
+        None | Some(Style::Origami) => &[],
+        Some(Style::Stardust) => &[SPARK, STAR],
+        Some(Style::ShootingStar) => &[STREAK, GLOW, SPARK, STAR],
+        Some(Style::Trace | Style::Glint | Style::Write) => &[GLOW, SPARK],
+        Some(Style::Jelly) => &[RING, STAR, DISC, HEART],
+        Some(Style::Petals) => &[PETAL],
+        Some(Style::Ink) => &[RING, GLOW],
+        Some(Style::Neon) => &[SPARK],
+        Some(Style::Water) => &[RING, BUBBLE],
+        Some(Style::Bubbles) => &[BUBBLE, RING, SPARK, DISC],
+        Some(Style::Notes) => &[NOTE, NOTES, STAR, HEART, RING, SPARK],
+        Some(Style::Line) => &[GLOW, BAR, SPARK],
+        Some(Style::Glitch | Style::Typewriter) => &[BAR],
+        Some(Style::WalkingCat) => &[CAT_WALK, STAR],
+        Some(Style::Lemon) => &[LEMON, DROP],
+        Some(Style::Orange) => &[CITRUS, DROP],
+        Some(Style::Apple) => &[APPLE, LEAF, DROP],
+        Some(Style::Grapes) => &[BERRY, LEAF],
+        Some(Style::Pineapple) => &[LEAF, SPARK],
+        Some(Style::Peach) => &[PEACH, GLOW, PETAL],
+        Some(Style::Cherries) => &[BAR, LEAF, SPARK],
+        Some(Style::Carrot) => &[GLOW, DISC, LEAF],
+    }
 }
 
 /// 登場・退場の途中なら、まとまりの単位。途中でなければ None（文字全体を 1 枚で描く、いつもの描き方のまま）
@@ -280,7 +321,7 @@ pub fn show(st: &State, glyphs: &[Glyph], s: f32, w: f32, h: f32) -> Show {
         Style::Carrot => carrot(t, out, c, &mut o),
     }
     // 果物と野菜は、字を長く染めるので、縁取りは濃い色に
-    if matches!(st.style, Style::Lemon | Style::Orange | Style::Apple | Style::Grapes | Style::Pineapple | Style::Peach | Style::Cherries | Style::Carrot) {
+    if st.style.is_fruit() {
         o.looks.iter_mut().for_each(|l| l.ink.edge = 0.58);
     }
     // 強さ: 1 より弱いと薄く、強いと光を強く（粒の数は `many`）
@@ -2055,7 +2096,8 @@ fn ink_px(k: &Ink, c: [f32; 4], q: &Px, s: f32, light: [f32; 3], tone: &Tone) ->
             let [c0, c1] = paint::PINE;
             let mut g = mix3(c0, c1, smooth(-0.5, 0.6, l - k + 0.2));
             g = mix3(g, [1.0, 0.94, 0.66], 0.65 * smooth(0.05, 0.36, e) * smooth(0.15, -0.45, l - k));
-            g = mix3(g, c1.map(|v| v * 0.62), 0.9 * smooth(0.10, 0.03, e));
+            g = mix3(g, c1.map(|v| v * 0.80), 0.45 * smooth(0.22, 0.062, e));
+            g = mix3(g, c1.map(|v| v * 0.55), 0.95 * crate::decor::cover(e - 0.062, 1.2 * (1.0 / p[2]).hypot(1.0 / p[3])));
             let on = if p[1] >= 1.0 {
                 1.0
             } else {

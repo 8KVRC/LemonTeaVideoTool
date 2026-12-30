@@ -1,0 +1,23 @@
+{
+ "format": "lemonteavideo.transition",
+ "version": 1,
+ "app_version": "1.1.0",
+ "animation": {
+  "name": "自作のトランジション",
+  "width": 1920,
+  "height": 1080,
+  "frame_rate": "24",
+  "root": "stage",
+  "symbols": [
+   {
+    "id": "stage",
+    "name": "ステージ",
+    "length": 24,
+    "layers": [
+     {"id":"from","name":"前の映像","cels":[{"at":0,"items":[{"type":"input","which":"from"}]}]},
+     {"id":"to","name":"次の映像","cels":[{"at":0,"tween":{"ease":"linear"},"items":[{"id":"v","type":"input","which":"to","x":1920}]},{"at":24,"items":[{"id":"v","type":"input","which":"to"}]}]}
+    ]
+   }
+  ]
+ }
+}

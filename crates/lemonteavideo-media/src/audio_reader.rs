@@ -215,6 +215,13 @@ impl<S: Sample> AudioReader<S> {
 
     /// `n` サンプル（× channels）を読む。終端以降は無音。
     pub fn read(&mut self, n: usize, out: &mut Vec<S>) -> Result<()> {
+        let k = self.read_some(n, out)?;
+        out.resize(out.len() + (n - k) * self.channels, S::ZERO);
+        Ok(())
+    }
+
+    /// `read` と同じ。ただし、終わりのあとを無音で埋めない。読めたサンプル数を返す
+    pub fn read_some(&mut self, n: usize, out: &mut Vec<S>) -> Result<usize> {
         self.used = true;
         let need = n * self.channels;
         while self.buf.len() < need && !self.eof {
@@ -222,11 +229,10 @@ impl<S: Sample> AudioReader<S> {
         }
         let k = need.min(self.buf.len());
         out.extend(self.buf.drain(..k));
-        out.resize(out.len() + (need - k), S::ZERO);
         self.pos += n as i64;
         // シークのあとフレームが 1 つも来ていない（音声の終わりより後ろ）: 目標も進めないと、読む側が毎回シークし直す
         self.align_to = self.align_to.map(|a| a + n as i64);
-        Ok(())
+        Ok(k / self.channels)
     }
 
     /// 途中で読めなくなった理由（ドライブが外れたなど。そこから後ろは無音になる）

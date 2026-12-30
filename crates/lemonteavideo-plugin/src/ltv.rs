@@ -239,6 +239,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
                 has_gui: false,
                 channels: (0, 0),
                 latency: 0,
+                ara: false,
                 details,
                 file_params,
                 language: if lst.has_translate() { unsafe { cstr(lst.language) } } else { String::new() },

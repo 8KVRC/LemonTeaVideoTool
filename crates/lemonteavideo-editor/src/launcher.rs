@@ -1,4 +1,4 @@
-//! 起動時の機能の選択: 横に 3 つ（高速編集 / 動画編集 / 変換。動画編集の下に薄い「書き出しのキュー」）と、最近のプロジェクト。
+//! 起動時の機能の選択: 横に 3 列（音声編集 / 動画編集と、薄い「書き出しのキュー」 / 高速編集と変換を上下半分ずつ）と、最近のプロジェクト。
 //!
 //! ファイルを指定して起動した場合は表示しない（そのまま開く）。
 
@@ -9,6 +9,10 @@ use std::path::PathBuf;
 
 pub enum Action {
     None,
+    /// 音声編集（作曲・ミックス・編集）を起動してこのウィンドウを閉じる
+    Audio,
+    /// 録音の画面を起動してこのウィンドウを閉じる
+    Record,
     /// 高速編集（無劣化切り出し）を起動してこのウィンドウを閉じる
     Fast,
     /// 動画編集（新しいプロジェクト）
@@ -49,6 +53,8 @@ pub fn ago_parts(t: std::time::SystemTime) -> (u64, &'static str) {
 /// 機能のボタンの色（色合いで見分ける。動画編集と書き出しのキューは同じ色）
 #[derive(Clone, Copy)]
 enum Hue {
+    /// 音声編集・録音: 紫
+    Audio,
     /// 高速編集: 緑
     Fast,
     /// 動画編集・書き出しのキュー: 青
@@ -60,6 +66,7 @@ enum Hue {
 impl Hue {
     fn rgb(self) -> Color32 {
         match self {
+            Hue::Audio => Color32::from_rgb(158, 112, 232),
             Hue::Fast => Color32::from_rgb(56, 178, 120),
             Hue::Edit => Color32::from_rgb(66, 135, 235),
             Hue::Convert => Color32::from_rgb(232, 142, 52),
@@ -76,9 +83,11 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 /// 最上部に並べる作者情報のリンク (表示名, URL)。AI エージェントや文書にも同じものを出すので、元は core の `about` に置く
 use lemonteavideo_core::about::AUTHOR_LINKS;
 
-/// 機能のボタン（大きさ `size`）。高さが 60 より低いときは、題だけを真ん中の高さに出す (説明はマウスを乗せたとき)
+/// 機能のボタン（大きさ `size`）。高さが 60 より低いときは、題だけを真ん中の高さに出す (説明はマウスを乗せたとき)。
+/// 80 より低いとき（上下半分ずつのもの）は、題と説明を小さめに
 fn mode_button_sized(ui: &mut egui::Ui, size: egui::Vec2, enabled: bool, hue: Hue, title: &str, desc: &str, badge: Option<&str>) -> bool {
     let thin = size.y < 60.0;
+    let half = size.y < 80.0;
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
@@ -103,9 +112,10 @@ fn mode_button_sized(ui: &mut egui::Ui, size: egui::Vec2, enabled: bool, hue: Hu
     if thin {
         p.text(rect.left_center() + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(17.0), fg);
     } else {
-        p.text(rect.left_top() + vec2(18.0, 18.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(22.0), fg);
-        let galley = p.layout(desc.to_string(), egui::FontId::proportional(13.0), if enabled { pal.gray(200) } else { pal.text_disabled() }, size.x - 36.0);
-        p.galley(rect.left_top() + vec2(18.0, 58.0), galley, fg);
+        let (y, big, small, from) = if half { (9.0, 18.0, 12.0, 35.0) } else { (15.0, 22.0, 13.0, 52.0) };
+        p.text(rect.left_top() + vec2(18.0, y), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(big), fg);
+        let galley = p.layout(desc.to_string(), egui::FontId::proportional(small), if enabled { pal.gray(200) } else { pal.text_disabled() }, size.x - if half { 28.0 } else { 36.0 });
+        p.galley(rect.left_top() + vec2(18.0, from), galley, fg);
     }
     if let Some(b) = badge {
         let br = egui::Rect::from_min_size(rect.right_bottom() + vec2(-82.0, -36.0), vec2(66.0, 22.0));
@@ -150,29 +160,43 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
             ui.add_space(8.0);
             update_check::show(&mut ui, s, 14.0);
         }
-        // 横に 3 つ (動画編集の下に薄い「書き出しのキュー」。合わせてほかと同じ高さ)
+        // 横に 3 列 (左は、音声編集の下に薄い「録音」。真ん中は、動画編集の下に薄い「書き出しのキュー」。右は、高速編集と変換を上下半分ずつ。どの列も同じ高さ)
         // 幅は見た目の面積をそろえるため、真ん中 (動画編集と書き出しのキュー) を広く、左右を狭く (合わせた幅は前と同じ)
         let gap = 24.0;
-        let (side_w, mid_w) = (270.0, 360.0);
+        // 説明は 1 行に収まる長さなので、低くする
+        let (side_w, mid_w, tall) = (270.0, 360.0, 136.0);
         let total = side_w * 2.0 + mid_w + gap * 2.0;
         ui.horizontal_top(|ui| {
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = gap;
-            if mode_button_sized(ui, vec2(side_w, 150.0), true, Hue::Fast, tr!("高速編集"), tr!("無劣化の切り出し。起動が速く、メモリも少なく済みます"), None) {
-                action = Action::Fast;
-            }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                if mode_button_sized(ui, vec2(mid_w, 102.0), true, Hue::Edit, tr!("動画編集"), tr!("マルチカメラ編集・文字入れ・自動文字起こし・書き出し"), None) {
+                if mode_button_sized(ui, vec2(side_w, tall - 48.0), true, Hue::Audio, tr!("音声編集"), tr!("作曲・ミックス・編集など"), None) {
+                    action = Action::Audio;
+                }
+                if mode_button_sized(ui, vec2(side_w, 40.0), true, Hue::Audio, tr!("録音"), tr!("マイクなどの音を録音します。形式は、機器に合わせて自動で決まります"), None) {
+                    action = Action::Record;
+                }
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if mode_button_sized(ui, vec2(mid_w, tall - 48.0), true, Hue::Edit, tr!("動画編集"), tr!("マルチカメラ編集・文字入れなど"), None) {
                     action = Action::Edit;
                 }
                 if mode_button_sized(ui, vec2(mid_w, 40.0), true, Hue::Edit, tr!("書き出しのキュー"), tr!("いくつものプロジェクトのタイムラインを、入れた順にまとめて書き出します"), None) {
                     action = Action::Queue;
                 }
             });
-            if mode_button_sized(ui, vec2(side_w, 150.0), true, Hue::Convert, tr!("変換"), tr!("動画サイトに投稿・小さくして保存・どこでも再生などから、することを選んで変換。まとめて変換できます"), None) {
-                action = Action::Convert;
-            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let half = vec2(side_w, (tall - 8.0) / 2.0);
+                if mode_button_sized(ui, half, true, Hue::Fast, tr!("高速編集"), tr!("動画と音声の無劣化カット"), None) {
+                    action = Action::Fast;
+                }
+                if mode_button_sized(ui, half, true, Hue::Convert, tr!("変換"), tr!("まとめて変換できます"), None) {
+                    action = Action::Convert;
+                }
+            });
         });
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {

@@ -83,7 +83,7 @@ fn placements(p: &Project, seq: &Sequence, depth: u32) -> Vec<Placement> {
                                 }
                             }
                         }
-                        ClipSource::Text { .. } => {}
+                        ClipSource::Text { .. } | ClipSource::Animation { .. } => {}
                     }
                 }
             }

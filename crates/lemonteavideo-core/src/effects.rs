@@ -8,6 +8,7 @@
 //! - 文字の色送り・文字のグラデーション・2 重の縁取りも文字のクリップだけで、文字を描くときの色・形を変える（プログラムには入らない。
 //!   render の `textfx::paint`）。文字だけを塗り、下の映像の色は読まないので、色拡張がオフでも使える（`EffectKind::changes_color` に入れない）
 
+use crate::name::Name;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
@@ -641,6 +642,9 @@ pub const KINDS: &[KindSpec] = &[
             ("timing", 1.0),
             ("progress", 100.0),
             ("leave", 0.0),
+            // 自作のもの（`VideoEffect::own`）だけで使う: まとまりの順番と、重なり
+            ("order", 0.0),
+            ("spread", 70.0),
         ],
         text_only: true,
     },
@@ -704,12 +708,14 @@ pub struct VideoEffect {
     pub off: bool,
     /// 値（名前 → 数。色は `0xRRGGBBAA`）。ない値は種類の既定の値
     pub values: BTreeMap<String, f64>,
+    /// 文字の出し方・消し方の、登場と退場に使う自作のもの（アニメーションの ID。種類が `text_in`・`text_out`）。あれば、`show_in`・`show_out` の代わりに使う
+    pub own: [Option<Name>; 2],
 }
 
 impl VideoEffect {
     /// 既定の値のエフェクト
     pub fn new(kind: EffectKind, id: u32) -> Self {
-        VideoEffect { id, kind, off: false, values: kind.spec().values.iter().map(|(n, v)| (n.to_string(), *v)).collect() }
+        VideoEffect { id, kind, off: false, values: kind.spec().values.iter().map(|(n, v)| (n.to_string(), *v)).collect(), own: [None; 2] }
     }
 
     /// 画面から新しく付けるときの値。進め方 (`timing`) の「キーフレーム」は、編集拡張 (`extended`) がオンのときだけ最初の選択にし、
@@ -735,6 +741,20 @@ impl VideoEffect {
         e
     }
 
+    /// 自作の文字の出し方・消し方 `own` を、登場と退場の両方に付けたもの。`secs` は、文字 1 つ分の動きの長さ（秒）、`n` はまとまりの数。
+    /// どのまとまりも描いたとおりの速さで動く長さにし、多いときは重なりを増やして、全体を 1 つ分の 2.5 倍までに収める
+    pub fn own_show(own: Name, secs: f64, n: usize, id: u32) -> Self {
+        let mut e = VideoEffect::new(EffectKind::TextShow, id);
+        let last = n.max(1) as f64 - 1.0;
+        let gap = (1.0 - e.get("spread") / 100.0).min(1.5 / last.max(1.0));
+        let secs = ((secs.max(0.05) * (1.0 + last * gap)) * 100.0).round() / 100.0;
+        for (k, v) in [("show_in", 0.0), ("show_out", 0.0), ("in_secs", secs), ("out_secs", secs), ("spread", ((1.0 - gap) * 1000.0).round() / 10.0)] {
+            e.set(k, v);
+        }
+        e.own = [Some(own); 2];
+        e
+    }
+
     /// 値（なければ種類の既定の値、それもなければ 0）
     pub fn get(&self, name: &str) -> f64 {
         self.values.get(name).copied().or_else(|| self.kind.spec().values.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)).unwrap_or(0.0)
@@ -742,6 +762,20 @@ impl VideoEffect {
 
     pub fn set(&mut self, name: &str, v: f64) {
         self.values.insert(name.to_string(), v);
+    }
+
+    /// 値 `name` を、いまの種類で使うか（画面では、使わない値の欄を出さない）
+    pub fn uses(&self, name: &str) -> bool {
+        if self.kind != EffectKind::TextShow {
+            return true;
+        }
+        let own = self.own.iter().any(Option::is_some);
+        let built = ["show_in", "show_out"].iter().zip(self.own).any(|(n, o)| o.is_none() && self.get(n) >= 0.5);
+        match name {
+            "order" | "spread" => own,
+            "intensity" | "palette" | "color" => built || !own,
+            _ => true,
+        }
     }
 
     /// 値の範囲の外・知らない名前があれば、その名前
@@ -761,6 +795,9 @@ impl VideoEffect {
     }
 }
 
+/// `VideoEffect::own` の、保存するときの名前
+pub(crate) const OWN_KEYS: [&str; 2] = ["own_in", "own_out"];
+
 /// 保存形式: `{"id": 1, "kind": "blur", "off": false, "values": {"radius": 10, "color": "#FFFFFF"}}`（色は "#RRGGBB(AA)"）
 impl Serialize for VideoEffect {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -774,6 +811,11 @@ impl Serialize for VideoEffect {
         m.insert("kind".into(), self.kind.key().into());
         if self.off {
             m.insert("off".into(), true.into());
+        }
+        for (k, v) in OWN_KEYS.iter().zip(self.own) {
+            if let Some(v) = v {
+                m.insert((*k).into(), v.as_str().into());
+            }
         }
         m.insert("values".into(), values.into());
         serde_json::Value::Object(m).serialize(s)
@@ -789,6 +831,9 @@ impl<'de> Deserialize<'de> for VideoEffect {
         let off = v.get("off").and_then(|o| o.as_bool()).unwrap_or(false);
         let mut e = VideoEffect::new(kind, id);
         e.off = off;
+        if kind == EffectKind::TextShow {
+            e.own = OWN_KEYS.map(|k| v.get(k).and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(Name::new));
+        }
         if let Some(vals) = v.get("values").and_then(|x| x.as_object()) {
             for (n, x) in vals {
                 let num = match x {
@@ -1403,6 +1448,25 @@ mod tests {
         assert!(!VideoEffect::new_for_ui(EffectKind::Blur, 1, false).values.contains_key("timing"));
         // 文字の出し方・消し方は、どちらでも「クリップの長さに合わせる」
         assert!([false, true].iter().all(|x| VideoEffect::new_for_ui(EffectKind::TextShow, 1, *x).get("timing") == 1.0));
+    }
+
+    /// 自作の文字の出し方・消し方: 保存と読み直しで残り、どのまとまりも描いた速さで動く長さになる
+    #[test]
+    fn own_shows_are_kept_and_timed() {
+        let own = Name::new("an7");
+        let e = VideoEffect::own_show(own, 1.0, 1, 3);
+        assert_eq!((e.get("in_secs"), e.get("out_secs"), e.get("spread"), e.get("show_in"), e.invalid()), (1.0, 1.0, 70.0, 0.0, None));
+        // 4 文字: 0.3 ずつずらす。40 文字: 重なりを増やして、2.5 倍まで
+        let (few, many) = (VideoEffect::own_show(own, 1.0, 4, 3), VideoEffect::own_show(own, 1.0, 40, 3));
+        assert_eq!((few.get("in_secs"), few.get("spread"), many.get("in_secs"), many.get("spread")), (1.9, 70.0, 2.5, 96.2));
+        let mut one = few.clone();
+        one.own[1] = None;
+        let v = serde_json::to_value(&one).unwrap();
+        assert_eq!((v["own_in"].as_str(), v.get("own_out")), (Some("an7"), None));
+        assert_eq!(serde_json::from_value::<VideoEffect>(v).unwrap(), one);
+        // ほかの種類では読まない
+        let b: VideoEffect = serde_json::from_str(r#"{"id":1,"kind":"blur","own_in":"an1"}"#).unwrap();
+        assert_eq!(b.own, [None; 2]);
     }
 
     /// 文字の出し方・消し方: 選択肢の名前と種類の一覧がそろっている。付けたときの値は範囲の中

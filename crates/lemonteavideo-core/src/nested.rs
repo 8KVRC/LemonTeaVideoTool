@@ -160,12 +160,15 @@ fn by_hand(p: &Value, out: &mut Found) {
                     let known: &[&str] = match src.get("type").and_then(Value::as_str) {
                         Some("media") => &["type", "media_id", "stream_index"],
                         Some("text") => &["type", "text", "style"],
+                        Some("animation") => &["type", "animation_id", "play", "snap_frames"],
                         _ => &["type", "timeline_id", "sequence_id", "angle_id", "audio_mode"],
                     };
                     check(vec![key("source")], Some(src), known);
                 }
                 for i in 0..items(c, "effects") {
-                    check(vec![key("effects"), Seg::Index(i)], c["effects"][i].as_object(), &["kind", "id", "off", "values"]);
+                    // 自作の文字の出し方・消し方は、`text_show` だけの項目（ほかの種類では読まないので、知らない項目として残す）
+                    let own = if c["effects"][i]["kind"] == "text_show" { crate::effects::OWN_KEYS } else { [""; 2] };
+                    check(vec![key("effects"), Seg::Index(i)], c["effects"][i].as_object(), &["kind", "id", "off", "values", own[0], own[1]]);
                 }
                 if let Some(st) = c.get("source").and_then(|s| s.get("style")) {
                     for (rel, k) in unknown_keys::<TextStyle>(st) {
@@ -193,6 +196,10 @@ fn holder(path: &[Seg]) -> usize {
         } else {
             2
         }
+    } else if is(0, &["animations"]) && at(1) {
+        // アニメーション → シンボル → レイヤー → 絵 → 絵の中のもの。どれも `extra` を持つ
+        let deep = ["symbols", "layers", "cels", "items"];
+        2 + 2 * (0..deep.len()).take_while(|k| is(2 + 2 * k, &deep[*k..=*k]) && at(3 + 2 * k)).count()
     } else {
         0
     }

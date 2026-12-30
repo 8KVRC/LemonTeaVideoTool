@@ -38,6 +38,11 @@ fn clip_bytes(c: &Clip) -> usize {
     std::mem::size_of::<Clip>() + 256 + keys * KEY + plugin_bytes(&c.video_plugins) + plugin_bytes(&c.audio_plugins)
 }
 
+/// アニメーションの絵の中身
+fn cels(p: &Project) -> impl Iterator<Item = &crate::animation::Items> {
+    p.animations.iter().flat_map(|a| &a.symbols).flat_map(|s| &s.layers).flat_map(|l| &l.cels).map(|c| &c.items)
+}
+
 impl Snap {
     /// 素材 `id`（ファイルが `path` のもの）のプロキシを `proxy` にする。同じものを指していた段は、直したあとも同じものを指す（`made`: 前のもの →
     /// 直したもの）。その素材がなければ false
@@ -135,6 +140,10 @@ impl Snap {
                 (whole, tracks)
             })
             .collect();
+        // アニメーションの絵は、写しても同じものを指している（`animation::Items`）。前の段にないものだけを数える
+        let old_cels: std::collections::HashSet<usize> = near.iter().flat_map(|n| cels(&n.base)).map(|i| i.place()).collect();
+        let mut seen = std::collections::HashSet::new();
+        bytes += cels(&p).map(|i| 64 + if old_cels.contains(&i.place()) || !seen.insert(i.place()) { 0 } else { i.bytes() }).sum::<usize>();
         Snap { base: p, media, transcripts, clips, plugins, bytes, mark: 0, merged: false }
     }
 

@@ -136,7 +136,10 @@ enum Cmd {
         /// master / legacy / web / draft / wav（音声のみの WAV。4 GB を超えるときは RF64）
         #[arg(long, default_value = "master")]
         preset: String,
-        /// legacy・web の形式。legacy: mp4（既定。H.264 + AAC、2K まで）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm
+        /// 透過 (何も置いていない所・半透明の所) の書き出し方 (preset master か --args のとき): black（既定。黒い背景に重ねる）/ inside（動画の中に入れる。prores-4444・prores-4444xq・ffv1 だけ）/ matte（黒い背景に白いシルエットの動画「名前.alpha.mov」を同時に書き出す。本体の色は、透過を掛ける前のまま）/ matte-on-black（同じく。本体は、黒い背景に重ねた絵）
+        #[arg(long, default_value = "black")]
+        alpha: String,
+        /// master・legacy・web の形式。master: hevc（既定）/ prores-proxy / prores-lt / prores-422 / prores-hq / prores-4444 / prores-4444xq / ffv1（mkv に）。legacy: mp4（既定。H.264 + AAC、2K まで）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm（既定。AV1 + Opus）/ vp9（VP9 + Opus。AV1 を GPU で作れない古い PC 向け。Intel の GPU (QSV) で作り、作れなければ CPU で）/ vp9-cpu（VP9 を CPU だけで作る）
         #[arg(long)]
         format: Option<String>,
         /// プリセットの代わりに使うエンコーダー引数（例: "-c:v hevc_nvenc -cq 20 -c:a pcm_s24le"）
@@ -181,6 +184,34 @@ enum Cmd {
         /// チャプター（マーカー）を動画に埋め込まない
         #[arg(long)]
         no_chapters: bool,
+        /// GPU で合成しない（CPU で合成する）。既定は GPU（使えないときは CPU）
+        #[arg(long)]
+        cpu_compose: bool,
+        #[arg(long)]
+        ffmpeg: Option<PathBuf>,
+    },
+    /// タイムラインかアニメーションを、ブラウザーで見られるページのフォルダ (index.html) に書き出す
+    Html {
+        project: PathBuf,
+        /// 出すフォルダ（なければ作る）。空のフォルダか、前に書き出したフォルダだけ
+        #[arg(short, long)]
+        output: PathBuf,
+        /// タイムラインの ID（省略時は最初のタイムライン）
+        #[arg(long)]
+        timeline: Option<String>,
+        /// アニメーションの ID（アニメーションを 1 つ書き出すとき）
+        #[arg(long, conflicts_with = "timeline")]
+        animation: Option<String>,
+        /// この書き出しだけで変える設定（JSON。例: {"sound":"lossless","video":"vp9","image_cap":0}）。省いた項目はプロジェクトの設定のまま。
+        /// limit_fps / repeat / paper / around / empty / image_cap / images / video / video_cap / videos / opus_kbps / sound / sounds
+        #[arg(long)]
+        settings: Option<String>,
+        /// 前に書き出したページを置き換える
+        #[arg(long)]
+        overwrite: bool,
+        /// 元素材ではなくプロキシから書き出す（下書き・テスト用）
+        #[arg(long)]
+        proxy: bool,
         /// GPU で合成しない（CPU で合成する）。既定は GPU（使えないときは CPU）
         #[arg(long)]
         cpu_compose: bool,
@@ -619,7 +650,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Export { project, output, timeline, preset, format, args, split, audio_codec, no_audio, multipass, from, duration, size, chroma, bit_depth, fps, proxy, decode, no_chapters, cpu_compose, ffmpeg } => {
+        Cmd::Export { project, output, timeline, preset, alpha, format, args, split, audio_codec, no_audio, multipass, from, duration, size, chroma, bit_depth, fps, proxy, decode, no_chapters, cpu_compose, ffmpeg } => {
             let decode = lemonteavideo_media::vram::DecodeMode::parse(&decode).with_context(|| format!("--decode は auto / cpu / gpu のどれかです: {decode}"))?;
             let bit_depth = match bit_depth {
                 None => None,
@@ -644,10 +675,16 @@ fn main() -> Result<()> {
                     .clone(),
             };
             use lemonteavideo_render::{finish, presets};
+            let alpha = lemonteavideo_media::master::Alpha::by_id(&alpha).map_err(|e| anyhow::anyhow!("--alpha: {e}"))?;
+            if alpha != Default::default() && args.is_none() && preset != "master" {
+                bail!("--alpha は --preset master か --args と一緒に使います");
+            }
             // プリセットと形式 (エンコーダーを自分で指定したとき (--args) は使わない)
             let pr = match (&args, &format) {
                 (Some(_), Some(_)) => bail!("--format は --args と一緒には使えません"),
                 (Some(_), None) => None,
+                // master の種類 (H.265・ProRes・FFV1) は、引数を作ったあとで替える
+                (None, Some(_)) if preset == "master" => presets::find("master"),
                 (None, f) => {
                     let p = presets::find(&preset).with_context(|| format!("プリセット {preset} がありません (presets で一覧)"))?;
                     Some(f.as_ref().map_or(Ok(p), |f| presets::variant_by_name(p, f)).map_err(|e| anyhow::anyhow!("--format: {e}"))?)
@@ -665,6 +702,10 @@ fn main() -> Result<()> {
                         presets::build_with(pr, presets::Backend::Nvenc, split, Some(ac), extra)
                     }
                 },
+            };
+            let encoder_args = match &format {
+                Some(f) if preset == "master" => lemonteavideo_media::master::Master::by_id(f).map_err(|e| anyhow::anyhow!("--format: {e}"))?.apply(&encoder_args, alpha == lemonteavideo_media::master::Alpha::Inside),
+                _ => encoder_args,
             };
             // 大きさ: 呼び名（4k・720 など）とプリセットの既定は、その枠にタイムラインの縦横比で収めた大きさ（GUI の書き出しと同じ）。
             // プリセットの既定 (draft は 720、legacy は 2K) は、エンコーダーを自分で指定したとき (--args) は、上限のないものだけ
@@ -716,7 +757,7 @@ fn main() -> Result<()> {
                     }
                 }
             };
-            let spec = lemonteavideo_render::ExportSpec { timeline_id: sequence, output: output.clone(), ffmpeg: find_ffmpeg(ffmpeg)?, encoder_args, range, size, use_proxy: proxy, decode, cancel: None, chroma, bit_depth, chapters: !no_chapters, gpu, frame_rate, sdr: pr.is_some_and(|p| p.id == "legacy") };
+            let spec = lemonteavideo_render::ExportSpec { timeline_id: sequence, output: output.clone(), ffmpeg: find_ffmpeg(ffmpeg)?, encoder_args, range, size, use_proxy: proxy, decode, cancel: None, chroma, bit_depth, chapters: !no_chapters, gpu, frame_rate, sdr: pr.is_some_and(|p| p.id == "legacy"), alpha };
             let t0 = std::time::Instant::now();
             let report = lemonteavideo_render::export(&p, &spec, |pr| {
                 let fps = if pr.elapsed > 0.0 { pr.frame as f64 / pr.elapsed } else { 0.0 };
@@ -728,6 +769,9 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             println!("合成: {}", report.compositor);
+            if let Some(m) = &report.matte {
+                println!("アルファマット: {}", m.display());
+            }
             if let Some(n) = &report.encoder_note {
                 println!("{n}");
             }
@@ -746,6 +790,35 @@ fn main() -> Result<()> {
                 }
             }
             println!("書き出しました: {} ({:.1} 秒)", output.display(), t0.elapsed().as_secs_f64());
+        }
+        Cmd::Html { project, output, timeline, animation, settings, overwrite, proxy, cpu_compose, ffmpeg } => {
+            use lemonteavideo_render::html::{HtmlSpec, HtmlTarget, export_html, is_ours, merge_settings};
+            let (p, _) = load_project(&project)?;
+            let target = match (animation, timeline) {
+                (Some(id), _) => {
+                    p.animation(&id).with_context(|| format!("アニメーション {id} がありません"))?;
+                    HtmlTarget::Animation(id)
+                }
+                (None, Some(id)) => HtmlTarget::Timeline(id),
+                (None, None) => HtmlTarget::Timeline(p.sequences.iter().find(|s| s.kind == lemonteavideo_core::SequenceKind::Timeline).map(|s| s.id.clone()).context("タイムラインがありません")?),
+            };
+            if is_ours(&output) && !overwrite {
+                bail!("{} には、前に書き出したページがあります。置き換えるなら --overwrite を付けてください", output.display());
+            }
+            let base = p.html.as_deref().cloned().unwrap_or_default();
+            let set = match settings {
+                Some(s) => merge_settings(&p, &base, &serde_json::from_str(&s).context("--settings の JSON を読めません")?)?,
+                None => base,
+            };
+            let mut spec = HtmlSpec::new(target, output.clone(), find_ffmpeg(ffmpeg)?, set);
+            spec.use_proxy = proxy;
+            if !cpu_compose && matches!(spec.target, HtmlTarget::Timeline(_)) {
+                spec.gpu = lemonteavideo_render::gpu::Gpu::headless().ok();
+            }
+            let t0 = std::time::Instant::now();
+            let r = export_html(&p, &spec, &mut |k, what| eprint!("\r{what} {:.1}%   ", k * 100.0))?;
+            eprintln!();
+            println!("{}", r.summary(&output, t0.elapsed().as_secs_f64()));
         }
         Cmd::Chapters { project, timeline: sequence, format } => {
             let (p, _) = load_project(&project)?;
@@ -1182,7 +1255,7 @@ mod tests {
                 color_space: None,
                 scan: None,
                 sample_aspect: None, hdr: None,
-                vr: Default::default(), turn: Default::default(),
+                vr: Default::default(), turn: Default::default(), fill: None,
             }),
             video_tracks: vec![],
             audio: vec![AudioInfo { stream_index: 2, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],

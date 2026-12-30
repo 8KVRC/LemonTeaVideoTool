@@ -217,7 +217,7 @@ pub fn inspect_out_of_process(exe: &Path, path: &Path, timeout: Duration) -> Fil
             e.plugins = plugins;
             e.error = error;
         }
-        (None, None) => e.error = Some(tf!("応答がありません ({} 秒で止めました)", timeout.as_secs())),
+        (None, None) => e.error = Some(tf!("応答がありません ({} 秒で止めました)。ライセンスの確認などの窓が出ていれば、答えてから調べ直してください", timeout.as_secs())),
         (Some(s), None) => e.error = Some(tf!("調べている途中でプラグインが終了しました (終了コード {})", s.code().map(|c| format!("{c:#x}")).unwrap_or_else(|| "?".into()))),
     }
     e
@@ -232,10 +232,10 @@ pub struct Cache {
     pub version: u32,
 }
 
-/// 調べ方の版。1: OpenFX の範囲のない値・割合の既定値、LTV のオン / オフの範囲。2: 範囲が無限大の CLAP・LTV。3: LTV の文の訳。
+/// 調べ方の版。1: OpenFX の範囲のない値・割合の既定値、LTV のオン / オフの範囲。2: 範囲が無限大の CLAP・LTV。3: LTV の文の訳。4: ARA2 に対応しているか・専用か（CLAP・VST3）。
 /// 種類（`Kind`）・形式・値の種類を足すときも上げて、`reusable` で調べ直す（古い版は、知らない種類のファイルを飛ばして自分で調べ直し、
 /// 古い番号で書くので、上げておけば新しい版に戻したときに調べ直せる）
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub fn cache_file() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("plugin_cache.json"))
@@ -270,8 +270,9 @@ impl Cache {
     fn reusable(&self, f: &Path, st: (u64, u64)) -> Option<&FileEntry> {
         let old_way = match crate::Format::of_path(f) {
             Some(crate::Format::Ltv) => self.version < 3,
-            Some(crate::Format::Ofx | crate::Format::Clap) => self.version < 2,
-            _ => false,
+            Some(crate::Format::Ofx) => self.version < 2,
+            Some(crate::Format::Clap | crate::Format::Vst3) => self.version < 4,
+            None => false,
         };
         self.files.iter().find(|e| e.path == *f && (e.size, e.modified) == st && !e.pending).filter(|_| !old_way)
     }

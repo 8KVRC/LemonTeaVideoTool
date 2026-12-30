@@ -485,6 +485,7 @@ impl Worker {
                 gpu: gpu.clone(),
                 frame_rate: None,
                 sdr: false,
+                alpha: Default::default(),
             };
             let video = tr!("映像");
             let (mut first, mut from, mut last) = (None::<Instant>, None::<u64>, 0u64);

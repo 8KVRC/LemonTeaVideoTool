@@ -116,7 +116,13 @@ pub(crate) struct Sources {
     ink_dys: HashMap<String, f64>,
     /// 文字の出し方・消し方で使う、字の形から求めたもの（`glyph_map`）
     glyph_maps: HashMap<String, Arc<crate::textshow::GlyphMap>>,
+    /// アニメーションの絵の中に置く、字の画像（描いている間だけ。`crate::textown`）
+    lent: HashMap<String, Arc<RgbaImage>>,
     text: TextRenderer,
+    /// アニメーションの描いた絵（`animation`）: 鍵・絵・最後に使ったフレーム。新しいものほど後ろ
+    animations: Vec<(String, Option<Arc<crate::vector::Picture>>, u64)>,
+    /// アニメーションの中の画像を読んだ細かさ（元の大きさの何分の 1 か。`vector::Pictures::image`）
+    animation_stills: HashMap<String, u32>,
     /// 素材の元の大きさ（デコーダーが縮小する前。動画と静止画）。縮小した画像は縦横を偶数に丸めてあるので、
     /// 置くときは元の縦横比に戻す（`fit_scale`）
     src_size: HashMap<String, (u32, u32)>,
@@ -223,7 +229,7 @@ const FX_DROP_AFTER: u64 = 120;
 
 impl Sources {
     pub(crate) fn new(hw: bool, resolve: Resolver, gpu: bool) -> Self {
-        Sources { hw, decode: None, matrix: Matrix::Bt709, resolve, gpu, deep: false, rgba: HashMap::new(), paths: HashMap::new(), tap: false, gpu_taps: Vec::new(), stills: HashMap::new(), svgs: HashMap::new(), deep_src: HashMap::new(), svg_imgs: HashMap::new(), texts: HashMap::new(), live_texts: HashMap::new(), ink_dys: HashMap::new(), glyph_maps: HashMap::new(), text: TextRenderer::default(), src_size: HashMap::new(), frame_no: 0, fx_gen: lemonteavideo_media::source_fx::generation(), fragile_gen: lemonteavideo_media::fragile::generation(), target: crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt709), fx_cursors: HashMap::new(), fx_inst: HashMap::new(), fx_reg: lemonteavideo_plugin::registry::generation(), fx_warned: Default::default(), yuv: HashMap::new(), with_alpha: Default::default(), table: None, catalog: None, epoch: 0, evicted: Vec::new(), sink: None, tiled: HashMap::new(), seen: HashMap::new(), banded: false, plugin_done: HashMap::new(), eye: EyeStore::default(), parts: HashMap::new() }
+        Sources { hw, decode: None, matrix: Matrix::Bt709, resolve, gpu, deep: false, rgba: HashMap::new(), paths: HashMap::new(), tap: false, gpu_taps: Vec::new(), stills: HashMap::new(), svgs: HashMap::new(), deep_src: HashMap::new(), svg_imgs: HashMap::new(), texts: HashMap::new(), live_texts: HashMap::new(), ink_dys: HashMap::new(), glyph_maps: HashMap::new(), lent: HashMap::new(), text: TextRenderer::default(), animations: Vec::new(), animation_stills: HashMap::new(), src_size: HashMap::new(), frame_no: 0, fx_gen: lemonteavideo_media::source_fx::generation(), fragile_gen: lemonteavideo_media::fragile::generation(), target: crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt709), fx_cursors: HashMap::new(), fx_inst: HashMap::new(), fx_reg: lemonteavideo_plugin::registry::generation(), fx_warned: Default::default(), yuv: HashMap::new(), with_alpha: Default::default(), table: None, catalog: None, epoch: 0, evicted: Vec::new(), sink: None, tiled: HashMap::new(), seen: HashMap::new(), banded: false, plugin_done: HashMap::new(), eye: EyeStore::default(), parts: HashMap::new() }
     }
 
     /// GPU の合成: 共有する画像の置き場を渡す（`Gpu::shared_sink`）
@@ -942,6 +948,45 @@ impl Sources {
         Ok((key, img))
     }
 
+    /// アニメーションの絵の鍵（同じなら、同じ画素の絵）。`m` はアニメーションの座標 → 出力の画素
+    pub(crate) fn animation_key(&self, scene: &lemonteavideo_core::animation::Scene, media: &[(String, (u32, u32))], m: &lemonteavideo_core::animation::Mat, w: u32, h: u32) -> String {
+        format!("{:032x}\u{0}{w}x{h}\u{0}{:x?}\u{0}{media:?}\u{0}{}", scene.key, m.map(f64::to_bits), self.epoch)
+    }
+
+    /// 字の画像を、絵の中の画像 `key` として使えるようにする。もうあれば false
+    pub(crate) fn lend(&mut self, key: String, img: Arc<RgbaImage>) -> bool {
+        self.lent.insert(key, img).is_none()
+    }
+
+    pub(crate) fn give_back(&mut self) {
+        self.lent.clear();
+    }
+
+    /// アニメーションの絵を、`w` x `h` の出力に描いたもの（`crate::vector`）。`key`（`animation_key`）が同じ絵は使い回す。見えるものがなければ None
+    pub(crate) fn animation(&mut self, key: &str, scene: &lemonteavideo_core::animation::Scene, media: &[(String, (u32, u32))], m: &lemonteavideo_core::animation::Mat, w: u32, h: u32) -> Result<Option<Arc<crate::vector::Picture>>> {
+        let now = self.frame_no;
+        if let Some(i) = self.animations.iter().position(|(k, ..)| k == key) {
+            let mut e = self.animations.remove(i);
+            e.2 = now;
+            let pic = e.1.clone();
+            self.animations.push(e);
+            return Ok(pic);
+        }
+        let sizes = |id: &str| media.iter().find(|(k, _)| k == id).map(|x| x.1);
+        let pic = crate::vector::render(scene, m, w, h, true, &sizes, self)?.map(Arc::new);
+        // GPU の合成では、送ったテクスチャの方を覚えるので（`gpu::State::pictures`）、このフレームのものだけ残す（帯に分けた合成で使う）
+        if self.gpu {
+            self.animations.retain(|(.., last)| *last == now);
+        }
+        let bytes = |p: &Option<Arc<crate::vector::Picture>>| p.as_ref().map_or(0, |p| p.img.data.len());
+        let mut total = self.animations.iter().map(|(_, p, _)| bytes(p)).sum::<usize>() + bytes(&pic);
+        while total > TEXT_CACHE_BYTES && self.animations.first().is_some_and(|(.., last)| *last < now) {
+            total -= bytes(&self.animations.remove(0).1);
+        }
+        self.animations.push((key.to_string(), pic.clone(), now));
+        Ok(pic)
+    }
+
     /// 文字の画像（RGBA、ストレートアルファ）。`st` は出力の解像度に合わせた大きさ。同じ内容は使い回す
     /// 文字の縦の中心のずれ（出力の画素。`v_center` が見た目のときだけ。`TextRenderer::ink_offset_xy`）。同じ内容は使い回す
     pub(crate) fn text_ink_dy(&mut self, text: &str, st: &lemonteavideo_core::TextStyle, xy: [f64; 2]) -> Result<f64> {
@@ -1089,6 +1134,8 @@ pub struct Compositor {
     fit: (f64, f64),
     /// 書き出しの色差の間引き
     chroma: lemonteavideo_core::Chroma,
+    /// 書き出しで、透過の面も出す（None なら黒の上に合成したものだけ）
+    alpha: Option<AlphaOut>,
     pub(crate) src: Sources,
     canvas: Vec<f32>,
     track: Vec<f32>,
@@ -1127,6 +1174,7 @@ impl Compositor {
             unit: w as f64 / seq_w.max(1) as f64,
             fit: (w as f64, h as f64),
             chroma: lemonteavideo_core::Chroma::Yuv420,
+            alpha: None,
             src: Sources::new(hw, resolve, false),
             canvas: Vec::new(),
             track: Vec::new(),
@@ -1194,6 +1242,12 @@ impl Compositor {
         self
     }
 
+    /// 書き出しで、YUV の後ろに透過の面も出す
+    pub fn with_alpha(mut self, a: Option<AlphaOut>) -> Self {
+        self.alpha = a;
+        self
+    }
+
     fn yuv_format(&self) -> OutFormat {
         yuv_format(self.chroma).with_depth(self.src.deep)
     }
@@ -1211,20 +1265,35 @@ impl Compositor {
         }
     }
 
-    /// 書き出し用: YUV（色差は `with_chroma`、8 / 10 ビットは `with_depth`。リミテッドレンジ、行列は色空間）の 1 フレームを `out` に書く
+    /// 書き出し用: YUV（色差は `with_chroma`、8 / 10 ビットは `with_depth`。リミテッドレンジ、行列は色空間）の 1 フレームを `out` に書く。
+    /// `with_alpha` なら、その後ろに透過の面（Y と同じ大きさ・深さ）も
     pub fn render_yuv(&mut self, frames: &[TrackFrame], out: &mut Vec<u8>) -> Result<()> {
         self.src.begin_frame();
         self.src.take_evicted();
         let (w, h) = (self.w, self.h);
         out.clear();
         let fmt = self.yuv_format();
-        if fast_yuv(&mut self.src, frames, w, h, self.fit, fmt, out)? {
+        // 透過も出すときは、素材の周りの空きも透明なので、いつも合成する
+        if self.alpha.is_none() && fast_yuv(&mut self.src, frames, w, h, self.fit, fmt, out)? {
             self.fast_frames += 1;
             return Ok(());
         }
         self.compose(frames)?;
         let t0 = std::time::Instant::now();
-        canvas_to_yuv(&self.canvas, w, h, out, self.src.matrix, fmt);
+        if let Some(a) = self.alpha {
+            if a.straight {
+                let mut tmp = std::mem::take(&mut self.track);
+                zeroed(&mut tmp, (w * h * 4) as usize)?;
+                unmix(&self.canvas, w, h, &mut tmp);
+                canvas_to_yuv(&tmp, w, h, out, self.src.matrix, fmt);
+                self.track = tmp;
+            } else {
+                canvas_to_yuv(&self.canvas, w, h, out, self.src.matrix, fmt);
+            }
+            push_alpha(&self.canvas, w, h, out, a, fmt.is_deep());
+        } else {
+            canvas_to_yuv(&self.canvas, w, h, out, self.src.matrix, fmt);
+        }
         self.prof[3] += t0.elapsed().as_secs_f64();
         self.composed_frames += 1;
         Ok(())
@@ -1283,7 +1352,12 @@ impl Compositor {
                 track.par_chunks_mut(4 * 1024).zip(m.par_chunks(4 * 1024)).for_each(|(t, mm)| {
                     for (t, mm) in t.chunks_mut(4).zip(mm.chunks(4)) {
                         let k = matte_factor(mm, mode, bp);
-                        if mode == MatteMode::LumaOnBlack {
+                        if mode == MatteMode::LumaPremultiplied {
+                            // 色にはもう掛かっている（圧縮の誤差で、透過の値を超えないように）
+                            let a = t[3] * k;
+                            t[..3].iter_mut().for_each(|v| *v = v.min(a));
+                            t[3] = a;
+                        } else if mode == MatteMode::LumaOnBlack {
                             // 黒と混ざる前の色に戻す（信号の上限を超えない。GPU の `matted` と同じ式）
                             let (c, a) = (k.powf(on_black), t[3] * k);
                             t[..3].iter_mut().for_each(|v| *v = (*v * c).min(a));
@@ -1706,6 +1780,18 @@ impl Compositor {
                 }
             }
             LayerContent::Sphere { inner, view, onto, size, .. } => self.vr_picture(inner, *size, l, None, Globe { dst, w, view, onto: *onto, full: (w, h), eye: None, opacity, add: mode == Blend::Add })?,
+            LayerContent::Animation { scene, media } => {
+                let m = animation_matrix(scene, l, self.fit, unit, w, h);
+                let key = self.src.animation_key(scene, media, &m, w, h);
+                if let Some(pic) = self.src.animation(&key, scene, media, &m, w, h)? {
+                    let (img, p) = (&pic.img, pic.place());
+                    if img.deep {
+                        draw_image(dst, w, h, &Rgba16(&img.data), img.w, img.h, p, opacity, mode, l.region);
+                    } else {
+                        draw_image(dst, w, h, &Rgba8(&img.data), img.w, img.h, p, opacity, mode, l.region);
+                    }
+                }
+            }
             LayerContent::Text { text, style } if crate::textfx::unit_kind(&l.fx).is_some() => {
                 // 文字のアニメーション・パス: まとまりごとに描いて置く（GPU の合成と同じ置き方。`text_unit_draws`）
                 let UnitDraws { back, items, front } = text_unit_draws(&mut self.src, text, style, l, unit, w, h)?;
@@ -2005,6 +2091,8 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
     };
     let mut passes: Vec<UnitPass> = Vec::new();
     let mut body = UnitPass { style: st.clone(), paints: unit_paints, fill: true };
+    // 自作の出し方・消し方の途中（`crate::textown`）
+    let own = l.own.as_ref().zip(crate::textown::phase(&l.fx)).map(|(o, p)| (o, p, body.clone()));
     if paint.as_ref().is_some_and(|p| p.border > 0.0) {
         // 塗りを描かない回は、要素の色・グラデーションの位置を使わない
         let ring = lemonteavideo_core::TextStyle { parts: Vec::new(), ..st.clone() };
@@ -2019,7 +2107,7 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
     // （後のまとまりの縁取りが前のまとまりの下線の端を切らない）。文字の出し方・消し方の途中も同じ
     // （落ち着いたあとの、文字全体で描いた絵と同じ重なり方になる）
     let state = crate::textshow::state(&l.fx);
-    if (underlined || state.is_some()) && st.outline_width > 0.0 {
+    if (underlined || state.is_some() || own.is_some()) && st.outline_width > 0.0 {
         let edge = if crate::text::parse_color(&st.outline_color).is_some() { st.outline_color.clone() } else { "#000000".into() };
         let outer = lemonteavideo_core::TextStyle { color: edge, brightness: None, parts: Vec::new(), ..body.style.clone() };
         passes.push(UnitPass { style: outer, paints: with(&body.paints, &|p| {
@@ -2030,6 +2118,18 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
         body.style = lemonteavideo_core::TextStyle { outline_width: 0.0, shadow: None, ..body.style };
     }
     passes.push(body);
+    if let Some((own, phase, whole)) = own {
+        // 飾りと字を 1 枚の絵に描く
+        let most = (2048.0 / (st.size * xy[0].max(xy[1])).max(1.0)).max(1.0);
+        let set = crate::textown::Letters { draws: &draws, passes: &passes, whole: &whole, base, size: xy.map(|v| st.size * v), most };
+        let mut pic = |src: &mut Sources, p: &UnitPass, d: &crate::textfx::UnitDraw, q: f64| {
+            let own = unit_parts.get(d.index).filter(|_| p.fill).map(|s| lemonteavideo_core::TextStyle { parts: s.clone(), ..p.style.clone() });
+            text_image(src, &d.text, own.as_ref().unwrap_or(&p.style), xy, q, tinted(p.paints[d.index].as_ref(), tint.filter(|_| p.fill), d.tint).as_ref())
+        };
+        let made = crate::textown::draw(src, own, &phase, &set, &mut pic, (w, h))?;
+        let item = made.map(|(key, p)| (format!("{LIVE_TEXT}{key}"), p.img.clone(), p.place(), 1.0, l.region, false));
+        return Ok(UnitDraws { items: item.into_iter().collect(), ..Default::default() });
+    }
     // 曲面に沿って曲げる: 1 文字を縦の帯に分け、帯ごとに曲面の上の位置・縮み・奥の暗さで置く（帯の画像は文字の画像の一部）
     let bend = crate::textfx::bends(&l.fx);
     let placer = bend.then(|| crate::textfx::placer(&units, &l.fx, unit * k));
@@ -2217,7 +2317,8 @@ pub(crate) fn text_unit_draws(src: &mut Sources, text: &str, style: &lemonteavid
 }
 
 /// 文字のまとまりを全部描く 1 回分（`text_unit_draws`）
-struct UnitPass {
+#[derive(Clone)]
+pub(crate) struct UnitPass {
     style: lemonteavideo_core::TextStyle,
     /// まとまりごとの色の変え方
     paints: Vec<Option<crate::text::TextPaint>>,
@@ -2377,7 +2478,8 @@ pub(crate) fn fast_yuv(src: &mut Sources, frames: &[TrackFrame], w: u32, h: u32,
         let dec = src.open(media_id, fmt, w, h)?;
         // 画面の大きさまで拡大できなかった素材（FFmpeg の 1 枚の上限。32K）も、拡大の残りがあるので合成する
         let (ow, oh) = dec.out_size();
-        if dec.has_alpha() || (ow + 4 < w && oh + 4 < h) {
+        // 横に倒した 4:2:2 の素材は、4:4:4 で届く: そのままでは書けないので合成する
+        if dec.has_alpha() || dec.out_format() != fmt || (ow + 4 < w && oh + 4 < h) {
             src.with_alpha.insert(media_id.to_string());
             return Ok(false);
         }
@@ -2600,7 +2702,64 @@ pub(crate) fn placement(t: Option<&Transform>, base: f64, ox: f64, oy: f64, unit
 /// 多タップの平均の 1 つの向きのタップの数の上限
 pub(crate) const MAX_TAPS: u32 = 64;
 
+/// アニメーションの座標 → 出力の画素。アニメーションの広さの画像を、グループと同じように画面に置くときの変形（拡大・回転も、ここで図形に掛ける）
+pub(crate) fn animation_matrix(s: &lemonteavideo_core::animation::Scene, l: &Layer, fit: (f64, f64), unit: f64, w: u32, h: u32) -> lemonteavideo_core::animation::Mat {
+    let fs = fit_scale(fit, s.width, s.height, (0, 0));
+    placement(l.transform.as_ref(), fs.0, 0.0, 0.0, unit, w, h).stretch_y(fs.1).matrix(s.width as f64, s.height as f64)
+}
+
+/// 大きさ `w` x `h` のものを、変形 `t` で `tw` x `th` のタイムラインに置いたときの、その中の座標 → タイムラインの画素
+pub fn clip_matrix(t: Option<&Transform>, w: f64, h: f64, tw: u32, th: u32) -> lemonteavideo_core::animation::Mat {
+    placement(t, 1.0, 0.0, 0.0, 1.0, tw, th).matrix(w, h)
+}
+
+impl crate::vector::Picture {
+    /// 出力に置く置き方（描いた画素の所にそのまま。にじまない）
+    pub(crate) fn place(&self) -> Placement {
+        Placement { scale: 1.0, ay: 1.0, cos: 1.0, sin: 0.0, cx: self.x as f64 + self.img.w as f64 / 2.0, cy: self.y as f64 + self.img.h as f64 / 2.0, aniso: false }
+    }
+}
+
+impl crate::vector::Pictures for Sources {
+    fn text(&mut self, text: &str, style: &lemonteavideo_core::TextStyle, xy: [f64; 2]) -> Result<(Arc<RgbaImage>, f64)> {
+        let img = self.text_xy(text, style, xy, None)?.1;
+        Ok((img, self.text_ink_dy(text, style, xy)?))
+    }
+
+    fn image(&mut self, media_id: &str, size: (u32, u32), need: [f64; 2]) -> Result<Arc<RgbaImage>> {
+        if let Some(i) = self.lent.get(media_id) {
+            return Ok(i.clone());
+        }
+        if self.is_svg(media_id) {
+            let f = |v: f64| (v.round() as u32).clamp(1, 16384);
+            return Ok(self.svg(media_id, f(need[0]), f(need[1]))?.1);
+        }
+        // 元の大きさの 1/2・1/4 … のうち、足りる一番小さいもので読む（足りなくなったら読み直す）
+        let fits = |k: u32| (size.0 >> k) as f64 >= need[0] && (size.1 >> k) as f64 >= need[1];
+        let k = (1..8).take_while(|k| fits(*k)).last().unwrap_or(0);
+        let key = lemonteavideo_core::vr_key(media_id);
+        if self.animation_stills.get(media_id).is_some_and(|old| *old > k) {
+            self.stills.remove(&key);
+        }
+        if !self.stills.contains_key(&key) {
+            self.animation_stills.insert(media_id.to_string(), k);
+        }
+        self.still(&key, (size.0 >> k).max(1), (size.1 >> k).max(1))
+    }
+
+    fn target(&self) -> (crate::hdr::Target, bool) {
+        (self.target, self.deep || !self.target.sdr_passthrough())
+    }
+}
+
 impl Placement {
+    /// `iw` x `ih` の画像の座標（左上が 0,0）→ 出力の画素
+    pub(crate) fn matrix(&self, iw: f64, ih: f64) -> lemonteavideo_core::animation::Mat {
+        let (sx, sy) = (self.scale, self.scale * self.ay);
+        let (a, b, c, d) = (sx * self.cos, sx * self.sin, -sy * self.sin, sy * self.cos);
+        [a, b, c, d, self.cx - a * iw / 2.0 - c * ih / 2.0, self.cy - b * iw / 2.0 - d * ih / 2.0]
+    }
+
     /// 縦だけ `ay` 倍に（`fit_scale` の 2 つ目）
     pub(crate) fn stretch_y(mut self, ay: f64) -> Self {
         self.ay *= ay;
@@ -2886,9 +3045,91 @@ fn matte_factor(m: &[f32], mode: MatteMode, bp: [f32; 4]) -> f32 {
     match mode {
         MatteMode::Alpha => a,
         MatteMode::AlphaInverted => 1.0 - a,
-        MatteMode::Luma | MatteMode::LumaOnBlack => luma,
+        MatteMode::Luma | MatteMode::LumaOnBlack | MatteMode::LumaPremultiplied => luma,
         MatteMode::LumaInverted => 1.0 - luma,
     }
+}
+
+/// 書き出しの透過の出し方（`Compositor::with_alpha`・`GpuCompositor::with_alpha`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlphaOut {
+    /// 色を、透過を掛ける前のものにする。false なら、黒い背景に重ねたもの（透過を出さないときと同じ）
+    pub straight: bool,
+    /// 透過の面を、リミテッドレンジ（アルファマットの動画の輝度）にする。false なら 0〜最大
+    pub limited: bool,
+}
+
+impl AlphaOut {
+    /// 書き出しの設定から（黒い背景に重ねるだけなら None）
+    pub fn of(a: lemonteavideo_media::master::Alpha) -> Option<AlphaOut> {
+        use lemonteavideo_media::master::Alpha;
+        match a {
+            Alpha::Black => None,
+            Alpha::Inside => Some(AlphaOut { straight: true, limited: false }),
+            Alpha::MatteOnBlack => Some(AlphaOut { straight: false, limited: true }),
+            Alpha::Matte => Some(AlphaOut { straight: true, limited: true }),
+        }
+    }
+
+    /// 透過の面の値: 透明の値と、不透明までの幅
+    pub(crate) fn range(self, deep: bool) -> (f32, f32) {
+        match (self.limited, deep) {
+            (false, false) => (0.0, 255.0),
+            (false, true) => (0.0, 1023.0),
+            (true, false) => (16.0, 219.0),
+            (true, true) => (64.0, 876.0),
+        }
+    }
+}
+
+/// これより薄い所は、書くと 0 になる。透過を掛ける前の色に戻すときは、透明とみなして近くの色を使う
+const EMPTY: f32 = 1.0 / 4096.0;
+
+/// 書き出しの透過: プリマルチプライドのキャンバス `c` の色を、透過を掛ける前の色に。透明な所には近くの色を広げておく（圧縮したときに、
+/// 縁に黒がにじまない）。GPU の `fs_unmix` と同じ式
+fn unmix(c: &[f32], w: u32, h: u32, out: &mut [f32]) {
+    let (w, h) = (w as usize, h as usize);
+    // 何か描いてある行。上下 8 行にもなければ、広げる色もない
+    let used: Vec<bool> = c.par_chunks(4 * w).map(|r| r.chunks_exact(4).any(|p| p[3] > 0.0)).collect();
+    out.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+        if !used[y.saturating_sub(8)..(y + 9).min(h)].contains(&true) {
+            return;
+        }
+        for (x, o) in row.chunks_exact_mut(4).enumerate() {
+            let p = &c[(y * w + x) * 4..][..4];
+            let a = p[3].clamp(0.0, 1.0);
+            // 近い輪から順に、色のある所を探す
+            let near = || {
+                [1isize, 2, 4, 8].into_iter().map(|r| {
+                    let mut s = [0f32; 4];
+                    for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                        let (Some(u), Some(v)) = (x.checked_add_signed(dx * r).filter(|u| *u < w), y.checked_add_signed(dy * r).filter(|v| *v < h)) else { continue };
+                        s.iter_mut().zip(&c[(v * w + u) * 4..][..4]).for_each(|(s, q)| *s += q);
+                    }
+                    s
+                })
+            };
+            let s = if a > EMPTY { Some([p[0], p[1], p[2], a]) } else { near().find(|s| s[3] > EMPTY) };
+            if let Some(s) = s {
+                (0..3).for_each(|i| o[i] = (s[i] / s[3]).clamp(0.0, 1.0));
+            }
+            o[3] = a;
+        }
+    });
+}
+
+/// キャンバスの透過を、`canvas_to_yuv` の YUV の後ろに 1 つの面として並べる
+fn push_alpha(c: &[f32], w: u32, h: u32, out: &mut Vec<u8>, a: AlphaOut, deep: bool) {
+    let (w, h, b) = (w as usize, h as usize, if deep { 2 } else { 1 });
+    let (low, span) = a.range(deep);
+    let base = out.len();
+    out.resize(base + w * h * b, 0);
+    out[base..].par_chunks_mut(w * b).zip(c.par_chunks(4 * w)).for_each(|(row, c)| {
+        for (o, p) in row.chunks_exact_mut(b).zip(c.chunks_exact(4)) {
+            let v = low + span * p[3].clamp(0.0, 1.0) + 0.5;
+            if deep { o.copy_from_slice(&(v as u16).to_le_bytes()) } else { o[0] = v as u8 }
+        }
+    });
 }
 
 /// 不透明なキャンバス（RGB 0〜1）→ YUV420P / YUV422P / YUV444P（`fmt`。10 ビットの形式なら 16 ビットのリトルエンディアンに 0〜1023。
@@ -2949,6 +3190,13 @@ pub(crate) fn canvas_to_yuv(c: &[f32], w: u32, h: u32, out: &mut Vec<u8>, m: Mat
             wr(vrow, cx, k * (128.0 + 224.0 * (r - yv) / cr_div));
         }
     });
+}
+
+/// 灰色の色差の面 2 つ（アルファマットの動画の、輝度のあとに続ける）
+pub(crate) fn gray_chroma(c: lemonteavideo_core::Chroma, deep: bool, w: u32, h: u32) -> Vec<u8> {
+    let (dx, dy) = yuv_format(c).chroma_div();
+    let n = 2 * (w as usize / dx) * (h as usize / dy);
+    if deep { 512u16.to_le_bytes().repeat(n) } else { vec![128; n] }
 }
 
 /// 黒の YUV フレーム（`fmt` は 4:2:0 / 4:2:2 / 4:4:4）
@@ -3031,7 +3279,7 @@ pub(crate) mod tests {
     }
 
     fn layer(content: LayerContent, weight: f32, transform: Option<Transform>) -> Layer {
-        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
+        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
     }
 
     #[test]
@@ -3597,7 +3845,8 @@ pub(crate) mod tests {
     #[test]
     fn dissolve_in_one_video_seeks_once_each() {
         let Some(v) = testmedia("Proxies/cam1_Proxy.mov") else { return };
-        let open = || Compositor::new(64, 36, 64, false, Box::new({ let v = v.clone(); move |id: &str| (id == "v").then(|| v.clone()) }));
+        // 素材の処理の一覧は、始めたときのもので固定する（同じプログラムのほかの試験が変えると、読み手を開き直してしまう）
+        let open = || Compositor::new(64, 36, 64, false, Box::new({ let v = v.clone(); move |id: &str| (id == "v").then(|| v.clone()) })).with_fixed_sources(&lemonteavideo_core::Project::new("t", Default::default()));
         let shot = |c: &mut Compositor, f: &[TrackFrame]| { let mut o = Vec::new(); c.render_rgba(f, &mut o).unwrap(); o };
         let part = |time: f64, weight: f32| layer(LayerContent::Media { media_id: "v".into(), time, still: false, native: 1.0 }, weight, None);
         let mut c = open();

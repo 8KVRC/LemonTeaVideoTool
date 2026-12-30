@@ -791,7 +791,7 @@ fn params_for(seq: &Sequence, ti: usize, c: &Clip) -> Vec<Param> {
     // 映像のエフェクト: 付けた順に、キーフレームを打てる値（数・色）をすべて
     if seq.tracks[ti].kind == TrackKind::Video {
         for e in &c.effects {
-            for name in e.kind.value_names() {
+            for name in e.kind.value_names().filter(|n| e.uses(n)) {
                 let keyable = lemonteavideo_core::effects::key_spec(name).is_some_and(|s| matches!(s.kind, lemonteavideo_core::effects::ValueKind::Num | lemonteavideo_core::effects::ValueKind::Color));
                 if let (true, Some(k)) = (keyable, lemonteavideo_core::effects::key_index(name)) {
                     v.push(Param::Fx(e.id as u16, k));

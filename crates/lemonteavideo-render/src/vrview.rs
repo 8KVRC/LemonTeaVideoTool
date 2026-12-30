@@ -4,7 +4,8 @@
 //! ごとに見る人からの向きを求め、その向きの絵の位置をバイキュービックで読む。GPU（`gpu.wgsl` の `fs_vr`）と CPU（`draw`）は同じ式。
 //! - 素材は元の大きさのまま読む: 絵の一部を広げて使うので、画面の大きさに合わせて縮めて読むと粗くなる。デコーダーは、平らに置いた同じ素材と
 //!   分ける（`lemonteavideo_core::vr_key`）
-//! - 元の絵のほうが細かい所（小さい画面・広い画角）は、1 画素の中の n x n か所の平均にする（`Shot::taps`）
+//! - 元の絵のほうが細かい所（小さい画面・広い画角）は、1 画素の中の n x n か所の平均にする（`Shot::taps`）。大きく縮めるときは、1 か所ずつは
+//!   周り 4 画素から読む（`COARSE`）
 
 use lemonteavideo_core::vr::VrView;
 use rayon::prelude::*;
@@ -12,6 +13,10 @@ use std::f32::consts::PI;
 
 /// 素材を読む枠の 1 辺の上限（画素。どの GPU でも 1 枚の画像にできる大きさ）。これより大きい素材（16K など）は縮めて読む
 const READ_MAX: u32 = 8192;
+
+/// 1 画素の中で読む所が縦横これ以上（3 分の 1 より小さく縮める）なら、1 か所ずつはバイキュービックでなくバイリニアで読む。3 画素より広い範囲の
+/// 平均になるので見た目は同じで、読む回数が 4 分の 1 になる（内蔵 GPU では、小さいプレビューのほうが重かった）。`gpu.wgsl` と同じ値
+pub(crate) const COARSE: u32 = 3;
 
 /// 素材（`size`。分からなければ (0, 0)）を読む枠
 pub(crate) fn read_box(size: (u32, u32)) -> (u32, u32) {
@@ -103,6 +108,14 @@ pub(crate) fn draw(dst: &mut [f32], w: u32, h: u32, iw: u32, texel: impl Fn(usiz
         }
         let (fx, fy) = (u.floor(), v.floor());
         let (tx, ty) = (u - fx, v - fy);
+        if s.taps >= COARSE {
+            let (i, j) = (fx as i64, fy as i64);
+            let (a, b, c, d) = (get(i, j), get(i + 1, j), get(i, j + 1), get(i + 1, j + 1));
+            return std::array::from_fn(|k| {
+                let (top, bottom) = (a[k] + (b[k] - a[k]) * tx, c[k] + (d[k] - c[k]) * tx);
+                (top + (bottom - top) * ty) * cover
+            });
+        }
         let (mut acc, mut sum) = ([0f32; 4], 0f32);
         for j in -1..=2i64 {
             let wy = cubic(j as f32 - ty);

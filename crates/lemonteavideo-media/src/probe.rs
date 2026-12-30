@@ -255,6 +255,7 @@ fn probe_input(path: &Path, video_stream: Option<usize>, ictx: ff::format::conte
                     vr: unsafe { crate::vr::read(st.parameters().as_ptr()) }.unwrap_or_default(),
                     // SAFETY: 開いている入力のストリーム
                     turn: unsafe { crate::turn::of_stream(st.parameters().as_ptr()) },
+                    fill: ictx.metadata().get("comment").and_then(crate::master::fill_of),
                 };
                 if is_video_track(&st) {
                     tracks.push(v.clone());

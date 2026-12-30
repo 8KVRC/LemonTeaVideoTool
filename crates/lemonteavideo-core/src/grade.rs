@@ -808,6 +808,14 @@ impl Program {
         d[H_NODES] == 0.0 && d[H_CM] == 0.0 && d[H_GRAIN] == 0.0
     }
 
+    /// 基本の補正（露出・色温度・コントラスト・彩度・ホイール・ログホイール）だけか: カーブ・LUT・クオリファイア・ウィンドウ・色の管理・粒子・
+    /// キーの表示がない（GPU では、その分だけの軽いシェーダーで掛ける）
+    pub fn is_basic(&self) -> bool {
+        let d = &self.data;
+        let more = F_CURVES | F_HUE | F_LUT | F_QUAL | F_WIN;
+        d[H_CM] == 0.0 && d[H_GRAIN] == 0.0 && d[H_SHOWKEY] < 0.0 && (0..d[H_NODES] as usize).all(|i| d[HEADER + NODE * i + N_FLAGS] as u32 & more == 0)
+    }
+
     /// 画面の真ん中の 1 画素として掛ける（位置を使うウィンドウ・粒子のないとき用）
     pub fn apply(&self, c: [f32; 3]) -> [f32; 3] {
         self.apply_at(c, [0.5, 0.5], [1.0, 1.0])

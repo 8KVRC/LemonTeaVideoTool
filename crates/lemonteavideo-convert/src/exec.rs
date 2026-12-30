@@ -79,7 +79,7 @@ static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 
 /// 覚えるときの鍵 (引数を自分で書いたものは、別に確かめる)
 fn key(exe: &Path, m: &Make) -> (PathBuf, String, (u32, u32), bool, bool) {
-    (exe.to_path_buf(), format!("{} {}", m.codec.id(), m.own.unwrap_or_default()), m.size, m.deep, m.limit().is_some())
+    (exe.to_path_buf(), format!("{}{} {}", m.codec.id(), if m.qsv { "+qsv" } else { "" }, m.own.unwrap_or_default()), m.size, m.deep, m.limit().is_some())
 }
 
 /// もう確かめてあれば、使えるエンコーダー (なければ Some(None))
@@ -90,6 +90,11 @@ fn known(exe: &Path, m: &Make) -> Option<Option<Encoder>> {
 /// 使えると分かっているエンコーダー (まだ確かめていなければ、はじめに試すもの)
 pub fn first(exe: &Path, m: &Make) -> Encoder {
     known(exe, m).flatten().unwrap_or(m.likely_encoder())
+}
+
+/// CPU だけで作るか (時間がかかる)。まだ確かめていなければ、はじめに試すもので
+pub fn by_cpu(exe: &Path, m: &Make) -> bool {
+    m.codec.on_cpu() && first(exe, m) != Encoder::Qsv
 }
 
 /// この PC で `m` に使えるエンコーダーと、その引数 (実際の大きさで 2 コマ符号化して確かめる。1 度確かめたら覚える)
@@ -110,6 +115,13 @@ pub fn command(exe: &Path, m: &Make) -> Vec<String> {
     let e = first(exe, m);
     let m = m.for_encoder(e);
     m.args(&with_passes(&m, m.video_args(e).unwrap_or_default()), m.decodes(e)[0], m.work.tone.map(|_| Path::new("hdr.cube")))
+}
+
+impl Make {
+    /// 2 回通して作るか（選んであって、使うエンコーダーでできるとき）
+    pub fn two_passes(&self) -> bool {
+        self.multipass && passes::fit(&self.video_args(self.likely_encoder()).unwrap_or_default()) == passes::Fit::Yes
+    }
 }
 
 /// 映像の引数に、マルチパスの印を付ける (選んであって、できるときだけ)
@@ -348,6 +360,7 @@ fn out_of_space(e: &str) -> bool {
 fn make_once(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Make, video: &[String], d: Decode, lut: Option<&Path>, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     let mut args = m.args(video, d, lut);
     presets::add_device_args(exe, &mut args);
+    presets::tag_vp9(&mut args);
     let Some((first, second)) = split_coreaudio(&args) else {
         return run(exe, fdk, input, output, &plan::fill(&args, input, output), m.seconds, cancel, progress);
     };
@@ -803,6 +816,9 @@ mod tests {
             ("old.mpg", Want { any_preset: Preset::Avi, ..base }, (720, 400), "mpeg4", 90, None),
             ("noise.mp4", Want { any_preset: Preset::Avi, ..base }, (624, 352), "mpeg4", 240, None),
             ("a.mov", Want { purpose: Purpose::Web, web_size: Size::P240, ..base }, (426, 240), "av1", 180, Some("opus")),
+            ("a.mov", Want { purpose: Purpose::Web, web_preset: Preset::Vp9, ..base }, (1280, 720), "vp9", 180, Some("opus")),
+            ("a.mov", Want { purpose: Purpose::Web, web_preset: Preset::Vp9, vp9_cpu: true, web_size: Size::P360, ..base }, (640, 360), "vp9", 180, Some("opus")),
+            ("noise.mp4", Want { purpose: Purpose::Web, web_preset: Preset::Vp9, limits: [Some(1); 4], ..base }, (0, 0), "vp9", 0, None),
             ("a.mov", site(Site::Niconico, Account::Free), (1280, 720), "hevc", 180, Some("pcm_s16le")),
             ("turned.mp4", base, (360, 640), "h264", 90, Some("aac")),
             ("old.mpg", base, (854, 480), "h264", 180, None),
@@ -857,6 +873,12 @@ mod tests {
             let tags = quiet(&ff).args(["-hide_banner", "-i"]).arg(&out).output().unwrap().stderr;
             let tags = String::from_utf8_lossy(&tags).lines().find(|l| l.contains("Video:")).unwrap_or_default().to_string();
             assert!(!tags.contains("unknown/") && !tags.contains("/unknown"), "{name}: {tags}");
+            // VP9 は、映像の中にも (入れ物だけだと、読むソフトによっては色がずれる)
+            if codec == "vp9" {
+                let info = quiet(&ff).args(["-hide_banner", "-i"]).arg(&out).args(["-frames:v", "1", "-vf", "showinfo", "-f", "null", "-"]).output().unwrap().stderr;
+                let info = String::from_utf8_lossy(&info).lines().find(|l| l.contains("color_space:")).unwrap_or_default().to_string();
+                assert!(info.contains("color_space:") && !info.contains("color_space:unknown"), "{name} ({}): 映像の中に色の情報がない: {info}", r.encoder);
+            }
             if matches!(m.ext, "mp4" | "mov") {
                 let b = std::fs::read(&out).unwrap();
                 let at = |k: &[u8]| b.windows(4).position(|w| w == k).unwrap();

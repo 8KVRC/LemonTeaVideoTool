@@ -209,6 +209,8 @@ pub struct TimelineUi {
     /// 映像のクリップのサムネイル（表示するか。環境設定 `timeline_thumbs` を main.rs が毎フレーム写す）
     pub thumbs: crate::thumbs::Thumbs,
     pub show_thumbs: bool,
+    /// アニメーションのクリップの小さな絵
+    pictures: crate::animation_ui::Pictures,
     /// 「インターレース解除」をクリップへドロップした: この素材の映像の設定の画面を開く (main.rs が取り出す)
     pub open_source: Option<String>,
     /// 別の OS の窓から運んでいる素材・エフェクトの、この窓の中での位置と、離したか (main.rs が毎フレーム入れる)。
@@ -409,6 +411,7 @@ fn clip_color(doc: &Doc, c: &Clip, kind: TrackKind) -> Color32 {
             }
         }
         ClipSource::Text { .. } => Color32::from_rgb(150, 95, 190),
+        ClipSource::Animation { .. } => Color32::from_rgb(196, 92, 128),
         ClipSource::Media { media_id, .. } => {
             let still = p.media(media_id).and_then(|m| m.info.as_ref()).and_then(|i| i.video.as_ref()).is_some_and(|v| v.still);
             match (kind, still) {
@@ -1204,6 +1207,10 @@ impl TimelineUi {
                         self.tr_anchor = Some(o.sel.clone());
                     }
                     doc.selected_track = Some(seq.tracks[o.ti].id.clone());
+                    // 自作のトランジションのダブルクリック: 中を開いて描く
+                    if resp.double_clicked() && !shift && !ctrl {
+                        doc.open_animation = own_of(doc, &o.sel).map(|id| (id, None));
+                    }
                     if started && part != 0 {
                         let group = doc.selected_transitions.iter().filter(|s| **s != o.sel).cloned().collect();
                         self.drag = Some(Drag::TrLen { sel: o.sel.clone(), anchor: o.anchor, mode: o.mode, cur: o.dur, max: o.max, orig: o.dur, moved: false, group });
@@ -1291,6 +1298,10 @@ impl TimelineUi {
                             doc.anchor_clip = Some(c.id.clone());
                         }
                         doc.selected_track = Some(seq.tracks[ti].id.clone());
+                        if let (ClipSource::Animation { animation_id, .. }, true) = (&c.source, resp.double_clicked() && !shift && !ctrl) {
+                            // アニメーションのクリップのダブルクリック: 中を開いて描く
+                            doc.open_animation = Some((animation_id.clone(), Some(c.id.clone())));
+                        }
                         if started {
                             self.snaps = make_snaps(doc, &c.id);
                             let t = &seq.tracks[ti];
@@ -1784,6 +1795,7 @@ impl TimelineUi {
         let pos = doc.position();
         let wave_rev = doc.revision();
         let p = &doc.editor.project;
+        let shared = doc.shared();
         // リンクしたクリップのずれ（クリップの上に + / - の数字）
         let link_offs = crate::state::link_offsets(doc.seq());
         let fps_r = doc.fps();
@@ -1904,7 +1916,11 @@ impl TimelineUi {
                         let vis = Rect::from_min_max(pos2(area_left, sec.top()), pos2(right, sec.bottom()));
                         let rp = painter.with_clip_rect(r.shrink(1.0).intersect(sec));
                         self.thumbs.matrix = lemonteavideo_media::video::Matrix::of(doc.seq().settings.color_space);
-                        let n = self.thumbs.paint_clip(&rp, p, &c.source, band, vis, cx0, head_t, if c.freeze { f64::MAX } else { pps / c.rate_f64() }, if c.reverse { -1.0 } else { 1.0 });
+                        let n = if matches!(c.source, ClipSource::Animation { .. }) {
+                            self.pictures.paint_clip(&rp, &shared, &c.source, band, vis, cx0, |x| c.local_time_f64(t_of(x) - shift)) as u32
+                        } else {
+                            self.thumbs.paint_clip(&rp, p, &c.source, band, vis, cx0, head_t, if c.freeze { f64::MAX } else { pps / c.rate_f64() }, if c.reverse { -1.0 } else { 1.0 })
+                        };
                         if n > 0 && r.height() >= 30.0 {
                             // 名前の行: クリップの色の地を敷いて読めるように
                             let lr = Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + 17.0));
@@ -2580,6 +2596,11 @@ impl TimelineUi {
                             doc.selected_transitions.clear();
                             crate::effects_ui::set_show(doc, &id, Some(i)).map(|m| *msg = Some(m))
                         }
+                        crate::fx_ui::Fx::OwnText(n) => {
+                            doc.selected = vec![id.clone()];
+                            doc.selected_transitions.clear();
+                            crate::effects_ui::set_own(doc, &id, n).map(|m| *msg = Some(m))
+                        }
                         // エフェクトとしては付けず、そのクリップの素材の映像の設定の画面を開く (素材ごとの処理)
                         crate::fx_ui::Fx::Deinterlace => match crate::fx_ui::deinterlace_media(&doc.editor.project, &seq.tracks[ti].clips[ci]) {
                             Ok(mid) => {
@@ -3052,6 +3073,13 @@ impl TimelineUi {
         let kf_open = self.kf.expanded.clone();
         resp.context_menu(|ui| {
             if let Some(s) = &ctx_tr {
+                if let Some(id) = own_of(doc, s) {
+                    if ui.button(tr!("開いて描く")).clicked() {
+                        doc.open_animation = Some((id, None));
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 let n = doc.selected_transitions.len();
                 let label = if n > 1 { tf!("選んだ {n} 個のトランジションを削除 (Delete)") } else { tf!("{}を削除 (Delete)", tr_name(s.audio)) };
                 if ui.button(label).clicked() {
@@ -3258,6 +3286,12 @@ fn paste_button(ui: &mut egui::Ui, doc: &mut Doc, msg: &mut Option<String>) {
     }
 }
 
+/// トランジション `s` が自作のものなら、プロジェクトのアニメーションの ID
+fn own_of(doc: &Doc, s: &TrSel) -> Option<String> {
+    let id = doc.transition_of(s)?.kind.own()?;
+    doc.editor.project.animation(id).map(|a| a.id.clone())
+}
+
 fn context_menu(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, msg: &mut Option<String>) {
     let sid = doc.seq_id.clone();
     let Some((ti, ci)) = doc.seq().find_clip(clip_id) else { return };
@@ -3367,6 +3401,13 @@ fn context_menu(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, msg: &mut Optio
         ui.separator();
         if ui.button(tr!("グループにまとめる")).on_hover_text(tr!("選択したクリップ (リンクしたものも) を新しいグループにまとめ、ここにはそのグループを 1 つのクリップとして置く")).clicked() {
             r = doc.nest_selected().map(|m| *msg = Some(m));
+            ui.close();
+        }
+    }
+    if let ClipSource::Animation { animation_id, .. } = &clip.source {
+        ui.separator();
+        if ui.button(tr!("アニメーションを開いて描く")).on_hover_text(tr!("下の映像を紙に敷いて、なぞって描けます (クリップのダブルクリックでも)")).clicked() {
+            doc.open_animation = Some((animation_id.clone(), Some(clip_id.into())));
             ui.close();
         }
     }

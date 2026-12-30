@@ -2228,7 +2228,7 @@ fn pineapple(p: f32, s: &Size, o: &mut Scene) {
     let (sx, sy) = (0.185 * s.d, 0.225 * s.d);
     let mut q = [0f32; 20];
     // 模様の境が画素の真ん中にぴったり重ならないように、少しだけずらす（重なると、CPU と GPU で違うひし形に入る画素が出る）
-    q[..10].copy_from_slice(&[cx + 0.0137 * sx, cy + 0.0071 * sy, sx, sy, 1.0 / (s.diag * 0.5), p, (1.6 * s.px / sx).max(0.012), s.w, s.h, s.order]);
+    q[..10].copy_from_slice(&[cx + 0.0137 * sx, cy + 0.0071 * sy, sx, sy, 1.0 / (s.diag * 0.5), p, (1.55 / sx.max(1.0)).min(0.05), s.w, s.h, s.order]);
     o.field = Some(Field { kind: field::SCALES, p: q, near: 0.0 });
     // 主役: ぽんと出て弾み、跳び上がって去る
     let r0 = 0.40 * s.d;
@@ -2301,7 +2301,10 @@ fn field_scales(q: &[f32; 20], x: f32, y: f32) -> (f32, [f32; 4]) {
     let [c0, c1] = crate::fruit::paint::PINE;
     let mut c = mix3(c0, c1, smooth(-0.5, 0.6, l - k + 0.2));
     c = mix3(c, [1.0, 0.93, 0.62], 0.65 * smooth(0.05, 0.36, e) * smooth(0.15, -0.45, l - k));
-    c = mix3(c, c1.map(|v| v * 0.62), 0.9 * smooth(0.085, 0.02, e));
+    // 溝の近くはやわらかい影でふっくらと。溝の縁は、どの大きさでもくっきり（1 画素のなめらかさ q[6]）。
+    // 真ん中の芽は、葉より目立たないように、やわらかい縁のまま
+    c = mix3(c, c1.map(|v| v * 0.80), 0.55 * smooth(0.20, 0.05, e));
+    c = mix3(c, c1.map(|v| v * 0.52), cover(e - 0.050, q[6]));
     c = mix3(c, [0.46, 0.58, 0.20], 0.85 * smooth(0.13, 0.09, (l + 0.03).hypot(k - 0.03)));
     // 金色になる瞬間に光る
     c = mix3(c, [1.0, 0.98, 0.84], 0.75 * (g1 * PI).sin());

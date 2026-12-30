@@ -80,11 +80,9 @@ fn next(rest: &mut Vec<(f64, f64)>, samples: &[Sample], spent: f64, cpu: bool) -
 
 /// 測ったものから、全体の見込みを出す
 fn combine(samples: &[Sample], m: &Make) -> Option<Estimate> {
-    use lemonteavideo_media::passes;
     let e = combine_once(samples, m)?;
     // マルチパス: 1 回目は少し速い (絵を書かない)
-    let twice = m.multipass && passes::fit(&m.video_args(m.likely_encoder()).unwrap_or_default()) == passes::Fit::Yes;
-    Some(if twice { Estimate { seconds: e.seconds * 1.8, ..e } } else { e })
+    Some(if m.two_passes() { Estimate { seconds: e.seconds * 1.8, ..e } } else { e })
 }
 
 fn combine_once(samples: &[Sample], m: &Make) -> Option<Estimate> {
@@ -120,6 +118,7 @@ fn combine_once(samples: &[Sample], m: &Make) -> Option<Estimate> {
 
 /// 裏で測っているもの
 pub struct Measuring {
+    exe: PathBuf,
     pub path: PathBuf,
     pub make: Make,
     cancel: Arc<AtomicBool>,
@@ -135,8 +134,13 @@ impl Measuring {
         let (cancel, found) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
         let kill = Arc::new(AtomicBool::new(false));
         let (c, k, f, p, m) = (cancel.clone(), kill.clone(), found.clone(), path.clone(), make.clone());
+        let ffmpeg = exe.clone();
         let handle = std::thread::spawn(move || {
-            let (mut decode, cpu) = (None, m.codec.on_cpu());
+            // VP9 は、QSV で作れるかで、かかる時間が大きく違う
+            if m.qsv {
+                exec::encoder_for(&exe, &m);
+            }
+            let (mut decode, cpu) = (None, exec::by_cpu(&exe, &m));
             let mut samples = Vec::new();
             let keys = lemonteavideo_media::cut::keyframes(&p).unwrap_or_default();
             let mut rest: Vec<(f64, f64)> = on_keys(places(m.seconds, cpu), &keys).into_iter().take(if light { 3 } else { 5 }).collect();
@@ -174,7 +178,7 @@ impl Measuring {
             }
             ctx.request_repaint();
         });
-        Measuring { path, make, cancel, kill, found, handle }
+        Measuring { exe: ffmpeg, path, make, cancel, kill, found, handle }
     }
 
     /// 今までに分かった見込み
@@ -194,7 +198,7 @@ impl Measuring {
     /// やめる。動かしている ffmpeg は、短いので止めずに終わりを待つ。CPU だけで作る形式は長くかかるので、すぐ止める
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if self.make.codec.on_cpu() {
+        if exec::by_cpu(&self.exe, &self.make) {
             self.kill.store(true, Ordering::Relaxed);
         }
     }

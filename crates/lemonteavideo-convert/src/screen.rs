@@ -45,8 +45,7 @@ fn about_bytes(b: u64) -> String {
 
 /// だいたいの時間 (5 秒・10 秒・1 分の区切り)
 fn about_time(secs: f64) -> String {
-    let step = if secs < 60.0 { 5.0 } else if secs < 600.0 { 10.0 } else { 60.0 };
-    sites::duration_label(((secs / step).ceil() * step).max(5.0))
+    lemonteavideo_media::eta::about(secs)
 }
 
 /// 元の映像の形: 「8K ・ 60 fps」「480i ・ 29.97 fps」。呼び名のない大きさは画素数
@@ -179,7 +178,7 @@ impl App {
         let (name_w, from_w) = ((wide * 0.24).max(120.0), (wide * 0.29).max(150.0));
         let to_w = (wide - name_w - from_w).max(200.0);
         let mixed = self.mixed();
-        let prog = self.running.as_ref().map(|r| (*r.progress.lock().unwrap(), r.since));
+        let prog = self.running.as_ref().map(|r| (*r.progress.lock().unwrap(), r.left));
         let (mut remove, mut fixes, mut pick) = (None, None, None);
         let cell = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
             ui.vertical(|ui| {
@@ -325,11 +324,11 @@ impl App {
     }
 
     /// できあがりの欄: 見込み → 進み具合 → できたファイル
-    fn result(&self, ui: &mut egui::Ui, i: usize, it: &Item, d: Option<&Decision>, prog: Option<((usize, f64), ((usize, usize), std::time::Instant))>, mixed: (bool, bool)) {
+    fn result(&self, ui: &mut egui::Ui, i: usize, it: &Item, d: Option<&Decision>, prog: Option<((usize, f64), Option<f64>)>, mixed: (bool, bool)) {
         let pal = Pal::of(ui);
         match &it.status {
             Status::Running => {
-                let (p, since) = prog.filter(|p| p.0.0 == i).map_or((0.0, None), |p| (p.0.1, Some(p.1.1)));
+                let (p, left) = prog.filter(|p| p.0.0 == i).map_or((0.0, None), |p| (p.0.1, p.1));
                 let (redone, p) = crate::exec::round_of(p);
                 // 終わりまで進んだあとに、目次を先頭へ移す・ディスクまで書き終えるのを待つことがある
                 let text = match redone {
@@ -337,7 +336,9 @@ impl App {
                     0 => tf!("変換中 {:.0}%", p * 100.0),
                     _ => tf!("作り直し中 {:.0}%", p * 100.0),
                 };
-                let left = since.map(|s| s.elapsed().as_secs_f64()).filter(|t| p > 0.02 && p < 0.9999 && *t > 2.0).map(|t| t / p * (1.0 - p));
+                // マルチパスの前半は 1 回目。2 回目の速さはまだ分からないので、残りを出さない
+                let first = p < 0.5 && matches!(d.map(|d| &d.kind), Some(Kind::Make(m)) if m.two_passes());
+                let left = left.filter(|_| p > 0.02 && p < 0.9999 && !first);
                 let text = left.map_or(text.clone(), |l| format!("{text} ・ {}", tf!("残り約 {}", about_time(l))));
                 ui.add(egui::ProgressBar::new(p as f32).desired_width(ui.available_width().min(420.0)).text(text));
                 if redone > 0 {
@@ -482,6 +483,14 @@ impl App {
                     if let Some(now) = w.preset_mut() {
                         ui.label(tr!("形式"));
                         ui.horizontal(|ui| preset_combo(ui, now, presets, open_preset));
+                        ui.end_row();
+                    }
+                    if w.preset() == Some(Preset::Vp9) {
+                        ui.label(tr!("エンコーダー"));
+                        ui.horizontal(|ui| {
+                            choose(ui, &mut w.vp9_cpu, [(false, tr!("自動").to_string()), (true, "CPU".to_string())], 60.0);
+                            hint(ui, tr!("自動では、Intel の GPU (QSV) で作れれば QSV で、作れなければ CPU で作ります。CPU は時間がかかりますが、少し小さくなります"));
+                        });
                         ui.end_row();
                     }
                     ui.label(tr!("解像度"));

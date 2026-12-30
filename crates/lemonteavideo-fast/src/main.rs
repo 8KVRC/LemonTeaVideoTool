@@ -33,7 +33,7 @@ const PROXY_VIEW: (u32, u32) = (1280, 720);
 /// 開く動画の拡張子
 const VIDEO_EXT: &[&str] = &["mov", "mp4", "mkv", "webm", "avi", "mxf", "m4v", "ts", "m2ts", "flv", "wmv"];
 /// トラックとして足せる音声の拡張子
-const AUDIO_EXT: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus"];
+const AUDIO_EXT: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aiff", "aif", "wv", "w64", "caf", "tta", "ape", "mka", "oga", "m4b", "wma"];
 
 fn main() -> eframe::Result<()> {
     // 受け取ったプロジェクトのフォルダに仕込まれた DLL を読まない (どの DLL を読むよりも先に)
@@ -99,6 +99,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+mod sound;
 mod still;
 
 use lemonteavideo_ui::icons::{self, Icon};
@@ -183,7 +184,8 @@ impl Source {
             unsure: !missing && cut::unsure(read, &keyframes),
             starts: Default::default(),
             duration: info.duration.as_f64(),
-            fps: info.video.as_ref().map(|v| v.frame_rate.as_f64()).unwrap_or(30.0),
+            // 音声だけのファイルは、サンプル単位で切れるように
+            fps: info.video.as_ref().map(|v| v.frame_rate.as_f64()).unwrap_or_else(|| info.audio.first().map_or(1000.0, |a| a.sample_rate.max(1000) as f64)),
             keyframes,
             proxy,
             missing,
@@ -396,6 +398,9 @@ struct Doc {
     view_px: (f32, f32),
     /// 今表示している映像（テクスチャ）をプロキシで読んだか。プレビューの「プロキシ」の印に使う
     texture_proxy: bool,
+    /// 音声だけのファイルの、波形の画面（`sound`）と、作ったか
+    sound: Option<sound::SoundView>,
+    sound_asked: bool,
 }
 
 impl Doc {
@@ -437,6 +442,8 @@ impl Doc {
             audio_source,
             view_px: (PROXY_VIEW.0 as f32, PROXY_VIEW.1 as f32),
             texture_proxy: false,
+            sound: None,
+            sound_asked: false,
             tc_edit: None,
             tc_focus: false,
         };
@@ -451,6 +458,28 @@ impl Doc {
     fn into_parts(self) -> (Vec<Source>, Vec<Source>, Keep) {
         let pos = self.position();
         (self.main, self.extras, Keep { segments: self.segments, pending_in: self.pending_in, pos })
+    }
+
+    /// 映像のない（音声だけの）ファイルか
+    fn sound_only(&self) -> bool {
+        self.main.iter().all(|s| s.src_size.is_none())
+    }
+
+    /// 矢印キーとボタンで動かす幅（秒）。音声だけなら 0.01 秒
+    fn step(&self) -> f64 {
+        if self.sound_only() { 0.01 } else { 1.0 / self.fps }
+    }
+
+    /// 時刻の欄の 1 目盛り（1 秒あたり）
+    fn ticks(&self) -> f64 {
+        if self.sound_only() { 100.0 } else { self.fps }
+    }
+
+    /// 可逆の音声を 1 つだけ残すなら、その深さ（ほかの可逆の形式でも書ける）
+    fn lossless(&self) -> Option<lemonteavideo_media::pcm_reader::PcmSample> {
+        let s = self.main.first().filter(|_| self.sound_only() && self.extras.iter().all(|e| e.maps().is_empty()))?;
+        let [i] = s.maps()[..] else { return None };
+        self.sound.as_ref().filter(|_| s.streams.iter().any(|st| st.index == i && st.kind == StreamKind::Audio))?.lossless()
     }
 
     fn clip_at(&self, t: f64) -> usize {
@@ -706,7 +735,7 @@ impl Doc {
         // 次のコマまで入る
         let at = self.position();
         let shown = self.shown.filter(|s| (at - s).abs() < 1.5 / self.fps).unwrap_or(at);
-        let end = (shown + 1.0 / self.fps).min(self.duration);
+        let end = if self.sound_only() { at } else { (shown + 1.0 / self.fps).min(self.duration) };
         let start = self.pending_in.ok_or(tr!("先に I で開始点を設定してください"))?;
         if end <= start {
             return Err(tr!("終了点は開始点より後にしてください").into());
@@ -736,6 +765,11 @@ impl Doc {
     /// 選べる形式: 一覧の形式（元のファイルの拡張子が一覧にないときは、それを先頭に）
     fn container_choices(&self) -> Vec<String> {
         let input = self.input_ext();
+        if self.lossless().is_some() {
+            let mut v: Vec<String> = lemonteavideo_media::sound_cut::LOSSLESS_EXT.map(String::from).to_vec();
+            v.sort_by_key(|e| *e != input);
+            return v;
+        }
         let mut v: Vec<String> = cut::CONTAINERS.iter().map(|(e, _)| e.to_string()).collect();
         if !v.contains(&input) {
             v.insert(0, input);
@@ -745,6 +779,9 @@ impl Doc {
 
     /// 形式 `ext` に今のトラックを入れられるか
     fn container_check(&self, ext: &str) -> Result<(), String> {
+        if let Some(s) = self.lossless() {
+            return lemonteavideo_media::sound_cut::lossless_encoder(ext, s).map(|_| ()).ok_or_else(|| tf!(".{ext} には、このビット深度 ({}) の音声を入れられません", s.label()));
+        }
         let kept = self.kept();
         let refs: Vec<(StreamKind, &str)> = kept.iter().map(|(k, c)| (*k, c.as_str())).collect();
         cut::container_check(ext, &refs)
@@ -853,6 +890,7 @@ struct ExportJob {
     progress: Arc<Mutex<ExportProgress>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    eta: Mutex<lemonteavideo_media::eta::Eta>,
 }
 
 /// すでに開いているときに、別のファイルをどう読み込むか
@@ -1170,6 +1208,7 @@ impl App {
             total
         }).collect();
         let joined = merge && plan.len() > 1;
+        let sound_only = d.sound_only();
         // 書き出すファイルごとの、つなぐ切り出し（ファイルの境目をまたぐ区間は、ファイルごとに分かれている）
         let jobs: Vec<(PathBuf, Vec<Vec<cut::CutInput>>)> = outputs.into_iter().zip(if joined { vec![plan.into_iter().flatten().collect()] } else { plan }).collect();
         let progress = Arc::new(Mutex::new(ExportProgress { ends, ..Default::default() }));
@@ -1236,6 +1275,13 @@ impl App {
                 let mut done = 0.0;
                 for (out, pieces) in &jobs {
                     let whole: f64 = pieces.iter().map(len_of).sum();
+                    // 音声だけのファイル: サンプル単位で
+                    if let Some(list) = sound_only.then(|| sound::pieces(pieces, out)).flatten() {
+                        let on = &mut |f: f64| pr.lock().unwrap().done = done + f * whole;
+                        replace(out, &mut |tmp| lemonteavideo_media::sound_cut::write(&ff, &list, tmp, &can, on))?;
+                        done += whole;
+                        continue;
+                    }
                     // 元から 1 回で書く。できない形式なら、下で、区間ごとに切り出す (いくつかあれば、それをつなぐ)
                     let list: Vec<&[cut::CutInput]> = pieces.iter().map(Vec::as_slice).collect();
                     let mut only = false;
@@ -1291,7 +1337,7 @@ impl App {
             })();
             pr.lock().unwrap().result = Some(result);
         });
-        self.export = Some(ExportJob { progress, cancel, started: Instant::now() });
+        self.export = Some(ExportJob { progress, cancel, started: Instant::now(), eta: Mutex::default() });
     }
 
     /// 書き出しが終わっていれば結果を知らせる
@@ -1478,7 +1524,7 @@ impl App {
                 e.keep.iter_mut().for_each(|k| *k = false);
             }
             at.stage = 10;
-            let mut ext = "mov".to_string();
+            let mut ext = if d.sound_only() { d.export_ext(None) } else { "mov".to_string() };
             if at.wav {
                 // 映像などのチェックを外す前は .wav を選べない（選んでも元の形式で書き出す）
                 println!("autotest: [形式] 映像あり: .wav {:?} / 書き出す拡張子 {}", d.container_check("wav"), d.export_ext(Some("wav")));
@@ -1510,8 +1556,27 @@ impl App {
                 let _ = save_png(&out, &img);
             });
         }
+        // 音声だけのファイル: 書き出したあと、1 つ目の区間の頭を大きく拡大して撮る
+        if at.stage == 11 && self.export.is_none() && !at.early_shot && el > 5.0 {
+            d.set_playing(false);
+            if let (Some(v), Some(s)) = (d.sound.as_mut(), d.segments.first()) {
+                v.look_at(s.start, 0.004, d.duration);
+                at.early_shot = true;
+                at.rev_from = el;
+                ctx.request_repaint();
+                return;
+            }
+        }
+        if at.stage == 11 && d.sound.is_some() && at.early_shot && at.frames == 0 && el > at.rev_from + 0.8 {
+            at.frames = 1;
+            let stem = at.out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let out = at.out.with_file_name(format!("{stem}_zoom.png"));
+            ctx.request_screenshot(move |img| {
+                let _ = save_png(&out, &img);
+            });
+        }
         // 書き出しが終わり、映像が読み込みの大きさで届くまで（最大 12 秒）待つ
-        let full = d.texture.as_ref().is_some_and(|t| t.resolution()[0] as u32 > PROXY_VIEW.0 || d.showing_proxy());
+        let full = d.sound.is_some() && at.frames > 0 && el > at.rev_from + 1.4 || d.texture.as_ref().is_some_and(|t| t.resolution()[0] as u32 > PROXY_VIEW.0 || d.showing_proxy());
         if at.stage == 11 && self.export.is_none() && (full || el > 12.0) {
             println!("autotest: 書き出し {}", self.message);
             println!("autotest: 起動から最初のフレーム表示まで {:.3} 秒", self.first_frame_at.unwrap_or(-1.0));
@@ -1705,8 +1770,8 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
     wr.write_image_data(&bytes).map_err(std::io::Error::other)
 }
 
-/// 時刻の入力欄（「時:分:秒.ミリ秒」で表示、秒や「分:秒」でも入力できる。ドラッグで 1 フレームずつ）
-fn time_edit(ui: &mut egui::Ui, v: &mut f64, max: f64, fps: f64) -> egui::Response {
+/// 時刻の入力欄（「時:分:秒.ミリ秒」で表示、秒や「分:秒」でも入力できる。ドラッグで 1 フレームずつ、`sound` なら 0.01 秒ずつ）
+fn time_edit(ui: &mut egui::Ui, v: &mut f64, max: f64, fps: f64, sound: bool) -> egui::Response {
     // 「+10」などは、打ち始めたときの値から。確定すると、欄は続けて 2 回読まれるので、今の値から数えると 2 回足される
     let id = ui.next_auto_id();
     let editing = ui.memory(|m| m.has_focus(id)) || ui.ctx().read_response(id).is_some_and(|r| r.lost_focus());
@@ -1727,7 +1792,11 @@ fn time_edit(ui: &mut egui::Ui, v: &mut f64, max: f64, fps: f64) -> egui::Respon
             .update_while_editing(false)
             .custom_parser(move |s| lemonteavideo_ui::parse_tc(s, fps, now)),
     )
-    .on_hover_text(tf!("クリックで入力、左右にドラッグで 1 フレームずつ\n{}", lemonteavideo_i18n::tr(lemonteavideo_ui::TIME_INPUT_HELP)))
+    .on_hover_text(if sound {
+        tf!("クリックで入力、左右にドラッグで 0.01 秒ずつ\n{}", lemonteavideo_i18n::tr(lemonteavideo_ui::TIME_INPUT_HELP))
+    } else {
+        tf!("クリックで入力、左右にドラッグで 1 フレームずつ\n{}", lemonteavideo_i18n::tr(lemonteavideo_ui::TIME_INPUT_HELP))
+    })
 }
 
 impl eframe::App for App {
@@ -1782,7 +1851,7 @@ impl eframe::App for App {
                 ui.add_space(ui.available_height() * 0.25);
                 ui.vertical_centered(|ui| {
                     ui.heading(tf!("{} - 高速編集", lemonteavideo_ui::APP_NAME));
-                    ui.label(tr!("動画を無劣化で切り出します。動画ファイルをここへドロップするか、「開く...」で選んでください。"));
+                    ui.label(tr!("動画と音声を無劣化で切り出します。ファイルをここへドロップするか、「開く...」で選んでください。"));
                     ui.label(egui::RichText::new(tr!("複数のファイルを選ぶと、前後に結合するか、トラックとして重ねるかを選べます")).weak());
                     ui.add_space(12.0);
                     if ui.add(egui::Button::new(egui::RichText::new(tr!("開く...")).size(16.0)).min_size(egui::vec2(160.0, 36.0))).clicked() {
@@ -1873,7 +1942,7 @@ impl eframe::App for App {
             let p = !d.playing;
             d.set_playing(p);
         }
-        let step = if shift { 1.0 } else { 1.0 / d.fps };
+        let step = if shift { 1.0 } else { d.step() };
         if left {
             let t = d.position() - step;
             d.seek(t);
@@ -1967,6 +2036,10 @@ impl eframe::App for App {
             }
         }
 
+        if !std::mem::replace(&mut d.sound_asked, true) {
+            d.sound = sound::SoundView::of(d, ctx);
+        }
+        let sound_only = d.sound_only();
         let mut seek_to = None;
         let mut key_to = None;
         let mut export: Option<bool> = None;
@@ -1990,7 +2063,11 @@ impl eframe::App for App {
                     egui::ComboBox::from_id_salt("container").selected_text(format!(".{eff}")).width(90.0).show_ui(ui, |ui| {
                         let input = d.input_ext();
                         for ext in d.container_choices() {
-                            let desc = cut::CONTAINERS.iter().find(|(e, _)| *e == ext).map(|(_, d)| lemonteavideo_i18n::tr(d).to_string()).unwrap_or_else(|| tr!("元のファイルと同じ形式").into());
+                            let desc = match cut::CONTAINERS.iter().find(|(e, _)| *e == ext) {
+                                _ if d.lossless().is_some() => tr!("可逆の形式 (どれで書き出しても、音の値は元のまま)").into(),
+                                Some((_, d)) => lemonteavideo_i18n::tr(d).to_string(),
+                                None => tr!("元のファイルと同じ形式").into(),
+                            };
                             let text = if ext == input { tf!(".{ext}  (元と同じ)") } else { format!(".{ext}") };
                             let check = d.container_check(&ext);
                             let r = ui.add_enabled(check.is_ok(), egui::Button::selectable(ext == eff, text)).on_hover_text(&desc);
@@ -2010,10 +2087,12 @@ impl eframe::App for App {
             .on_hover_text(tr!("書き出すファイルの形式 (拡張子)。チェックしたトラックを入れられる形式だけを選べます
 例えば PCM の音声を 1 つだけ残すと .wav を選べます"));
             // VR の動画のメタデータ: 元のメタデータを残す・付ける・外す
-            ui.horizontal(|ui| {
+            if !sound_only {
+              ui.horizontal(|ui| {
                 ui.label(tr!("VR のメタデータ"));
                 ui.add_enabled_ui(!busy && lemonteavideo_media::vr::can_hold(&eff), |ui| lemonteavideo_ui::vr::combo(ui, "vr", &mut self.vr)).inner.on_hover_text(lemonteavideo_ui::vr::about()).on_disabled_hover_text(tr!("この形式には、VR のメタデータを付けられません (再生すると、平らな絵のままになります)"));
-            });
+              });
+            }
             if let Some(v) = d.main.first().map(|s| s.vr).filter(|v| v.is_vr()) {
                 ui.label(egui::RichText::new(tf!("元のメタデータ: {}", v.label())).small().weak());
             }
@@ -2034,7 +2113,12 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new(tr!("トラックの一覧を読めませんでした")).weak());
                     }
                 };
-                ui.label(egui::RichText::new(if d.main.len() > 1 { tr!("動画 (前後に結合した順)") } else { tr!("動画") }).strong());
+                ui.label(egui::RichText::new(match (sound_only, d.main.len() > 1) {
+                    (false, true) => tr!("動画 (前後に結合した順)"),
+                    (false, false) => tr!("動画"),
+                    (true, true) => tr!("音声 (前後に結合した順)"),
+                    (true, false) => tr!("音声"),
+                }).strong());
                 let n = d.main.len();
                 for (k, s) in d.main.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -2079,7 +2163,7 @@ impl eframe::App for App {
                 ui.label(tr!("開始点:"));
                 match d.pending_in {
                     Some(mut t) => {
-                        if time_edit(ui, &mut t, d.duration, d.fps).changed() {
+                        if time_edit(ui, &mut t, d.duration, d.ticks(), sound_only).changed() {
                             d.pending_in = Some(t);
                         }
                         if ui.small_button(icons::atom_sized(Icon::Close, 10.0, None)).on_hover_text(tr!("開始点を取り消す")).clicked() {
@@ -2091,6 +2175,11 @@ impl eframe::App for App {
                     }
                 }
                 ui.separator();
+                if let Some(v) = &d.sound {
+                    let (text, tip) = v.precision(&d.export_ext(self.container.as_deref()));
+                    ui.label(text).on_hover_text(tip);
+                    return;
+                }
                 let snap = d.snapped(d.pending_in.unwrap_or(pos));
                 // 裏で探しているキーフレームが見つかったら、描き直す
                 if d.main.iter().any(|s| s.starts.busy()) {
@@ -2121,6 +2210,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // 現在時刻（動画編集と同じく左端。クリックして直接入力。Enter か別の場所のクリックで確定、Esc で取り消し）
+                let ticks = d.ticks();
                 match d.tc_edit.as_mut() {
                     Some(buf) => {
                         // 入力欄は表示と同じ幅に (左端にあるので、幅が変わると右のボタンがずれる)
@@ -2133,7 +2223,7 @@ impl eframe::App for App {
                         if esc {
                             d.tc_edit = None;
                         } else if enter || r.lost_focus() {
-                            match lemonteavideo_ui::parse_tc(buf, d.fps, pos) {
+                            match lemonteavideo_ui::parse_tc(buf, ticks, pos) {
                                 Some(t) => seek_to = Some(t),
                                 None => self.message = tf!("時刻の形式が違います: {buf} ({})", lemonteavideo_i18n::tr(lemonteavideo_ui::TIME_INPUT_HELP)),
                             }
@@ -2162,27 +2252,29 @@ impl eframe::App for App {
                     open_other = true;
                 }
                 ui.separator();
-                if icons::button(ui, Icon::StepBack, false, tr!("1 フレーム戻る (←)、Shift+← で 1 秒")).clicked() {
-                    seek_to = Some(pos - 1.0 / d.fps);
+                if icons::button(ui, Icon::StepBack, false, if sound_only { tr!("0.01 秒戻る (←)、Shift+← で 1 秒") } else { tr!("1 フレーム戻る (←)、Shift+← で 1 秒") }).clicked() {
+                    seek_to = Some(pos - d.step());
                 }
                 if icons::button(ui, if d.playing { Icon::Pause } else { Icon::Play }, d.playing, if d.playing { tr!("停止 (Space)") } else { tr!("再生 (Space)") }).clicked() {
                     toggle = true;
                 }
-                if icons::button(ui, Icon::StepForward, false, tr!("1 フレーム進む (→)、Shift+→ で 1 秒")).clicked() {
-                    seek_to = Some(pos + 1.0 / d.fps);
+                if icons::button(ui, Icon::StepForward, false, if sound_only { tr!("0.01 秒進む (→)、Shift+→ で 1 秒") } else { tr!("1 フレーム進む (→)、Shift+→ で 1 秒") }).clicked() {
+                    seek_to = Some(pos + d.step());
                 }
                 ui.separator();
-                if icons::button(ui, Icon::KeyPrev, false, tr!("前のキーフレームへ ([)\n無劣化で切れるのはキーフレームの位置からです")).clicked() {
-                    key_to = Some(d.prev_key(pos));
+                if !sound_only {
+                    if icons::button(ui, Icon::KeyPrev, false, tr!("前のキーフレームへ ([)\n無劣化で切れるのはキーフレームの位置からです")).clicked() {
+                        key_to = Some(d.prev_key(pos));
+                    }
+                    if icons::button(ui, Icon::KeyNext, false, tr!("次のキーフレームへ (])")).clicked() {
+                        key_to = d.next_key(pos);
+                    }
+                    ui.separator();
                 }
-                if icons::button(ui, Icon::KeyNext, false, tr!("次のキーフレームへ (])")).clicked() {
-                    key_to = d.next_key(pos);
-                }
-                ui.separator();
                 if icons::button_text(ui, Icon::MarkIn, tr!("開始点"), d.pending_in.is_some(), tr!("開始点 (I)\n再生位置を区間の始まりにする")).clicked() {
                     d.mark_in();
                 }
-                if icons::button_text(ui, Icon::MarkOut, tr!("終了点"), false, tr!("終了点 (O)\n今見えているフレームまでを区間にして追加する")).clicked() {
+                if icons::button_text(ui, Icon::MarkOut, tr!("終了点"), false, if sound_only { tr!("終了点 (O)\n今の位置までを区間にして追加する") } else { tr!("終了点 (O)\n今見えているフレームまでを区間にして追加する") }).clicked() {
                     if let Err(e) = d.mark_out() {
                         self.message = e;
                     }
@@ -2208,6 +2300,10 @@ impl eframe::App for App {
             let step = (d.keyframes.len() / 2000).max(1);
             for k in d.keyframes.iter().step_by(step) {
                 p.line_segment([egui::pos2(x(*k), rect.bottom() - 8.0), egui::pos2(x(*k), rect.bottom())], egui::Stroke::new(1.0, pal.gray(110)));
+            }
+            // 音声だけのファイル: 全体の波形と、上の波形で見えている範囲
+            if let Some(v) = &d.sound {
+                v.strip(&p, rect, d, pal);
             }
             // 結合したファイルの境目
             for o in d.offsets.iter().skip(1) {
@@ -2248,7 +2344,7 @@ impl eframe::App for App {
                 }
             });
             egui::ScrollArea::vertical().max_height(78.0).auto_shrink([false, true]).show(ui, |ui| {
-                let (dur, fps) = (d.duration, d.fps);
+                let (dur, fps) = (d.duration, d.ticks());
                 let mut remove_seg = None;
                 ui.horizontal_wrapped(|ui| {
                     for (i, s) in d.segments.iter_mut().enumerate() {
@@ -2257,12 +2353,12 @@ impl eframe::App for App {
                                 if ui.small_button(format!("{}", i + 1)).on_hover_text(tr!("この区間の開始へ移動")).clicked() {
                                     seek_to = Some(s.start);
                                 }
-                                let a = time_edit(ui, &mut s.start, dur, fps);
+                                let a = time_edit(ui, &mut s.start, dur, fps, sound_only);
                                 if let Some(k) = snaps.get(i).filter(|k| s.start - **k > 0.5 / fps) {
                                     ui.label(egui::RichText::new(tf!("(実際 {})", fmt_time(*k))).small().weak()).on_hover_text(tr!("無劣化で切れるのはキーフレームからなので、書き出すファイルはこの位置から始まります"));
                                 }
                                 ui.label("-");
-                                let b = time_edit(ui, &mut s.end, dur, fps);
+                                let b = time_edit(ui, &mut s.end, dur, fps, sound_only);
                                 // 開始と終了が入れ替わらないように
                                 if a.changed() && s.start >= s.end {
                                     s.end = (s.start + 1.0 / fps).min(dur);
@@ -2305,7 +2401,9 @@ impl eframe::App for App {
                         format!("{}  {:.0}%", tr!("結合中..."), frac * 100.0)
                     } else {
                         let el = job.started.elapsed().as_secs_f64();
-                        let rest = if frac > 0.02 { tf!("、残り約 {:.0} 秒", el / frac as f64 - el) } else { String::new() };
+                        let mut eta = job.eta.lock().unwrap();
+                        eta.update("", el, pr.done, total);
+                        let rest = eta.left(el).map_or_else(String::new, |l| tf!("、残り約 {}", lemonteavideo_media::eta::about(l)));
                         let part = pr.ends.iter().filter(|e| pr.done >= **e - 1e-6).count() + 1;
                         tf!("書き出し中 {}/{}  {:.0}%{rest}", part.min(pr.ends.len()), pr.ends.len(), frac * 100.0)
                     };
@@ -2321,10 +2419,15 @@ impl eframe::App for App {
             } else {
                 ui.label(egui::RichText::new(&self.message).small());
             }
-            ui.label(egui::RichText::new(tr!("Space 再生/停止 ・ J 巻き戻し ・ K 停止 ・ L 再生 ・ I 開始点 ・ O 終了点 ・ Delete 最後の区間を削除 ・ Ctrl+Z 元に戻す ・ Ctrl+Y やり直し ・ [ ] キーフレーム移動 ・ ←→ フレーム (Shift で 1 秒) ・ Home / End 先頭 / 末尾")).small().weak());
+            ui.label(egui::RichText::new(if sound_only { tr!("Space 再生/停止 ・ J 巻き戻し ・ K 停止 ・ L 再生 ・ I 開始点 ・ O 終了点 ・ Delete 最後の区間を削除 ・ Ctrl+Z 元に戻す ・ Ctrl+Y やり直し ・ ←→ 0.01 秒 (Shift で 1 秒) ・ Home / End 先頭 / 末尾") } else { tr!("Space 再生/停止 ・ J 巻き戻し ・ K 停止 ・ L 再生 ・ I 開始点 ・ O 終了点 ・ Delete 最後の区間を削除 ・ Ctrl+Z 元に戻す ・ Ctrl+Y やり直し ・ [ ] キーフレーム移動 ・ ←→ フレーム (Shift で 1 秒) ・ Home / End 先頭 / 末尾") }).small().weak());
         });
         let mut view_px: Option<(f32, f32)> = None;
         egui::CentralPanel::default().show(root, |ui| {
+            if let Some(mut v) = d.sound.take() {
+                seek_to = v.show(ui, d, pos).or(seek_to);
+                d.sound = Some(v);
+                return;
+            }
             let avail = ui.available_rect_before_wrap();
             let ppp = ui.ctx().pixels_per_point();
             // メタデータを付けると選んだ種類、選んでいなければ元のメタデータの種類で見回す
@@ -2479,7 +2582,7 @@ mod tests {
         let mut at = egui::Rect::NOTHING;
         let mut frame = |events: Vec<egui::Event>, v: &mut f64| {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
-            ctx.run_ui(input, |ui| at = time_edit(ui, v, 600.0, 30.0).rect).textures_delta.clear();
+            ctx.run_ui(input, |ui| at = time_edit(ui, v, 600.0, 30.0, false).rect).textures_delta.clear();
             at.center()
         };
         let c = frame(vec![], &mut v);

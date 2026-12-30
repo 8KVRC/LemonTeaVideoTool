@@ -131,7 +131,7 @@ pub fn build_multicam_with(
         .collect::<Result<_>>()?;
     let mut warnings = Vec::new();
     // シーケンス設定（解像度・フレームレート・色空間）は先頭の映像に合わせる
-    let settings = infos.iter().find_map(|i| i.video.as_ref()).map(settings_for).unwrap_or_default();
+    let settings = infos.iter().find_map(|i| i.video.as_ref()).map(|v| settings_for(&v.upright())).unwrap_or_default();
     // プロキシは先に確かめる（使わないものの音で同期しないように）
     let proxies: Vec<Option<PathBuf>> = files.iter().zip(&infos).map(|(f, info)| usable_proxy(f, info, &mut warnings)).collect();
     let mut sync_cancelled = false;

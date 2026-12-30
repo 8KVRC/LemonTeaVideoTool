@@ -93,12 +93,38 @@ pub struct DeviceInfo {
 pub fn list_devices() -> Vec<DeviceInfo> {
     let host = cpal::default_host();
     let Ok(devs) = host.output_devices() else { return Vec::new() };
-    devs.filter_map(|d| Some(DeviceInfo { id: d.id().ok()?.id().to_string(), name: device_name(&d) })).collect()
+    devs.filter_map(|d| device_info(&d)).collect()
+}
+
+pub(crate) fn device_info(d: &cpal::Device) -> Option<DeviceInfo> {
+    Some(DeviceInfo { id: d.id().ok()?.id().to_string(), name: device_name(d) })
 }
 
 /// Windows の既定の出力デバイスの名前
 pub fn default_device_name() -> Option<String> {
-    cpal::default_host().default_output_device().map(|d| device_name(&d))
+    match usual("", false) {
+        "" => cpal::default_host().default_output_device().map(|d| device_name(&d)),
+        id => list_devices().into_iter().find(|d| d.id == id).map(|d| d.name),
+    }
+}
+
+/// 確かめ用に決めた機器がないときの番号（どの機器の番号とも違う）
+const NO_DEVICE: &str = "none";
+
+/// 開く機器の番号。空（既定のデバイス）のとき、確かめ用の環境変数 `LEMONTEAVIDEO_AUDIO_DEVICE` に名前の一部（仮想オーディオデバイスの
+/// `CABLE` など）があれば、名前にそれを含む機器にする（出力と入力で別々に探す。なければ、機器がないものとして扱う）。
+/// 自動の試験が、使っている人のサウンドカードを開かないように（2026-12 に 2 回、試験をしている間に、サウンドカードの再生が止まったままになった）
+pub(crate) fn usual(id: &str, input: bool) -> &str {
+    static SET: std::sync::OnceLock<Option<[String; 2]>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let name = std::env::var("LEMONTEAVIDEO_AUDIO_DEVICE").ok().filter(|n| !n.is_empty())?;
+        let find = |v: Vec<DeviceInfo>| v.into_iter().find(|d| d.name.contains(&name)).map_or_else(|| NO_DEVICE.to_string(), |d| d.id);
+        Some([find(list_devices()), find(crate::input::list_devices())])
+    });
+    match set {
+        Some(s) if id.is_empty() => &s[input as usize],
+        _ => id,
+    }
 }
 
 fn device_name(d: &cpal::Device) -> String {
@@ -110,7 +136,7 @@ pub type Callback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 
 /// 出力が動いているかの印（音声のスレッドが書き、`Output::lost` が見る）
 #[derive(Default)]
-struct Health {
+pub(crate) struct Health {
     /// 機器が使えなくなった
     dead: std::sync::atomic::AtomicBool,
     /// 音を頼まれた回数
@@ -237,6 +263,8 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
         })
     };
     let make_cb: &dyn Fn(u32, usize) -> Callback = &placed;
+    // （プラグインの出力の `device` は WASAPI の番号ではない。開けなければ既定のデバイスへ）
+    let id = usual(if settings.mode == OutputMode::Plugin { "" } else { &settings.device }, false);
     let health = std::sync::Arc::new(Health::default());
     let mut warning = None;
     if settings.mode == OutputMode::Plugin {
@@ -247,7 +275,7 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
     }
     #[cfg(windows)]
     if settings.mode == OutputMode::Exclusive {
-        match exclusive::ExclusiveStream::open(&settings.device, *pref, make_cb, health.clone()) {
+        match exclusive::ExclusiveStream::open(id, *pref, make_cb, health.clone()) {
             Ok((s, info)) => {
                 let name = list_devices().into_iter().find(|d| d.id == info.device_id).map(|d| d.name).unwrap_or_default();
                 let exact = info.rate == pref.rate.unwrap_or(info.rate) && pref.sample.is_some_and(|x| info.pcm.matches(x));
@@ -259,9 +287,11 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
     }
     let host = cpal::default_host();
     let mut device = None;
-    // （プラグインの出力の `device` は WASAPI の番号ではないので、探さない）
-    if !settings.device.is_empty() && settings.mode != OutputMode::Plugin {
-        device = host.output_devices().ok().and_then(|mut it| it.find(|d| d.id().is_ok_and(|i| i.id() == settings.device)));
+    if !id.is_empty() {
+        device = host.output_devices().ok().and_then(|mut it| it.find(|d| d.id().is_ok_and(|i| i.id() == id)));
+        if id == NO_DEVICE {
+            return None;
+        }
         if device.is_none() {
             let w = tr!("選んだ出力デバイスが見つからないため、既定のデバイスで鳴らしています").to_string();
             warning = Some(match warning {
@@ -322,50 +352,20 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
     })
 }
 
-/// プラグインの出力のデバイスの設定の値（`ltv:<プラグインの ID>|<出力先の ID>`）
-pub fn plugin_device(plugin_id: &str, device: &str) -> String {
-    format!("{plugin_id}|{device}")
-}
+pub use lemonteavideo_plugin::outputs::{device as plugin_device, list as plugin_outputs, methods as plugin_output_methods, parse as parse_plugin_device};
 
-/// デバイスの設定の値を（プラグインの ID, 出力先の ID）に
-pub fn parse_plugin_device(s: &str) -> Option<(String, String)> {
-    let (p, d) = s.split_once('|')?;
-    p.starts_with("ltv:").then(|| (p.to_string(), d.to_string()))
-}
-
-/// 使える出力のプラグインと、その出力の方式の名前（プラグインが決めたもの。環境設定の「出力の方式」に並べる）
-pub fn plugin_output_methods() -> Vec<(lemonteavideo_plugin::PluginInfo, String)> {
-    let cat = lemonteavideo_plugin::registry::catalog();
-    cat.loadable(lemonteavideo_plugin::Kind::AudioOutput)
-        .into_iter()
-        .map(|p| {
-            let local = p.id.trim_start_matches("ltv:").to_string();
-            let n = lemonteavideo_plugin::ltv::output_name(&p.path, &local).unwrap_or_else(|_| p.name.clone());
-            (p, n)
-        })
-        .collect()
-}
-
-/// 使える出力のプラグインと、その出力先（一覧を作れなかったプラグインはエラーの文）
-pub fn plugin_outputs() -> Vec<(lemonteavideo_plugin::PluginInfo, Result<Vec<lemonteavideo_plugin::ltv::AudioDevice>, String>)> {
-    let cat = lemonteavideo_plugin::registry::catalog();
-    cat.loadable(lemonteavideo_plugin::Kind::AudioOutput)
-        .into_iter()
-        .map(|p| {
-            let local = p.id.trim_start_matches("ltv:").to_string();
-            let d = lemonteavideo_plugin::ltv::list_devices(&p.path, &local);
-            (p, d)
-        })
-        .collect()
-}
-
-fn open_plugin(device: &str, pref: &Preference, make_cb: &dyn Fn(u32, usize) -> Callback) -> Result<Output, String> {
+/// 出力のプラグインの `device`（`plugin_device` の形）を開いて、鳴らし始める。`rate` は望むサンプリングレート
+pub(crate) fn plugin_stream(device: &str, rate: u32, make_cb: &dyn Fn(u32, usize) -> Callback) -> Result<lemonteavideo_plugin::ltv::AudioOutputStream, String> {
     let (pid, dev) = parse_plugin_device(device).ok_or(tr!("出力のプラグインを選んでいません"))?;
     let info = lemonteavideo_plugin::registry::loadable(&pid)?;
     let cfg = lemonteavideo_plugin::registry::catalog().config.setting(&pid);
-    let local = pid.trim_start_matches("ltv:");
-    let rate = pref.rate.unwrap_or(48000);
-    let s = lemonteavideo_plugin::ltv::AudioOutputStream::open(&info.path, local, &dev, &cfg.params, &cfg.text, (rate, 2), &|r, c| make_cb(r, c))?;
+    lemonteavideo_plugin::ltv::AudioOutputStream::open(&info.path, pid.trim_start_matches("ltv:"), &dev, &cfg.params, &cfg.text, (rate, 2), &|r, c| make_cb(r, c))
+}
+
+fn open_plugin(device: &str, pref: &Preference, make_cb: &dyn Fn(u32, usize) -> Callback) -> Result<Output, String> {
+    let s = plugin_stream(device, pref.rate.unwrap_or(48000), make_cb)?;
+    let (pid, dev) = parse_plugin_device(device).ok_or(tr!("出力のプラグインを選んでいません"))?;
+    let (info, local) = (lemonteavideo_plugin::registry::loadable(&pid)?, pid.trim_start_matches("ltv:"));
     let (sr, ch) = (s.sample_rate, s.channels);
     let name = lemonteavideo_plugin::ltv::list_devices(&info.path, local).ok().and_then(|v| v.into_iter().find(|d| d.id == dev)).map(|d| d.name).unwrap_or(dev);
     let method = lemonteavideo_plugin::ltv::output_name(&info.path, local).unwrap_or_else(|_| info.name.clone());
@@ -451,7 +451,7 @@ fn format_label(f: cpal::SampleFormat) -> &'static str {
 /// 排他モードで機器に渡す形式
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
-enum PcmFormat {
+pub(crate) enum PcmFormat {
     F32,
     I32,
     /// 32-bit の入れ物に 24-bit（上位の 24-bit を使う）
@@ -466,7 +466,7 @@ impl PcmFormat {
     const ALL: [PcmFormat; 5] = [PcmFormat::F32, PcmFormat::I32, PcmFormat::I24In32, PcmFormat::I24, PcmFormat::I16];
 
     /// (入れ物のビット数, 有効なビット数)
-    fn bits(self) -> (u16, u16) {
+    pub(crate) fn bits(self) -> (u16, u16) {
         match self {
             PcmFormat::F32 | PcmFormat::I32 => (32, 32),
             PcmFormat::I24In32 => (32, 24),
@@ -579,6 +579,7 @@ mod session {
     impl SessionVolume {
         /// `device_id` (WASAPI のエンドポイントの ID。空なら既定のデバイス) の、このプロセスの既定のセッションの音量
         pub fn open(device_id: &str) -> Option<SessionVolume> {
+            let device_id = super::usual(device_id, false);
             unsafe {
                 // 呼んだスレッドで COM が始まっていなければ始める (画面のスレッドは始まっている: 違うモードと言われても使える)
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -605,7 +606,7 @@ mod session {
 }
 
 #[cfg(windows)]
-mod exclusive {
+pub(crate) mod exclusive {
     use super::{Callback, PcmFormat};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
@@ -708,6 +709,7 @@ mod exclusive {
     unsafe fn get_device(id: &str) -> windows::core::Result<IMMDevice> {
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let id = super::usual(id, false);
             if id.is_empty() { en.GetDefaultAudioEndpoint(eRender, eConsole) } else { en.GetDevice(PCWSTR(HSTRING::from(id).as_ptr())) }
         }
     }
@@ -727,7 +729,7 @@ mod exclusive {
         }
     }
 
-    fn wave_format(rate: u32, channels: u16, fmt: PcmFormat, mask: u32) -> WAVEFORMATEXTENSIBLE {
+    pub(crate) fn wave_format(rate: u32, channels: u16, fmt: PcmFormat, mask: u32) -> WAVEFORMATEXTENSIBLE {
         let (container, valid) = fmt.bits();
         let block = channels * container / 8;
         WAVEFORMATEXTENSIBLE {
@@ -747,7 +749,7 @@ mod exclusive {
     }
 
     /// よくある並びのスピーカーの組
-    fn default_mask(channels: u16) -> u32 {
+    pub(crate) fn default_mask(channels: u16) -> u32 {
         match channels {
             1 => 0x4,
             2 => 0x3,
@@ -758,7 +760,7 @@ mod exclusive {
         }
     }
 
-    fn explain(e: &windows::core::Error) -> String {
+    pub(crate) fn explain(e: &windows::core::Error) -> String {
         let code = e.code();
         if code == AUDCLNT_E_DEVICE_IN_USE {
             tr!("ほかのアプリがこのデバイスを排他モードで使っています").into()

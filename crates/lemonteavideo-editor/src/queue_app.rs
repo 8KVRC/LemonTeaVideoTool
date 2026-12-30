@@ -27,6 +27,7 @@ struct Running {
     pause: Arc<export_queue::Pause>,
     result: Arc<Mutex<Option<Result<lemonteavideo_render::ExportReport, String>>>>,
     started: Instant,
+    eta: Mutex<lemonteavideo_media::eta::Eta>,
 }
 
 /// 開いて足すプロジェクトの、素材の中間ファイルを作り直している途中
@@ -191,7 +192,7 @@ impl QueueApp {
             let r = export_queue::run(&project, project_path, &s, &p2, &post2, &c2, &pa2);
             *r2.lock().unwrap() = Some(r);
         });
-        self.running = Some(Running { path, progress, post, cancel, pause, result, started: Instant::now() });
+        self.running = Some(Running { path, progress, post, cancel, pause, result, started: Instant::now(), eta: Mutex::default() });
     }
 
     /// プロジェクトファイルを開いて、書き出しの画面 (キューに入れるだけ) を出す
@@ -274,7 +275,11 @@ impl QueueApp {
                             None if r.pause.is_on() => tf!("一時停止中 {:.0}%", frac * 100.0),
                             None => format!("{} {:.0}%", p.phase, frac * 100.0),
                         };
-                        ui.add(egui::ProgressBar::new(frac).desired_width(150.0).text(text));
+                        let bar = ui.add(egui::ProgressBar::new(frac).desired_width(150.0).text(text));
+                        if p.phase.starts_with(tr!("映像")) {
+                            let el = r.started.elapsed().saturating_sub(r.pause.paused_for()).as_secs_f64();
+                            bar.on_hover_text(crate::export_ui::time_text(&p, &mut r.eta.lock().unwrap(), el));
+                        }
                     } else {
                         let c = match j.state {
                             JobState::Done if j.warned => pal.warn(),

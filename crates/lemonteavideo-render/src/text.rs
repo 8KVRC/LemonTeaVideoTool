@@ -197,6 +197,9 @@ impl Inks {
     }
 }
 
+/// 文字 1 つのクリップの画像の、画素の数の上限（32K の画面いっぱいの 2 倍）
+const MOST_PIXELS: i64 = 1 << 30;
+
 /// 塗りの濃さと色を描き重ねる画像
 struct Plot {
     w: usize,
@@ -591,7 +594,15 @@ impl TextRenderer {
             let (before, after) = if style.vertical { (style.size as f32 * kx / 2.0, style.size as f32 * kx / 2.0) } else { (sf.ascent(), -sf.descent()) };
             (b - after).max(-a - before).max(0.0)
         });
-        let pad = ow.ceil() as i32 + 2 + shadow.ceil() as i32 + extra.max(0.0).ceil() as i32 + under.ceil() as i32;
+        let pad = (ow.ceil() as f64 + 2.0 + shadow.ceil() + extra.max(0.0).ceil() + under.ceil() as f64).min(1e9) as i32;
+        // 画像の大きさ。値の打ち間違いなどで、とても大きくなるときは描かない（メモリーが足りなくなって、アプリごと落ちないように）
+        let size = |bw: i32, bh: i32| -> Result<(usize, usize)> {
+            let (w, h) = ((bw as i64 + pad as i64 * 2).max(1), (bh as i64 + pad as i64 * 2).max(1));
+            if w.saturating_mul(h) > MOST_PIXELS {
+                bail!(tr!("文字が大きすぎて描けません (文字サイズ・縁取り・シャドウの大きさを確かめてください)"));
+            }
+            Ok((w as usize, h as usize))
+        };
         let line_h = style.size as f32 * ky * style.line_height as f32;
         let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
         if style.vertical {
@@ -599,7 +610,7 @@ impl TextRenderer {
             let pitch = style.size as f32 * kx * style.line_height as f32;
             let v = vertical_layout(&font, style, kx, ky, &lines, pitch);
             let (bw, bh) = (v.block_w.ceil() as i32, v.block_h.ceil() as i32);
-            let (w, h) = ((bw + pad * 2).max(1) as usize, (bh + pad * 2).max(1) as usize);
+            let (w, h) = size(bw, bh)?;
             let widths = v.cols.iter().map(|c| c.last().map_or(0.0, |g| g.y0 + g.adv) - c.first().map_or(0.0, |g| g.y0)).collect();
             return Ok(Layout { font, scale, ow, pad, line_h: pitch, lines, widths, block_w: bw, w, h, vert: Some(v) });
         }
@@ -621,7 +632,7 @@ impl TextRenderer {
             .collect();
         let block_w = widths.iter().cloned().fold(0.0, f32::max).ceil() as i32;
         let block_h = (line_h * (lines.len() as f32 - 1.0) + sf.ascent() - sf.descent()).ceil() as i32;
-        let (w, h) = ((block_w + pad * 2).max(1) as usize, (block_h + pad * 2).max(1) as usize);
+        let (w, h) = size(block_w, block_h)?;
         Ok(Layout { font, scale, ow, pad, line_h, lines, widths, block_w, w, h, vert: None })
     }
 
@@ -911,6 +922,140 @@ impl TextRenderer {
         Ok((key, sh))
     }
 
+    /// 文字を、画像にせずに輪郭の形で取り出す（HTML への書き出し。どの大きさで見せても粗くならず、フォントも要らない）。
+    /// 並べ方・下線・一部の色とグラデーションは `render` と同じ。流れるグラデーションは、始めの形で止める
+    pub fn outlines(&mut self, text: &str, style: &TextStyle) -> Result<Outlines> {
+        use lemonteavideo_core::animation::{Gradient, GradientKind, Paint, PathData, Rgba, Seg, Stop};
+        let one = [1.0, 1.0];
+        let Layout { font, scale, pad, line_h, lines, widths, block_w, w, h, vert, .. } = self.layout_xy(text, style, one)?;
+        let mut inks = Inks::of(text, style);
+        if let Some(k) = inks.as_mut().filter(|k| k.has_gradient()) {
+            k.place(&self.part_boxes_xy(text, style, one)?, 0);
+        }
+        let sf = font.as_scaled(scale);
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        let ink = |i: usize| inks.as_ref().map_or(0, |k| k.at(i));
+        // (下線か, 色の番号) ごとの形
+        let mut out: Vec<((bool, u16), PathData)> = Vec::new();
+        let slot = |out: &mut Vec<((bool, u16), PathData)>, key: (bool, u16)| match out.iter().position(|o| o.0 == key) {
+            Some(i) => i,
+            None => {
+                out.push((key, PathData::default()));
+                out.len() - 1
+            }
+        };
+        // 字 1 つ。`to` は、フォントの中の座標（上が正）→ 画像の座標
+        let glyph = |out: &mut Vec<((bool, u16), PathData)>, k: u16, id: ab_glyph::GlyphId, to: &dyn Fn(f32, f32) -> [f32; 2]| {
+            let Some(o) = font.outline(id) else { return };
+            let i = slot(out, (false, k));
+            let d = &mut out[i].1;
+            let p = |v: &ab_glyph::Point| { let [x, y] = to(v.x, v.y); [x - cx, y - cy] };
+            let mut last: Option<ab_glyph::Point> = None;
+            for c in &o.curves {
+                use ab_glyph::OutlineCurve as C;
+                let (a, seg, b) = match c {
+                    C::Line(a, b) => (a, Seg::Line(p(b)), b),
+                    C::Quad(a, q, b) => (a, Seg::Quad(p(q), p(b)), b),
+                    C::Cubic(a, q, r, b) => (a, Seg::Cubic(p(q), p(r), p(b)), b),
+                };
+                // 前の線とつながっていなければ、次の輪郭
+                if last.is_none_or(|l| l != *a) {
+                    if last.is_some() {
+                        d.push(Seg::Close);
+                    }
+                    d.push(Seg::Move(p(a)));
+                }
+                d.push(seg);
+                last = Some(*b);
+            }
+            if last.is_some() {
+                d.push(Seg::Close);
+            }
+        };
+        let rect = |out: &mut Vec<((bool, u16), PathData)>, k: u16, [x0, y0, x1, y1]: [f32; 4]| {
+            let i = slot(out, (true, k));
+            for s in [Seg::Move([x0 - cx, y0 - cy]), Seg::Line([x1 - cx, y0 - cy]), Seg::Line([x1 - cx, y1 - cy]), Seg::Line([x0 - cx, y1 - cy]), Seg::Close] {
+                out[i].1.push(s);
+            }
+        };
+        let under = style.underline.as_ref().filter(|u| u.width > 0.0);
+        let pad = pad as f32;
+        let mut first = 0;
+        for (li, col) in vert.iter().flat_map(|v| v.cols.iter()).enumerate() {
+            if let Some(u) = under {
+                let (a, b) = under_edges(u, 1.0, 1.0, style);
+                let x = pad + col.first().map_or(0.0, |g| g.cx);
+                for (y0, y1, k) in under_runs(col.iter().map(|g| (g.ch, g.y0, g.adv)), (li, first), inks.as_ref(), [0.0; 2]) {
+                    rect(&mut out, k, [x + a, pad + y0, x + b, pad + y1]);
+                }
+            }
+            for (i, g) in col.iter().enumerate() {
+                let (hs, vs) = (sf.h_scale_factor(), sf.v_scale_factor());
+                // `draw_vglyph` と同じ置き方
+                if g.rotate {
+                    let x0 = pad + g.cx - (sf.ascent() + sf.descent()) / 2.0;
+                    glyph(&mut out, ink(first + i), g.id, &|x, y| [x0 + y * vs, pad + g.y0 + x * hs]);
+                } else {
+                    let x0 = pad + g.cx - sf.h_advance(g.id) / 2.0 + g.shift.0 * style.size as f32;
+                    let base = pad + g.y0 + (VERT_ASCENT + g.shift.1) * style.size as f32;
+                    glyph(&mut out, ink(first + i), g.id, &|x, y| [x0 + x * hs, base - y * vs]);
+                }
+            }
+            first += col.len() + 1;
+        }
+        for (li, l) in lines.iter().enumerate().filter(|_| vert.is_none()) {
+            let mut x = pad
+                + match style.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => (block_w as f32 - widths[li]) / 2.0,
+                    TextAlign::Right => block_w as f32 - widths[li],
+                };
+            let base = pad + sf.ascent() + line_h * li as f32;
+            let mut prev = None;
+            let mut row: Vec<(char, ab_glyph::GlyphId, f32, f32)> = Vec::new();
+            for ch in l.chars() {
+                let id = font.glyph_id(ch);
+                if let Some(p) = prev {
+                    x += sf.kern(p, id);
+                }
+                row.push((ch, id, x, sf.h_advance(id)));
+                x += sf.h_advance(id);
+                prev = Some(id);
+            }
+            if let Some(u) = under {
+                let (a, b) = under_edges(u, 1.0, 1.0, style);
+                for (x0, x1, k) in under_runs(row.iter().map(|g| (g.0, g.2, g.3)), (li, first), inks.as_ref(), [0.0; 2]) {
+                    rect(&mut out, k, [x0, base + a, x1, base + b]);
+                }
+            }
+            for (i, (_, id, x, _)) in row.iter().enumerate() {
+                glyph(&mut out, ink(first + i), *id, &|u, v| [x + u * sf.h_scale_factor(), base - v * sf.v_scale_factor()]);
+            }
+            first += row.len() + 1;
+        }
+        // 下線は字の下に
+        out.sort_by_key(|o| !o.0.0);
+        let color = |c: [f32; 4]| Rgba(c.map(|v| v.round().clamp(0.0, 255.0) as u8));
+        let paint = |k: u16| match inks.as_ref().and_then(|i| i.fills.get((k as usize).wrapping_sub(1))) {
+            None => Paint::Color(Rgba(parse_color(&style.color).unwrap_or([255; 4]))),
+            Some(Fill { color, grad: None }) => Paint::Color(Rgba(*color)),
+            Some(Fill { color: from, grad: Some(g) }) => {
+                let n = g.at[0] * g.at[0] + g.at[1] * g.at[1];
+                if n < 1e-18 {
+                    return Paint::Color(Rgba(*from));
+                }
+                // 割合が 0 の所から 1 の所まで。くり返しの波は、短く区切って
+                let spot = |s: f64| [(s - g.at[2]) * g.at[0] / n, (s - g.at[2]) * g.at[1] / n];
+                let steps = if g.repeat > 0.0 { ((g.repeat * 16.0).ceil() as usize).clamp(8, 400) } else { 1 };
+                let stops = (0..=steps).map(|i| i as f64 / steps as f64).map(|s| { let [x, y] = spot(s); Stop(s, color(mix(*from, g.end, g.share(x, y)))) }).collect();
+                Paint::Gradient(Gradient { kind: GradientKind::Linear, from: spot(0.0), to: spot(1.0), stops, extra: Default::default() })
+            }
+        };
+        let fills = out.into_iter().filter(|o| !o.1.0.is_empty()).map(|((_, k), d)| (d, paint(k))).collect();
+        let down = if style.v_center.is_line() { 0.0 } else { self.ink_offset_xy(text, style, one)? };
+        Ok(Outlines { fills, down })
+    }
+
     /// `render_painted` の画像の、塗りの濃さ（幅, 高さ, 画素ごとの 0〜1）。文字の出し方・消し方の輪郭・粒の行き先に使う（`textshow::GlyphMap`）
     pub(crate) fn fill_of(&mut self, text: &str, style: &TextStyle, xy: [f64; 2], paint: Option<&TextPaint>) -> Result<(usize, usize, Vec<f32>)> {
         let sh = self.shape(text, style, xy, paint.map_or(0.0, |p| p.border.max(0.0)), paint.is_some_and(|p| p.needs_lines()), paint.and_then(|p| p.join))?.1;
@@ -1144,6 +1289,15 @@ fn under_runs(glyphs: impl Iterator<Item = (char, f32, f32)>, (line, first): (us
         r.1 += join[1];
     }
     out
+}
+
+/// 文字の輪郭（`TextRenderer::outlines`）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outlines {
+    /// 形と塗り（下から順）。座標は文字ブロックの中心から（右・下が正。書式の大きさの画素）
+    pub fills: Vec<(lemonteavideo_core::animation::PathData, lemonteavideo_core::animation::Paint)>,
+    /// 見た目で真ん中に置くために、下へずらす量（`TextRenderer::ink_offset_xy`。行の高さで合わせる書式では 0）
+    pub down: f64,
 }
 
 /// 文字のまとまり（`TextRenderer::units`）

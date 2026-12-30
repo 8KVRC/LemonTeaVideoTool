@@ -9,8 +9,9 @@
 //! - `fields`: 値が読めない項目 `{ 名前: 値 }`。保存のときにその項目がなければ戻す（この版で値を入れ直したら、そちらを残す）
 //! - `keyframes`: 知らない名前のキーフレーム `{ 名前: [...] }`（クリップ）
 //! - `nested`: 要素の中の小さな項目にある、知らない項目（`crate::nested`）
-//! - `effects` / `clips` / `tracks` / `timelines` / `media`: 読めない要素 `[[元の位置, 値], ...]`。保存のときに元の位置へ戻す
+//! - `effects` / `clips` / `tracks` / `timelines` / `media` / `animations` とその中（`symbols`・`layers`・`cels`・`items`）: 読めない要素 `[[元の位置, 値], ...]`。保存のときに元の位置へ戻す
 
+use crate::animation::{Animation, AnimLayer, Cel, Item, Symbol};
 use crate::project::{Clip, Media, Project, Sequence, SequenceSettings, Track};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -203,6 +204,25 @@ fn clean(v: &mut Value) -> Vec<String> {
             clean_fields::<Track>(t, &["id", "kind"], &what, notes)
         });
         clean_fields::<Sequence>(s, &["id", "name", "kind", "settings"], &what, notes)
+    });
+    clean_items(p, "animations", tr!("アニメーション"), &mut notes, |a, notes| {
+        clean_items(a, "symbols", tr!("シンボル"), notes, |s, notes| {
+            clean_items(s, "layers", tr!("レイヤー"), notes, |l, notes| {
+                clean_items(l, "cels", tr!("絵"), notes, |c, notes| {
+                    clean_items(c, "items", tr!("絵の中のもの"), notes, |i, notes| {
+                        let what = label(i, tr!("絵の中のもの"));
+                        clean_fields::<Item>(i, &["type", "points", "size", "d", "symbol", "text", "media_id"], &what, notes)
+                    });
+                    clean_fields::<Cel>(c, &["at"], tr!("絵"), notes)
+                });
+                let what = label(l, tr!("レイヤー"));
+                clean_fields::<AnimLayer>(l, &["id"], &what, notes)
+            });
+            let what = label(s, tr!("シンボル"));
+            clean_fields::<Symbol>(s, &["id", "length"], &what, notes)
+        });
+        let what = label(a, tr!("アニメーション"));
+        clean_fields::<Animation>(a, &["id", "width", "height", "frame_rate", "root"], &what, notes)
     });
     clean_items(p, "media", tr!("素材"), &mut notes, |m, notes| {
         let what = label(m, tr!("素材"));

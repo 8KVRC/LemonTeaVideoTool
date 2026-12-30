@@ -68,7 +68,7 @@ fn clap_gain_values_state_and_latency() {
     let path = Path::new("C:/virtual/test.clap");
     clap::register_entry(path, clap_entry()).unwrap();
     let infos = clap::inspect(path).unwrap();
-    assert_eq!(infos.len(), 6);
+    assert_eq!(infos.len(), 8);
     let g = infos.iter().find(|p| p.id == "clap:jp.lemonkaju.test.gain").unwrap();
     assert_eq!(g.kind, Kind::AudioEffect);
     assert_eq!(g.channels, (2, 2));
@@ -459,7 +459,7 @@ fn real_dlls_and_out_of_process_scan() {
     let crash = copy_as(&dll, &dir, "crash.clap");
     let hang = copy_as(&dll, &dir, "hang.clap");
     // DLL を読み込む経路（このプロセス）
-    assert_eq!(scan::inspect(&clap).unwrap().len(), 6);
+    assert_eq!(scan::inspect(&clap).unwrap().len(), 8);
     assert_eq!(scan::inspect(&ofxf).unwrap()[0].params.len(), 5);
     eprintln!("このプロセスで読んだ: {:?}", t_all.elapsed());
     // 探す
@@ -469,7 +469,7 @@ fn real_dlls_and_out_of_process_scan() {
     let exe = Path::new(env!("CARGO_BIN_EXE_lemonteavideo-plugin-scan"));
     let e = scan::inspect_out_of_process(exe, &clap, scan::TIMEOUT);
     assert!(e.error.is_none(), "{:?}", e.error);
-    assert_eq!(e.plugins.len(), 6);
+    assert_eq!(e.plugins.len(), 8);
     assert!(e.size > 0 && e.modified > 0);
     eprintln!("別のプロセスで調べた: {:?}", t_all.elapsed());
     // 落ちる・固まるプラグインでも、このプロセスは続き、エラーの印が付く

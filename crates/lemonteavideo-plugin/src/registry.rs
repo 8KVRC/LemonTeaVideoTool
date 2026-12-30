@@ -237,6 +237,16 @@ impl Catalog {
         v.dedup_by(|a, b| a.id == b.id);
         v
     }
+
+    /// 音声編集で、エフェクトに使えるもの。`whole` なら、ARA2 専用のものも
+    pub fn effects(&self, whole: bool) -> Vec<PluginInfo> {
+        let mut v = self.usable(Kind::AudioEffect);
+        if whole {
+            v.extend(self.usable(Kind::Other).into_iter().filter(PluginInfo::ara_only));
+            v.sort_by_key(|p| p.name.to_lowercase());
+        }
+        v
+    }
 }
 
 static CATALOG: RwLock<Option<Catalog>> = RwLock::new(None);

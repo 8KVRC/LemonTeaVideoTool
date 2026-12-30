@@ -238,3 +238,65 @@ impl StreamDec {
         Ok(false)
     }
 }
+
+/// ファイルの音声を、元のサンプリングレートのまま、最初から最後までチャンネルごとに読む（サンプラーの波形など、短いもの用）
+pub fn decode_file(path: &Path, stream_index: Option<usize>) -> Result<(u32, Vec<Vec<f32>>)> {
+    init();
+    decode_planes(ff::format::input(path)?, stream_index)
+}
+
+/// メモリーの中のファイル（Ogg・WAV・FLAC など）の音声を、`decode_file` と同じように読む
+pub fn decode_memory(data: &[u8]) -> Result<(u32, Vec<Vec<f32>>)> {
+    init();
+    let io = ff::format::context::StreamIo::from_read_seek(std::io::Cursor::new(data.to_vec()))?;
+    decode_planes(ff::format::input_from_stream(io, None, None)?, None)
+}
+
+fn decode_planes(mut ictx: ff::format::context::Input, stream_index: Option<usize>) -> Result<(u32, Vec<Vec<f32>>)> {
+    let none = || MediaError::Other(tr!("音声ストリームがありません").into());
+    let st = match stream_index {
+        Some(i) => ictx.stream(i).ok_or_else(none)?,
+        None => ictx.streams().best(ff::media::Type::Audio).ok_or_else(none)?,
+    };
+    let idx = st.index();
+    let mut dec = crate::open_audio_decoder(&st)?;
+    let rate = dec.rate();
+    let mut out: Vec<Vec<f32>> = vec![Vec::new(); dec.channels().max(1) as usize];
+    let mut frame = ff::frame::Audio::empty();
+    let mut drain = |dec: &mut ff::decoder::Audio| {
+        while dec.receive_frame(&mut frame).is_ok() {
+            push_planes(&frame, &mut out);
+        }
+    };
+    for (s, p) in ictx.packets() {
+        // 壊れたパケットは飛ばす
+        if s.index() == idx && dec.send_packet(&p).is_ok() {
+            drain(&mut dec);
+        }
+    }
+    let _ = dec.send_eof();
+    drain(&mut dec);
+    if let Some(e) = crate::read_error(&ictx) {
+        return Err(e);
+    }
+    Ok((rate, out))
+}
+
+/// フレームのサンプルを -1〜1 の float にして、チャンネルごとに足す
+fn push_planes(f: &ff::frame::Audio, out: &mut [Vec<f32>]) {
+    use ff::format::Sample as S;
+    let (n, ch) = (f.samples(), f.channels().max(1) as usize);
+    let planar = f.is_planar();
+    let (size, conv): (usize, fn(&[u8]) -> f32) = match f.format() {
+        S::U8(_) => (1, |b| (b[0] as f32 - 128.0) / 128.0),
+        S::I16(_) => (2, |b| i16::from_ne_bytes([b[0], b[1]]) as f32 / 32768.0),
+        S::I32(_) => (4, |b| (i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f64 / 2_147_483_648.0) as f32),
+        S::F32(_) => (4, |b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+        S::F64(_) => (8, |b| f64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32),
+        _ => return,
+    };
+    for (c, o) in out.iter_mut().enumerate().take(ch) {
+        let (d, step, off) = if planar { (f.data(c), size, 0) } else { (f.data(0), size * ch, size * c) };
+        o.extend((0..n).filter_map(|i| d.get(i * step + off..i * step + off + size)).map(conv));
+    }
+}

@@ -10,6 +10,7 @@
 //! 標準出力はプロトコル専用。ログは標準エラーへ出す。
 
 mod plugins;
+mod song;
 mod tools;
 
 use serde_json::{Value, json};
@@ -22,6 +23,8 @@ const INSTRUCTIONS: &str = "lemonteavideo (LemonTea Video Tool) はマルチカ�
 画面を使わずにファイルを編集するなら open_project か create_multicam_project で開きます。まず project_summary で構造を確認してください。\
 編集は edit ツールに編集コマンド (JSON) の配列を渡します。変更は save_project で保存するまでファイルに書かれません。\
 get_frame で映像の 1 フレームを画像で見られます (カメラの構図の確認など)。\
+キャラクターや図解などのベクターのアニメーションは、データだけで作れます (書き方は animation_guide、絵を見るのは view_animation)。\
+曲を作る・ミックスする・歌を 1 音ずつ直すときは、音声編集の道具 (connect_song・open_song・create_song から。書き方は song_guide) を使います。曲と動画は別のファイルです。\
 時刻は秒の数値 (12.5)、\"h:mm:ss.fff\"、または分数文字列 (\"601/60\") で指定できます。\
 文字起こし (get_transcript) を読めば、内容に基づいてマーカー・カット・アングル切り替えを提案・実行できます。\
 利用者の求める機能が edit のコマンド・list_effects・list_plugins にないときは、あきらめずに LTV プラグイン (C ABI の DLL。映像のエフェクト・音声の出力・書き出しのあと・素材の読み込み) を作って足せます: \
@@ -54,6 +57,9 @@ fn main() {
             write(&mut stdout, &r);
         }
     }
+    // 音声編集の外部のプラグインを使っていれば、片付けてから終える（DLL の後始末で落ちるものがある）
+    drop(server);
+    lemonteavideo_plugin::live::quit(0, std::time::Duration::from_secs(5));
 }
 
 /// 1 行の要求への返事。まとめた要求（配列）には配列で返す（通知だけなら返さない）
@@ -163,28 +169,52 @@ mod tests {
         write.sort();
         assert_eq!(
             read,
-            ["about", "editor_state", "export_chapters", "get_frame", "get_plugin_source", "get_timeline", "get_transcript", "list_ai_plugins", "list_effects", "list_plugins", "project_summary"]
+            ["about", "animation_guide", "detect_tempo", "editor_state", "export_chapters", "find_song_plugins", "get_animation", "get_frame", "get_plugin_source", "get_song_notes", "get_song_plugin", "get_timeline", "get_transcript", "get_voice_notes", "list_ai_plugins", "list_effects", "list_plugins", "listen_song", "project_summary", "song_guide", "song_summary", "view_animation"]
         );
         assert_eq!(
             write,
             [
                 "add_media",
+                "add_song_plugin",
+                "align_voice",
                 "connect_editor",
+                "connect_song",
                 "create_multicam_project",
+                "create_song",
                 "edit",
+                "edit_song",
+                "edit_voice",
+                "export_html",
+                "export_score",
+                "export_song",
                 "export_subtitles",
                 "export_video",
+                "import_audio",
+                "import_svg",
                 "install_ltv_plugin",
                 "ltv_plugin_sdk",
+                "make_backing",
+                "make_harmony",
+                "normalize_clips",
                 "open_project",
+                "open_song",
+                "play_song",
                 "playback",
                 "redo",
                 "save_project",
+                "save_song",
                 "seek",
                 "select_clips",
+                "set_song_plugin",
+                "split_voice",
                 "transcribe",
+                "transpose_song",
                 "trust_plugin",
-                "undo"
+                "tune_voice",
+                "undo",
+                "undo_song",
+                "write_chords",
+                "write_notes",
             ]
         );
     }

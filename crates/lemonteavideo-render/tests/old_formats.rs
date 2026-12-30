@@ -97,6 +97,7 @@ fn spec(s: &str, out: &Path, args: Vec<String>) -> ExportSpec {
         gpu: None,
         frame_rate: None,
         sdr: false,
+        alpha: Default::default(),
     }
 }
 

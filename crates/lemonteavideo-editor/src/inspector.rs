@@ -184,12 +184,15 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
         }
     }
 
+    // ---- アニメーション ----
+    r = r.and(crate::animation_ui::section(ui, doc, &clip));
+
     // ---- 文字 ----
     if let ClipSource::Text { text, style } = &clip.source {
         ui.label(RichText::new(tr!("文字")).strong());
         // 文字は拡大を使わない（大きさで調整する。`Clip::fold_text_scale`）
         let scale = 1.0;
-        let screen_h = doc.seq().settings.height as f64;
+        let screen_h = doc.seq().settings.flat_frame().1 as f64;
         // 「上」「下」に寄せてあるか: 大きさ・文字・行間などを変えても、端からの距離を保つ
         let edge = text_edge(text, style, scale, screen_h);
         // 編集拡張: キーフレームのある文字の値は再生位置の値を出し、変えるとその時刻にキーフレームを置く
@@ -599,6 +602,32 @@ fn clip_ui(ui: &mut egui::Ui, doc: &mut Doc, clip_id: &str, fp: &mut FontPicker,
     r
 }
 
+/// トランジションの種類の一覧（自作のものも）。押したものを返す
+fn kind_list(ui: &mut egui::Ui, doc: &Doc, audio: bool, cur: Option<TransitionKind>) -> Option<TransitionKind> {
+    let mut new = None;
+    let list: &[(TransitionKind, &str)] = if audio { &TransitionKind::AUDIO } else { &TransitionKind::VIDEO };
+    for (k, name) in list {
+        if [TransitionKind::DECOR[0], TransitionKind::STAGE[0], TransitionKind::FRUIT[0]].contains(k) {
+            ui.separator();
+        }
+        if ui.selectable_label(cur == Some(*k), lemonteavideo_i18n::tr(name)).clicked() {
+            new = Some(*k);
+        }
+    }
+    crate::own_tr::beside(doc.path.as_deref());
+    let own = if audio || doc.seq().settings.vr.is_vr() { Vec::new() } else { crate::own_tr::entries(&doc.editor.project, crate::own_tr::Sort::Transition) };
+    if !own.is_empty() {
+        ui.separator();
+    }
+    for e in own {
+        let k = TransitionKind::Animation(e.name);
+        if ui.selectable_label(cur == Some(k), k.label()).clicked() {
+            new = Some(k);
+        }
+    }
+    new
+}
+
 /// 選択中のトランジション: 長さと削除
 fn transition_ui(ui: &mut egui::Ui, doc: &mut Doc, s: &TrSel) -> Result<(), String> {
     let Some(tr) = doc.transition_of(s) else {
@@ -620,18 +649,16 @@ fn transition_ui(ui: &mut egui::Ui, doc: &mut Doc, s: &TrSel) -> Result<(), Stri
     let mut r = Ok(());
     ui.horizontal(|ui| {
         ui.label(tr!("種類"));
-        let list: &[(TransitionKind, &str)] = if s.audio { &TransitionKind::AUDIO } else { &TransitionKind::VIDEO };
-        let mut kind = tr.kind;
-        egui::ComboBox::from_id_salt("tr-kind").width(180.0).selected_text(kind.label()).show_ui(ui, |ui| {
-            for (k, name) in list {
-                if [TransitionKind::DECOR[0], TransitionKind::STAGE[0], TransitionKind::FRUIT[0]].contains(k) {
-                    ui.separator();
-                }
-                ui.selectable_value(&mut kind, *k, lemonteavideo_i18n::tr(name));
+        let combo = egui::ComboBox::from_id_salt("tr-kind").width(180.0).selected_text(tr.kind.label());
+        let list = |ui: &mut egui::Ui| kind_list(ui, doc, s.audio, Some(tr.kind));
+        let new = if tr.kind.own().is_some() { crate::edit_widgets::combo_beside(ui, tr!("開いて描く"), 180.0, combo, list) } else { combo.show_ui(ui, list) }.inner.flatten();
+        if let Some(k) = new.filter(|k| *k != tr.kind) {
+            r = doc.change_kind(std::slice::from_ref(s), k);
+        }
+        if let Some(id) = tr.kind.own().filter(|id| doc.editor.project.animation(id).is_some()) {
+            if ui.button(tr!("開いて描く")).on_hover_text(tr!("このトランジションのアニメーションを開く (トランジションのダブルクリックでも)")).clicked() {
+                doc.open_animation = Some((id.into(), None));
             }
-        });
-        if kind != tr.kind {
-            r = doc.set_transition(s, Some(doc.with_kind(s, tr, kind)), None);
         }
     });
     ui.label(RichText::new(tr!("エフェクトの一覧からトランジションをドラッグして置き換えることもできます")).small().weak());
@@ -682,18 +709,11 @@ fn transitions_ui(ui: &mut egui::Ui, doc: &mut Doc, sels: &[TrSel]) -> Result<()
                 (true, false) => tr!("映像の種類"),
                 (true, true) => tr!("音声の種類"),
             });
-            let list: &[(TransitionKind, &str)] = if audio { &TransitionKind::AUDIO } else { &TransitionKind::VIDEO };
-            egui::ComboBox::from_id_salt(("tr-kinds", audio)).width(180.0).selected_text(cur.map(|k| k.label()).unwrap_or(tr!("混在"))).show_ui(ui, |ui| {
-                for (k, name) in list {
-                    if [TransitionKind::DECOR[0], TransitionKind::STAGE[0], TransitionKind::FRUIT[0]].contains(k) {
-                        ui.separator();
-                    }
-                    if ui.selectable_label(cur == Some(*k), lemonteavideo_i18n::tr(name)).clicked() {
-                        let new: Vec<(TrSel, Transition)> = now.iter().filter(|(s, _)| s.audio == audio).map(|(s, t)| ((*s).clone(), doc.with_kind(s, *t, *k))).collect();
-                        r = doc.edit_transitions(sels, |s, t| Some(new.iter().find(|n| n.0 == *s).map_or(t, |n| n.1)), None).map(|_| ());
-                    }
-                }
-            });
+            let new = egui::ComboBox::from_id_salt(("tr-kinds", audio)).width(180.0).selected_text(cur.map(|k| k.label()).unwrap_or(tr!("混在"))).show_ui(ui, |ui| kind_list(ui, doc, audio, cur)).inner.flatten();
+            if let Some(k) = new {
+                let own: Vec<TrSel> = now.iter().filter(|(s, _)| s.audio == audio).map(|(s, _)| (*s).clone()).collect();
+                r = doc.change_kind(&own, k);
+            }
         });
     }
     // 長さ: 出すのは一番長いもの。前後のクリップが短くて同じ長さにできないものは、それぞれ入る長さまで
@@ -874,12 +894,14 @@ fn track_ui(ui: &mut egui::Ui, doc: &mut Doc, track_id: &str) -> Result<(), Stri
                 MatteMode::Luma => tr!("輝度"),
                 MatteMode::LumaInverted => tr!("輝度 (反転)"),
                 MatteMode::LumaOnBlack => tr!("輝度 (黒背景の録画)"),
+                MatteMode::LumaPremultiplied => tr!("輝度 (黒背景の書き出し)"),
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut mode, MatteMode::Alpha, tr!("アルファ"));
                 ui.selectable_value(&mut mode, MatteMode::AlphaInverted, tr!("アルファ (反転)"));
                 ui.selectable_value(&mut mode, MatteMode::Luma, tr!("輝度"));
                 ui.selectable_value(&mut mode, MatteMode::LumaInverted, tr!("輝度 (反転)"));
+                ui.selectable_value(&mut mode, MatteMode::LumaPremultiplied, tr!("輝度 (黒背景の書き出し)")).on_hover_text(tr!("編集ソフトで、黒い背景に重ねて書き出した映像 (このアプリの書き出しの「黒い背景に重ねる」など) に使います。半透明の縁の色を、そのまま使います"));
                 ui.selectable_value(&mut mode, MatteMode::LumaOnBlack, tr!("輝度 (黒背景の録画)")).on_hover_text(tr!("黒い背景で録画した映像 (録画・配信ソフトの録画など) に使います。半透明の縁が暗くならないように、黒と混ざる前の色に戻します"));
             });
         }

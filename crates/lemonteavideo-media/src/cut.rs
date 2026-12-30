@@ -22,7 +22,7 @@ pub fn keyframes(path: &Path) -> Result<Vec<f64>> {
     }
     let whole = ictx.duration();
     let mov = ictx.format().name().split(',').any(|n| n == "mov");
-    let st = ictx.streams().best(ff::media::Type::Video).ok_or_else(|| MediaError::Other(tr!("映像ストリームがありません").into()))?;
+    let st = moving(&ictx).ok_or_else(|| MediaError::Other(tr!("映像ストリームがありません").into()))?;
     let tb = st.time_base();
     let tbf = tb.numerator() as f64 / tb.denominator() as f64;
     let origin = crate::container_origin(&ictx);
@@ -103,11 +103,16 @@ pub fn real_start(path: &Path, kfs: &[f64], t: f64) -> f64 {
     read_start(path, kfs, t).or(listed).unwrap_or(t)
 }
 
+/// 映像のトラック（音声のファイルに付いたカバー画像は除く）
+fn moving(i: &ff::format::context::Input) -> Option<ff::format::stream::Stream<'_>> {
+    i.streams().best(ff::media::Type::Video).filter(crate::probe::is_video_track).or_else(|| i.streams().find(crate::probe::is_video_track))
+}
+
 /// `real_start` が、ファイルを読んで確かめるものか（一覧がない・一覧の時刻がずれうる）
 pub fn unsure(path: &Path, kfs: &[f64]) -> bool {
     init();
     let Ok(i) = ff::format::input(path) else { return false };
-    let Some(st) = i.streams().best(ff::media::Type::Video) else { return false };
+    let Some(st) = moving(&i) else { return false };
     // SAFETY: 開いているストリームの項目を読むだけ
     kfs.is_empty() || i.format().name().split(',').any(|n| n == "mov") && unsafe { (*st.parameters().as_ptr()).video_delay } > 0
 }
@@ -118,7 +123,7 @@ fn read_start(path: &Path, kfs: &[f64], t: f64) -> Option<f64> {
     let mut ictx = ff::format::input(path).ok()?;
     let mov = ictx.format().name().split(',').any(|n| n == "mov");
     let (idx, tbf, delayed) = {
-        let st = ictx.streams().best(ff::media::Type::Video)?;
+        let st = moving(&ictx)?;
         let tb = st.time_base();
         // SAFETY: 開いているストリームの項目を読むだけ
         (st.index(), tb.numerator() as f64 / tb.denominator() as f64, unsafe { (*st.parameters().as_ptr()).video_delay } > 0)

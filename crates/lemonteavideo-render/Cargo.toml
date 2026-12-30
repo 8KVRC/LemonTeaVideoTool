@@ -12,6 +12,8 @@ lemonteavideo-core.workspace = true
 lemonteavideo-media.workspace = true
 lemonteavideo-plugin.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rayon = "1"
 ab_glyph = "0.2"
 # フォントの名前 (日本語・英語) とスタイルの読み取り (フォントの一覧。fontdb・ab_glyph と同じ版)
@@ -31,3 +33,4 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Di
 
 [dev-dependencies]
 lemonteavideo-plugin-testkit = { path = "../lemonteavideo-plugin-testkit" }
+png = "0.18"

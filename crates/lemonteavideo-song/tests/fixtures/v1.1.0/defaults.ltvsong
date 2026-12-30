@@ -1,0 +1,182 @@
+{
+  "format": "lemonteavideo.song",
+  "schema_version": 1,
+  "next_id": 20,
+  "settings": {},
+  "cue": {
+    "click": {}
+  },
+  "master": {},
+  "tempo": [
+    {
+      "at": 0,
+      "bpm": 100.0
+    }
+  ],
+  "meter": [
+    {
+      "bar": 0,
+      "num": 3,
+      "den": 4
+    }
+  ],
+  "keys": [
+    {
+      "tonic": 0
+    }
+  ],
+  "chords": [
+    {
+      "at": 0,
+      "len": 3840,
+      "chord": "C"
+    }
+  ],
+  "sections": [
+    {
+      "at": 0,
+      "kind": "verse"
+    }
+  ],
+  "markers": [
+    {
+      "at": 0
+    }
+  ],
+  "media": [
+    {
+      "id": "m1",
+      "path": "D:\\rec\\歌.wav"
+    }
+  ],
+  "cover": {
+    "path": "D:\\rec\\cover.png"
+  },
+  "ara": [
+    {
+      "archive": "x",
+      "data": "AA=="
+    }
+  ],
+  "tracks": [
+    {
+      "id": "t1"
+    },
+    {
+      "id": "t2",
+      "source": {
+        "type": "gm"
+      },
+      "clips": [
+        {
+          "id": "c1",
+          "at": 0,
+          "notes": {
+            "len": 3840
+          },
+          "made": {
+            "style": "pop",
+            "part": "bass"
+          }
+        }
+      ]
+    },
+    {
+      "id": "t3",
+      "source": {
+        "type": "file",
+        "path": "D:\\rec\\guitar.sf2"
+      }
+    },
+    {
+      "id": "t4",
+      "source": {
+        "type": "synth",
+        "preset": "bell"
+      }
+    },
+    {
+      "id": "t5",
+      "source": {
+        "type": "plugin",
+        "plugin": {
+          "id": "clap:inst"
+        }
+      }
+    },
+    {
+      "id": "t6",
+      "kind": "audio",
+      "mic": {},
+      "clips": [
+        {
+          "id": "c2",
+          "at": 0,
+          "audio": {
+            "media": "m1",
+            "secs": 2.0,
+            "voice": {
+              "notes": [
+                {
+                  "id": 1,
+                  "from": 0.0,
+                  "to": 1.0,
+                  "found": 60.0,
+                  "pitch": 60.0
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "c3",
+          "at": 15360,
+          "audio": {
+            "media": "m1",
+            "secs": 2.0,
+            "takes": [
+              {
+                "media": "m1",
+                "base": 0.0
+              },
+              {
+                "media": "m1",
+                "base": 5.0
+              }
+            ]
+          }
+        }
+      ],
+      "channel": {
+        "inserts": [
+          {
+            "id": 1,
+            "kind": "eq"
+          },
+          {
+            "id": 2,
+            "plugin": {
+              "id": "clap:fx"
+            }
+          }
+        ],
+        "sends": [
+          {
+            "to": "t7"
+          }
+        ]
+      },
+      "lanes": [
+        {
+          "param": "gain"
+        }
+      ]
+    },
+    {
+      "id": "t7",
+      "kind": "bus"
+    }
+  ],
+  "app_version": "1.1.0",
+  "min_app_version": "1.1.0"
+}

@@ -10,8 +10,9 @@ use crate::{AudioEffect, Format, Kind, ParamInfo, ParamKind, PluginInfo, Result}
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// 読み込んだ CLAP の DLL
 #[derive(Clone, Copy)]
@@ -64,7 +65,16 @@ fn module(path: &Path) -> Result<Entry> {
 // ---------------------------------------------------------------------------
 
 /// インスタンスごとのホストの情報（`clap_host::host_data`）
+#[derive(Default)]
 pub(crate) struct HostShared {
+    /// 音声編集の実体（`crate::live`）: スレッドの役を正しく答え、頼まれたことは「メインのスレッド」を起こして応える
+    pub live: bool,
+    /// 値のやり取り（params.flush）を求めた
+    pub flush: AtomicBool,
+    /// 画面でつかんでいるつまみの数
+    pub held: AtomicI32,
+    /// タイマー（番号, 間隔, 次の時刻）
+    pub timers: Mutex<Vec<(clap_id, Duration, Instant)>>,
     /// プラグインが状態が変わったと知らせた（画面で値を変えたなど）
     pub dirty: AtomicBool,
     /// 画面が閉じた
@@ -81,7 +91,7 @@ pub(crate) struct HostShared {
     pub resize: Mutex<Option<(u32, u32)>>,
 }
 
-unsafe extern "C" fn h_get_extension(_h: *const clap_host, id: *const c_char) -> *const c_void {
+unsafe extern "C" fn h_get_extension(h: *const clap_host, id: *const c_char) -> *const c_void {
     let id = unsafe { CStr::from_ptr(id) }.to_bytes_with_nul();
     if id == CLAP_EXT_LOG {
         &H_LOG as *const _ as *const c_void
@@ -97,6 +107,15 @@ unsafe extern "C" fn h_get_extension(_h: *const clap_host, id: *const c_char) ->
         &H_GUI as *const _ as *const c_void
     } else if id == CLAP_EXT_SURROUND || id == CLAP_EXT_SURROUND_COMPAT {
         &H_SURROUND as *const _ as *const c_void
+    } else if shared(h).is_none_or(|s| !s.live) {
+        // ここから下は、音声編集の実体だけが応える
+        std::ptr::null()
+    } else if id == CLAP_EXT_NOTE_PORTS {
+        &H_NOTES as *const _ as *const c_void
+    } else if id == CLAP_EXT_TIMER_SUPPORT {
+        &H_TIMERS as *const _ as *const c_void
+    } else if id == CLAP_EXT_TAIL {
+        &H_TAIL as *const _ as *const c_void
     } else {
         std::ptr::null()
     }
@@ -129,7 +148,44 @@ unsafe extern "C" fn h_params_rescan(h: *const clap_host, f: u32) {
 unsafe extern "C" fn h_request_callback(h: *const clap_host) {
     if let Some(s) = shared(h) {
         s.callback.store(true, Ordering::Release);
+        if s.live {
+            crate::live::poke();
+        }
     }
+}
+unsafe extern "C" fn h_request_flush(h: *const clap_host) {
+    if let Some(s) = shared(h) {
+        s.flush.store(true, Ordering::Release);
+    }
+}
+unsafe extern "C" fn h_is_main(h: *const clap_host) -> bool {
+    shared(h).is_none_or(|s| !s.live) || crate::live::on_main()
+}
+unsafe extern "C" fn h_is_audio(h: *const clap_host) -> bool {
+    shared(h).is_none_or(|s| !s.live) || crate::live::on_audio()
+}
+unsafe extern "C" fn h_dialects(_h: *const clap_host) -> u32 {
+    CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI
+}
+/// 音符のポートが変わった: 作り直して読み直す
+unsafe extern "C" fn h_notes_rescan(h: *const clap_host, _f: u32) {
+    unsafe { h_request_restart(h) };
+}
+unsafe extern "C" fn h_register_timer(h: *const clap_host, ms: u32, id: *mut clap_id) -> bool {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let Some(s) = shared(h).filter(|_| !id.is_null()) else { return false };
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let every = Duration::from_millis(ms.max(10) as u64);
+    s.timers.lock().unwrap().push((n, every, Instant::now() + every));
+    unsafe { *id = n };
+    true
+}
+unsafe extern "C" fn h_unregister_timer(h: *const clap_host, id: clap_id) -> bool {
+    let Some(s) = shared(h) else { return false };
+    let mut t = s.timers.lock().unwrap();
+    let n = t.len();
+    t.retain(|x| x.0 != id);
+    t.len() != n
 }
 unsafe extern "C" fn h_params_clear(_h: *const clap_host, _id: clap_id, _f: u32) {}
 unsafe extern "C" fn h_mark_dirty(h: *const clap_host) {
@@ -158,10 +214,13 @@ unsafe extern "C" fn h_gui_closed(h: *const clap_host, _destroyed: bool) {
 }
 
 static H_LOG: clap_host_log = clap_host_log { log: Some(h_log) };
-static H_PARAMS: clap_host_params = clap_host_params { rescan: Some(h_params_rescan), clear: Some(h_params_clear), request_flush: Some(h_noop) };
+static H_PARAMS: clap_host_params = clap_host_params { rescan: Some(h_params_rescan), clear: Some(h_params_clear), request_flush: Some(h_request_flush) };
 static H_STATE: clap_host_state = clap_host_state { mark_dirty: Some(h_mark_dirty) };
 static H_LATENCY: clap_host_latency = clap_host_latency { changed: Some(h_latency_changed) };
-static H_THREAD: clap_host_thread_check = clap_host_thread_check { is_main_thread: Some(h_true), is_audio_thread: Some(h_true) };
+static H_THREAD: clap_host_thread_check = clap_host_thread_check { is_main_thread: Some(h_is_main), is_audio_thread: Some(h_is_audio) };
+static H_NOTES: clap_host_note_ports = clap_host_note_ports { supported_dialects: Some(h_dialects), rescan: Some(h_notes_rescan) };
+static H_TIMERS: clap_host_timer_support = clap_host_timer_support { register_timer: Some(h_register_timer), unregister_timer: Some(h_unregister_timer) };
+static H_TAIL: clap_host_tail = clap_host_tail { changed: Some(h_noop) };
 /// チャンネルの位置は作るときに読むので、変わった知らせは使わない
 static H_SURROUND: clap_host_surround = clap_host_surround { changed: Some(h_noop) };
 static H_GUI: clap_host_gui = clap_host_gui { resize_hints_changed: Some(h_noop), request_resize: Some(h_request_resize), request_show: Some(h_true), request_hide: Some(h_true), closed: Some(h_gui_closed) };
@@ -211,15 +270,23 @@ pub(crate) struct Instance {
     pub surround: Option<&'static clap_plugin_surround>,
     pub configurable: Option<&'static clap_plugin_configurable_audio_ports>,
     pub ports_config: Option<&'static clap_plugin_audio_ports_config>,
+    pub notes: Option<&'static clap_plugin_note_ports>,
+    pub render: Option<&'static clap_plugin_render>,
+    pub timers: Option<&'static clap_plugin_timer_support>,
 }
 
 unsafe impl Send for Instance {}
 
 impl Instance {
     pub fn new(path: &Path, id: &str) -> Result<Instance> {
+        Self::make(path, id, false)
+    }
+
+    /// `live` は、音声編集の実体（作る・壊すのは、`crate::live` の「メインのスレッド」で）
+    pub fn make(path: &Path, id: &str, live: bool) -> Result<Instance> {
         let e = module(path)?;
         let f = unsafe { &*e.1 };
-        let shared = Box::new(HostShared { dirty: AtomicBool::new(false), gui_closed: AtomicBool::new(false), restart: AtomicBool::new(false), callback: AtomicBool::new(false), out_values: Mutex::default(), watch: AtomicBool::new(false), resize: Mutex::new(None) });
+        let shared = Box::new(HostShared { live, watch: AtomicBool::new(live), ..Default::default() });
         let host = make_host(&*shared);
         let cid = CString::new(id).unwrap_or_default();
         let create = f.create_plugin.ok_or(tr!("create_plugin がありません"))?;
@@ -251,6 +318,9 @@ impl Instance {
             surround: unsafe { (ext2(CLAP_EXT_SURROUND, CLAP_EXT_SURROUND_COMPAT) as *const clap_plugin_surround).as_ref() },
             configurable: unsafe { (ext2(CLAP_EXT_CONFIGURABLE_AUDIO_PORTS, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT) as *const clap_plugin_configurable_audio_ports).as_ref() },
             ports_config: unsafe { (ext(CLAP_EXT_AUDIO_PORTS_CONFIG) as *const clap_plugin_audio_ports_config).as_ref() },
+            notes: unsafe { (ext(CLAP_EXT_NOTE_PORTS) as *const clap_plugin_note_ports).as_ref() },
+            render: unsafe { (ext(CLAP_EXT_RENDER) as *const clap_plugin_render).as_ref() },
+            timers: unsafe { (ext(CLAP_EXT_TIMER_SUPPORT) as *const clap_plugin_timer_support).as_ref() },
             shared,
             _host: host,
         })
@@ -320,6 +390,14 @@ impl Instance {
         unsafe { f(self.p, id, v, buf.as_mut_ptr(), 256) }.then(|| crate::fixed_str(&buf))
     }
 
+    /// 文字 → 値
+    pub fn value_of(&self, id: clap_id, text: &str) -> Option<f64> {
+        let f = self.params?.text_to_value?;
+        let t = CString::new(text).ok()?;
+        let mut v = 0.0;
+        unsafe { f(self.p, id, t.as_ptr(), &mut v) }.then_some(v)
+    }
+
     pub fn get_value(&self, id: clap_id) -> Option<f64> {
         let f = self.params?.get_value?;
         let mut v = 0.0;
@@ -342,13 +420,25 @@ impl Instance {
 
     /// 入力・出力のポートごとのチャンネル数（サイドチェインなども。ポートの拡張がなければステレオ 1 つ）
     fn port_channels(&self, is_input: bool) -> Vec<usize> {
-        let Some((count, get)) = self.ports.and_then(|ap| Some((ap.count?, ap.get?))) else { return vec![2] };
+        self.port_list(is_input).into_iter().map(|p| p.0).collect()
+    }
+
+    /// 入力・出力のポートごとの、チャンネル数と印（`CLAP_AUDIO_PORT_*`）
+    pub fn port_list(&self, is_input: bool) -> Vec<(usize, u32)> {
+        let Some((count, get)) = self.ports.and_then(|ap| Some((ap.count?, ap.get?))) else { return vec![(2, CLAP_AUDIO_PORT_IS_MAIN)] };
         (0..unsafe { count(self.p, is_input) })
             .map(|i| {
                 let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
-                if unsafe { get(self.p, i, is_input, &mut info) } { info.channel_count as usize } else { 0 }
+                if unsafe { get(self.p, i, is_input, &mut info) } { (info.channel_count as usize, info.flags) } else { (0, 0) }
             })
             .collect()
+    }
+
+    /// 音符の入力のポートの、受け付ける方式（`CLAP_NOTE_DIALECT_*`。なければ 0）
+    pub fn note_dialects(&self) -> u32 {
+        let Some((count, get)) = self.notes.and_then(|n| Some((n.count?, n.get?))) else { return 0 };
+        let mut info: clap_note_port_info = unsafe { std::mem::zeroed() };
+        if unsafe { count(self.p, true) } > 0 && unsafe { get(self.p, 0, true, &mut info) } { info.supported_dialects } else { 0 }
     }
 
     /// メインのポート（0 番）の種類（"stereo"・"surround" など）
@@ -447,6 +537,16 @@ impl Instance {
         unsafe { flush(self.p, &inp, &out) };
     }
 
+    /// 時刻の来たタイマーを鳴らす
+    pub fn run_timers(&self) {
+        let Some(f) = self.timers.and_then(|t| t.on_timer) else { return };
+        let now = Instant::now();
+        let due: Vec<clap_id> = self.shared.timers.lock().unwrap().iter_mut().filter(|t| t.2 <= now).map(|t| { t.2 = now + t.1; t.0 }).collect();
+        for id in due {
+            unsafe { f(self.p, id) };
+        }
+    }
+
     /// 求められていれば on_main_thread を呼ぶ（画面のスレッドから）
     pub fn on_main_thread(&self) {
         if self.shared.callback.swap(false, Ordering::AcqRel)
@@ -501,7 +601,7 @@ unsafe extern "C" fn ev_get(l: *const clap_input_events, i: u32) -> *const clap_
 }
 
 /// プラグインからの出力のイベント。画面用のインスタンスなら、変わった値を覚える（`l.ctx` は `HostShared`）
-unsafe extern "C" fn ev_push(l: *const clap_output_events, e: *const clap_event_header) -> bool {
+pub(crate) unsafe extern "C" fn ev_push(l: *const clap_output_events, e: *const clap_event_header) -> bool {
     let (Some(l), Some(h)) = (unsafe { l.as_ref() }, unsafe { e.as_ref() }) else { return false };
     if let Some(s) = unsafe { (l.ctx as *const HostShared).as_ref() }
         && s.watch.load(Ordering::Acquire)
@@ -510,6 +610,19 @@ unsafe extern "C" fn ev_push(l: *const clap_output_events, e: *const clap_event_
     {
         let v = unsafe { &*(e as *const clap_event_param_value) };
         s.out_values.lock().unwrap().insert(v.param_id, v.value);
+    }
+    if let Some(s) = unsafe { (l.ctx as *const HostShared).as_ref() }
+        && s.live
+        && h.space_id == CLAP_CORE_EVENT_SPACE_ID
+    {
+        match h.ty {
+            CLAP_EVENT_PARAM_GESTURE_BEGIN => _ = s.held.fetch_add(1, Ordering::AcqRel),
+            CLAP_EVENT_PARAM_GESTURE_END => {
+                s.held.fetch_sub(1, Ordering::AcqRel);
+                s.dirty.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
     }
     true
 }
@@ -550,7 +663,11 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
                 k += 1;
             }
         }
-        let kind = if features.iter().any(|f| f == "instrument") {
+        // ARA2 専用のものは、ふつうのエフェクトとしては動かない
+        let only = features.iter().any(|f| f == "ara:required");
+        let kind = if only {
+            Kind::Other
+        } else if features.iter().any(|f| f == "instrument") {
             Kind::Instrument
         } else if features.iter().any(|f| f == "audio-effect" || f == "analyzer") {
             Kind::AudioEffect
@@ -571,6 +688,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
             has_gui: false,
             channels: (0, 0),
             latency: 0,
+            ara: false,
             details: vec![(nt!("機能").into(), features.join(", ")), (nt!("CLAP の版").into(), format!("{}.{}.{}", d.clap_version.major, d.clap_version.minor, d.clap_version.revision))],
             file_params: Vec::new(), language: String::new(), translations: Default::default(),
         };
@@ -578,6 +696,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
             Ok(inst) => {
                 info.params = inst.param_infos().into_iter().map(|(_, p)| p).collect();
                 info.channels = inst.main_channels();
+                info.ara = crate::live::ara::Factory::clap(&inst).is_some();
                 info.has_gui = inst.gui.and_then(|g| g.is_api_supported).is_some_and(|f| unsafe { f(inst.p, CLAP_WINDOW_API_WIN32.as_ptr() as *const c_char, false) });
                 if let Some(act) = inst.pl().activate
                     && unsafe { act(inst.p, 48000.0, 1, 4096) }
@@ -587,7 +706,7 @@ pub fn inspect(path: &Path) -> Result<Vec<PluginInfo>> {
                         unsafe { de(inst.p) };
                     }
                 }
-                if info.kind == Kind::Other && info.channels.0 > 0 && info.channels.1 > 0 {
+                if info.kind == Kind::Other && !only && info.channels.0 > 0 && info.channels.1 > 0 {
                     info.kind = Kind::AudioEffect;
                 }
             }

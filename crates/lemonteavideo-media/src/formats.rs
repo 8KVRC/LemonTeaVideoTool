@@ -2,7 +2,7 @@
 //! コンテナと映像と音声の決まった組み合わせ (`Combo`。「小さくして保存」「どこでも再生」と、書き出しの web・legacy)。
 //! 映像の形式は `codecs`。どちらか片方だけを変えない。
 
-use crate::codecs::{self, Codec};
+use crate::codecs::{self, Codec, Quality};
 use crate::cut::StreamInfo;
 use lemonteavideo_core::Rational;
 
@@ -425,6 +425,8 @@ pub fn allowed(list: Option<&[&str]>, codec: &str) -> bool {
 pub enum Combo {
     /// WebM の AV1 と Opus。将来、AV2 を使いやすい環境になったら、AV2 のものを足す
     Webm,
+    /// WebM の VP9 と Opus。AV1 を GPU で作れない古い PC 向け (QSV か CPU で作る)
+    Vp9,
     /// MP4 の H.264 (High プロファイル) と AAC
     Mp4,
     /// AVI の MPEG-4 Part 2 と MP3
@@ -435,24 +437,31 @@ pub enum Combo {
 
 impl Combo {
     /// web で選べるもの
-    pub const WEB: [Combo; 1] = [Combo::Webm];
+    pub const WEB: [Combo; 2] = [Combo::Webm, Combo::Vp9];
     /// legacy で選べるもの (新しいものから)
     pub const LEGACY: [Combo; 3] = [Combo::Mp4, Combo::Avi, Combo::Mpg];
 
-    /// 設定ファイル・コマンドラインでの名前 (コンテナの拡張子)
+    /// 設定ファイル・コマンドラインでの名前 (コンテナの拡張子。同じ拡張子の 2 つ目は、映像の形式の名前)
     pub fn id(self) -> &'static str {
         match self {
             Combo::Webm => "webm",
+            Combo::Vp9 => "vp9",
             Combo::Mp4 => "mp4",
             Combo::Avi => "avi",
             Combo::Mpg => "mpg",
         }
     }
 
+    /// 出力の拡張子
+    pub fn ext(self) -> &'static str {
+        if self == Combo::Vp9 { "webm" } else { self.id() }
+    }
+
     /// 画面に出す名前。年は、規格が決まったとき (2005 年は、H.264 の High プロファイル)。並べたときにそろうように、先頭に書く
     pub fn label(self) -> &'static str {
         match self {
-            Combo::Webm => "WebM (AV1 + Opus)",
+            Combo::Webm => tr!("2018 年～: WebM (AV1 + Opus)"),
+            Combo::Vp9 => tr!("2013 年～: WebM (VP9 + Opus)"),
             Combo::Mp4 => tr!("2005 年～: MP4 (H.264 + AAC)"),
             Combo::Avi => tr!("1999 年～: AVI (MPEG-4 Part 2 + MP3)"),
             Combo::Mpg => tr!("1993 年～: MPG (MPEG-1 + MP2)"),
@@ -462,7 +471,7 @@ impl Combo {
     /// 選べる、いちばん大きい解像度の、呼び名の枠 (16:9 の横長)。実際の大きさは `frame` にも収める
     pub fn most(self) -> Option<(u32, u32)> {
         match self {
-            Combo::Webm => None,
+            Combo::Webm | Combo::Vp9 => None,
             Combo::Mp4 => Some((1920, 1080)),
             Combo::Avi => Some((854, 480)),
             Combo::Mpg => Some((426, 240)),
@@ -474,7 +483,7 @@ impl Combo {
     /// MPG は、MPEG-1 で、どの機器でも再生できると決められている範囲 (1990 年代の機器やソフトは、ここまでしか再生できないものが多い)
     pub fn frame(self) -> Option<(u32, u32)> {
         match self {
-            Combo::Webm | Combo::Mp4 => None,
+            Combo::Webm | Combo::Vp9 | Combo::Mp4 => None,
             Combo::Avi => Some((720, 480)),
             Combo::Mpg => Some((352, 240)),
         }
@@ -515,9 +524,21 @@ impl Combo {
         }
     }
 
+    /// 画質の値 (`codec` の目盛り)。web の VP9 は、web の AV1 と同じ見た目 (VMAF) になる値 (カスタムの VP9 の「標準」は、もっときれい)。
+    /// 録画 3 本の 2K の平均: AV1 が 96.7・95.8・93.0、VP9 (QSV) が 96.6・95.7・93.3
+    pub fn quality(self, q: Quality) -> u32 {
+        match (self, q) {
+            (Combo::Vp9, Quality::Fine) => 19,
+            (Combo::Vp9, Quality::Standard) => 25,
+            (Combo::Vp9, Quality::Small) => 35,
+            _ => self.codec().quality(q),
+        }
+    }
+
     pub fn codec(self) -> Codec {
         match self {
             Combo::Webm => Codec::Av1,
+            Combo::Vp9 => Codec::Vp9,
             Combo::Mp4 => Codec::H264,
             Combo::Avi => Codec::Mpeg4,
             Combo::Mpg => Codec::Mpeg1,
@@ -527,7 +548,7 @@ impl Combo {
     /// 音声の形式と、作り直さずに入れてよいもの
     pub fn sound(self) -> (AudioFormat, &'static [&'static str]) {
         match self {
-            Combo::Webm => (AudioFormat::Opus, &["opus", "vorbis"]),
+            Combo::Webm | Combo::Vp9 => (AudioFormat::Opus, &["opus", "vorbis"]),
             Combo::Mp4 => (AudioFormat::Aac, &["aac", "mp3"]),
             Combo::Avi => (AudioFormat::Mp3, &["mp3"]),
             Combo::Mpg => (AudioFormat::Mp2, &["mp2"]),
@@ -539,6 +560,7 @@ impl Combo {
         match self {
             Combo::Avi => Some(tr!("2000 年ごろの機器でも再生できるように、480 の 30 fps までにします")),
             Combo::Mpg => Some(tr!("1990 年代の機器でも再生できるように、240 の 30 fps までにします")),
+            Combo::Vp9 => Some(tr!("AV1 を GPU で作れない古い PC 向けです。同じくらいの画質で、AV1 より 1〜3 割ほど大きくなります")),
             Combo::Mp4 | Combo::Webm => None,
         }
     }
@@ -548,7 +570,7 @@ impl Combo {
         match self {
             Combo::Avi => tr!("AVI は、2000 年ごろの機器でも再生できるように 480 までです"),
             Combo::Mpg => tr!("MPG は、1990 年代の機器でも再生できるように 240 までです"),
-            Combo::Mp4 | Combo::Webm => tr!("legacy は、古い機器でも再生できるように 2K までです"),
+            Combo::Mp4 | Combo::Webm | Combo::Vp9 => tr!("legacy は、古い機器でも再生できるように 2K までです"),
         }
     }
 

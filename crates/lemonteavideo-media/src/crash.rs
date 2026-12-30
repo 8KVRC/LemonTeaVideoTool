@@ -177,7 +177,7 @@ pub fn mark_seen() {
 }
 
 /// (ファイル名に使う日時 20261218-153012, 読む日時 2026-12-18 15:30:12)
-fn now() -> (String, String) {
+pub(crate) fn now() -> (String, String) {
     #[cfg(windows)]
     {
         let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };

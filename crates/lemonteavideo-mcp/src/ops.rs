@@ -135,6 +135,7 @@ pub fn call(editor: &mut Editor, location: &str, name: &str, a: &Value) -> Resul
         "export_chapters" => export_chapters(&editor.project, a)?,
         "list_effects" => list_effects(),
         "list_plugins" => list_plugins(),
+        "get_animation" => crate::animation::get(&editor.project, a)?,
         _ => return Ok(None),
     }))
 }
@@ -253,8 +254,8 @@ pub fn add_media(editor: &mut Editor, a: &Value) -> Result<String> {
         lemonteavideo_media::large::check_media(&p, &info).map_err(|e| anyhow!("{e} (どのファイルも登録していません)"))?;
         let proxy = io::find_conventional_proxy(&p).map(|px| lemonteavideo_core::ProxyRef { path: px.to_string_lossy().into_owned(), relative_path: None, home_path: None, origin: lemonteavideo_core::ProxyOrigin::Auto, source_fx: None, alpha: lemonteavideo_media::proxy::carries_alpha(Some(&info), &px) });
         let desc = match &info.video {
-            Some(v) if v.still => format!("画像 {}x{}{}", v.width, v.height, if v.alpha.is_some() { " 透過あり" } else { "" }),
-            Some(v) => format!("動画 {}x{} 長さ {}", v.width, v.height, hms(info.duration)),
+            Some(v) if v.still => format!("画像 {}x{}{}", v.upright().width, v.upright().height, if v.alpha.is_some() { " 透過あり" } else { "" }),
+            Some(v) => format!("動画 {}x{} 長さ {}", v.upright().width, v.upright().height, hms(info.duration)),
             None => format!("音声 長さ {}", hms(info.duration)),
         };
         cmds.push(Command::AddMedia { path: p.to_string_lossy().into_owned(), info: Some(info), proxy, fingerprint: io::fingerprint(&p).ok() });
@@ -316,6 +317,12 @@ pub fn summary(editor: &Editor, location: &str) -> Result<String> {
         }
         if !sq.markers.is_empty() {
             writeln!(t, "    マーカー {} 個", sq.markers.len())?;
+        }
+    }
+    if !p.animations.is_empty() {
+        writeln!(t, "\nアニメーション (ベクター。中身は get_animation、絵は view_animation):")?;
+        for an in &p.animations {
+            writeln!(t, "  {}", crate::animation::summary(an))?;
         }
     }
     if !p.transcripts.is_empty() {
@@ -397,6 +404,9 @@ fn plugins_text(list: &[lemonteavideo_core::PluginEffect]) -> String {
 
 /// トランジションの種類の名前 (入力と同じ snake_case)
 fn transition_key(k: lemonteavideo_core::TransitionKind) -> String {
+    if let Some(id) = k.own() {
+        return format!("自作 {id}");
+    }
     serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| format!("{k:?}"))
 }
 
@@ -476,6 +486,12 @@ pub fn get_timeline(p: &Project, a: &Value) -> Result<String> {
                     let an = angle_id.as_deref().and_then(|aid| p.sequence(timeline_id).and_then(|m| m.angle(aid)));
                     format!("{timeline_id} アングル {} \"{}\" 音声 {}", angle_id.as_deref().unwrap_or("-"), an.map(|x| x.name).unwrap_or_default(), serde_json::to_string(audio_mode)?)
                 }
+                ClipSource::Animation { animation_id, play, snap_frames } => format!(
+                    "アニメーション {animation_id} \"{}\" play {}{}",
+                    p.animation(animation_id).map_or("", |a| a.name.as_str()),
+                    if play.is_loop() { "loop" } else { "once" },
+                    if *snap_frames { " snap_frames" } else { "" }
+                ),
                 ClipSource::Text { text, style } => format!("文字 \"{}\" 書式 {}", text.replace('\n', " / "), serde_json::to_string(style)?),
             };
             let mut extra = String::new();
@@ -543,10 +559,12 @@ pub fn get_timeline(p: &Project, a: &Value) -> Result<String> {
                 let vals: Vec<String> = e
                     .kind
                     .value_names()
+                    .filter(|n| e.uses(n))
                     .map(|n| match lemonteavideo_core::effects::key_spec(n).map(|k| k.kind) {
                         Some(lemonteavideo_core::effects::ValueKind::Color) => format!("{n}={}", e.hex(n)),
                         _ => format!("{n}={}", e.get(n)),
                     })
+                    .chain(["own_in", "own_out"].iter().zip(e.own).filter_map(|(k, o)| Some(format!("{k}={}", o?.as_str()))))
                     .collect();
                 extra += &format!(" エフェクト #{} {}{} ({})", e.id, e.kind.key(), if e.off { " (止めている)" } else { "" }, vals.join(" "));
             }
@@ -839,6 +857,7 @@ pub fn edit_result(project: &Project, parsed: &[Command], r: std::result::Result
                     writeln!(out, "{}: OK 作成 {}", i + 1, r.created.join(", "))?;
                 }
             }
+            out += crate::animation::edited_notes(project, parsed).trim_start();
             Ok(out)
         }
         Err(e) => {
@@ -1014,7 +1033,13 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
     let preset = opt_s(a, "preset").unwrap_or("master");
     let pr = lemonteavideo_render::presets::find(preset).with_context(|| format!("プリセット {preset} がありません (master / legacy / web / draft / wav)"))?;
     // 形式 (画面の「種類」)
-    let pr = opt_s(a, "format").map_or(Ok(pr), |f| lemonteavideo_render::presets::variant_by_name(pr, f)).map_err(|e| anyhow::anyhow!("format: {e}"))?;
+    let master = opt_s(a, "format").filter(|_| preset == "master").map(lemonteavideo_media::master::Master::by_id).transpose().map_err(|e| anyhow::anyhow!("format: {e}"))?;
+    let pr = opt_s(a, "format").filter(|_| master.is_none()).map_or(Ok(pr), |f| lemonteavideo_render::presets::variant_by_name(pr, f)).map_err(|e| anyhow::anyhow!("format: {e}"))?;
+    use lemonteavideo_media::master::Alpha;
+    let alpha = opt_s(a, "alpha").map_or(Ok(Alpha::Black), Alpha::by_id).map_err(|e| anyhow::anyhow!("alpha: {e}"))?;
+    if alpha != Alpha::Black && preset != "master" {
+        bail!("alpha は preset master だけで使えます");
+    }
     let mut encoder_args = export_encoder_args(pr);
     // 音声の PCM の深度 (master・wav。画面の「音声」と同じ選択肢)
     if let Some(ac) = opt_s(a, "audio_codec") {
@@ -1023,6 +1048,9 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
             format!("audio_codec {ac} はプリセット {preset} では選べません ({})", opts.iter().map(|o| o.1).collect::<Vec<_>>().join(" / "))
         })?;
         encoder_args = lemonteavideo_render::presets::build_with(pr, lemonteavideo_render::presets::Backend::Nvenc, None, Some(c), extra);
+    }
+    if let Some(m) = master {
+        encoder_args = m.apply(&encoder_args, alpha == Alpha::Inside);
     }
     let audio_only = lemonteavideo_render::presets::is_audio_only(pr);
     // 音声なし (画面の「音声なし」と同じ)
@@ -1062,6 +1090,10 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
     let bit_depth = a.get("bit_depth").and_then(Value::as_u64).and_then(|b| lemonteavideo_core::BitDepth::from_bits(b as u32));
     let (chroma, bit_depth) = lemonteavideo_render::finish::default_color(Some(pr), chroma, bit_depth);
     let output = export_target(p, a)?;
+    if alpha.is_matte() {
+        // 一緒に作るアルファマットも、黙って上書きしない
+        check_target(p, &io::alpha_matte_path(&output), opt_bool(a, "overwrite"))?;
+    }
     let spec = lemonteavideo_render::ExportSpec {
         timeline_id: seq_id.to_string(),
         output: output.clone(),
@@ -1085,10 +1117,51 @@ pub fn export_video(p: &Project, a: &Value) -> Result<String> {
         gpu: if opt_bool(a, "cpu_compose") || audio_only { None } else { lemonteavideo_render::gpu::Gpu::headless().ok() },
         frame_rate,
         sdr: pr.id == "legacy",
+        alpha,
     };
     let t0 = std::time::Instant::now();
     let r = lemonteavideo_render::export(p, &spec, |_| {})?;
     Ok(r.summary(&output, t0.elapsed().as_secs_f64()))
+}
+
+/// アニメーション・タイムラインを、ブラウザーで見られるページのフォルダに書き出す
+pub fn export_html(p: &Project, a: &Value) -> Result<String> {
+    use lemonteavideo_core::animation::AnimationKind;
+    use lemonteavideo_render::html::{HtmlSpec, HtmlTarget, export_html, is_ours, merge_settings};
+    let target = match (opt_s(a, "animation_id"), opt_s(a, "timeline_id")) {
+        (Some(id), None) => {
+            let an = p.animation(id).with_context(|| format!("アニメーション {id} がありません"))?;
+            if an.kind != AnimationKind::Animation {
+                bail!("{id} は自作のトランジションか文字の出し方なので、それだけでは書き出せません。クリップに付けて、timeline_id で書き出してください");
+            }
+            HtmlTarget::Animation(id.into())
+        }
+        (None, Some(id)) => {
+            p.sequence(id).with_context(|| format!("タイムライン・グループ {id} がありません"))?;
+            HtmlTarget::Timeline(id.into())
+        }
+        _ => bail!("animation_id か timeline_id のどちらか 1 つを指定してください"),
+    };
+    let dir = PathBuf::from(s(a, "output")?);
+    if !dir.is_absolute() {
+        bail!("{} は絶対パスで指定してください", dir.display());
+    }
+    if dir.is_file() {
+        bail!("{} はファイルです。output にはフォルダを指定してください", dir.display());
+    }
+    if is_ours(&dir) && !opt_bool(a, "overwrite") {
+        bail!("{} には、前に書き出したページがあります。別のフォルダにするか、置き換えてよければ overwrite=true を指定してください", dir.display());
+    }
+    let base = p.html.as_deref().cloned().unwrap_or_default();
+    let set = a.get("settings").map_or(Ok(base.clone()), |c| merge_settings(p, &base, c))?;
+    let mut spec = HtmlSpec::new(target, dir.clone(), lemonteavideo_media::builder::find_ffmpeg(), set);
+    spec.use_proxy = opt_bool(a, "use_proxy");
+    if matches!(spec.target, HtmlTarget::Timeline(_)) {
+        spec.gpu = lemonteavideo_render::gpu::Gpu::headless().ok();
+    }
+    let t0 = std::time::Instant::now();
+    let r = export_html(p, &spec, &mut |_, _| {})?;
+    Ok(r.summary(&dir, t0.elapsed().as_secs_f64()))
 }
 
 /// シーケンスの時刻 t の 1 フレームを合成して PNG にする（プレビューと同じ合成）
@@ -1293,7 +1366,7 @@ mod tests {
             color_space: None,
             scan: None,
             sample_aspect: None, hdr: None,
-            vr: Default::default(), turn: Default::default(),
+            vr: Default::default(), turn: Default::default(), fill: None,
         };
         MediaInfo { duration: r(100), video: Some(v), audio: vec![audio(1), audio(2)], video_tracks: vec![] }
     }

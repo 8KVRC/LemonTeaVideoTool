@@ -289,6 +289,12 @@ pub struct Doc {
     pub imported: Vec<String>,
     /// シーケンス設定の画面を開く要求
     pub show_seq_settings: bool,
+    /// アニメーションを作画の画面で開く要求（アニメーション、開いたタイムラインのクリップ）
+    pub open_animation: Option<(String, Option<String>)>,
+    /// 「HTML に書き出す」の画面を開く要求
+    pub open_html: Option<lemonteavideo_render::html::HtmlTarget>,
+    /// 作画の画面で前に出しているアニメーション（一覧に「編集中」と出す）
+    pub drawing: Option<String>,
     /// プレビューにプロキシを使う（オフでオリジナル画質を確認。起動のたびにオンに戻る）
     pub use_proxy: bool,
     /// コピーしたクリップ（Ctrl+C。別のタイムラインへも Ctrl+V で貼り付けられる）
@@ -542,6 +548,7 @@ impl Doc {
         let arc = Arc::new(project.clone());
         let audio = if NO_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { None } else { TimelineAudio::new(arc.clone(), &seq_id) };
         let file_mtime = path.as_deref().and_then(mtime);
+        crate::own_tr::note(&project);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut d = Doc {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -600,6 +607,9 @@ impl Doc {
             audio_retry: (0, None),
             imported: Vec::new(),
             show_seq_settings: false,
+            open_animation: None,
+            open_html: None,
+            drawing: None,
             use_proxy: true,
             open_seqs,
             seq_views: Default::default(),
@@ -1402,6 +1412,7 @@ impl Doc {
         }
         self.arc_rev = self.editor.revision;
         let mut back = None;
+        crate::own_tr::note(&self.editor.project);
         // 消えたシーケンスのタブを閉じる
         let p = &self.editor.project;
         self.open_seqs.retain(|id| p.sequence(id).is_some());
@@ -1829,9 +1840,17 @@ impl Doc {
         Ok(out)
     }
 
-    /// 読み込む素材でタイムライン設定を合わせるか: プロジェクトに動画の素材がまだなく、読み込むものに動画があれば、
-    /// 今のタイムラインをその中の最初の動画に合わせる。設定が変わらなければ None
-    pub fn first_video_match(&self, probed: &[(PathBuf, lemonteavideo_core::MediaInfo)]) -> Option<FirstMatch> {
+    /// 動画を読み込んでも、タイムライン設定を自動では変えないか。アニメーションは、作ったときのタイムライン設定（解像度・フレームレート）に合わせて
+    /// 描くので、あとから入れた動画に合わせて変えると、ずれてしまう。ほかのタイムラインだけのアニメーションなら、今のタイムラインは
+    /// ふだんどおり合わせる。自作のトランジションと文字の出し方・消し方は、どの設定のタイムラインにも付けるものなので、数えない
+    pub fn keeps_settings(&self) -> bool {
+        let p = &self.editor.project;
+        p.animations.iter().any(|a| a.kind == lemonteavideo_core::animation::AnimationKind::Animation && a.concerns(p, &self.seq_id))
+    }
+
+    /// プロジェクトに動画の素材がまだなく、読み込むものに動画があれば、今のタイムラインの設定をその中の最初の動画に合わせたもの。
+    /// 設定が変わらなければ None
+    fn first_video_settings(&self, probed: &[(PathBuf, lemonteavideo_core::MediaInfo)]) -> Option<SequenceSettings> {
         let had_video = self.editor.project.media.iter().any(|m| m.info.as_ref().and_then(|i| i.video.as_ref()).is_some_and(|v| !v.still));
         if had_video {
             return None;
@@ -1839,10 +1858,13 @@ impl Doc {
         let v = probed.iter().find_map(|(_, i)| i.video.as_ref().filter(|v| !v.still))?.upright();
         let cur = &self.seq().settings;
         // 素材から決まる項目 (解像度・フレームレート・色空間・色差・深度) だけを合わせる。色の管理・グループのグレード・音声・拡張機能などは今のまま
-        let s = cur.with_source(&lemonteavideo_media::builder::settings_for(&v));
-        if s == *cur {
-            return None;
-        }
+        Some(cur.with_source(&lemonteavideo_media::builder::settings_for(&v))).filter(|s| s != cur)
+    }
+
+    /// 読み込む素材でタイムライン設定を合わせるか（`first_video_settings`）。アニメーションがあれば、合わせない（`keeps_settings`）
+    pub fn first_video_match(&self, probed: &[(PathBuf, lemonteavideo_core::MediaInfo)]) -> Option<FirstMatch> {
+        let s = self.first_video_settings(probed).filter(|_| !self.keeps_settings())?;
+        let cur = &self.seq().settings;
         // 配置を合わせると、画像のクリップが元の画素より大きく拡大されるか（文字はきれいに描き直せるので数えない）
         let (mut images, mut max_scale) = (0, 0.0f64);
         if let (Some(mode), true) = (self.layout_adjust, (s.width, s.height) != (cur.width, cur.height)) {
@@ -1864,6 +1886,8 @@ impl Doc {
     /// 合わせるときは素材の追加と同じ 1 回の Undo
     pub fn import_probed(&mut self, probed: Vec<(PathBuf, lemonteavideo_core::MediaInfo)>, choice: MatchChoice) -> Result<Vec<String>, String> {
         let matched = if choice == MatchChoice::Keep { None } else { self.first_video_match(&probed) };
+        // いつもなら合わせるところを、アニメーションがあるので合わせなかった
+        let kept = choice != MatchChoice::Keep && self.keeps_settings() && self.first_video_settings(&probed).is_some();
         let mut cmds = Vec::new();
         // 作ってあったプロキシが元素材と合っていないもの (長さ・トラックの数。使うが知らせる)
         let mut mismatched = Vec::new();
@@ -1898,6 +1922,9 @@ impl Doc {
                 s.color_space.label(),
                 if choice == MatchChoice::SettingsOnly { tr!(" (配置はそのまま)") } else { "" }
             ));
+        }
+        if kept {
+            self.last_notice = Some(tr!("アニメーションがあるので、タイムライン設定は変えていません (動画に合わせるときは、タイムライン設定の「素材に合わせる」)").into());
         }
         if !mismatched.is_empty() {
             let more = if mismatched.len() > 1 { tf!(" ほか {} 個", mismatched.len() - 1) } else { String::new() };
@@ -1953,10 +1980,23 @@ impl Doc {
         let sid = self.seq_id.clone();
         // 1 回の操作（1 回の「元に戻す」）にするため、新しいトラックを先に足す（ID は next_id から順に払い出されるので、計画の ID と一致する）
         let mut cmds: Vec<Command> = plan.new_tracks.iter().map(|(_, kind, name)| Command::AddTrack { timeline_id: sid.clone(), kind: *kind, name: name.clone() }).collect();
+        // アニメーションは、画面に収まる大きさで置く（1920x1080 は座標の物差しで、絵の大きさではないので。VR の空間に置くときは、枠に収めた大きさが 100%）
+        let (sw, sh, flat) = (self.seq().settings.width, self.seq().settings.height, self.seq().settings.vr.is_flat());
+        let scale = |p: &Project, src: &ClipSource| match src {
+            ClipSource::Animation { animation_id, .. } if flat => p.animation(animation_id).map(|a| crate::animation_ui::fit(a, sw, sh)).filter(|k| *k != 1.0),
+            _ => None,
+        };
+        let mut clip_no = next_id + plan.new_tracks.len() as u64;
         for ((item, video, audio), ip) in items.into_iter().zip(&plan.items) {
             let link = (video.len() + audio.len() > 1).then(new_link_id);
             for (src, t) in video.into_iter().zip(&ip.video).chain(audio.into_iter().zip(&ip.audio)) {
+                let k = scale(&self.editor.project, &src);
                 cmds.push(Command::AddClip { timeline_id: sid.clone(), track_id: t.clone(), source: src, start: ip.start, source_in: Rational::ZERO, duration: item.dur, link: link.clone() });
+                if let Some(scale) = k {
+                    let transform = Some(lemonteavideo_core::Transform { x: 0.0, y: 0.0, scale, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+                    cmds.push(Command::SetClipTransform { timeline_id: sid.clone(), clip_id: format!("c{clip_no}"), transform });
+                }
+                clip_no += 1;
             }
         }
         let placed = plan.items.len();
@@ -2008,6 +2048,11 @@ impl Doc {
                     None => Err(tr!("グループがありません").to_string()),
                 },
                 ClipSource::Text { .. } => Ok((vec![source.clone()], vec![], Rational::integer(5))),
+                // 1 回分の長さ（あとから伸ばせる。くり返すか、最後の絵で止まる）
+                ClipSource::Animation { animation_id, .. } => match p.animation(animation_id) {
+                    Some(a) => Ok((vec![source.clone()], vec![], a.duration().snap_to_frame(fps))),
+                    None => Err(tr!("アニメーションがありません").to_string()),
+                },
             };
             let plan = plan.and_then(|(v, a, d)| {
                 if d <= Rational::ZERO {
@@ -2975,7 +3020,7 @@ impl Doc {
     }
 
     /// トランジションを新しく置くときの長さ: カットとカットの間は 0.5 秒、フェードイン・フェードアウトは 1 秒、飾りのあるもの（流れ星・猫など）と
-    /// ガラスが割れるは、動きが見えるように 2 秒。クリップが短ければ短く。1 フレームも入らなければ None
+    /// ガラスが割れるは、動きが見えるように 2 秒、自作のものは、アニメーションの長さ。クリップが短ければ短く。1 フレームも入らなければ None
     pub fn new_transition_length(&self, s: &TrSel, kind: TransitionKind) -> Option<Rational> {
         let fps = self.fps();
         let frame = 1.0 / fps.as_f64();
@@ -2984,14 +3029,14 @@ impl Doc {
             return None;
         }
         let at_cut = s.head && self.seq().find_clip(&s.clip).is_some_and(|(ti, ci)| ci > 0 && self.seq().tracks[ti].clips[ci - 1].end() == self.seq().tracks[ti].clips[ci].start);
-        let length = kind.own_secs().unwrap_or(if at_cut { CUT_TRANSITION_SECS } else { FADE_SECS });
+        let length = self.kind_secs(kind).unwrap_or(if at_cut { CUT_TRANSITION_SECS } else { FADE_SECS });
         Some(Rational::from_seconds_f64((limit - frame * 0.5).min(length), 1000).snap_to_frame(fps).max(Rational::new(fps.den(), fps.num())))
     }
 
     /// `s` にあるトランジション `cur` の種類を変えたもの。長さはそのまま。ただし、動きを見せるもの（飾り・ガラス）とほかのものの間で変えるとき、
     /// 長さが置いたときのままなら、新しい種類の長さにする（0.5 秒のままの猫は、何が起きたか分からない）
     pub fn with_kind(&self, s: &TrSel, cur: Transition, kind: TransitionKind) -> Transition {
-        let untouched = kind.own_secs() != cur.kind.own_secs() && self.new_transition_length(s, cur.kind) == Some(cur.duration);
+        let untouched = self.kind_secs(kind) != self.kind_secs(cur.kind) && self.new_transition_length(s, cur.kind) == Some(cur.duration);
         Transition { kind, duration: self.new_transition_length(s, kind).filter(|_| untouched).unwrap_or(cur.duration) }
     }
 
@@ -3010,16 +3055,30 @@ impl Doc {
             Some(n) => TrSel { clip: n.id.clone(), audio, head: true },
             None => TrSel { clip: clip_id.to_string(), audio, head },
         };
-        let kind = kind.unwrap_or(if audio { self.default_audio_tr } else { self.default_video_tr });
+        let vr = self.seq().settings.vr.is_vr();
+        let kind = match kind {
+            Some(k) => k,
+            None if audio => self.default_audio_tr,
+            // 既定にした自作のトランジションが、一覧にない・VR のタイムラインで使えないときは、クロスディゾルブ
+            None if self.default_video_tr.own().is_some() && (vr || self.kind_secs(self.default_video_tr).is_none()) => TransitionKind::CrossDissolve,
+            None => self.default_video_tr,
+        };
         if let Some(cur) = self.transition_of(&s) {
             if cur.kind != kind {
-                self.set_transition(&s, Some(self.with_kind(&s, cur, kind)), None)?;
+                self.change_kind(std::slice::from_ref(&s), kind)?;
             }
             self.select_transition(s);
             return Ok(());
         }
+        if vr && kind.own().is_some() {
+            return Err(tr!("自作のトランジションは、VR のタイムラインでは使えません").into());
+        }
         let duration = self.new_transition_length(&s, kind).ok_or(tr!("クリップが短すぎてトランジションを付けられません"))?;
-        self.set_transition(&s, Some(Transition { kind, duration }), None)?;
+        let mark = self.editor.undo_mark();
+        let kind = self.adopt_kind(kind)?;
+        let r = self.set_transition(&s, Some(Transition { kind, duration }), None);
+        self.editor.join_undo(mark);
+        r?;
         self.select_transition(s);
         Ok(())
     }
@@ -3119,7 +3178,7 @@ impl Doc {
     /// 文字クリップを再生位置に追加
     pub fn add_text(&mut self) -> Result<(), String> {
         // 大きさと縁取りは、1080 の高さで 96 px / 6 px になる割合 (8K でも読める大きさ)
-        let k = self.seq().settings.height as f64 / 1080.0;
+        let k = self.seq().settings.flat_frame().1 as f64 / 1080.0;
         let d = lemonteavideo_core::TextStyle::default();
         let style = lemonteavideo_core::TextStyle { size: (d.size * k).round().max(1.0), outline_width: (d.outline_width * k * 10.0).round() / 10.0, font: lemonteavideo_render::fonts::new_text_spec(), ..d };
         self.place(ClipSource::Text { text: tr!("テキスト").into(), style })?;
@@ -3162,7 +3221,7 @@ pub fn link_offsets(s: &Sequence) -> std::collections::HashMap<String, Rational>
             let src = match &c.source {
                 ClipSource::Media { media_id, .. } => media_id.as_str(),
                 ClipSource::Sequence { timeline_id, .. } => timeline_id.as_str(),
-                ClipSource::Text { .. } => continue,
+                ClipSource::Text { .. } | ClipSource::Animation { .. } => continue,
             };
             groups.entry((link, src)).or_default().push((ti, t.kind == TrackKind::Video, c));
         }
@@ -3234,7 +3293,10 @@ pub fn offset_label(off: Rational, fps: Rational) -> Option<String> {
 
 /// 素材の表示名
 pub fn media_name(p: &Project, media_id: &str) -> String {
-    p.media(media_id).map(|m| Path::new(&m.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.path.clone())).unwrap_or_else(|| media_id.to_string())
+    let Some(m) = p.media(media_id) else { return media_id.to_string() };
+    // 作曲プロジェクトから作った素材は、もとの曲の名前で
+    let song = lemonteavideo_plugin::song::original(m);
+    song.as_deref().unwrap_or(Path::new(&m.path)).file_name().map_or_else(|| m.path.clone(), |n| n.to_string_lossy().into_owned())
 }
 
 /// 同期位置を変えるコマンド: ネスト時刻 `nest` が途中からの同期位置の区間なら、その区間の同期位置を変える
@@ -3283,7 +3345,7 @@ pub fn group_has_audio(p: &Project, s: &Sequence, depth: u32) -> bool {
             has && kind == TrackKind::Audio
         }
         ClipSource::Sequence { timeline_id, .. } => p.sequence(timeline_id).is_some_and(|inner| group_has_audio(p, inner, depth + 1)),
-        ClipSource::Text { .. } => false,
+        ClipSource::Text { .. } | ClipSource::Animation { .. } => false,
     })
 }
 
@@ -3339,6 +3401,7 @@ pub fn clip_label(p: &Project, src: &ClipSource) -> String {
             }
         }
         ClipSource::Text { text, .. } => format!("T {}", text.replace('\n', " ")),
+        ClipSource::Animation { animation_id, .. } => p.animation(animation_id).map_or_else(|| animation_id.clone(), |a| a.name.clone()),
     }
 }
 
@@ -3351,6 +3414,7 @@ pub fn clip_icon(p: &Project, src: &ClipSource) -> Option<lemonteavideo_ui::icon
             lemonteavideo_core::SequenceKind::Group => Icon::Group,
             lemonteavideo_core::SequenceKind::Timeline => Icon::Timeline,
         }),
+        ClipSource::Animation { .. } => Some(Icon::Animation),
         _ => None,
     }
 }
@@ -3492,6 +3556,63 @@ mod import_tests {
         doc.seq_id = tl.clone();
         doc.place_at(ClipSource::Media { media_id: ids[0].clone(), stream_index: None }, Rational::ZERO, None).unwrap();
         assert_eq!((doc.seq().settings.width, doc.seq().settings.height), (1920, 1080));
+    }
+
+    /// アニメーションがあるときは、初めての動画でもタイムライン設定を変えずに、そう知らせる。自作のトランジションや文字の出し方だけなら、いつもどおり合わせる
+    #[test]
+    fn animations_keep_the_timeline_settings() {
+        use lemonteavideo_core::animation::AnimationKind;
+        let add = |kind: Option<AnimationKind>, choice: MatchChoice| {
+            let mut d = Doc::new_empty();
+            let before = d.seq().settings.clone();
+            if let Some(k) = kind {
+                crate::animation_ui::create(&mut d, k).unwrap();
+            }
+            let probed = vec![(PathBuf::from("C:/ltv_test/a.mp4"), super::roll_tests::info(10))];
+            assert_eq!(d.first_video_match(&probed).is_some(), kind != Some(AnimationKind::Animation), "{kind:?}");
+            let ids = d.import_probed(probed, choice).unwrap();
+            assert_eq!(ids.len(), 1);
+            let kept = d.seq().settings == before;
+            // 走査のある素材を自動で直すとき・確認の画面のはじめの値も、同じ決まりで
+            let video = d.editor.project.media(&ids[0]).unwrap().info.as_ref().unwrap().video.clone().unwrap();
+            let det = lemonteavideo_media::source_fx::Detection { tag: Some(lemonteavideo_core::Scan::Interlaced(Some(lemonteavideo_core::FieldOrder::Tff))), frames: 1, flagged: 1, flagged_tff: 1, idet: None, sample_aspect: Some(Rational::new(4, 3)), width: video.width, height: video.height, frame_rate: video.frame_rate, video_tracks: 1 };
+            (kept, d.last_notice.take(), crate::source_ui::auto_fx(&d, &ids[0], &det).1)
+        };
+        for k in [None, Some(AnimationKind::Transition), Some(AnimationKind::TextIn), Some(AnimationKind::TextOut)] {
+            let (kept, notice, auto) = add(k, MatchChoice::Adjust);
+            assert!(!kept && notice.is_some_and(|n| n.contains("最初の動画")) && auto, "{k:?}");
+        }
+        let (kept, notice, auto) = add(Some(AnimationKind::Animation), MatchChoice::Adjust);
+        assert!(kept && notice.is_some_and(|n| n.contains("アニメーション")) && !auto);
+        // 合わせないと決めているときは、知らせない
+        assert_eq!(add(Some(AnimationKind::Animation), MatchChoice::Keep).1, None);
+    }
+
+    /// タイムラインがいくつもあるとき: ほかのタイムラインだけのアニメーションなら、今のタイムラインはふだんどおり最初の動画に合わせる。
+    /// 置いてあれば（グループの中でも）合わせない
+    #[test]
+    fn only_the_animations_of_this_timeline_keep_its_settings() {
+        let add = |place: u32| {
+            let mut d = Doc::new_empty();
+            crate::animation_ui::create(&mut d, lemonteavideo_core::animation::AnimationKind::Animation).unwrap();
+            let (first, before) = (d.seq_id.clone(), d.seq().settings.clone());
+            let id = d.editor.project.animations[0].id.clone();
+            let second = d.apply(Command::CreateTimeline { name: "2".into(), settings: None }).unwrap().created[0].clone();
+            d.switch_seq(&second);
+            if place > 0 {
+                d.place(ClipSource::Animation { animation_id: id, play: Default::default(), snap_frames: false }).unwrap();
+            }
+            if place > 1 {
+                let clip_ids = d.selected.clone();
+                d.apply(Command::GroupClips { timeline_id: second.clone(), clip_ids, name: "g".into() }).unwrap();
+            }
+            let start = d.seq().settings.clone();
+            d.import_probed(vec![(PathBuf::from("C:/ltv_test/a.mp4"), super::roll_tests::info(10))], MatchChoice::Adjust).unwrap();
+            let a = &d.editor.project.animations[0];
+            assert_eq!((a.follows(), a.width, &d.editor.project.sequence(&first).unwrap().settings), (Some(first.as_str()), before.width, &before));
+            d.seq().settings != start
+        };
+        assert_eq!([0, 1, 2].map(add), [true, false, false]);
     }
 
     /// 配置を合わせると画像が元の画素より大きく拡大されるときは確かめる（`first_video_match` の数）。文字は数えない。
@@ -3690,7 +3811,7 @@ pub(crate) mod roll_tests {
                 alpha: None,
                 still: false,
                 color_space: None, scan: None, sample_aspect: None, hdr: None,
-                vr: Default::default(), turn: Default::default(),
+                vr: Default::default(), turn: Default::default(), fill: None,
             }),
             audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }],
         }
@@ -5376,7 +5497,7 @@ mod edit_fix_tests {
     }
 
     fn media(d: &mut Doc, secs: i64) -> String {
-        let v = VideoInfo { stream_index: 0, audio_streams: vec![], codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() };
+        let v = VideoInfo { stream_index: 0, audio_streams: vec![], codec: "h264".into(), width: 1920, height: 1080, frame_rate: Rational::integer(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None };
         let info = MediaInfo { video_tracks: vec![], duration: Rational::integer(secs), video: Some(v), audio: vec![AudioInfo { stream_index: 1, codec: "aac".into(), channels: 2, sample_rate: 48000, title: None }] };
         add(d, Command::AddMedia { path: "a.mp4".into(), info: Some(info), proxy: None, fingerprint: None })[0].clone()
     }

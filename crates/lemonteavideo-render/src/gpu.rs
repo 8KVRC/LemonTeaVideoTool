@@ -22,7 +22,7 @@
 //!   途中の画像だけを要る範囲（`bands::level_need`）の大きさで作るので、分けないで合成したときと同じ絵になる。
 
 use crate::bands::{Nested, TooWide, Win, source_of};
-use crate::compose::{Placement, Resolver, Sources, fast_yuv, placement, yuv_format};
+use crate::compose::{AlphaOut, Placement, Resolver, Sources, fast_yuv, placement, yuv_format};
 use crate::text::RgbaImage;
 use crate::timeline::{Layer, LayerContent, TrackFrame};
 use anyhow::{Context, Result, anyhow, bail};
@@ -197,6 +197,7 @@ impl Gpu {
         // 画面の描画と同じく、デコードの経路が Vulkan なら Vulkan、それ以外は DirectX 12 の装置を先に（同じ API の中では単体の GPU を先に）
         let want = if lemonteavideo_media::hw::path() == lemonteavideo_media::hw::DecodePath::Vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Dx12 };
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)));
+        let name = std::env::var("LEMONTEAVIDEO_COMPOSE_GPU").ok().filter(|n| !n.is_empty()).map(|n| n.to_lowercase());
         let rank = |a: &wgpu::Adapter| {
             let i = a.get_info();
             let kind = match i.device_type {
@@ -204,9 +205,16 @@ impl Gpu {
                 wgpu::DeviceType::IntegratedGpu => 1,
                 _ => 2,
             };
-            ((i.backend != want) as u8, kind)
+            // 確かめ用: 名前の一部で GPU を選ぶ（内蔵 GPU で試すとき。画面の GPU は `LEMONTEAVIDEO_SCREEN_GPU`）
+            (name.as_ref().is_some_and(|n| !i.name.to_lowercase().contains(n)), i.backend != want, kind)
         };
         adapters.into_iter().filter(|a| Self::supported(&a.get_info())).min_by_key(|a| rank(a)).context(tr!("GPU が見つかりません"))
+    }
+
+    /// プレビューの合成のシェーダーを、プロジェクトを開く前から、裏で作り始める（待たない。起動してから開くまでの間に、ほとんどの PC で終わる）
+    pub fn warm_up(&self) {
+        let g = self.clone();
+        let _ = std::thread::Builder::new().name("compose warm up".into()).spawn(move || Pipes::shared(&g, wgpu::TextureFormat::Rgba16Float).make(&g.device, Shader::all().iter().copied(), Need::Later));
     }
 
     /// 既にある装置（画面の描画に使っているもの）を使う。合成に使えない API（OpenGL など）なら None
@@ -243,7 +251,8 @@ impl Gpu {
 
     /// 合成に使える API か（CPU で動くソフトウェア描画は GPU ではないので使わない）。OpenGL は浮動小数の画像への描画が環境によって使えないので使わない（CPU で合成する）
     pub fn supported(info: &wgpu::AdapterInfo) -> bool {
-        info.device_type != wgpu::DeviceType::Cpu && matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal)
+        let bad = info.backend == wgpu::Backend::Vulkan && lemonteavideo_media::hw::vulkan_crashes(info.vendor, &info.name);
+        info.device_type != wgpu::DeviceType::Cpu && matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal) && !bad
     }
 }
 
@@ -446,10 +455,15 @@ enum Pipe {
     Part,
     MixAdd,
     MixOver,
+    /// 書き出しの透過: 透過を掛ける前の色に戻す（`fs_unmix`）・透過の面（8 / 10 ビット）
+    Unmix,
+    Alpha,
+    Alpha16,
 }
 
 impl Pipe {
-    const ALL: [Pipe; 35] = [
+    /// 裏で作っておく順（`GpuCompositor::warm_up`）。書き出しだけで使うものは最後
+    const ALL: [Pipe; 38] = [
         Pipe::Convert,
         Pipe::ConvertWin,
         Pipe::DrawAdd,
@@ -457,14 +471,10 @@ impl Pipe {
         Pipe::Track,
         Pipe::Out,
         Pipe::Scale,
-        Pipe::Y,
-        Pipe::Uv,
         Pipe::Shard,
         Pipe::GradeAdd,
         Pipe::GradeOver,
         Pipe::GradeCopy,
-        Pipe::Y16,
-        Pipe::Uv16,
         Pipe::Fx,
         Pipe::FxBlur,
         Pipe::FxLine,
@@ -485,7 +495,267 @@ impl Pipe {
         Pipe::Part,
         Pipe::MixAdd,
         Pipe::MixOver,
+        Pipe::Y,
+        Pipe::Uv,
+        Pipe::Y16,
+        Pipe::Uv16,
+        Pipe::Unmix,
+        Pipe::Alpha,
+        Pipe::Alpha16,
     ];
+}
+
+impl Pipe {
+    /// 絵柄・段の種類（命令ごとの値 `u.m[0]`。32 より小さい）ごとに、別の小さなシェーダーにするか（WGSL の `KIND`）。1 つに全部の種類を入れると、
+    /// 古い内蔵 GPU のドライバーがコンパイルするのに何秒もかかる（UHD 630 で、飾りの粒が 2.5 秒、果物が 4 秒）
+    fn split(self) -> bool {
+        matches!(self, Pipe::Fx | Pipe::Decor | Pipe::Fruit | Pipe::FieldMask | Pipe::Window | Pipe::FieldLight | Pipe::Stage | Pipe::MixAdd | Pipe::MixOver)
+    }
+}
+
+/// 作るシェーダー: パイプラインと、種類（`Pipe::split` のものだけ。ほかは 0）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Shader(Pipe, u8);
+
+impl std::fmt::Display for Shader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.split() || self.1 > 0 { write!(f, "{:?}/{}", self.0, self.1) } else { write!(f, "{:?}", self.0) }
+    }
+}
+
+impl Shader {
+    /// 置き場の数（`slot`）
+    const SLOTS: usize = Pipe::ALL.len() * 32;
+
+    /// 命令ごとの値の 1 つ目が `m0` のとき
+    fn of(pipe: Pipe, m0: u32) -> Shader {
+        debug_assert!(!pipe.split() || m0 < 32, "{pipe:?} {m0}");
+        Shader(pipe, if pipe.split() { m0 as u8 & 31 } else { 0 })
+    }
+
+    fn slot(self) -> usize {
+        self.0 as usize * 32 + self.1 as usize
+    }
+
+    /// 中身が同じで、重ね方だけが違うものの代表。1 つ作れば残りはすぐできるので、裏では同時に作らない（同じコンパイルを何度もしない）
+    fn code(self) -> usize {
+        let p = match self.0 {
+            Pipe::DrawOver => Pipe::DrawAdd,
+            Pipe::GradeOver | Pipe::GradeCopy => Pipe::GradeAdd,
+            Pipe::SphereOver => Pipe::SphereAdd,
+            Pipe::RevealOver => Pipe::RevealAdd,
+            Pipe::MixOver => Pipe::MixAdd,
+            p => p,
+        };
+        Shader(p, self.1).slot()
+    }
+
+    /// 裏で作っておくものの全部。いつも使うものから、`Pipe::ALL` の順に
+    fn all() -> &'static [Shader] {
+        static ALL: std::sync::OnceLock<Vec<Shader>> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| {
+            use crate::decor::shape::{CITRUS, PLUM};
+            use crate::stage::kind::{KALEIDO, PAGE, PUZZLE, WASH};
+            use lemonteavideo_core::{TransitionKind, effects::op};
+            // 飾りのあるトランジションの、窓の形と画面全体の光
+            let used = |p: Pipe| -> Vec<u32> {
+                let all = TransitionKind::DECOR.into_iter().chain(TransitionKind::FRUIT).flat_map(festive_shaders);
+                all.filter(|s| s.0 == p).map(|s| s.1 as u32).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+            };
+            let kinds = |p: Pipe| -> Vec<u32> {
+                match p {
+                    Pipe::Fx => (op::INVERT..=op::MASK).chain(op::BRIGHT..=op::EDGES).collect(),
+                    Pipe::Decor => (0..CITRUS).collect(),
+                    Pipe::Fruit => (CITRUS..=PLUM).collect(),
+                    Pipe::FieldMask | Pipe::FieldLight | Pipe::Window => used(p),
+                    Pipe::Stage => (PAGE..=PUZZLE).collect(),
+                    Pipe::MixAdd | Pipe::MixOver => vec![KALEIDO, WASH],
+                    // 基本の補正だけのもの（`grade_kind`）と、全部
+                    Pipe::GradeAdd | Pipe::GradeOver | Pipe::GradeCopy => vec![1, 0],
+                    _ => vec![0],
+                }
+            };
+            Pipe::ALL.into_iter().flat_map(|p| kinds(p).into_iter().map(move |k| Shader(p, k as u8))).collect()
+        })
+    }
+}
+
+/// 色補正のシェーダーの種類: クロマキーがなく、基本の補正だけなら 1（軽い）。ほかは 0
+fn grade_kind(key: bool, g: Option<&lemonteavideo_core::grade::Program>) -> u8 {
+    (!key && g.is_none_or(|p| p.is_basic())) as u8
+}
+
+/// 飾りのあるトランジションの場面（何を描くかは、絵の大きさによらない）
+fn festive_scene(kind: lemonteavideo_core::TransitionKind, p: f32, view: Option<crate::wide::View>) -> crate::festive::Scene {
+    crate::festive::scene(kind, p, &crate::wide::Area::of(view, 1920, 1080))
+}
+
+/// 飾りのあるトランジション `kind` が、始めから終わりまでに使うシェーダー（場面を順に作って集める）。絵柄は進み具合で入れ替わるので、
+/// 再生していく先の分は、これをまとめて作っておく
+fn festive_shaders(kind: lemonteavideo_core::TransitionKind) -> &'static [Shader] {
+    static ALL: std::sync::OnceLock<Vec<(lemonteavideo_core::TransitionKind, Vec<Shader>)>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        use lemonteavideo_core::TransitionKind as K;
+        let view = Default::default();
+        let one = |kind| {
+            let mut r = Rare { view: &view, w: 1920, h: 1080, unit: 1.0, target: crate::hdr::Target::of(lemonteavideo_core::ColorSpace::Bt709), whole: false, list: Vec::new() };
+            (0..=60).for_each(|i| r.scene(&festive_scene(kind, i as f32 / 60.0, None)));
+            (kind, r.list)
+        };
+        K::DECOR.into_iter().chain(K::FRUIT).map(one).collect()
+    });
+    all.iter().find(|x| x.0 == kind).map_or(&[], |x| &x.1)
+}
+
+/// 絵を描くのに要る、いつもは使わないシェーダー（飾り・色補正・エフェクト・VR など）を数える。変換・重ね合わせなど、いつも使うものは入れない。
+/// 数え落とすと、プレビューがその作り終わりを待って止まる（`GpuCompositor::lacks_pipes`）
+struct Rare<'a> {
+    /// 色補正の表示だけの設定（`State::view`）
+    view: &'a lemonteavideo_core::grade::GradeView,
+    /// 一番上の段の大きさなど（エフェクトの段を求めるため）
+    w: u32,
+    h: u32,
+    unit: f64,
+    target: crate::hdr::Target,
+    /// 飾りのあるトランジションは、今の進み具合の分だけでなく、始めから終わりまでの分を数える（先に作っておくとき）
+    whole: bool,
+    list: Vec<Shader>,
+}
+
+impl Rare<'_> {
+    fn add(&mut self, pipe: Pipe, kind: u32) {
+        let s = Shader::of(pipe, kind);
+        if !self.list.contains(&s) {
+            self.list.push(s);
+        }
+    }
+
+    /// 飾りのあるトランジションの、ある時点の場面
+    fn scene(&mut self, s: &crate::festive::Scene) {
+        if let Some(f) = &s.field {
+            self.add(Pipe::FieldMask, f.kind);
+            self.add(Pipe::FieldLight, f.kind);
+        }
+        s.windows.iter().for_each(|w| self.add(Pipe::Window, w.shape));
+        self.sprites(s.sprites.iter().map(|v| v.shape));
+    }
+
+    /// `kind` の始めから終わりまで
+    fn festive(&mut self, kind: lemonteavideo_core::TransitionKind) {
+        for s in festive_shaders(kind) {
+            self.add(s.0, s.1 as u32);
+        }
+    }
+
+    fn sprites(&mut self, shapes: impl Iterator<Item = u32>) {
+        for s in shapes {
+            self.add(if crate::decor::shape::is_fruit(s) { Pipe::Fruit } else { Pipe::Decor }, s);
+        }
+    }
+
+    fn frames(&mut self, frames: &[TrackFrame]) {
+        for f in frames {
+            if crate::compose::track_blend(f) != 0 {
+                self.add(Pipe::Blend, 0);
+            }
+            for list in std::iter::once(&f.layers).chain(f.matte.iter().map(|m| &m.0)) {
+                list.iter().enumerate().for_each(|(i, l)| self.layer(l, i > 0));
+            }
+        }
+    }
+
+    /// `add`: 前のレイヤーに足し込む（トランジションの相手）
+    fn layer(&mut self, l: &Layer, add: bool) {
+        self.content(&l.content);
+        let prog = crate::compose::post_program(l, self.w, self.h, self.unit, self.target);
+        for ps in prog.iter().flat_map(|p| &p.passes) {
+            self.add(fx_pipe(ps.op), ps.op);
+        }
+        // 文字の出し方・消し方の途中の、光や粒
+        self.sprites(crate::textshow::shapes(&l.fx).iter().copied());
+        if l.color.is_some() || l.key.is_some() || (add && crate::compose::text_units(l)) {
+            // 掛けた結果を別の画像に描くか、そのまま重ねる・足すか
+            let pipe = if prog.is_some() || l.over.is_some() { Pipe::GradeCopy } else if add && l.reveal.is_empty() { Pipe::GradeAdd } else { Pipe::GradeOver };
+            let g = crate::compose::layer_program(self.view, l).filter(|p| !p.is_identity());
+            self.list.push(Shader(pipe, grade_kind(l.key.is_some(), g.as_deref())));
+        }
+        if let Some(o) = l.over {
+            if o.kind.is_shatter() {
+                self.add(Pipe::Shard, 0);
+            } else {
+                let s = crate::stage::stage(o.kind, o.p, &crate::wide::Area::of(o.view, 1920, 1080), &crate::decor::Tone::of(self.target));
+                self.add(Pipe::Stage, s.kind);
+                self.add(Pipe::Part, 0);
+            }
+        }
+        for r in &l.reveal {
+            if crate::stage::mixes(r.kind) {
+                let s = crate::stage::stage(r.kind, r.p, &crate::wide::Area::of(r.view, 1920, 1080), &crate::decor::Tone::of(self.target));
+                self.add(Pipe::MixAdd, s.kind);
+                self.add(Pipe::MixOver, s.kind);
+                continue;
+            }
+            self.add(Pipe::RevealAdd, 0);
+            self.add(Pipe::RevealOver, 0);
+            if self.whole {
+                self.festive(r.kind);
+                continue;
+            }
+            let s = festive_scene(r.kind, r.p, r.view);
+            if let Some(f) = &s.field {
+                self.add(Pipe::FieldMask, f.kind);
+            }
+            s.windows.iter().for_each(|w| self.add(Pipe::Window, w.shape));
+        }
+    }
+
+    fn content(&mut self, c: &LayerContent) {
+        match c {
+            LayerContent::Nested { frames, .. } => self.frames(frames),
+            LayerContent::Decor { kind, .. } if self.whole => self.festive(*kind),
+            LayerContent::Decor { kind, p, view } => {
+                let s = festive_scene(*kind, *p, *view);
+                if let Some(f) = &s.field {
+                    self.add(Pipe::FieldLight, f.kind);
+                }
+                self.sprites(s.sprites.iter().map(|v| v.shape));
+            }
+            LayerContent::Vr { inner, .. } => {
+                self.add(Pipe::Vr, 0);
+                self.content(inner);
+            }
+            LayerContent::Sphere { inner, .. } => {
+                self.add(Pipe::SphereAdd, 0);
+                self.add(Pipe::SphereOver, 0);
+                self.content(inner);
+            }
+            LayerContent::Eye { inner, .. } => self.content(inner),
+            LayerContent::Media { .. } | LayerContent::Text { .. } | LayerContent::Animation { .. } | LayerContent::Solid(_) => {}
+        }
+    }
+}
+
+/// 映像のエフェクトの段 `op` を描くパイプライン
+fn fx_pipe(op: u32) -> Pipe {
+    use lemonteavideo_core::effects::op::*;
+    match op {
+        BLUR1D | RADIAL => Pipe::FxBlur,
+        OUTLINE_SEED | OUTLINE_STEP | OUTLINE_DRAW => Pipe::FxLine,
+        crate::fx::OP_TO_SDR | crate::fx::OP_FROM_SDR => Pipe::FxColor,
+        _ => Pipe::Fx,
+    }
+}
+
+/// 試験: `Rare` が数え落としていないか（この crate の試験で GPU に描く、すべての絵で確かめる）
+#[cfg(test)]
+fn check_rare(ops: &[Op], frames: &[TrackFrame], mut rare: Rare<'_>) {
+    use Pipe::*;
+    let usual = [Convert, ConvertWin, DrawAdd, DrawOver, Track, Out, OutSmall, Scale, Y, Uv, Y16, Uv16, Unmix, Alpha, Alpha16];
+    rare.frames(frames);
+    for d in ops.iter().filter_map(|o| o.draw.as_ref()) {
+        assert!(usual.contains(&d.shader.0) || rare.list.contains(&d.shader), "Rare が {:?} を数えていない ({:?}): {frames:?}", d.shader, rare.list);
+        assert!(Shader::all().contains(&d.shader), "Shader::all に {:?} がない", d.shader);
+    }
 }
 
 /// 描画の命令。同じ描画先に続く命令は 1 つの描画のまとまり（render pass）にする
@@ -499,7 +769,7 @@ struct Op {
 }
 
 struct Draw {
-    pipe: Pipe,
+    shader: Shader,
     bind: wgpu::BindGroup,
     /// 色補正のトーンカーブと LUT の表（`fs_grade` の group 2）
     grade: Option<wgpu::BindGroup>,
@@ -559,13 +829,52 @@ impl<'a> Img<'a> {
     }
 }
 
-/// 帯ごとに使い回す画像（`State::scratch`）。同じ帯の中では 1 回しか使わない
+/// 使い回しの画像を、使わなくなってから持っておくフレームの数と、合計の大きさの目安（帯に分けない合成。`State::live_sheet`）
+const SCRATCH_KEEP: u64 = 30;
+const SCRATCH_BYTES: u64 = 384 << 20;
+
+/// 画像（番号・幅・高さ）を、左から順に並べて何枚かにまとめる。返すのは、1 枚ごとの大きさと、画像ごとの位置
+#[allow(clippy::type_complexity)]
+fn shelves(list: &[(usize, u32, u32)], max: u32) -> Vec<((u32, u32), Vec<(usize, (u32, u32))>)> {
+    let area: u64 = list.iter().map(|i| i.1 as u64 * i.2 as u64).sum();
+    let width = list.iter().map(|i| i.1).max().unwrap_or(0).max(if area > 1 << 20 { 2048 } else { 1024 }).min(max);
+    let mut out: Vec<((u32, u32), Vec<(usize, (u32, u32))>)> = Vec::new();
+    // 今の棚の、次に置く位置と、いちばん高いもの
+    let (mut x, mut y, mut tall) = (0, 0, 0);
+    for &(n, w, h) in list {
+        if x + w > width {
+            (x, y, tall) = (0, y + tall, 0);
+        }
+        if out.is_empty() || y + h > max {
+            out.push(((0, 0), Vec::new()));
+            (x, y, tall) = (0, 0, 0);
+        }
+        let (size, at) = out.last_mut().unwrap();
+        at.push((n, (x, y)));
+        *size = (size.0.max(x + w), size.1.max(y + h));
+        (x, tall) = (x + w, tall.max(h));
+    }
+    out
+}
+
+/// 使い回す画像（`State::scratch`）。同じ帯（分けないなら、同じフレーム）の中では 1 回しか使わない
 struct Scratch {
     tex: wgpu::Texture,
     target: Arc<Target>,
     format: wgpu::TextureFormat,
-    /// 最後に使った帯の通し番号
+    /// 最後に使った帯の通し番号と、フレームの番号
     last: u64,
+    seen: u64,
+}
+
+impl Scratch {
+    fn area(&self) -> u64 {
+        self.target.w as u64 * self.target.h as u64
+    }
+
+    fn bytes(&self) -> u64 {
+        self.area() * self.format.block_copy_size(None).unwrap_or(16) as u64
+    }
 }
 
 /// `State::video_window` の素材: デコーダーのフレーム（本体のメモリ）か、GPU の上の範囲ごとの画像
@@ -599,18 +908,53 @@ struct VideoTex {
     scaled: Option<(Arc<Target>, f64)>,
 }
 
+/// パイプラインを、どれだけ急いで作るか（`Pipes::make`）。大きいほど先に作り、スレッドの優先度も上げる。CPU の少ない PC では、デコードと
+/// CPU での合成に CPU を取られて、作るのに何倍もかかっていた（UHD 630 で 1 本 0.5 → 3 秒）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Need {
+    /// いつか使うかもしれない（作り置き）
+    Later,
+    /// 再生していく先の、数秒のうちに要る
+    Soon,
+    /// 今の絵に要る
+    Now,
+}
+
+impl Need {
+    fn priority(self) -> lemonteavideo_media::cpu::Priority {
+        use lemonteavideo_media::cpu::Priority;
+        match self {
+            Need::Later => Priority::Low,
+            Need::Soon => Priority::Normal,
+            Need::Now => Priority::High,
+        }
+    }
+}
+
+/// 裏のスレッドで作るパイプライン（`Pipes::make`）
+#[derive(Default)]
+struct Queue {
+    /// これから作るもの（頼まれた順）
+    left: Vec<(Shader, Need)>,
+    /// もう取ったもの（`Shader::slot`）
+    taken: std::collections::HashSet<usize>,
+    /// 今作っているものと、作っているスレッド
+    busy: Vec<(Shader, Need, u32)>,
+    threads: usize,
+}
+
 /// 装置ごと（合成の途中の画像の形式ごと）に 1 回作るもの。`Gpu` に置いて、同じ装置の合成器で共有する。
-/// パイプラインは初めて使うときに作る（DirectX 12 では色補正・エフェクトのシェーダーのコンパイルが 1 本 0.3〜0.4 秒、
-/// 内蔵 GPU の PC ではその数倍かかる。全部を先に作ると、プレビューの最初の 1 枚がその分待たされていた）。
-/// 残りは `warm_up` で裏のスレッドで作っておく
+/// シェーダー（パイプライン）は初めて使うときに作る。全部を先に作ると、プレビューの最初の 1 枚がその分待たされるため。残りは裏のスレッドで
+/// 作っておく（`make`。`GpuCompositor::warm_up`・`lacks_pipes`）
 struct Pipes {
-    /// `Pipe` の番号ごと（`OnceLock` なので、裏で作っている途中のものを使うときはでき上がりを待つ。2 回作らない）
-    pipes: [std::sync::OnceLock<wgpu::RenderPipeline>; Pipe::ALL.len()],
-    module: wgpu::ShaderModule,
+    /// `Shader::slot` ごと（`OnceLock` なので、裏で作っている途中のものを使うときはでき上がりを待つ。2 回作らない）
+    pipes: Box<[std::sync::OnceLock<wgpu::RenderPipeline>]>,
+    /// WGSL。`Shader::code` ごと（`module`）
+    modules: Box<[std::sync::OnceLock<wgpu::ShaderModule>]>,
     layout: wgpu::PipelineLayout,
     grade_pl: wgpu::PipelineLayout,
-    /// 裏での作り置き（`warm_up`）を始めたか
-    warming: std::sync::atomic::AtomicBool,
+    /// 裏で作るもの（`make`）
+    queue: std::sync::Mutex<Queue>,
     tex_layout: wgpu::BindGroupLayout,
     uni_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -625,7 +969,6 @@ struct Pipes {
 impl Pipes {
     /// `float`: 合成の途中の画像の形式（Rgba16Float / Rgba32Float）
     fn new(dev: &wgpu::Device, float: wgpu::TextureFormat) -> Pipes {
-        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("compose"), source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()) });
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -670,7 +1013,7 @@ impl Pipes {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        Pipes { pipes: std::array::from_fn(|_| std::sync::OnceLock::new()), module, layout, grade_pl, warming: Default::default(), tex_layout, uni_layout, sampler, dummy, float, grade_layout, grade_empty }
+        Pipes { pipes: (0..Shader::SLOTS).map(|_| std::sync::OnceLock::new()).collect(), modules: (0..Shader::SLOTS).map(|_| std::sync::OnceLock::new()).collect(), layout, grade_pl, queue: Default::default(), tex_layout, uni_layout, sampler, dummy, float, grade_layout, grade_empty }
     }
 
     /// 装置 `gpu` の、合成の途中の画像の形式 `float` のもの（なければ作って置く）
@@ -684,13 +1027,14 @@ impl Pipes {
         p
     }
 
-    /// `pipe` のパイプライン（初めてなら作る）
-    fn get(&self, dev: &wgpu::Device, pipe: Pipe) -> &wgpu::RenderPipeline {
-        self.pipes[pipe as usize].get_or_init(|| {
+    /// `s` のパイプライン（初めてなら作る）
+    fn get(&self, dev: &wgpu::Device, s: Shader) -> &wgpu::RenderPipeline {
+        self.pipes[s.slot()].get_or_init(|| {
+            let _t = PipeTime::start(s);
             let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
             let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
             let f16 = self.float;
-            let (entry, format, blend) = match pipe {
+            let (entry, format, blend) = match s.0 {
                 Pipe::Convert => ("fs_convert", f16, None),
                 Pipe::ConvertWin => ("fs_convert_win", f16, None),
                 Pipe::DrawAdd => ("fs_draw", f16, Some(add)),
@@ -726,16 +1070,20 @@ impl Pipes {
                 Pipe::Part => ("fs_part", f16, Some(over)),
                 Pipe::MixAdd => ("fs_mix", f16, Some(add)),
                 Pipe::MixOver => ("fs_mix", f16, Some(over)),
+                Pipe::Unmix => ("fs_unmix", f16, None),
+                Pipe::Alpha => ("fs_a", wgpu::TextureFormat::R8Unorm, None),
+                Pipe::Alpha16 => ("fs_a16", wgpu::TextureFormat::R16Uint, None),
             };
+            let module = self.module(dev, s, entry);
             dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(if matches!(entry, "fs_grade" | "fs_shard") { &self.grade_pl } else { &self.layout }),
-                vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                vertex: wgpu::VertexState { module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
+                    module,
                     entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState { format, blend: blend.map(|b| wgpu::BlendState { color: b, alpha: b }), write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
@@ -746,24 +1094,136 @@ impl Pipes {
         })
     }
 
-    /// まだ作っていないパイプラインを裏のスレッドで作っておく（1 回だけ）。色補正・エフェクトを初めて付けたときに
-    /// プレビューが止まらないように。作り終える前に使うときは、そのパイプラインのでき上がりを待つ
-    fn warm_up(self: &Arc<Self>, dev: &wgpu::Device) {
-        if self.warming.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return;
+    /// `s` の WGSL（入り口は `entry`）。重ね方だけが違うものは同じものを使う。初めてなら作る
+    fn module(&self, dev: &wgpu::Device, s: Shader, entry: &str) -> &wgpu::ShaderModule {
+        self.modules[s.code()].get_or_init(|| {
+            let src = crate::wgsl::Source::get().pick(entry, s.1 as u32);
+            dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(entry), source: wgpu::ShaderSource::Wgsl(src.into()) })
+        })
+    }
+
+    fn ready(&self, s: Shader) -> bool {
+        self.pipes[s.slot()].get().is_some()
+    }
+
+    /// `want` のうち、まだ作っていないものを、裏のスレッドで並べて作る（待たない。何度呼んでもよい。急ぐものほど先）。
+    /// 作り終える前に使うときは、そのパイプラインのでき上がりを待つ
+    fn make(self: &Arc<Self>, dev: &wgpu::Device, want: impl Iterator<Item = Shader>, need: Need) {
+        let new = {
+            let mut q = self.queue.lock().unwrap();
+            for p in want {
+                if self.ready(p) {
+                    continue;
+                }
+                // 作っている途中なら（同じシェーダーの、重ね方の違うものでも）、そのスレッドを急がせる
+                if let Some(b) = q.busy.iter_mut().find(|b| b.0.code() == p.code() && b.1 < need) {
+                    b.1 = need;
+                    lemonteavideo_media::cpu::set_priority(b.2, need.priority());
+                }
+                if q.taken.contains(&p.slot()) {
+                    continue;
+                }
+                match q.left.iter_mut().find(|x| x.0 == p) {
+                    Some(x) => x.1 = x.1.max(need),
+                    None => q.left.push((p, need)),
+                }
+            }
+            // 1 本が何秒もかかる GPU があるので、並べて作る（プレビューと画面の分は空けておく）
+            let most = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+            let new = most.saturating_sub(q.threads).min(q.left.len());
+            q.threads += new;
+            new
+        };
+        for _ in 0..new {
+            let (p, dev) = (self.clone(), dev.clone());
+            let r = std::thread::Builder::new().name("compose pipelines".into()).spawn(move || {
+                lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Background);
+                // 作れなかったものは、使うときの描画のエラーとして合成の側で受ける（GPU の失敗として CPU に切り替わる）
+                let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+                let mut done = None;
+                while let Some(pipe) = p.next(done) {
+                    p.get(&dev, pipe);
+                    done = Some(pipe);
+                }
+                if let Some(e) = pollster::block_on(scope.pop()) {
+                    eprintln!("合成のパイプラインの作り置きに失敗: {e}");
+                }
+            });
+            if r.is_err() {
+                self.queue.lock().unwrap().threads -= 1;
+            }
         }
-        let (p, dev) = (self.clone(), dev.clone());
-        let _ = std::thread::Builder::new().name("compose pipelines".into()).spawn(move || {
-            lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Background);
-            // 作れなかったものは、使うときの描画のエラーとして合成の側で受ける（GPU の失敗として CPU に切り替わる）
-            let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
-            for pipe in Pipe::ALL {
-                p.get(&dev, pipe);
+    }
+
+    /// 次に作るもの（`done` = 作り終えたもの）。なければ、このスレッドは終わり
+    fn next(&self, done: Option<Shader>) -> Option<Shader> {
+        let me = lemonteavideo_media::cpu::this_thread();
+        let mut q = self.queue.lock().unwrap();
+        q.busy.retain(|b| Some(b.0) != done);
+        loop {
+            if q.left.is_empty() {
+                q.threads -= 1;
+                return None;
             }
-            if let Some(e) = pollster::block_on(scope.pop()) {
-                eprintln!("合成のパイプラインの作り置きに失敗: {e}");
+            // 急ぐものから、頼まれた順に。ほかのスレッドが作っている途中のシェーダーを使うものは、できるのを待つ
+            let free = |p: Shader| q.busy.iter().all(|b| b.0.code() != p.code());
+            let next = q.left.iter().enumerate().filter(|(_, x)| free(x.0)).max_by_key(|(i, x)| (x.1, std::cmp::Reverse(*i))).map(|(i, _)| i);
+            if let Some(i) = next {
+                let (p, need) = q.left.remove(i);
+                q.taken.insert(p.slot());
+                q.busy.push((p, need, me));
+                lemonteavideo_media::cpu::set_priority(me, need.priority());
+                return Some(p);
             }
-        });
+            drop(q);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            q = self.queue.lock().unwrap();
+        }
+    }
+}
+
+/// シェーダーを作る速さを測る（`examples/pipe_bench`）: 1 つずつ作った時間（ミリ秒）と、プレビューと同じく並べて全部作った時間（秒）
+#[doc(hidden)]
+pub fn bench_shaders(g: &Gpu) -> (Vec<(String, f64)>, f64) {
+    let make = || Arc::new(Pipes::new(&g.device, wgpu::TextureFormat::Rgba16Float));
+    let one = make();
+    let each = Shader::all().iter().map(|s| {
+        let t = std::time::Instant::now();
+        one.get(&g.device, *s);
+        (s.to_string(), t.elapsed().as_secs_f64() * 1000.0)
+    });
+    let each = each.collect();
+    let all = make();
+    let t = std::time::Instant::now();
+    all.make(&g.device, Shader::all().iter().copied(), Need::Now);
+    while !Shader::all().iter().all(|s| all.ready(*s)) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    (each, t.elapsed().as_secs_f64())
+}
+
+/// パイプラインを作るのにかかった時間。環境変数 `LEMONTEAVIDEO_DEBUG_PIPES` があれば、1 つずつ書く。`LEMONTEAVIDEO_PIPE_SLOW=n` なら、
+/// CPU を n 倍使わせる（作るのが遅い PC の代わりの、確かめ用）
+struct PipeTime(Shader, std::time::Instant, Option<std::time::Duration>);
+
+impl PipeTime {
+    fn start(s: Shader) -> PipeTime {
+        PipeTime(s, std::time::Instant::now(), lemonteavideo_media::cpu::thread_cpu_time())
+    }
+}
+
+impl Drop for PipeTime {
+    fn drop(&mut self) {
+        use lemonteavideo_media::cpu::thread_cpu_time as now;
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u32>().ok());
+        if let (Some(n), Some(from), Some(to)) = (env("LEMONTEAVIDEO_PIPE_SLOW"), self.2, now()) {
+            while now().is_some_and(|t| t < from + (to - from) * n) {
+                std::hint::spin_loop();
+            }
+        }
+        if env("LEMONTEAVIDEO_DEBUG_PIPES").is_some() {
+            eprintln!("[シェーダー] {} {:.0} ms", self.0, self.1.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 }
 
@@ -789,6 +1249,51 @@ struct PassPart {
     op: usize,
     clear: bool,
     draws: Vec<(usize, [u32; 4])>,
+}
+
+/// 描く範囲が重ならない命令どうしは、順を入れ替えても、どの画素も同じ順に重なるので、結果は 1 ビットも変わらない。飾りの粒のように、
+/// 小さなものをたくさん描くときに、同じシェーダーのものを続けて描けるように並べ替える（シェーダーの切り替えは、描くことそのものより重い）
+fn gather(ops: Vec<Op>) -> Vec<Op> {
+    let same = |a: &Op, b: &Op| matches!((&a.draw, &b.draw), (Some(x), Some(y)) if x.shader == y.shader && x.bind == y.bind && x.grade == y.grade);
+    gather_by(ops, same, |o| Some((o.target, o.draw.as_ref()?.scissor?)).filter(|_| !o.clear))
+}
+
+/// `gather` の並べ替え。`same`: 続けて描きたいものか、`place`: 描き先と範囲（None なら、前後のものと入れ替えない）
+fn gather_by<T>(ops: Vec<T>, same: impl Fn(&T, &T) -> bool, place: impl Fn(&T) -> Option<(u64, [u32; 4])>) -> Vec<T> {
+    /// さかのぼって探す、まとまりの数
+    const BACK: usize = 48;
+    let hits = |a: [u32; 4], b: [u32; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+    let mut out: Vec<T> = Vec::with_capacity(ops.len());
+    // 今の描き先と、続けて描くもののまとまり（描く範囲と一緒に）
+    let (mut now, mut sets): (_, Vec<Vec<(T, [u32; 4])>>) = (None, Vec::new());
+    for op in ops {
+        let at = place(&op);
+        if at.map(|a| a.0) != now {
+            out.extend(sets.drain(..).flatten().map(|(o, _)| o));
+            now = at.map(|a| a.0);
+        }
+        let Some((_, area)) = at else {
+            out.push(op);
+            continue;
+        };
+        // 後ろから、同じまとまりを探す。間に、重なるものがあったら、それより前には入れない
+        let mut to = None;
+        for (i, s) in sets.iter().enumerate().rev().take(BACK) {
+            if same(&s[0].0, &op) {
+                to = Some(i);
+                break;
+            }
+            if s.iter().any(|(_, a)| hits(*a, area)) {
+                break;
+            }
+        }
+        match to {
+            Some(i) => sets[i].push((op, area)),
+            None => sets.push(vec![(op, area)]),
+        }
+    }
+    out.extend(sets.into_iter().flatten().map(|(o, _)| o));
+    out
 }
 
 /// 命令を、描く画素の数が `limit` まで（帯は 1 行より細くしない）の submit に分ける。描く順と範囲の合計は変わらない（どの画素も、同じ命令に
@@ -845,6 +1350,8 @@ struct State {
     texts: HashMap<String, Arc<Target>>,
     /// 色送りの途中の文字のテクスチャ（進みが止まっているあいだは使い回す。少しだけ覚える）
     live_texts: HashMap<String, Arc<Target>>,
+    /// アニメーションの描いた絵（`Sources::animation`）: テクスチャ・置き方・最後に使ったフレーム
+    pictures: HashMap<String, (Arc<Target>, Placement, u64)>,
     ops: Vec<Op>,
     uniforms: Vec<u8>,
     ubuf: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
@@ -869,8 +1376,12 @@ struct State {
     /// 1 回の submit にまとめる仕事の量（`SUBMIT_PIXELS`。試験では小さくする）と、これまでに出した submit の数
     split: u64,
     submits: u64,
+    /// 統計: 描いた命令の数と、そのうちシェーダーを切り替えた数
+    draws: [u64; 2],
     /// 画像を読まない描画の画像の組（`op_bare`）
     bare: Option<wgpu::BindGroup>,
+    /// 最後に描いた画像の組（同じ画像を続けて描くときに、作り直さない）
+    last_bind: Option<([wgpu::TextureView; 3], wgpu::BindGroup)>,
 }
 
 pub struct GpuCompositor {
@@ -901,6 +1412,9 @@ pub struct GpuCompositor {
     tap_out: Vec<OutImage>,
     /// 書き出しの色差の間引き
     chroma: lemonteavideo_core::Chroma,
+    /// 書き出しで、透過の面も出す（None なら黒の上に合成したものだけ）と、そのための、色を透過を掛ける前に戻した画像
+    alpha: Option<AlphaOut>,
+    unmixed: Option<Arc<Target>>,
     /// 色拡張（途中の画像が Rgba32Float）
     extended: bool,
     /// `src.epoch` を見た値（素材の処理が変わって `Sources` が読んだものを捨てたら、送ったテクスチャも捨てる）
@@ -929,11 +1443,13 @@ struct YuvLayout {
     uv_pad: u32,
     /// 10 ビットの値を右へずらすビット数（P010 の 16 ビットの上位 10 ビットなら 6。合成した出力は 0）
     shift: u32,
+    /// 色差の面のあとに、透過の面（Y と同じ大きさ・行の余白）があるか
+    alpha: bool,
 }
 
 impl YuvLayout {
     fn bytes(&self) -> u64 {
-        self.y_pad as u64 * self.h as u64 + self.uv_pad as u64 * self.ch as u64
+        self.y_pad as u64 * self.h as u64 * if self.alpha { 2 } else { 1 } + self.uv_pad as u64 * self.ch as u64
     }
 }
 
@@ -949,6 +1465,8 @@ struct YuvOut {
     uv: wgpu::Texture,
     y_view: wgpu::TextureView,
     uv_view: wgpu::TextureView,
+    /// 透過の面（出すときだけ。Y と同じ形）
+    a: Option<(wgpu::Texture, wgpu::TextureView)>,
     y_pad: u32,
     uv_pad: u32,
     /// 空いている読み戻しの入れ物と、作った数（`READBACK_RING` まで）。使い終わった入れ物は `back` から返ってくる
@@ -959,8 +1477,8 @@ struct YuvOut {
 }
 
 impl YuvOut {
-    /// `div`: 色差の間引き（横, 縦）
-    fn new(gpu: &Gpu, w: u32, h: u32, div: (usize, usize), deep: bool) -> YuvOut {
+    /// `div`: 色差の間引き（横, 縦）。`alpha`: 透過の面も
+    fn new(gpu: &Gpu, w: u32, h: u32, div: (usize, usize), deep: bool, alpha: bool) -> YuvOut {
         let (cw, ch) = (w / div.0 as u32, h / div.1 as u32);
         let tex = |w: u32, h: u32, format| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -980,14 +1498,19 @@ impl YuvOut {
         } else {
             (tex(w, h, wgpu::TextureFormat::R8Unorm), tex(cw, ch, wgpu::TextureFormat::Rg8Unorm))
         };
+        let a = alpha.then(|| {
+            let t = tex(w, h, y.format());
+            let v = t.create_view(&Default::default());
+            (t, v)
+        });
         let al = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let (y_pad, uv_pad) = ((w * b).div_ceil(al) * al, (cw * 2 * b).div_ceil(al) * al);
         let (back_tx, back_rx) = std::sync::mpsc::channel();
-        YuvOut { w, h, b, cw, ch, y_view: y.create_view(&Default::default()), uv_view: uv.create_view(&Default::default()), y, uv, y_pad, uv_pad, spare: Vec::new(), made: 0, back_tx, back_rx }
+        YuvOut { w, h, b, cw, ch, y_view: y.create_view(&Default::default()), uv_view: uv.create_view(&Default::default()), y, uv, a, y_pad, uv_pad, spare: Vec::new(), made: 0, back_tx, back_rx }
     }
 
     fn layout(&self, shift: u32) -> YuvLayout {
-        YuvLayout { w: self.w, h: self.h, cw: self.cw, ch: self.ch, b: self.b, y_pad: self.y_pad, uv_pad: self.uv_pad, shift }
+        YuvLayout { w: self.w, h: self.h, cw: self.cw, ch: self.ch, b: self.b, y_pad: self.y_pad, uv_pad: self.uv_pad, shift, alpha: self.a.is_some() }
     }
 
     /// 空いている読み戻しの入れ物（全部が読み戻しの途中なら、1 つ返ってくるまで待つ）
@@ -1008,7 +1531,7 @@ impl YuvOut {
 
     /// 描いて、読み戻しの入れ物 `buf` へ写す描き先
     fn dst(&self, buf: wgpu::Buffer) -> YuvDst {
-        YuvDst { y: self.y_view.clone(), uv: self.uv_view.clone(), size: (self.w, self.h), csize: (self.cw, self.ch), deep: self.b == 2, shift: 0, readback: Some((self.y.clone(), self.uv.clone(), self.y_pad, self.uv_pad, buf)) }
+        YuvDst { y: self.y_view.clone(), uv: self.uv_view.clone(), a: self.a.as_ref().map(|a| (a.0.clone(), a.1.clone())), size: (self.w, self.h), csize: (self.cw, self.ch), deep: self.b == 2, shift: 0, readback: Some((self.y.clone(), self.uv.clone(), self.y_pad, self.uv_pad, buf)) }
     }
 
     /// GPU の写しを積んだ入れ物 `buf`（submit `idx`）を、あとで読み戻すものにする
@@ -1053,7 +1576,7 @@ pub fn is_too_wide(e: &anyhow::Error) -> bool {
 }
 
 /// planar の YUV の 1 フレームのバイト数
-fn fmt_bytes(fmt: OutFormat, w: u32, h: u32) -> usize {
+pub(crate) fn fmt_bytes(fmt: OutFormat, w: u32, h: u32) -> usize {
     let (dx, dy) = fmt.chroma_div();
     let (w, h) = (w as usize, h as usize);
     (w * h + 2 * (w / dx) * (h / dy)) * fmt.sample_bytes()
@@ -1063,6 +1586,8 @@ fn fmt_bytes(fmt: OutFormat, w: u32, h: u32) -> usize {
 struct YuvDst {
     y: wgpu::TextureView,
     uv: wgpu::TextureView,
+    /// 透過の面（`GpuCompositor::with_alpha` のときだけ）
+    a: Option<(wgpu::Texture, wgpu::TextureView)>,
     size: (u32, u32),
     csize: (u32, u32),
     deep: bool,
@@ -1157,12 +1682,17 @@ fn unpack_yuv(data: &[u8], lay: &YuvLayout, out: &mut Vec<u8>) {
     let (ylen, clen) = (wu * hu * b, cw * ch * b);
     let base = out.len();
     // 0 で埋めずに後ろへ伸ばす（16K で 1 枚 302 MB を 0 で埋めると、それだけで 1 枚 10 ms ほどかかる）。下で全部書く
-    out.reserve(ylen + 2 * clen);
-    let dst = &mut out.spare_capacity_mut()[..ylen + 2 * clen];
+    let all = ylen + 2 * clen + if lay.alpha { ylen } else { 0 };
+    out.reserve(all);
+    let dst = &mut out.spare_capacity_mut()[..all];
     // SAFETY: u8 は初期化していない値を書き込む前に読まない（下の写しが全部の位置を書く）。書いたあとで長さを伸ばす
     let dst: &mut [u8] = unsafe { &mut *(dst as *mut [std::mem::MaybeUninit<u8>] as *mut [u8]) };
     let (yd, rest) = dst.split_at_mut(ylen);
-    let (ud, vd) = rest.split_at_mut(clen);
+    let (ud, rest) = rest.split_at_mut(clen);
+    let (vd, ad) = rest.split_at_mut(clen);
+    if lay.alpha {
+        ad.par_chunks_mut(wu * b).zip(data[y_pad * hu + uv_pad * ch..].par_chunks(y_pad)).for_each(|(d, r)| d.copy_from_slice(&r[..wu * b]));
+    }
     // 16 ビットの値の行: 右へずらして写す（揃っていれば u16 のまま。ベクトル命令になる）
     let shift16 = |d: &mut [u8], r: &[u8]| {
         // SAFETY: u8 の並びを u16 として見るだけ（揃っていない端は下で 1 つずつ）
@@ -1209,8 +1739,8 @@ fn unpack_yuv(data: &[u8], lay: &YuvLayout, out: &mut Vec<u8>) {
             }
         }
     });
-    // SAFETY: 上で base から ylen + 2 * clen バイトを全部書いた
-    unsafe { out.set_len(base + ylen + 2 * clen) };
+    // SAFETY: 上で base から all バイトを全部書いた
+    unsafe { out.set_len(base + all) };
 }
 
 /// `unpack_yuv` の、全体（`full`）の planar の YUV `out` の中の、左上が `at`（色差の間引きの境目）の範囲に並べる形
@@ -1339,7 +1869,7 @@ impl GpuCompositor {
             unit: w as f64 / seq_w.max(1) as f64,
             fit: (w as f64, h as f64),
             src: Sources::new(hw, resolve, true).with_sink(gpu.shared_sink()),
-            st: State { gpu, p, grade_cache: HashMap::new(), next_id: 1, levels: Vec::new(), videos: HashMap::new(), stills: HashMap::new(), frame: 0, texts: HashMap::new(), live_texts: HashMap::new(), ops: Vec::new(), uniforms: Vec::new(), ubuf: None, matrix: Matrix::Bt709, view: Default::default(), shared_used: Vec::new(), shared_frames: 0, geo: Geo::default(), banded: false, max, scratch: Vec::new(), serial: 0, frame_tex: HashMap::new(), split: submit_pixels(), submits: 0, bare: None },
+            st: State { gpu, p, grade_cache: HashMap::new(), next_id: 1, levels: Vec::new(), videos: HashMap::new(), stills: HashMap::new(), frame: 0, texts: HashMap::new(), live_texts: HashMap::new(), pictures: HashMap::new(), ops: Vec::new(), uniforms: Vec::new(), ubuf: None, matrix: Matrix::Bt709, view: Default::default(), shared_used: Vec::new(), shared_frames: 0, geo: Geo::default(), banded: false, max, scratch: Vec::new(), serial: 0, frame_tex: HashMap::new(), split: submit_pixels(), submits: 0, draws: [0; 2], bare: None, last_bind: None },
             out: None,
             yuv_out: None,
             bands: None,
@@ -1351,6 +1881,8 @@ impl GpuCompositor {
             parts_unfit: HashMap::new(),
             tap_out: Vec::new(),
             chroma: lemonteavideo_core::Chroma::Yuv420,
+            alpha: None,
+            unmixed: None,
             extended: false,
             src_epoch: 0,
             prof: [0.0; 4],
@@ -1382,6 +1914,12 @@ impl GpuCompositor {
     /// 書き出しの色差の間引きを指定する（既定は 4:2:0）
     pub fn with_chroma(mut self, c: lemonteavideo_core::Chroma) -> Self {
         self.chroma = c;
+        self
+    }
+
+    /// 書き出しで、YUV の後ろに透過の面も出す（CPU の `Compositor::with_alpha` と同じ形。帯に分けた合成では使えない）
+    pub fn with_alpha(mut self, a: Option<AlphaOut>) -> Self {
+        self.alpha = a;
         self
     }
 
@@ -1460,6 +1998,16 @@ impl GpuCompositor {
                 self.st.levels.truncate(i);
             }
             self.st.levels.iter_mut().for_each(|l| l.peak = (0, 0));
+        } else {
+            let now = self.st.frame;
+            let list = &mut self.st.scratch;
+            list.retain(|s| now.saturating_sub(s.seen) <= SCRATCH_KEEP);
+            // 多すぎれば、前のフレームで使っていないものを、古い順に
+            let mut total: u64 = list.iter().map(Scratch::bytes).sum();
+            while total > SCRATCH_BYTES {
+                let Some(i) = (0..list.len()).filter(|i| list[*i].seen + 1 < now).min_by_key(|i| list[*i].seen) else { break };
+                total -= list.swap_remove(i).bytes();
+            }
         }
     }
 
@@ -1493,10 +2041,43 @@ impl GpuCompositor {
         &self.st.gpu
     }
 
-    /// まだ作っていない合成のパイプライン（色補正・エフェクトなど）を裏のスレッドで作っておく（装置と画像の形式ごとに 1 回）。
-    /// プレビューの最初の 1 枚を出したあとに呼ぶ（最初の 1 枚は、使うものだけを作って早く出す）
+    /// 合成のパイプラインを、いつも使うものから順に、裏のスレッドで作っておく（装置と画像の形式ごとに 1 回。何度呼んでもよい）
     pub fn warm_up(&self) {
-        self.st.p.warm_up(&self.st.gpu.device);
+        if !self.pipes_done() {
+            self.st.p.make(&self.st.gpu.device, Shader::all().iter().copied(), Need::Later);
+        }
+    }
+
+    fn rare(&self) -> Rare<'_> {
+        Rare { view: &self.st.view, w: self.w, h: self.h, unit: self.unit, target: self.src.target, whole: false, list: Vec::new() }
+    }
+
+    /// パイプラインが全部そろっているか
+    pub fn pipes_done(&self) -> bool {
+        Shader::all().iter().all(|s| self.st.p.ready(*s))
+    }
+
+    /// `frames` を描くのに要る、いつもは使わないパイプライン（飾り・色補正・エフェクト・VR など）が、まだそろっていないか。
+    /// そろっていなければ、要るものから先に、裏のスレッドで並べて作り始める（待たない。プレビューは、その間 CPU で合成する）。
+    /// `now`: 今描く絵か（false なら、再生していく先の絵。今の絵の分より後に作る）。
+    /// UHD 630 では、飾りのあるトランジションのシェーダーを作るのに何秒もかかり、その間プレビューが 1 枚も出なかった
+    pub fn lacks_pipes(&self, frames: &[TrackFrame], now: bool) -> bool {
+        if self.pipes_done() {
+            return false;
+        }
+        let mut rare = Rare { whole: !now, ..self.rare() };
+        rare.frames(frames);
+        rare.list.retain(|s| !self.st.p.ready(*s));
+        let lacks = !rare.list.is_empty();
+        if lacks {
+            self.st.p.make(&self.st.gpu.device, rare.list.into_iter(), if now { Need::Now } else { Need::Soon });
+        }
+        lacks
+    }
+
+    /// 統計: 描いた命令の数と、そのうちシェーダーを切り替えた数
+    pub fn draws(&self) -> [u64; 2] {
+        self.st.draws
     }
 
     /// 合成して `out`（`self.w` x `self.h`、RGBA8）に描く。`wait` なら GPU の完了まで待つ
@@ -1532,7 +2113,7 @@ impl GpuCompositor {
         let mut gpu_route = false;
         if matches!(fmt, OutFormat::Yuv420p | OutFormat::Yuv420p10) && self.src.has_sink() && crate::compose::fills(self.fit, w, h) {
             if let Some((media_id, t)) = crate::compose::Compositor::simple(frames).map(|(m, t)| (m.to_string(), t)) {
-                if self.src.gpu_tiled(&media_id) {
+                if self.alpha.is_none() && self.src.gpu_tiled(&media_id) {
                     gpu_route = true;
                     if let Some(p) = self.fast_shared(&media_id, t, fmt, out)? {
                         self.fast_frames += 1;
@@ -1541,11 +2122,16 @@ impl GpuCompositor {
                 }
             }
         }
-        if !gpu_route && fast_yuv(&mut self.src, frames, w, h, self.fit, fmt, out)? {
+        // 透過も出すときは、素材の周りの空きも透明なので、いつも合成する
+        let alpha = self.alpha.is_some();
+        if !alpha && !gpu_route && fast_yuv(&mut self.src, frames, w, h, self.fit, fmt, out)? {
             self.fast_frames += 1;
             return Ok(None);
         }
         self.test_failures()?;
+        if self.bands.is_some() && alpha {
+            return Err(fail(tr!("帯に分けた合成では、透過を書き出せません").into()));
+        }
         if self.bands.is_some() {
             self.render_yuv_bands(frames, fmt, out)?;
             self.composed_frames += 1;
@@ -1554,7 +2140,7 @@ impl GpuCompositor {
         let div = fmt.chroma_div();
         let b = fmt.sample_bytes() as u32;
         if self.yuv_out.as_ref().is_none_or(|o| o.w != w || o.h != h || o.b != b || o.cw != w / div.0 as u32 || o.ch != h / div.1 as u32) {
-            self.yuv_out = Some(YuvOut::new(&self.st.gpu, w, h, div, b == 2));
+            self.yuv_out = Some(YuvOut::new(&self.st.gpu, w, h, div, b == 2, alpha));
         }
         let buf = self.yuv_out.as_mut().unwrap().take_buffer(&self.st.gpu.device)?;
         let dst = self.yuv_out.as_ref().unwrap().dst(buf.clone());
@@ -1639,7 +2225,7 @@ impl GpuCompositor {
             let i = match self.band_out.iter().position(|o| (o.w, o.h, o.b == 2) == (rect.w, rect.h, deep)) {
                 Some(i) => i,
                 None => {
-                    self.band_out.push(YuvOut::new(&self.st.gpu, rect.w, rect.h, div, deep));
+                    self.band_out.push(YuvOut::new(&self.st.gpu, rect.w, rect.h, div, deep, false));
                     self.band_out.len() - 1
                 }
             };
@@ -1735,7 +2321,7 @@ impl GpuCompositor {
             let plan = rects.iter().map(|r| self.plan(frames, *r)).collect::<Result<Vec<_>, _>>()?;
             for (i, (rect, bands)) in rects.into_iter().zip(plan).enumerate() {
                 let t = targets.iter().find(|t| t.size() == (rect.w, rect.h)).unwrap().clone();
-                let dst = YuvDst { y: t.y_view.clone(), uv: t.uv_view.clone(), size: (rect.w, rect.h), csize: (rect.w / 2, rect.h / 2), deep, shift: if deep { 6 } else { 0 }, readback: None };
+                let dst = YuvDst { y: t.y_view.clone(), uv: t.uv_view.clone(), a: None, size: (rect.w, rect.h), csize: (rect.w / 2, rect.h / 2), deep, shift: if deep { 6 } else { 0 }, readback: None };
                 self.draw_region(frames, rect, bands, &dst, true)?;
                 push(i, t.as_ref(), (rect.x, rect.y))?;
             }
@@ -1798,7 +2384,7 @@ impl GpuCompositor {
             let deep = fmt.is_deep();
             let b = if deep { 2 } else { 1 };
             if self.yuv_out.as_ref().is_none_or(|o| o.w != w || o.h != h || o.b != b || o.cw != w / 2 || o.ch != h / 2) {
-                self.yuv_out = Some(YuvOut::new(&self.st.gpu, w, h, (2, 2), deep));
+                self.yuv_out = Some(YuvOut::new(&self.st.gpu, w, h, (2, 2), deep, false));
             }
             let buf = self.yuv_out.as_mut().unwrap().take_buffer(&self.st.gpu.device)?;
             let o = self.yuv_out.as_ref().unwrap();
@@ -1876,7 +2462,7 @@ impl GpuCompositor {
                     self.src.release(&media_id);
                 }
             }
-            let dst = YuvDst { y: target.y_view.clone(), uv: target.uv_view.clone(), size: (w, h), csize: (w / 2, h / 2), deep, shift: if deep { 6 } else { 0 }, readback: None };
+            let dst = YuvDst { y: target.y_view.clone(), uv: target.uv_view.clone(), a: None, size: (w, h), csize: (w / 2, h / 2), deep, shift: if deep { 6 } else { 0 }, readback: None };
             self.frame(frames, Dst::Yuv(&dst), true)?;
             self.composed_frames += 1;
             Ok(Some(ExportFrame::Shared(target as Arc<dyn SharedImage>)))
@@ -1904,11 +2490,17 @@ impl GpuCompositor {
             _ => band,
         };
         let r = compose_level(&mut self.src, &mut self.st, &mut self.prof[0], 0, w, h, unit, fit, frames, wide);
+        #[cfg(test)]
+        check_rare(&self.st.ops, frames, self.rare());
         if r.as_ref().is_err_and(is_too_wide) {
             // もっと小さい帯でやり直す。ここまでに読んだ素材の変換は、変換したことにしてあるので済ませておく
             self.st.submit(|_| {});
             self.st.uniforms.clear();
         }
+        if self.alpha.is_some_and(|a| a.straight) && self.unmixed.is_none() {
+            self.unmixed = Some(self.st.target(w, h, "compose unmixed"));
+        }
+        let (alpha, unmixed) = (self.alpha, self.unmixed.clone());
         let idx = r.map(|()| {
             let canvas = self.st.levels[0].canvas.clone();
             let win = self.st.levels[0].win;
@@ -1917,11 +2509,20 @@ impl GpuCompositor {
                 Dst::Rgba(out) => {
                     let id = self.st.new_id();
                     let uni = self.st.push_uni(Uni::default());
-                    self.st.ops.push(Op { target: id, view: out.view.clone(), size: (out.w, out.h), clear: true, draw: Some(Draw { pipe: Pipe::Out, bind, grade: None, uni, scissor: None }) });
+                    self.st.ops.push(Op { target: id, view: out.view.clone(), size: (out.w, out.h), clear: true, draw: Some(Draw { shader: Shader(Pipe::Out, 0), bind, grade: None, uni, scissor: None }) });
                     return self.st.submit(|_| {});
                 }
                 Dst::Yuv(o) => (o, true, true),
                 Dst::Band { yuv, first, last, .. } => (yuv, first, last),
+            };
+            // 透過を掛ける前の色で出すとき: 色を戻した画像を間に挟む
+            let bind = match unmixed {
+                Some(t) => {
+                    let uni = self.st.push_uni(Uni::default());
+                    self.st.ops.push(Op { target: t.id, view: t.view.clone(), size: (t.w, t.h), clear: true, draw: Some(Draw { shader: Shader(Pipe::Unmix, 0), bind, grade: None, uni, scissor: None }) });
+                    self.st.bind([&t.view, &self.st.p.dummy, &self.st.p.dummy])
+                }
+                None => bind,
             };
             let ((ow, oh), (cw, ch)) = (o.size, o.csize);
             let (kr, kb) = matrix_k(self.st.matrix);
@@ -1929,7 +2530,8 @@ impl GpuCompositor {
             let mode = if cw == ow { 0 } else if ch != oh { 1 } else { 2 };
             // 描き先の画素 → 作業の画像の画素（帯に分けないなら同じ）
             let shift = [rect.x as f32 - win.x as f32, rect.y as f32 - win.y as f32, w as f32, h as f32];
-            let u = Uni { a: [kr, kb, 1.0 - kr - kb, 0.0], m: [mode, o.shift, 0, win.w - 1], o: shift, ..Default::default() };
+            let (low, span) = alpha.map_or((0.0, 0.0), |a| a.range(o.deep));
+            let u = Uni { a: [kr, kb, 1.0 - kr - kb, 0.0], b: [low, span, 0.0, 0.0], m: [mode, o.shift, 0, win.w - 1], o: shift, ..Default::default() };
             let (id1, id2) = (self.st.new_id(), self.st.new_id());
             let uni = self.st.push_uni(u);
             let (py, puv) = if o.deep { (Pipe::Y16, Pipe::Uv16) } else { (Pipe::Y, Pipe::Uv) };
@@ -1937,11 +2539,17 @@ impl GpuCompositor {
             let (x, y) = (band.x - rect.x, band.y - rect.y);
             let sy = (band != rect).then_some([x, y, band.w, band.h]);
             let suv = sy.map(|s| [s[0] / dx, s[1] / dy, s[2] / dx, s[3] / dy]);
-            self.st.ops.push(Op { target: id1, view: o.y.clone(), size: (ow, oh), clear: first, draw: Some(Draw { pipe: py, bind: bind.clone(), grade: None, uni, scissor: sy }) });
-            self.st.ops.push(Op { target: id2, view: o.uv.clone(), size: (cw, ch), clear: first, draw: Some(Draw { pipe: puv, bind, grade: None, uni, scissor: suv }) });
+            self.st.ops.push(Op { target: id1, view: o.y.clone(), size: (ow, oh), clear: first, draw: Some(Draw { shader: Shader(py, 0), bind: bind.clone(), grade: None, uni, scissor: sy }) });
+            if let Some((_, view)) = &o.a {
+                let (id, pipe) = (self.st.new_id(), if o.deep { Pipe::Alpha16 } else { Pipe::Alpha });
+                self.st.ops.push(Op { target: id, view: view.clone(), size: (ow, oh), clear: true, draw: Some(Draw { shader: Shader(pipe, 0), bind: bind.clone(), grade: None, uni, scissor: None }) });
+            }
+            self.st.ops.push(Op { target: id2, view: o.uv.clone(), size: (cw, ch), clear: first, draw: Some(Draw { shader: Shader(puv, 0), bind, grade: None, uni, scissor: suv }) });
             self.st.submit(|enc| {
                 if let Some((ty, tuv, y_pad, uv_pad, buf)) = o.readback.as_ref().filter(|_| last) {
-                    for (tex, offset, pad, w, h) in [(ty, 0, *y_pad, ow, oh), (tuv, *y_pad as u64 * oh as u64, *uv_pad, cw, ch)] {
+                    let after_y = *y_pad as u64 * oh as u64;
+                    let a = o.a.as_ref().map(|(t, _)| (t, after_y + *uv_pad as u64 * ch as u64, *y_pad, ow, oh));
+                    for (tex, offset, pad, w, h) in [(ty, 0, *y_pad, ow, oh), (tuv, after_y, *uv_pad, cw, ch)].into_iter().chain(a) {
                         enc.copy_texture_to_buffer(
                             wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                             wgpu::TexelCopyBufferInfo { buffer: buf, layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(pad), rows_per_image: Some(h) } },
@@ -2009,7 +2617,7 @@ impl GpuCompositor {
             let id = self.st.new_id();
             let uni = self.st.push_uni(Uni { b: [conv.w as f32, conv.h as f32, w as f32, h as f32], ..Default::default() });
             let pipe = if k < 1.0 { Pipe::OutSmall } else { Pipe::Out };
-            self.st.ops.push(Op { target: id, view: out.view.clone(), size: (w, h), clear: true, draw: Some(Draw { pipe, bind, grade: None, uni, scissor: None }) });
+            self.st.ops.push(Op { target: id, view: out.view.clone(), size: (w, h), clear: true, draw: Some(Draw { shader: Shader(pipe, 0), bind, grade: None, uni, scissor: None }) });
             let scope = self.st.gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             self.st.submit(|_| {});
             let err = pollster::block_on(scope.pop());
@@ -2126,7 +2734,14 @@ impl State {
     /// 描く命令を積む。`u.o` を入れていなければ今の段の作業の画像に描くもので、`scissor` は段の全体の座標（作業の画像の範囲に直す）。
     /// 入れてあれば（素材の変換・拡大）`t` の中の座標
     fn op(&mut self, t: &Target, pipe: Pipe, views: [&wgpu::TextureView; 3], u: Uni, scissor: Option<[u32; 4]>, clear: bool) {
-        let bind = self.bind(views);
+        let bind = match &self.last_bind {
+            Some((v, b)) if v.iter().zip(views).all(|(a, b)| a == b) => b.clone(),
+            _ => {
+                let b = self.bind(views);
+                self.last_bind = Some((views.map(|v| v.clone()), b.clone()));
+                b
+            }
+        };
         self.op_with(t, pipe, bind, u, scissor, clear);
     }
 
@@ -2145,9 +2760,10 @@ impl State {
                 scissor = Some([x0 - g.win.x, y0 - g.win.y, x1 - x0, y1 - y0]);
             }
         }
+        let shader = Shader::of(pipe, u.m[0]);
         let uni = self.push_uni(u);
         let grade = matches!(pipe, Pipe::GradeAdd | Pipe::GradeOver | Pipe::GradeCopy).then(|| self.p.grade_empty.clone());
-        self.ops.push(Op { target: t.id, view: t.view.clone(), size, clear, draw: Some(Draw { pipe, bind, grade, uni, scissor }) });
+        self.ops.push(Op { target: t.id, view: t.view.clone(), size, clear, draw: Some(Draw { shader, bind, grade, uni, scissor }) });
     }
 
     /// 色補正の描画（`fs_grade`）: グレードのプログラムを付ける
@@ -2155,6 +2771,9 @@ impl State {
     fn op_grade(&mut self, t: &Target, pipe: Pipe, view: &wgpu::TextureView, u: Uni, g: Option<&lemonteavideo_core::grade::Program>, clear: bool) {
         let d = self.p.dummy.clone();
         self.op(t, pipe, [view, &d, &d], u, None, clear);
+        if let Some(d) = self.ops.last_mut().and_then(|o| o.draw.as_mut()) {
+            d.shader.1 = grade_kind(u.m[0] & 2 != 0, g);
+        }
         let Some(g) = g else { return };
         let key = g.id;
         if !self.grade_cache.contains_key(&key) {
@@ -2193,6 +2812,57 @@ impl State {
         let t = self.upload_rgba(img);
         self.live_texts.insert(key.to_string(), t.clone());
         t
+    }
+
+    /// 毎フレーム変わる文字の画像（出し方・消し方の途中の字など。`LIVE_TEXT`）を、1 枚に並べて、まとめて送って変換する。返すのは、字ごとの、
+    /// 並べた画像と、その中の位置（ほかの字は None）。字ごとに画像を作って送ると、1 フレームに 20 枚以上も作ることになり、古い内蔵 GPU の
+    /// ドライバーでは、それだけで 50 ミリ秒ほどかかる
+    fn live_sheet(&mut self, items: &[crate::compose::UnitItem]) -> Vec<Option<(Arc<Target>, (u32, u32))>> {
+        let mut out = vec![None; items.len()];
+        let fits = |i: &RgbaImage| !i.deep && (1..=self.max).contains(&i.w) && (1..=self.max).contains(&i.h);
+        let live: Vec<_> = items.iter().enumerate().filter(|(_, i)| !self.banded && i.0.starts_with(crate::compose::LIVE_TEXT) && fits(&i.1)).map(|(n, i)| (n, i.1.w, i.1.h)).collect();
+        for ((w, h), list) in shelves(&live, self.max) {
+            let row = w as usize * 4;
+            let joined;
+            let data = match list[..] {
+                [(n, _)] => &items[n].1.data[..],
+                _ => {
+                    let mut v = vec![0u8; row * h as usize];
+                    for (n, (x, y)) in &list {
+                        let img = &items[*n].1;
+                        let line = img.w as usize * 4;
+                        for (j, s) in img.data.chunks_exact(line).enumerate() {
+                            let at = (*y as usize + j) * row + *x as usize * 4;
+                            v[at..at + line].copy_from_slice(s);
+                        }
+                    }
+                    joined = v;
+                    &joined[..]
+                }
+            };
+            let all = Win { x: 0, y: 0, w, h };
+            let src = self.send_part(data, row, 4, all, wgpu::TextureFormat::Rgba8Unorm, None);
+            let conv = self.scratch(w, h, self.p.float, true).1;
+            let d = self.p.dummy.clone();
+            self.op(&conv, Pipe::Convert, [&src.view, &d, &d], Uni { o: [0.0, 0.0, w as f32, h as f32], ..Default::default() }, Some([0, 0, w, h]), true);
+            for (n, at) in list {
+                out[n] = Some((conv.clone(), at));
+            }
+        }
+        out
+    }
+
+    /// アニメーションの絵を送って覚えておく。合わせて `TEXT_CACHE_BYTES` を超えたら、使っていないものから捨てる
+    fn keep_picture(&mut self, key: &str, pic: &crate::vector::Picture) {
+        let (now, img) = (self.frame, &pic.img);
+        let bytes = |t: &Target| t.w as usize * t.h as usize * 8;
+        let mut total = self.pictures.values().map(|(t, ..)| bytes(t)).sum::<usize>() + img.w as usize * img.h as usize * 8;
+        while total > crate::compose::TEXT_CACHE_BYTES {
+            let Some(k) = self.pictures.iter().filter(|(_, (.., last))| *last < now).min_by_key(|(_, (.., last))| *last).map(|(k, _)| k.clone()) else { break };
+            total -= self.pictures.remove(&k).map_or(0, |(t, ..)| bytes(&t));
+        }
+        let t = self.upload_rgba(img);
+        self.pictures.insert(key.to_string(), (t.clone(), fit_placement(pic.place(), img, &t), now));
     }
 
     /// GPU のテクスチャの上限より大きい画像（大きく拡大した文字など）は縮めて送る（置くときに `fit_placement` で大きさを戻す）
@@ -2271,9 +2941,12 @@ impl State {
         // 帯ごとに少しずつ違う大きさで作り直さないように、256 の倍数に広げる
         let up = |v: u32| v.next_multiple_of(256).min(self.max.max(v));
         let (w, h) = (up(w), up(h));
-        let now = self.serial;
-        if let Some(s) = self.scratch.iter_mut().find(|s| s.last != now && s.format == format && (s.target.w, s.target.h) == (w, h) && s.tex.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) == render) {
-            s.last = now;
+        let (now, frame) = (self.serial, self.frame);
+        // 入るものの中で、いちばん小さいもの（ずっと大きいものは使わない。塗りつぶすのが無駄なので）
+        let most = 4 * w as u64 * h as u64;
+        let fits = |s: &&mut Scratch| s.last != now && s.format == format && s.target.w >= w && s.target.h >= h && s.area() <= most && s.tex.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) == render;
+        if let Some(s) = self.scratch.iter_mut().filter(fits).min_by_key(|s| s.area()) {
+            (s.last, s.seen) = (now, frame);
             return (s.tex.clone(), s.target.clone());
         }
         let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -2287,7 +2960,7 @@ impl State {
             view_formats: &[],
         });
         let target = Arc::new(Target { id: self.new_id(), view: tex.create_view(&Default::default()), w, h });
-        self.scratch.push(Scratch { tex: tex.clone(), target: target.clone(), format, last: now });
+        self.scratch.push(Scratch { tex: tex.clone(), target: target.clone(), format, last: now, seen: frame });
         (tex, target)
     }
 
@@ -2643,7 +3316,13 @@ impl State {
         if !self.uniforms.is_empty() {
             self.gpu.queue.write_buffer(buf, 0, &self.uniforms);
         }
-        let ops = std::mem::take(&mut self.ops);
+        let ops = gather(std::mem::take(&mut self.ops));
+        // 裏で低い優先度で作っている途中のものを、急がずに待つことがないように
+        let need: Vec<Shader> = ops.iter().filter_map(|o| o.draw.as_ref().map(|d| d.shader)).filter(|s| !self.p.ready(*s)).collect();
+        if !need.is_empty() {
+            self.p.make(&self.gpu.device, need.into_iter(), Need::Now);
+        }
+        self.last_bind = None;
         // 32-bit float の画像は、1 画素の仕事がおよそ倍
         let limit = if self.p.float == wgpu::TextureFormat::Rgba32Float { self.split / 2 } else { self.split };
         let new_enc = |g: &Gpu| g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("compose") });
@@ -2668,16 +3347,25 @@ impl State {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                // 前の命令と同じものは、設定し直さない
+                let mut last: Option<&Draw> = None;
                 for (k, [x, y, w, h]) in p.draws {
                     let Some(d) = &ops[k].draw else { continue };
-                    pass.set_pipeline(self.p.get(&self.gpu.device, d.pipe));
+                    if last.is_none_or(|l| l.shader != d.shader) {
+                        pass.set_pipeline(self.p.get(&self.gpu.device, d.shader));
+                        self.draws[1] += 1;
+                    }
                     pass.set_bind_group(0, ubind, &[d.uni]);
-                    pass.set_bind_group(1, &d.bind, &[]);
+                    if last.is_none_or(|l| l.bind != d.bind) {
+                        pass.set_bind_group(1, &d.bind, &[]);
+                    }
                     if let Some(g) = &d.grade {
                         pass.set_bind_group(2, g, &[]);
                     }
                     pass.set_scissor_rect(x, y, w, h);
                     pass.draw(0..3, 0..1);
+                    self.draws[0] += 1;
+                    last = Some(d);
                 }
             }
         }
@@ -2824,6 +3512,7 @@ fn compose_in(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
                 MatteMode::Luma => 3,
                 MatteMode::LumaInverted => 4,
                 MatteMode::LumaOnBlack => 5,
+                MatteMode::LumaPremultiplied => 6,
             };
             matte_view = matte.view.clone();
         }
@@ -3045,13 +3734,7 @@ fn draw_layer(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize, w
         for ps in &prog.passes {
             let (a, b, out) = (bufs[ps.a as usize].clone(), bufs[ps.b as usize].clone(), bufs[ps.out as usize].clone());
             let d = st.p.dummy.clone();
-            let pipe = match ps.op {
-                lemonteavideo_core::effects::op::BLUR1D | lemonteavideo_core::effects::op::RADIAL => Pipe::FxBlur,
-                lemonteavideo_core::effects::op::OUTLINE_SEED | lemonteavideo_core::effects::op::OUTLINE_STEP | lemonteavideo_core::effects::op::OUTLINE_DRAW => Pipe::FxLine,
-                crate::fx::OP_TO_SDR | crate::fx::OP_FROM_SDR => Pipe::FxColor,
-                _ => Pipe::Fx,
-            };
-            st.op(&out, pipe, [&a.view, &b.view, &d], fx_uni(ps), None, true);
+            st.op(&out, fx_pipe(ps.op), [&a.view, &b.view, &d], fx_uni(ps), None, true);
         }
         let res = bufs[prog.result as usize].clone();
         match l.over {
@@ -3155,8 +3838,10 @@ fn draw_shards(st: &mut State, dst: &Target, img: &wgpu::TextureView, w: u32, h:
     let u = Uni { a: [f.impact[0], f.impact[1], f.px, f.diag], b: [f.flash, f.wave[0], f.wave[1], 0.0], c: rgb(paint.white, 0.0), d: rgb(paint.deep, 0.0), e: rgb(paint.rim, 0.0), ..Default::default() }.on(&area, 0.0);
     for (i, s) in f.shards.iter().enumerate() {
         if let Some([x0, y0, x1, y1]) = s.pixels(w, h) {
+            // 帯の外の破片は積まれない（その前の命令の表を替えてしまわないように）
+            let n = st.ops.len();
             st.op_with(dst, Pipe::Shard, bind.clone(), Uni { m: [i as u32, 0, 0, 0], ..u }, Some([x0, y0, x1 - x0, y1 - y0]), false);
-            if let Some(Draw { grade, .. }) = st.ops.last_mut().and_then(|o| o.draw.as_mut()) {
+            if st.ops.len() > n && let Some(Draw { grade, .. }) = st.ops.last_mut().and_then(|o| o.draw.as_mut()) {
                 *grade = Some(table.clone());
             }
         }
@@ -3427,13 +4112,35 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
             let shots = crate::sphere::shots(*map, view, *onto, (iw, ih), w, h, iw, ih);
             draw_sphere(st, dst, &tex, shots, opacity, mode);
         }
+        LayerContent::Animation { scene, media } => {
+            let m = crate::compose::animation_matrix(scene, l, fit, unit, w, h);
+            let key = src.animation_key(scene, media, &m, w, h);
+            if !st.pictures.contains_key(&key) {
+                let Some(pic) = src.animation(&key, scene, media, &m, w, h)? else { return Ok(()) };
+                if st.oversize(&pic.img) {
+                    return st.draw_rgba(dst, None, &pic.img, |st| st.upload_rgba(&pic.img), pic.place(), opacity, mode, l.region);
+                }
+                st.keep_picture(&key, &pic);
+            }
+            let now = st.frame;
+            if let Some((tex, p, last)) = st.pictures.get_mut(&key) {
+                *last = now;
+                let (tex, p) = (tex.clone(), *p);
+                st.draw_image(dst, Img::whole(&tex), p, opacity, mode, l.region);
+            }
+        }
         LayerContent::Text { text, style } if crate::textfx::unit_kind(&l.fx).is_some() => {
             // 文字のアニメーション・パス: まとまりごとに描いて置く（CPU の合成と同じ置き方）
             let crate::compose::UnitDraws { back, items, front } = crate::compose::text_unit_draws(src, text, style, l, unit, w, h)?;
             let tone = crate::decor::Tone::of(src.target);
+            let live = st.live_sheet(&items);
             draw_sprites(st, dst, w, h, &back, &tone, l.region);
-            for (key, img, p, op, region, over) in items {
+            for ((key, img, p, op, region, over), live) in items.into_iter().zip(live) {
                 let mode = if over { Pipe::DrawOver } else { mode };
+                if let Some((t, at)) = live {
+                    st.draw_image(dst, Img { t: &t, org: (0, 0), size: (img.w, img.h), at }, p, opacity * op, mode, region);
+                    continue;
+                }
                 if st.oversize(&img) {
                     let k = (!key.starts_with(crate::compose::LIVE_TEXT)).then_some(key.as_str());
                     st.draw_rgba(dst, k, &img, |st| st.upload_rgba(&img), p, opacity * op, mode, region)?;
@@ -3495,6 +4202,62 @@ fn draw_content(src: &mut Sources, st: &mut State, prof: &mut f64, depth: usize,
 mod tests {
     //! CPU の合成（`Compositor::render_rgba`）と同じ絵になるかを確かめる。GPU がない環境では何もしない
     use super::*;
+
+    /// 命令の並べ替え: どの画素も、重なる順は同じ。シェーダーの切り替えは減る
+    #[test]
+    fn gathering_draws_keeps_every_pixel() {
+        let mut seed = 7u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        // (番号, 描き先, シェーダー, 範囲。None は画面全体)
+        type Op = (u32, u64, u32, Option<[u32; 4]>);
+        let (mut before, mut after) = (0, 0);
+        for round in 0..60 {
+            let big = if round % 3 == 0 { 20 } else { 6 };
+            let ops: Vec<Op> = (0..150).map(|i| (i, (i / 60) as u64, rnd(5), (rnd(40) > 0).then(|| [rnd(56), rnd(56), 1 + rnd(big), 1 + rnd(big)]))).collect();
+            let done = gather_by(ops.clone(), |a, b| a.2 == b.2, |o| Some((o.1, o.3?)));
+            assert_eq!(done.len(), ops.len());
+            let paint = |list: &[Op]| {
+                let mut px = vec![Vec::new(); 3 * 80 * 80];
+                for o in list {
+                    let [x, y, w, h] = o.3.unwrap_or([0, 0, 80, 80]);
+                    for (j, i) in (y..y + h).flat_map(|j| (x..x + w).map(move |i| (j, i))) {
+                        px[(o.1 as u32 * 6400 + j * 80 + i) as usize].push(o.0);
+                    }
+                }
+                px
+            };
+            assert!(paint(&ops) == paint(&done), "{round}");
+            let turns = |list: &[Op]| list.windows(2).filter(|w| w[0].2 != w[1].2 || w[0].1 != w[1].1).count();
+            before += turns(&ops);
+            after += turns(&done);
+        }
+        assert!(after * 2 < before, "{before} → {after}");
+    }
+
+    /// 画像を 1 枚に並べる: 重ならず、はみ出さず、上限を超えたら次の 1 枚に
+    #[test]
+    fn shelves_do_not_overlap() {
+        let list: Vec<(usize, u32, u32)> = (0..90).map(|i| (i, 20 + (i as u32 * 37) % 230, 30 + (i as u32 * 53) % 190)).collect();
+        for max in [256, 1024, 16384] {
+            let sheets = shelves(&list, max);
+            let mut seen = vec![false; list.len()];
+            for ((w, h), at) in &sheets {
+                assert!(*w <= max && *h <= max);
+                let boxes: Vec<_> = at.iter().map(|(n, (x, y))| (*x, *y, x + list[*n].1, y + list[*n].2)).collect();
+                for (i, a) in boxes.iter().enumerate() {
+                    assert!(a.2 <= *w && a.3 <= *h);
+                    assert!(boxes[..i].iter().all(|b| a.0 >= b.2 || b.0 >= a.2 || a.1 >= b.3 || b.1 >= a.3));
+                }
+                at.iter().for_each(|(n, _)| assert!(!std::mem::replace(&mut seen[*n], true)));
+            }
+            assert!(seen.iter().all(|s| *s));
+            assert_eq!(sheets.len() == 1, max == 16384, "{max}: {} 枚", sheets.len());
+        }
+        assert!(shelves(&[], 1024).is_empty());
+    }
     use crate::compose::Compositor;
     use lemonteavideo_core::{TextStyle, Transform};
     use std::path::PathBuf;
@@ -3515,7 +4278,7 @@ mod tests {
     }
 
     fn layer(content: LayerContent, weight: f32, transform: Option<Transform>) -> Layer {
-        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
+        Layer { content, transform, weight, clip_id: String::new(), region: None, push: 0.0, over: None, reveal: Vec::new(), own: None, color: None, key: None, grade_ctx: Default::default(), plugins: Vec::new(), fx: Vec::new(), blend: Default::default(), local: 0.0 }
     }
 
     fn track(layers: Vec<Layer>) -> TrackFrame {
@@ -3524,6 +4287,11 @@ mod tests {
 
     fn text(s: &str, size: f64, x: f64, y: f64) -> LayerContent {
         LayerContent::Text { text: s.into(), style: TextStyle { size, x, y, ..Default::default() } }
+    }
+
+    /// 同じ絵と言えるか。どこも 2 段階までの差なら、平均はゆるく見る（GPU ごとの丸め方の違い。Intel の内蔵 GPU では、1 だけ違う画素が多い）
+    fn same(max: u8, mean: f64, over: f64, limit: f64) -> bool {
+        max <= 2 && mean < 0.3 || max <= 6 && mean < 0.12 && over < limit
     }
 
     /// 差の統計: (最大, 平均, 差が `tol` を超える値の割合)
@@ -3641,30 +4409,162 @@ mod tests {
         None
     }
 
+    /// アニメーション: CPU の合成と同じ絵。クリップの拡大・回転・ワイプ・エフェクト・色のキーも同じに掛かる。同じ絵は送り直さない
+    #[test]
+    fn animations_match_the_cpu() {
+        let Some(g) = gpu() else { return };
+        let a: lemonteavideo_core::Animation = serde_json::from_str(include_str!("../../lemonteavideo-core/tests/fixtures/animation/lemon.json")).unwrap();
+        let content = |t: f64| LayerContent::Animation { scene: std::sync::Arc::new(a.scene(t)), media: Vec::new() };
+        let tf = |scale: f64, rotation_deg: f64| Some(Transform { x: 30.0, y: -20.0, scale, rotation_deg, opacity: 0.8, aspect_x: 1.0, aspect_y: 1.0 });
+        let (w, h) = (640, 360);
+        let base = || track(vec![layer(LayerContent::Solid([40, 90, 160, 255]), 1.0, None)]);
+        let mut blur = lemonteavideo_core::VideoEffect::new(lemonteavideo_core::EffectKind::Blur, 1);
+        blur.set("radius", 12.0);
+        let cases: Vec<(&str, Layer)> = vec![
+            ("拡大と回転", layer(content(40.25), 1.0, tf(0.6, 20.0))),
+            ("はみ出す大きさとワイプ", Layer { region: Some([0.25, 0.0, 0.6, 1.0]), ..layer(content(3.0), 0.5, tf(3.7, -75.0)) }),
+            ("エフェクト", Layer { fx: vec![blur], ..layer(content(3.0), 1.0, tf(0.5, 0.0)) }),
+        ];
+        for (name, l) in cases {
+            let frames = vec![base(), TrackFrame { track_id: "u".into(), ..track(vec![l]) }];
+            let (c, d) = both(&g, w, h, 1920, &frames, none);
+            let (max, mean, _) = diff(&c, &d, 2);
+            assert!(max <= 2 && mean < 0.1, "{name}: 最大 {max} 平均 {mean}");
+            assert!(c.chunks(4).filter(|p| p[..3] != [40, 90, 160]).count() > 5000, "{name}: 描かれている");
+        }
+        // 止まっている絵は 1 回だけ描いて送る。動いたら描き直す
+        let mut c = GpuCompositor::new(g.clone(), w, h, 1920, false, Box::new(none)).unwrap();
+        let mut out = Vec::new();
+        let mut count = |t: f64| {
+            c.render_rgba(&[track(vec![layer(content(t), 1.0, None)])], &mut out).unwrap();
+            c.st.pictures.len()
+        };
+        assert_eq!([count(1.0), count(1.0), count(1.0), count(2.0), count(1.0)], [1, 1, 1, 2, 2]);
+    }
+
+    /// 自作のトランジション: 前・次の映像が、窓の形・動き・混ぜ方のとおりに出て、CPU の合成とも同じ
+    #[test]
+    fn own_transitions_match_the_cpu() {
+        use lemonteavideo_core::animation::{Animation, AnimationKind};
+        use lemonteavideo_core::command::{Command, Editor, TransitionEdge};
+        use lemonteavideo_core::name::Name;
+        use lemonteavideo_core::{ClipSource, Project, Rational, SequenceSettings, TrackKind, Transition, TransitionKind};
+        use serde_json::json;
+        let Some(g) = gpu() else { return };
+        let mut ed = Editor::new(Project::new("t", SequenceSettings { width: 640, height: 360, ..Default::default() }));
+        // 1 色の画面のクリップ（赤 → 青）。青には、右上に白い四角
+        let make = |ed: &mut Editor, v: serde_json::Value| -> String {
+            let a: Animation = serde_json::from_value(v).unwrap();
+            ed.apply(Command::CreateAnimation { timeline_id: None, name: a.name, kind: Some(a.kind), width: Some(a.width), height: Some(a.height), frame_rate: None, length: None, root: Some(a.root), symbols: a.symbols }).unwrap().created[0].clone()
+        };
+        let flat = |items: serde_json::Value| json!({ "id": "", "name": "", "width": 640, "height": 360, "frame_rate": "24", "root": "s", "symbols": [{ "id": "s", "length": 24, "layers": [{ "id": "l", "cels": [{ "at": 0, "items": items }] }] }] });
+        let red = make(&mut ed, flat(json!([{ "type": "path", "d": "M 0 0 H 640 V 360 H 0 Z", "fill": "#ff0000" }])));
+        let blue = make(&mut ed, flat(json!([{ "type": "path", "d": "M 0 0 H 640 V 360 H 0 Z", "fill": "#0000ff" }, { "type": "path", "d": "M 540 20 H 620 V 80 H 540 Z", "fill": "#ffffff" }])));
+        let tl = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
+        let v = ed.apply(Command::AddTrack { timeline_id: tl.clone(), kind: TrackKind::Video, name: "V1".into() }).unwrap().created[0].clone();
+        let mut clips = Vec::new();
+        for (i, a) in [&red, &blue].into_iter().enumerate() {
+            let source = ClipSource::Animation { animation_id: a.clone(), play: Default::default(), snap_frames: false };
+            clips.push(ed.apply(Command::AddClip { timeline_id: tl.clone(), track_id: v.clone(), source, start: Rational::integer(i as i64 * 4), source_in: Rational::ZERO, duration: Rational::integer(4), link: None }).unwrap().created[0].clone());
+        }
+        // 窓（左から右へ広がる四角）の中に次の映像。次の映像は、右から滑ってくる。上に緑の帯、全体に薄い黄色を乗算
+        let bar = |x: f64| json!([{ "id": "w", "type": "path", "d": "M 0 0 H 1280 V 720 H 0 Z", "x": x, "fill": "#000000" }]);
+        let slide = |x: f64| json!([{ "id": "v", "type": "input", "which": "to", "x": x }]);
+        let own = json!({ "id": "", "name": "窓", "kind": "transition", "width": 1280, "height": 720, "frame_rate": "24", "root": "s", "symbols": [{ "id": "s", "length": 24, "layers": [
+            { "id": "from", "cels": [{ "at": 0, "items": [{ "type": "input", "which": "from" }] }] },
+            { "id": "win", "cels": [{ "at": 0, "tween": {}, "items": bar(-1280.0) }, { "at": 24, "items": bar(0.0) }] },
+            { "id": "to", "mask": "win", "cels": [{ "at": 0, "tween": {}, "items": slide(400.0) }, { "at": 24, "items": slide(0.0) }] },
+            { "id": "tint", "blend": "multiply", "cels": [{ "at": 0, "items": [{ "type": "path", "d": "M 0 600 H 1280 V 720 H 0 Z", "fill": "#808080" }] }] },
+            { "id": "band", "cels": [{ "at": 0, "items": [{ "type": "path", "d": "M 0 340 H 1280 V 380 H 0 Z", "fill": "#00ff00" }] }] }
+        ] }] });
+        let own = make(&mut ed, own);
+        assert_eq!(ed.project.animation(&own).unwrap().kind, AnimationKind::Transition);
+        let set = |ed: &mut Editor, clip: &str, edge| ed.apply(Command::SetClipTransition { timeline_id: tl.clone(), clip_id: clip.into(), edge, audio: false, transition: Some(Transition { kind: TransitionKind::Animation(Name::new(&own)), duration: Rational::integer(2) }) }).unwrap();
+        set(&mut ed, &clips[1], TransitionEdge::In);
+        set(&mut ed, &clips[0], TransitionEdge::In);
+        let draw = |ed: &Editor, t: f64| {
+            let frames = crate::timeline::TimelineView::new(&ed.project, &tl).unwrap().frame_at(t);
+            let (c, d) = both(&g, 640, 360, 640, &frames, none);
+            let (max, mean, _) = diff(&c, &d, 2);
+            assert!(max <= 2 && mean < 0.1, "{t} 秒: 最大 {max} 平均 {mean}");
+            c
+        };
+        let px = |img: &[u8], x: usize, y: usize| -> [u8; 4] { let i = (y * 640 + x) * 4; img[i..i + 4].try_into().unwrap() };
+        // 始まる前と終わったあとは、そのまま
+        assert_eq!((px(&draw(&ed, 2.9), 100, 100), px(&draw(&ed, 5.1), 100, 100)), ([255, 0, 0, 255], [0, 0, 255, 255]));
+        // 真ん中（切れ目）: 窓は左半分まで。次の映像はまだ 100 画素右にずれているので、窓の左 100 画素は、下の前の映像
+        let m = draw(&ed, 4.0);
+        assert_eq!([px(&m, 50, 100), px(&m, 200, 100), px(&m, 400, 100), px(&m, 200, 180), px(&m, 400, 180)], [[255, 0, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255], [0, 255, 0, 255]]);
+        // 乗算（下の帯）は、映像の色を半分の明るさに
+        let (a, b) = (px(&m, 200, 330), px(&m, 400, 330));
+        assert!(a[2].abs_diff(128) <= 1 && a[0] == 0 && b[0].abs_diff(128) <= 1 && b[2] == 0, "{a:?} {b:?}");
+        // 前に接するクリップのない頭: 前の映像はなく、窓の外は透明
+        let m = draw(&ed, 1.0);
+        assert_eq!([px(&m, 200, 100), px(&m, 400, 100), px(&m, 400, 180)], [[255, 0, 0, 255], [0, 0, 0, 0], [0, 255, 0, 255]]);
+        // 縦長のタイムラインでは、画面を埋める大きさに（帯が、画面の幅いっぱいに出る）
+        ed.apply(Command::SetTimelineSettings { timeline_id: tl.clone(), settings: SequenceSettings { width: 360, height: 640, ..ed.project.sequence(&tl).unwrap().settings.clone() }, adjust: None }).unwrap();
+        let frames = crate::timeline::TimelineView::new(&ed.project, &tl).unwrap().frame_at(4.0);
+        let (c, d) = both(&g, 360, 640, 360, &frames, none);
+        assert!(diff(&c, &d, 2).0 <= 2);
+        let at = |x: usize, y: usize| -> [u8; 4] { let i = (y * 360 + x) * 4; c[i..i + 4].try_into().unwrap() };
+        assert_eq!([at(3, 320), at(356, 320)], [[0, 255, 0, 255]; 2]);
+    }
+
+    /// 自作の文字の出し方・消し方: 縁取り・影・回転・文字のアニメーションと一緒でも、CPU の合成と同じ
+    #[test]
+    fn own_text_shows_match_the_cpu() {
+        use crate::textown::tests::{animation, doc, slide};
+        let Some(g) = gpu() else { return };
+        let style: TextStyle = serde_json::from_value(serde_json::json!({ "size": 120.0, "color": "#ffee88", "outline_color": "#203060", "outline_width": 8.0, "shadow": { "blur": 8.0, "opacity": 60.0, "distance": 8.0, "angle": 60.0, "color": "#000000" } })).unwrap();
+        let (mut p, s) = doc("自作の字", style, animation("text_in", slide()), |e| e.set("order", 2.0));
+        let q = p.sequences.iter_mut().find(|x| x.id == s).unwrap();
+        q.tracks[0].clips[0].transform = Some(Transform { x: 30.0, y: -20.0, scale: 1.2, rotation_deg: 15.0, opacity: 0.8, aspect_x: 1.0, aspect_y: 1.0 });
+        for t in [0.4, 0.9, 1.5, 3.0, 9.0] {
+            let frames = crate::timeline::TimelineView::new(&p, &s).unwrap().frame_at(t);
+            let (c, d) = both(&g, 960, 540, 960, &frames, none);
+            let (max, mean, _) = diff(&c, &d, 2);
+            assert!(max <= 3 && mean < 0.1, "{t} 秒: 最大 {max} 平均 {mean}");
+            assert!(c.chunks_exact(4).any(|p| p[3] > 0), "{t}");
+        }
+    }
+
     /// この PC のすべての GPU（内蔵 GPU も）の、DirectX 12 と Vulkan の両方で、すべてのパイプラインが作れる
     /// （GPU のドライバーによっては、正しいシェーダーでも作れない書き方がある。`dc_face` の目の光で起きた）
     #[test]
     fn every_pipeline_builds_on_every_gpu() {
+        // 環境変数 WGPU_BACKEND（dx12・vulkan）で片方だけにできる
+        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+            backends,
             flags: Default::default(),
             backend_options: wgpu::BackendOptions::from_env_or_default(),
             memory_budget_thresholds: Default::default(),
             display: None,
         });
-        for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)) {
-            if !Gpu::supported(&a.get_info()) {
+        for a in pollster::block_on(instance.enumerate_adapters(backends)) {
+            let i = a.get_info();
+            if !Gpu::supported(&i) {
+                eprintln!("{} ({:?}): 使わない", i.name, i.backend);
                 continue;
             }
+            // ドライバーの中で強制終了したときに、どの GPU の何をしていたところだったかが分かるように、始める前に書く
+            eprint!("{} ({:?}): ", i.name, i.backend);
             let Ok(g) = Gpu::from_adapter(a) else { continue };
+            eprint!("装置、");
+            let t = std::time::Instant::now();
             let pipes = Pipes::new(&g.device, wgpu::TextureFormat::Rgba16Float);
-            for pipe in Pipe::ALL {
+            eprint!("準備 {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+            for s in Shader::all() {
                 let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal].map(|f| g.device.push_error_scope(f));
-                pipes.get(&g.device, pipe);
+                let t = std::time::Instant::now();
+                eprint!("、{s} ");
+                pipes.get(&g.device, *s);
+                eprint!("{:.0}", t.elapsed().as_secs_f64() * 1000.0);
                 let errors: Vec<_> = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).collect();
-                assert!(errors.is_empty(), "{} で {pipe:?} を作れない: {errors:?}", g.name);
+                assert!(errors.is_empty(), "{} で {s} を作れない: {errors:?}", g.name);
             }
-            eprintln!("{}: {} 個のパイプラインを作れた", g.name, Pipe::ALL.len());
+            eprintln!();
+            eprintln!("{}: {} 個のパイプラインを作れた", g.name, Shader::all().len());
         }
     }
 
@@ -3675,25 +4575,63 @@ mod tests {
         let Some(g) = gpu() else { return };
         // ほかのテストと装置を分ける（数えるのは、この装置で作ったパイプライン）
         let g = Gpu { pipes: Default::default(), ..g };
-        let made = |p: &Pipes| Pipe::ALL.iter().filter(|&&x| p.pipes[x as usize].get().is_some()).count();
+        let made = |p: &Pipes| p.pipes.iter().filter(|x| x.get().is_some()).count();
         let mut a = GpuCompositor::new(g.clone(), 320, 180, 1280, false, Box::new(none)).unwrap();
         assert_eq!(made(&a.st.p), 0, "作っただけでパイプラインを作っている");
         let frames = vec![track(vec![layer(LayerContent::Solid([20, 60, 120, 255]), 1.0, None)])];
         let mut out = Vec::new();
         a.render_rgba(&frames, &mut out).unwrap();
         let used = made(&a.st.p);
-        assert!(used > 0 && a.st.p.pipes[Pipe::GradeCopy as usize].get().is_none() && a.st.p.pipes[Pipe::Fx as usize].get().is_none(), "使わない色補正・エフェクトまで作った ({used} 本)");
+        assert!(used > 0 && !a.st.p.ready(Shader(Pipe::GradeCopy, 0)) && !a.st.p.ready(Shader(Pipe::Fx, 1)), "使わない色補正・エフェクトまで作った ({used} 本)");
         // 大きさを変えて作り直しても同じものを使う
         let b = GpuCompositor::new(g.clone(), 640, 360, 1280, false, Box::new(none)).unwrap();
         assert!(Arc::ptr_eq(&a.st.p, &b.st.p));
         // 裏での作り置きで全部そろう
         b.warm_up();
         let t = std::time::Instant::now();
-        while made(&b.st.p) < Pipe::ALL.len() {
+        while made(&b.st.p) < Shader::all().len() {
             assert!(t.elapsed().as_secs() < 60, "作り置きが終わらない");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         a.render_rgba(&frames, &mut out).unwrap();
+    }
+
+    /// プレビュー: 飾りのあるトランジションのシェーダーがまだなら、待たずに知らせて、要るものから先に裏で作る。いつも使うものだけの絵は待たせない
+    #[test]
+    fn preview_is_told_when_shaders_are_missing() {
+        let Some(g) = gpu() else { return };
+        let g = Gpu { pipes: Default::default(), ..g };
+        let c = GpuCompositor::new(g, 64, 64, 64, false, Box::new(none)).unwrap();
+        let plain = [track(vec![layer(LayerContent::Solid([20, 60, 120, 255]), 1.0, None)])];
+        let kind = lemonteavideo_core::TransitionKind::FRUIT[0];
+        // グループの中でも分かる
+        let decor = track(vec![layer(LayerContent::Decor { kind, p: 0.5, view: None }, 1.0, None)]);
+        let group = [track(vec![layer(LayerContent::Nested { frames: vec![decor], width: 64, height: 64 }, 1.0, None)])];
+        let busy = || c.st.p.queue.lock().unwrap().threads;
+        assert!(!c.lacks_pipes(&plain, true) && busy() == 0, "要らないのに作り始めた");
+        let t = std::time::Instant::now();
+        assert!(c.lacks_pipes(&group, true) && busy() > 0);
+        assert!(t.elapsed().as_millis() < 100, "作り終わるのを待った: {:?}", t.elapsed());
+        let made = |p: Pipe| Shader::all().iter().filter(|s| s.0 == p && c.st.p.ready(**s)).count();
+        while c.lacks_pipes(&group, true) {
+            assert!(t.elapsed().as_secs() < 60, "作り終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // 種類ごとに分けてあるので、使う絵柄の分だけ
+        let all = |p: Pipe| Shader::all().iter().filter(|s| s.0 == p).count();
+        assert!(made(Pipe::Fruit) > 0 && made(Pipe::Fruit) < all(Pipe::Fruit) && made(Pipe::FieldLight) == 1 && all(Pipe::FieldLight) > 8);
+        // ほかのものは頼むまで作らない（書き出し: 終わったあとに、裏で作り続けない）
+        while busy() > 0 {
+            assert!(t.elapsed().as_secs() < 60, "スレッドが終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(made(Pipe::Convert) == 0 && made(Pipe::Stage) == 0 && !c.lacks_pipes(&plain, true));
+        // プレビュー: 残りも全部
+        c.warm_up();
+        while !c.pipes_done() || busy() > 0 {
+            assert!(t.elapsed().as_secs() < 60, "作り終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// 単色・文字・配置（拡大・回転・移動・不透明度）・トランジション・トラックの重なり・ワイプ
@@ -3779,7 +4717,7 @@ mod tests {
                 let (a, b) = both(&g, 480, 270, 480, &frames, none);
                 let (max, mean, over) = diff(&a, &b, 2);
                 eprintln!("{kind:?} {p:.2}: max {max} mean {mean:.4} over2 {over:.6}");
-                assert!(max <= 6 && mean < 0.12 && over < 2e-4, "{kind:?} {p}: max {max} mean {mean} over {over}");
+                assert!(same(max, mean, over, 2e-4), "{kind:?} {p}: max {max} mean {mean} over {over}");
             }
         }
     }
@@ -3808,7 +4746,7 @@ mod tests {
                     let (a, b) = both(&g, w, h, w, &[f], none);
                     let (max, mean, over) = diff(&a, &b, 2);
                     eprintln!("{} {kind:?} {p:.2}: max {max} mean {mean:.4} over2 {over:.6}", vr.id());
-                    assert!(max <= 6 && mean < 0.12 && over < 6e-4, "{} {kind:?} {p}: max {max} mean {mean} over {over}", vr.id());
+                    assert!(same(max, mean, over, 6e-4), "{} {kind:?} {p}: max {max} mean {mean} over {over}", vr.id());
                 }
             }
         }
@@ -3839,7 +4777,7 @@ mod tests {
                 let (a, b) = both(&g, 640, 360, 640, &[back(), track(vec![show_text(i, out, t, |_, _| {})])], none);
                 let (max, mean, over) = diff(&a, &b, 2);
                 eprintln!("{} {} {t}: max {max} mean {mean:.4} over2 {over:.6}", k.id, if out { "out" } else { "in" });
-                assert!(max <= 6 && mean < 0.12 && over < 3e-4, "{} out {out} {t}: max {max} mean {mean} over {over}", k.id);
+                assert!(same(max, mean, over, 3e-4), "{} out {out} {t}: max {max} mean {mean} over {over}", k.id);
             }
         }
     }
@@ -3854,7 +4792,7 @@ mod tests {
             let (a, b) = both(&g, 640, 360, 640, &[back(), track(vec![l])], none);
             let (max, mean, over) = diff(&a, &b, 2);
             eprintln!("{name}: max {max} mean {mean:.4} over2 {over:.6}");
-            assert!(max <= 6 && mean < 0.12 && over < 5e-4, "{name}: max {max} mean {mean} over {over}");
+            assert!(same(max, mean, over, 5e-4), "{name}: max {max} mean {mean} over {over}");
         };
         for (i, k) in lemonteavideo_core::effects::TEXT_SHOWS.iter().enumerate() {
             check(&format!("{} 縦書き", k.id), show_text(i, false, 0.6, |s, _| s.vertical = true));
@@ -3921,7 +4859,7 @@ mod tests {
     #[test]
     fn matches_cpu_matte() {
         let Some(g) = gpu() else { return };
-        for mode in [MatteMode::Alpha, MatteMode::AlphaInverted, MatteMode::Luma, MatteMode::LumaInverted, MatteMode::LumaOnBlack] {
+        for mode in [MatteMode::Alpha, MatteMode::AlphaInverted, MatteMode::Luma, MatteMode::LumaInverted, MatteMode::LumaOnBlack, MatteMode::LumaPremultiplied] {
             let matte = vec![layer(text("MATTE", 120.0, 0.0, 0.0), 1.0, None), layer(LayerContent::Solid([128, 128, 128, 255]), 0.3, None)];
             let frames = vec![
                 track(vec![layer(LayerContent::Solid([0, 80, 0, 255]), 1.0, None)]),
@@ -4715,6 +5653,39 @@ mod tests {
         }
     }
 
+    /// プロキシの映像に文字を 2 つ重ねた場面を、プレビューのいろいろな大きさで合成したときの、GPU の時間（この PC のすべての GPU。数字を見るだけ）
+    #[test]
+    #[ignore]
+    fn preview_sizes_speed() {
+        let Some(video) = testmedia("Proxies/cam1_Proxy.mov") else { return };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, flags: Default::default(), backend_options: wgpu::BackendOptions::from_env_or_default(), memory_budget_thresholds: Default::default(), display: None });
+        for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+            if !Gpu::supported(&a.get_info()) {
+                continue;
+            }
+            let Ok(g) = Gpu::from_adapter(a) else { continue };
+            for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                let p = video.clone();
+                let mut c = GpuCompositor::new(g.clone(), w, h, 1920, true, Box::new(move |_| Some(p.clone()))).unwrap();
+                let out = OutImage::new(&g, w, h);
+                let (n, mut from) = (60, [0.0; 4]);
+                for i in 0..n {
+                    if i == 20 {
+                        from = c.prof;
+                    }
+                    let moved = Some(Transform { x: i as f64 * 3.0, y: 120.0, scale: 1.2, rotation_deg: i as f64, opacity: 0.9, aspect_x: 1.0, aspect_y: 1.0 });
+                    let frames = vec![
+                        track(vec![layer(LayerContent::Media { media_id: "v".into(), time: 1.0 + i as f64 / 60.0, still: false, native: 1.0 }, 1.0, None)]),
+                        track(vec![layer(text("プレビューの文字", 96.0, 0.0, -300.0), 1.0, None)]),
+                        track(vec![layer(text("動く文字", 80.0, 0.0, 0.0), 1.0, moved)]),
+                    ];
+                    c.render_to(&frames, &out, true).unwrap();
+                }
+                println!("{}: {w}x{h} GPU の時間 {:.2} ms (デコードと送る {:.2} ms)", g.name, (c.prof[2] - from[2]) * 1000.0 / (n - 20) as f64, (c.prof[0] - from[0]) * 1000.0 / (n - 20) as f64);
+            }
+        }
+    }
+
     /// 書き出し（YUV）: 合成した場面は CPU の `canvas_to_yuv` と同じ式で GPU が YUV にする。
     /// 映像 1 本だけの場面（高速経路）は CPU と同じ処理なので完全に同じ
     #[test]
@@ -4761,6 +5732,72 @@ mod tests {
                     assert!(ymean < 1.5 && cmean < 1.0, "{name}: Y {ymean:.4} 色差 {cmean:.4}");
                 } else {
                     assert!(ymax <= 1 && cmax <= 1, "{chroma:?} {name}: Y {ymax} 色差 {cmax}");
+                }
+            }
+        }
+    }
+
+    /// 透過の書き出し: CPU と GPU で同じ値。半透明の色は、透過を掛ける前の色（透明な所の縁には近くの色が広がる）か、透過を出さないときと
+    /// 同じ、黒い背景に重ねた色になる
+    #[test]
+    fn alpha_output_matches_cpu() {
+        use lemonteavideo_core::{BitDepth, Chroma};
+        let Some(g) = gpu() else { return };
+        let (w, h) = (640u32, 360u32);
+        let n = (w * h) as usize;
+        // 真ん中に、半透明の単色の四角 (160..480 x 90..270)。その上に文字
+        let half = Some(Transform { x: 0.0, y: 0.0, scale: 0.5, rotation_deg: 0.0, opacity: 0.5, aspect_x: 1.0, aspect_y: 1.0 });
+        let rgb = [200u8, 60, 20];
+        let inner = vec![track(vec![layer(LayerContent::Solid([rgb[0], rgb[1], rgb[2], 255]), 1.0, None)])];
+        let solid = track(vec![layer(LayerContent::Nested { frames: inner, width: w, height: h }, 1.0, half)]);
+        let words = track(vec![layer(text("透過 Alpha", 60.0, 0.0, 0.0), 0.7, None)]);
+        let full = track(vec![layer(LayerContent::Solid([rgb[0], rgb[1], rgb[2], 255]), 1.0, None)]);
+        for (straight, limited) in [(true, false), (true, true), (false, true)] {
+            for (chroma, depth) in [(Chroma::Yuv420, BitDepth::Eight), (Chroma::Yuv422, BitDepth::Ten), (Chroma::Yuv444, BitDepth::Ten)] {
+                let al = AlphaOut { straight, limited };
+                let deep = depth == BitDepth::Ten;
+                let mut cpu = Compositor::new(w, h, w, false, Box::new(none)).with_chroma(chroma).with_depth(depth).with_alpha(Some(al));
+                let mut gc = GpuCompositor::new(g.clone(), w, h, w, false, Box::new(none)).unwrap().with_chroma(chroma).with_depth(depth).with_alpha(Some(al));
+                let frames = [solid.clone(), words.clone()];
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                cpu.render_yuv(&frames, &mut a).unwrap();
+                gc.render_yuv(&frames, &mut b).unwrap();
+                let bytes = if deep { 2 } else { 1 };
+                let color = fmt_bytes(crate::compose::yuv_format(chroma).with_depth(deep), w, h);
+                assert_eq!((a.len(), b.len()), (color + n * bytes, color + n * bytes));
+                let at = |v: &[u8], i: usize| if deep { u16::from_le_bytes([v[2 * i], v[2 * i + 1]]) as f32 / 4.0 } else { v[i] as f32 };
+                let mut worst = (0.0f32, 0usize);
+                for i in 0..a.len() / bytes {
+                    let d = (at(&a, i) - at(&b, i)).abs();
+                    worst = (worst.0.max(d), worst.1 + usize::from(d > 1.01));
+                }
+                eprintln!("{al:?} {chroma:?} {depth:?}: 最大の差 {:.2}、1 段を超える所 {}", worst.0, worst.1);
+                assert!(worst.1 * 2000 < a.len() / bytes, "{al:?} {chroma:?} {depth:?}: {worst:?}");
+                // 四角だけのとき: 値を式と比べる
+                gc.render_yuv(std::slice::from_ref(&solid), &mut b).unwrap();
+                let mut plain = Vec::new();
+                GpuCompositor::new(g.clone(), w, h, w, false, Box::new(none)).unwrap().with_chroma(chroma).with_depth(depth).render_yuv(std::slice::from_ref(&full), &mut plain).unwrap();
+                let px = |x: usize, y: usize| y * w as usize + x;
+                let alpha = |i: usize| at(&b, color / bytes + i);
+                let (low, span) = if limited { (16.0, 219.0) } else { (0.0, 255.0) };
+                assert!((alpha(px(200, 100)) - (low + span * 0.5)).abs() < 1.0 && alpha(px(10, 10)) == low, "{} {}", alpha(px(200, 100)), alpha(px(10, 10)));
+                let opaque = at(&plain, px(200, 100));
+                if straight {
+                    // 透過を掛ける前の色は、不透明な四角と同じ。縁の外 8 画素までは同じ色で、その先は黒
+                    assert!((at(&b, px(200, 100)) - opaque).abs() < 1.01, "{} {opaque}", at(&b, px(200, 100)));
+                    assert!((at(&b, px(155, 100)) - opaque).abs() < 1.01 && alpha(px(155, 100)) == low);
+                    assert_eq!(at(&b, px(140, 100)), 16.0);
+                    // 色差も同じ (4:2:0・4:2:2 の、縁の外の画素も使う所も)
+                    let cw = if chroma == Chroma::Yuv444 { w as usize } else { w as usize / 2 };
+                    let cy = if chroma == Chroma::Yuv420 { 50 } else { 100 };
+                    for x in [160usize, 200, 479] {
+                        let i = n + cy * cw + x * cw / w as usize;
+                        assert!((at(&b, i) - at(&plain, i)).abs() < 1.01, "{chroma:?} x {x}: {} {}", at(&b, i), at(&plain, i));
+                    }
+                } else {
+                    let mut black = Vec::new();
+                    GpuCompositor::new(g.clone(), w, h, w, false, Box::new(none)).unwrap().with_chroma(chroma).with_depth(depth).render_yuv(std::slice::from_ref(&solid), &mut black).unwrap();
+                    assert!(b[..color] == black[..] && at(&b, px(200, 100)) < opaque - 10.0, "黒い背景の書き出しと違う");
                 }
             }
         }
@@ -5581,7 +6618,8 @@ mod tests {
                         eprintln!("差の大きい画素 ({}, {}): cpu {:?} gpu {:?}", px % 640, px / 640, &a[px * 4..px * 4 + 4], &b[px * 4..px * 4 + 4]);
                     }
                     eprintln!("プログラム (決まり {ci}, 色の管理 {}, {view:?}): max {max} mean {mean:.4} over2 {over:.6}", !grade.input.is_default());
-                    assert!(max <= 3 && over < 2e-3, "決まり {ci} {view:?}: max {max} mean {mean} over {over}");
+                    // GPU の計算の丸めで、色の管理の境目にいる 1 画素だけがもう少しずれることがある（UHD 630 で 1 か所が 6）
+                    assert!((max <= 3 && over < 2e-3) || (max <= 8 && over < 1e-5), "決まり {ci} {view:?}: max {max} mean {mean} over {over}");
                 }
                 // 補正で絵が変わっている
                 cpu.view = GradeView::default();

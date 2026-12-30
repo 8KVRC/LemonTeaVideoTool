@@ -86,12 +86,18 @@ pub struct Project {
     /// タイムラインとグループ（マルチカメラを含む）。ファイルでは `timelines`（以前の `sequences` も読む）
     #[serde(default, rename = "timelines", alias = "sequences")]
     pub sequences: Vec<Sequence>,
+    /// アニメーション（ベクター。クリップの `source` の `animation` で置く）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<crate::animation::Animation>,
     /// 素材のフォルダ（プロジェクトの中だけの分類。Windows のフォルダとは関係ない）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<Folder>,
     /// 文字起こし結果（素材ごと・素材内の時刻）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<Transcript>,
+    /// HTML への書き出しの設定（変えたときだけ持つ。1.1.0 から）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<Box<crate::html::HtmlSettings>>,
     /// 「協力者に渡す」で渡したときの記録（渡した ZIP・フォルダのプロジェクトにだけある）。
     /// 「協力依頼者に返す」で、受け取った側が足した素材・プラグイン・フォントを見分けるのに使う
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +565,12 @@ impl SequenceSettings {
         1.0 / self.frame_rate.as_f64().max(1e-3)
     }
 
+    /// 文字などの平らな絵を置く枠の大きさ（画素）: VR のタイムラインでは空間に浮かぶ画面（`vr::canvas`。上下の立体では、高さが両目の合計
+    /// なので、タイムラインの高さとは違う）、ほかではタイムラインの大きさ。新しい文字の大きさと位置は、この高さに対する割合で決める
+    pub fn flat_frame(&self) -> (u32, u32) {
+        if self.vr.is_vr() { crate::vr::canvas(self.width, self.height) } else { (self.width, self.height) }
+    }
+
     /// 書き出しに付けるマスタリングの情報 (決めていなければ自動の値。A87)
     pub fn mastering(&self) -> HdrMastering {
         self.hdr_mastering.unwrap_or_else(|| HdrMastering::auto(self.color_hdr_peak))
@@ -604,7 +616,7 @@ impl SequenceSettings {
 }
 
 /// 項目が書いてあれば、null でも Some にして読む（`Option<Option<T>>` の「null にする」と「変えない」を分ける）
-fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -1540,6 +1552,10 @@ pub struct VideoInfo {
     /// 前の版で読み込んだ素材には、書かれていない
     #[serde(default, skip_serializing_if = "crate::source::Turn::is_none")]
     pub turn: crate::source::Turn,
+    /// アルファマットと一緒に書き出した本体の、色の持ち方（このアプリの書き出しが付けるメタデータから。1.1.0）: 透過を掛ける前の色か、
+    /// 黒い背景に重ねた色。組にするとき、マットの方式を決める（`command::matte_pairs`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<AlphaMode>,
 }
 
 impl VideoInfo {
@@ -1895,6 +1911,9 @@ pub enum MatteMode {
     /// マットの明るい部分だけを表示。切り抜くトラックは黒い背景に重ねて録画したもの（OBS の録画など）で、半透明の縁の色が
     /// すでに黒と混ざっているので、混ざる前の色に戻す（戻さないと縁が暗くなる）
     LumaOnBlack,
+    /// マットの明るい部分だけを表示。切り抜くトラックは、透過を掛けた色（プリマルチプライド）で書き出したもの（このアプリの書き出しの、
+    /// 黒い背景に重ねた本体など）で、半透明の縁の色をそのまま使う（普通の明るさのマットだと、2 回掛かって暗くなる）
+    LumaPremultiplied,
 }
 
 /// マルチカメラクリップの音声の扱い（ネストの音声を「まとめる/まとめない」）
@@ -1975,6 +1994,16 @@ pub enum ClipSource {
         text: String,
         #[serde(default)]
         style: TextStyle,
+    },
+    /// アニメーション（`Project::animations`）。ビデオトラックに置く。拡大 100% は、アニメーションの座標の 1 がタイムラインの 1 画素
+    Animation {
+        animation_id: String,
+        /// 終わりまで来たあと: くり返す（既定）か、最後の絵で止まる
+        #[serde(default, skip_serializing_if = "crate::animation::ClipPlay::is_loop")]
+        play: crate::animation::ClipPlay,
+        /// 補間の動きも、アニメーションのフレームごとに進める（既定は、タイムラインのフレームごとになめらかに動かす）
+        #[serde(default, skip_serializing_if = "is_false")]
+        snap_frames: bool,
     },
 }
 
@@ -2524,6 +2553,8 @@ pub enum TransitionKind {
     Cherries,
     /// 映像: にんじん（左右から飛び交い、通った跡が次の映像になる）
     Carrot,
+    /// 映像: 自作のトランジション（種類が transition のアニメーション）。前・次の映像を、アニメーションの中で動かして切り替える
+    Animation(crate::name::Name),
     /// 音声: コンスタントパワー（聴感上の音量を保つ）
     ConstantPower,
     /// 音声: コンスタントゲイン（直線）
@@ -2622,8 +2653,19 @@ impl TransitionKind {
         false
     }
 
-    /// 表示名
+    /// 自作のトランジションなら、そのアニメーションの ID
+    pub fn own(self) -> Option<&'static str> {
+        match self {
+            TransitionKind::Animation(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 表示名（自作のトランジションは、アニメーションの名前。`Name::set_label`）
     pub fn label(self) -> &'static str {
+        if let TransitionKind::Animation(id) = self {
+            return id.label().unwrap_or(tr!("自作のトランジション"));
+        }
         Self::VIDEO.iter().chain(Self::AUDIO.iter()).find(|(k, _)| *k == self).map(|(_, n)| lemonteavideo_i18n::tr(n)).unwrap_or("")
     }
 
@@ -2732,6 +2774,7 @@ impl Clip {
                 let angle = angle_id.as_ref().and_then(|a| g.angle_at(a, self.source_in)).and_then(|a| media(&a.media_id, a.stream_index));
                 Some(angle.filter(|a| a.0 <= own.0 && a.1 <= own.1).unwrap_or(own))
             }
+            ClipSource::Animation { animation_id, .. } => p.animation(animation_id).map(|a| (a.width, a.height)),
             ClipSource::Text { .. } => None,
         }
         .filter(|s| s.0 > 0 && s.1 > 0)
@@ -3169,7 +3212,7 @@ impl Project {
         out
     }
 
-    /// どれかのタイムライン・グループ（マルチカメラを含む）にクリップとして置いている素材の ID
+    /// どれかのタイムライン・グループ（マルチカメラを含む）にクリップとして置いている素材と、アニメーションで使っている画像の ID
     pub fn used_media_ids(&self) -> std::collections::HashSet<String> {
         self.sequences
             .iter()
@@ -3179,7 +3222,24 @@ impl Project {
                 ClipSource::Media { media_id, .. } => Some(media_id.clone()),
                 _ => None,
             })
+            .chain(self.animations.iter().flat_map(|a| a.media_ids()).map(str::to_string))
             .collect()
+    }
+
+    pub fn animation(&self, id: &str) -> Option<&crate::animation::Animation> {
+        self.animations.iter().find(|a| a.id == id)
+    }
+
+    /// アニメーション `id` を、クリップの境目のトランジションに使っているタイムライン
+    pub fn transition_users(&self, id: &str) -> Vec<&Sequence> {
+        let used = |c: &Clip| [c.transition_in, c.transition_out].into_iter().flatten().any(|t| t.kind.own() == Some(id));
+        self.sequences.iter().filter(|s| s.tracks.iter().flat_map(|t| &t.clips).any(used)).collect()
+    }
+
+    /// アニメーション `id` を、文字の出し方・消し方に使っているタイムライン
+    pub fn text_users(&self, id: &str) -> Vec<&Sequence> {
+        let used = |c: &Clip| c.effects.iter().flat_map(|e| e.own).flatten().any(|n| n.as_str() == id);
+        self.sequences.iter().filter(|s| s.tracks.iter().flat_map(|t| &t.clips).any(used)).collect()
     }
 
     pub fn new(name: impl Into<String>, settings: SequenceSettings) -> Self {
@@ -3194,8 +3254,10 @@ impl Project {
             settings,
             media: Vec::new(),
             sequences: Vec::new(),
+            animations: Vec::new(),
             folders: Vec::new(),
             transcripts: Vec::new(),
+            html: None,
             collaboration: None,
             lut_files: Vec::new(),
             view: None,
@@ -3309,7 +3371,7 @@ impl Project {
     }
 
     /// クリップの中身の、VR の映像の種類: 素材の種類（`Media::vr_kind`）・グループのタイムライン設定。設定が VR でないグループも、中の映像が
-    /// どれも同じ種類の VR の素材をそのまま置いたものなら、その種類（素材の種類をあとから決めたとき）。文字と、混ざったものは平ら
+    /// どれも同じ種類の VR の素材をそのまま置いたものなら、その種類（素材の種類をあとから決めたとき）。文字・アニメーションと、混ざったものは平ら
     pub fn content_vr(&self, source: &ClipSource) -> Vr {
         self.content_vr_in(source, 0)
     }
@@ -3322,14 +3384,14 @@ impl Project {
     fn content_vr_in(&self, source: &ClipSource, depth: u32) -> Vr {
         match source {
             ClipSource::Media { media_id, stream_index } => self.media(media_id).map_or(Vr::Flat, |m| m.stream_vr(*stream_index)),
-            ClipSource::Text { .. } => Vr::Flat,
+            ClipSource::Text { .. } | ClipSource::Animation { .. } => Vr::Flat,
             ClipSource::Sequence { timeline_id, .. } => {
                 let Some(s) = self.sequence(timeline_id).filter(|_| depth < 8) else { return Vr::Flat };
                 if s.settings.vr.is_vr() {
                     return s.settings.vr;
                 }
                 let mut kind = None;
-                for c in s.tracks.iter().filter(|t| t.kind == TrackKind::Video).flat_map(|t| &t.clips).filter(|c| !matches!(c.source, ClipSource::Text { .. })) {
+                for c in s.tracks.iter().filter(|t| t.kind == TrackKind::Video).flat_map(|t| &t.clips).filter(|c| !matches!(c.source, ClipSource::Text { .. } | ClipSource::Animation { .. })) {
                     let k = if c.reframed() { Vr::Flat } else { self.content_vr_in(&c.source, depth + 1) };
                     if k.is_flat() || kind.is_some_and(|x| x != k) {
                         return Vr::Flat;
@@ -3357,7 +3419,8 @@ impl Project {
                 if info.video.as_ref().is_some_and(|v| v.still) { None } else { Some(info.duration) }
             }
             ClipSource::Sequence { timeline_id, .. } => self.sequence(timeline_id).map(|s| self.sequence_duration(s)),
-            ClipSource::Text { .. } => None,
+            // アニメーションはくり返すか、最後の絵で止まる
+            ClipSource::Text { .. } | ClipSource::Animation { .. } => None,
         }
     }
 }

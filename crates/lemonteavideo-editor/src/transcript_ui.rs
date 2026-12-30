@@ -212,7 +212,7 @@ fn sources(doc: &Doc) -> Vec<Source> {
                     }
                 }
                 // 普通のネストの中の素材は、ネストを開いて文字起こしする
-                ClipSource::Sequence { angle_id: None, .. } | ClipSource::Text { .. } => {}
+                ClipSource::Sequence { angle_id: None, .. } | ClipSource::Text { .. } | ClipSource::Animation { .. } => {}
             }
         }
     }
@@ -824,7 +824,7 @@ impl TranscriptUi {
 fn place_text_clips(doc: &mut Doc, rows: Vec<(Rational, Rational, String)>, name: &str) -> Result<usize, String> {
     {
         // 文字の書式は字幕クリップと同じ（下寄り・縁取り付き）
-        let h = doc.seq().settings.height as f64;
+        let h = doc.seq().settings.flat_frame().1 as f64;
         let style = TextStyle { size: (h * 0.05).round(), outline_width: (h * 0.004).round().max(2.0), y: h * 0.40, font: lemonteavideo_render::fonts::new_text_spec(), ..Default::default() };
         let n = rows.len();
         let sid = doc.seq_id.clone();

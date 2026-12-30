@@ -1,0 +1,858 @@
+Song {
+    name: "全部の種類",
+    next_id: 50,
+    settings: Settings {
+        sample_rate: 96000,
+        audio_processing: Float64,
+        end: Some(
+            245760,
+        ),
+        tail: 3.5,
+        tuning: 442.0,
+        extra: {},
+    },
+    tempo: [
+        Tempo {
+            at: 0,
+            bpm: 120.0,
+            ramp: true,
+        },
+        Tempo {
+            at: 30720,
+            bpm: 140.5,
+            ramp: false,
+        },
+    ],
+    meter: [
+        Meter {
+            bar: 0,
+            num: 4,
+            den: 4,
+        },
+        Meter {
+            bar: 4,
+            num: 6,
+            den: 8,
+        },
+    ],
+    keys: [
+        KeyAt {
+            at: 0,
+            key: Tonality {
+                tonic: 9,
+                scale: HarmonicMinor,
+            },
+        },
+        KeyAt {
+            at: 30720,
+            key: Tonality {
+                tonic: 3,
+                scale: Major,
+            },
+        },
+    ],
+    chords: [
+        ChordAt {
+            at: 0,
+            len: 15360,
+            chord: Chord {
+                root: 9,
+                kind: 4,
+                bass: Some(
+                    7,
+                ),
+            },
+        },
+        ChordAt {
+            at: 15360,
+            len: 7680,
+            chord: Chord {
+                root: 6,
+                kind: 8,
+                bass: None,
+            },
+        },
+    ],
+    sections: [
+        Section {
+            at: 0,
+            kind: Intro,
+            name: "",
+        },
+        Section {
+            at: 15360,
+            kind: Chorus,
+            name: "ラストサビ",
+        },
+    ],
+    markers: [
+        Marker {
+            at: 7680,
+            name: "ここ",
+        },
+    ],
+    media: [
+        Media {
+            id: "m1",
+            path: "D:\\rec\\歌.wav",
+            relative_path: Some(
+                "歌.wav",
+            ),
+            home_path: Some(
+                "E:\\歌.wav",
+            ),
+            fingerprint: Some(
+                Fingerprint {
+                    size: 1234,
+                    sample_hash: "abcd",
+                },
+            ),
+            secs: 30.5,
+            rate: 48000,
+            channels: 2,
+            codec: "pcm_s24le",
+            extra: {},
+        },
+    ],
+    ara: [
+        AraData {
+            archive: "com.example.archive.1",
+            source: "m1:1",
+            name: "s1",
+            stamp: "0123",
+            data: "eJwDAAAAAAE=",
+            extra: {},
+        },
+    ],
+    tracks: [
+        Track {
+            id: "t1",
+            name: "ピアノ",
+            kind: Notes,
+            color: "#112233",
+            source: Gm {
+                program: 4,
+                bank: 8,
+                drums: true,
+            },
+            clips: [
+                Clip {
+                    id: "c1",
+                    at: 15360,
+                    name: "A メロ",
+                    color: "#ff8800",
+                    mute: true,
+                    body: Notes(
+                        NotesClip {
+                            len: 61440,
+                            cycle: Some(
+                                15360,
+                            ),
+                            list: [
+                                Note {
+                                    id: 1,
+                                    at: 0,
+                                    len: 1920,
+                                    key: 60,
+                                    vel: 100,
+                                    lyric: None,
+                                    mute: false,
+                                    cents: 0.0,
+                                    extra: None,
+                                },
+                                Note {
+                                    id: 2,
+                                    at: 1920,
+                                    len: 1920,
+                                    key: 64,
+                                    vel: 80,
+                                    lyric: Some(
+                                        "ら",
+                                    ),
+                                    mute: true,
+                                    cents: 12.5,
+                                    extra: None,
+                                },
+                            ],
+                            controls: {
+                                "bend": [
+                                    Point {
+                                        at: 0,
+                                        value: -1.5,
+                                        shape: Line,
+                                    },
+                                ],
+                                "cc1": [
+                                    Point {
+                                        at: 0,
+                                        value: 0.0,
+                                        shape: Line,
+                                    },
+                                    Point {
+                                        at: 1920,
+                                        value: 64.0,
+                                        shape: Hold,
+                                    },
+                                    Point {
+                                        at: 3840,
+                                        value: 127.0,
+                                        shape: Curve(
+                                            0.5,
+                                        ),
+                                    },
+                                ],
+                                "pressure": [
+                                    Point {
+                                        at: 0,
+                                        value: 10.0,
+                                        shape: Line,
+                                    },
+                                ],
+                            },
+                        },
+                    ),
+                    made: Some(
+                        Made {
+                            style: "pop",
+                            part: "chords",
+                            seed: 7,
+                            edited: true,
+                        },
+                    ),
+                    extra: {},
+                },
+            ],
+            channel: Channel {
+                gain_db: 0.0,
+                pan: 0.0,
+                width: 1.0,
+                mute: false,
+                solo: false,
+                invert: false,
+                inserts: [],
+                sends: [],
+                output: None,
+                cue: false,
+                extra: {},
+            },
+            lanes: [],
+            fixed: false,
+            part: "chords",
+            mic: None,
+            extra: {},
+        },
+        Track {
+            id: "t2",
+            name: "ギター",
+            kind: Notes,
+            color: "",
+            source: File {
+                path: "D:\\rec\\guitar.sf2",
+                relative_path: Some(
+                    "guitar.sf2",
+                ),
+                home_path: Some(
+                    "E:\\guitar.sf2",
+                ),
+                bank: 1,
+                program: 27,
+                name: "クリーン",
+                drums: true,
+                values: {
+                    "attack": 0.5,
+                },
+            },
+            clips: [],
+            channel: Channel {
+                gain_db: 0.0,
+                pan: 0.0,
+                width: 1.0,
+                mute: false,
+                solo: false,
+                invert: false,
+                inserts: [],
+                sends: [],
+                output: None,
+                cue: false,
+                extra: {},
+            },
+            lanes: [],
+            fixed: false,
+            part: "",
+            mic: None,
+            extra: {},
+        },
+        Track {
+            id: "t3",
+            name: "シンセ",
+            kind: Notes,
+            color: "",
+            source: Synth {
+                preset: "bell",
+                values: {
+                    "cutoff": 4000.0,
+                },
+            },
+            clips: [],
+            channel: Channel {
+                gain_db: 0.0,
+                pan: 0.0,
+                width: 1.0,
+                mute: false,
+                solo: false,
+                invert: false,
+                inserts: [],
+                sends: [],
+                output: None,
+                cue: false,
+                extra: {},
+            },
+            lanes: [],
+            fixed: false,
+            part: "",
+            mic: None,
+            extra: {},
+        },
+        Track {
+            id: "t4",
+            name: "音源",
+            kind: Notes,
+            color: "",
+            source: Plugin {
+                plugin: PluginEffect {
+                    id: "vst3:inst",
+                    name: "プラグイン",
+                    enabled: false,
+                    params: {
+                        "12": 0.25,
+                    },
+                    text: {
+                        "path": "D:\\rec\\ir.wav",
+                    },
+                    keyframes: {
+                        "12": [
+                            Keyframe {
+                                time: 1,
+                                value: 0.0,
+                                interp: Bezier,
+                                handles: Some(
+                                    [
+                                        0.25,
+                                        0.1,
+                                        0.75,
+                                        0.9,
+                                    ],
+                                ),
+                            },
+                        ],
+                    },
+                    state: Some(
+                        "AAEC",
+                    ),
+                    channel_mode: Pairs,
+                    uid: _,
+                },
+            },
+            clips: [],
+            channel: Channel {
+                gain_db: 0.0,
+                pan: 0.0,
+                width: 1.0,
+                mute: false,
+                solo: false,
+                invert: false,
+                inserts: [],
+                sends: [],
+                output: None,
+                cue: false,
+                extra: {},
+            },
+            lanes: [],
+            fixed: false,
+            part: "",
+            mic: None,
+            extra: {},
+        },
+        Track {
+            id: "t5",
+            name: "歌",
+            kind: Audio,
+            color: "",
+            source: None,
+            clips: [
+                Clip {
+                    id: "c2",
+                    at: 0,
+                    name: "",
+                    color: "",
+                    mute: false,
+                    body: Audio(
+                        AudioClip {
+                            media: "m1",
+                            stream: Some(
+                                1,
+                            ),
+                            from: 0.5,
+                            secs: 2.0,
+                            gain_db: -3.0,
+                            fade_in: 0.1,
+                            fade_out: 0.2,
+                            pad: [
+                                0.25,
+                                0.5,
+                            ],
+                            speed: 1.25,
+                            bpm: Some(
+                                128.0,
+                            ),
+                            pitch: -2.0,
+                            stretch: Voice,
+                            reverse: true,
+                            voice: Some(
+                                Voice {
+                                    notes: [
+                                        VoiceNote {
+                                            id: 1,
+                                            from: 0.75,
+                                            to: 1.25,
+                                            found: 60.12,
+                                            pitch: 62.0,
+                                            shift: 0.05,
+                                            scale: 1.2,
+                                            drift: 0.5,
+                                            vibrato: 0.25,
+                                            formant: -1.0,
+                                            gain_db: 2.0,
+                                            mute: true,
+                                        },
+                                        VoiceNote {
+                                            id: 2,
+                                            from: 1.25,
+                                            to: 1.75,
+                                            found: 64.5,
+                                            pitch: 64.5,
+                                            shift: 0.0,
+                                            scale: 1.0,
+                                            drift: 1.0,
+                                            vibrato: 1.0,
+                                            formant: 0.0,
+                                            gain_db: 0.0,
+                                            mute: false,
+                                        },
+                                    ],
+                                    extra: {},
+                                },
+                            ),
+                            ara: Some(
+                                AraEdit {
+                                    archive: "com.example.archive.1",
+                                    source: "m1:1",
+                                    name: "c9",
+                                    data: "eJwDAAAAAAE=",
+                                    extra: {},
+                                },
+                            ),
+                            takes: [
+                                Take {
+                                    media: "m1",
+                                    stream: Some(
+                                        1,
+                                    ),
+                                    base: 0.5,
+                                    speed: 1.25,
+                                    gain_db: 1.0,
+                                    pitch: 1.0,
+                                    voice: Some(
+                                        Voice {
+                                            notes: [
+                                                VoiceNote {
+                                                    id: 1,
+                                                    from: 0.75,
+                                                    to: 1.25,
+                                                    found: 60.12,
+                                                    pitch: 62.0,
+                                                    shift: 0.05,
+                                                    scale: 1.2,
+                                                    drift: 0.5,
+                                                    vibrato: 0.25,
+                                                    formant: -1.0,
+                                                    gain_db: 2.0,
+                                                    mute: true,
+                                                },
+                                                VoiceNote {
+                                                    id: 2,
+                                                    from: 1.25,
+                                                    to: 1.75,
+                                                    found: 64.5,
+                                                    pitch: 64.5,
+                                                    shift: 0.0,
+                                                    scale: 1.0,
+                                                    drift: 1.0,
+                                                    vibrato: 1.0,
+                                                    formant: 0.0,
+                                                    gain_db: 0.0,
+                                                    mute: false,
+                                                },
+                                            ],
+                                            extra: {},
+                                        },
+                                    ),
+                                    ara: Some(
+                                        AraEdit {
+                                            archive: "com.example.archive.1",
+                                            source: "m1:1",
+                                            name: "c9",
+                                            data: "eJwDAAAAAAE=",
+                                            extra: {},
+                                        },
+                                    ),
+                                    extra: {},
+                                },
+                                Take {
+                                    media: "m1",
+                                    stream: Some(
+                                        1,
+                                    ),
+                                    base: 0.5,
+                                    speed: 1.25,
+                                    gain_db: -3.0,
+                                    pitch: -2.0,
+                                    voice: Some(
+                                        Voice {
+                                            notes: [
+                                                VoiceNote {
+                                                    id: 1,
+                                                    from: 0.75,
+                                                    to: 1.25,
+                                                    found: 60.12,
+                                                    pitch: 62.0,
+                                                    shift: 0.05,
+                                                    scale: 1.2,
+                                                    drift: 0.5,
+                                                    vibrato: 0.25,
+                                                    formant: -1.0,
+                                                    gain_db: 2.0,
+                                                    mute: true,
+                                                },
+                                                VoiceNote {
+                                                    id: 2,
+                                                    from: 1.25,
+                                                    to: 1.75,
+                                                    found: 64.5,
+                                                    pitch: 64.5,
+                                                    shift: 0.0,
+                                                    scale: 1.0,
+                                                    drift: 1.0,
+                                                    vibrato: 1.0,
+                                                    formant: 0.0,
+                                                    gain_db: 0.0,
+                                                    mute: false,
+                                                },
+                                            ],
+                                            extra: {},
+                                        },
+                                    ),
+                                    ara: Some(
+                                        AraEdit {
+                                            archive: "com.example.archive.1",
+                                            source: "m1:1",
+                                            name: "c9",
+                                            data: "eJwDAAAAAAE=",
+                                            extra: {},
+                                        },
+                                    ),
+                                    extra: {},
+                                },
+                            ],
+                            take: 1,
+                            extra: {},
+                        },
+                    ),
+                    made: None,
+                    extra: {},
+                },
+            ],
+            channel: Channel {
+                gain_db: -6.0,
+                pan: -30.0,
+                width: 0.5,
+                mute: true,
+                solo: true,
+                invert: true,
+                inserts: [
+                    Insert {
+                        id: 1,
+                        on: true,
+                        fx: Plugin(
+                            PluginEffect {
+                                id: "vst3:pitch",
+                                name: "プラグイン",
+                                enabled: false,
+                                params: {
+                                    "12": 0.25,
+                                },
+                                text: {
+                                    "path": "D:\\rec\\ir.wav",
+                                },
+                                keyframes: {
+                                    "12": [
+                                        Keyframe {
+                                            time: 1,
+                                            value: 0.0,
+                                            interp: Bezier,
+                                            handles: Some(
+                                                [
+                                                    0.25,
+                                                    0.1,
+                                                    0.75,
+                                                    0.9,
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                },
+                                state: Some(
+                                    "AAEC",
+                                ),
+                                channel_mode: Pairs,
+                                uid: _,
+                            },
+                        ),
+                        ara: true,
+                    },
+                    Insert {
+                        id: 3,
+                        on: false,
+                        fx: Builtin {
+                            kind: "eq",
+                            values: {
+                                "high_db": -2.5,
+                                "low_db": 3.0,
+                            },
+                        },
+                        ara: false,
+                    },
+                ],
+                sends: [
+                    Send {
+                        to: "t7",
+                        gain_db: -12.0,
+                        pre: true,
+                        on: false,
+                    },
+                ],
+                output: Some(
+                    "t6",
+                ),
+                cue: true,
+                extra: {},
+            },
+            lanes: [
+                Lane {
+                    param: "gain",
+                    on: false,
+                    points: [
+                        Point {
+                            at: 0,
+                            value: -60.0,
+                            shape: Line,
+                        },
+                        Point {
+                            at: 3840,
+                            value: 0.0,
+                            shape: Hold,
+                        },
+                        Point {
+                            at: 7680,
+                            value: -6.0,
+                            shape: Curve(
+                                -0.5,
+                            ),
+                        },
+                    ],
+                },
+                Lane {
+                    param: "send:0",
+                    on: true,
+                    points: [
+                        Point {
+                            at: 0,
+                            value: -12.0,
+                            shape: Line,
+                        },
+                    ],
+                },
+                Lane {
+                    param: "fx:3:low_db",
+                    on: true,
+                    points: [
+                        Point {
+                            at: 0,
+                            value: 1.0,
+                            shape: Line,
+                        },
+                    ],
+                },
+            ],
+            fixed: true,
+            part: "",
+            mic: Some(
+                Mic {
+                    id: "{0.0.1.00000000}.{abc}",
+                    name: "マイク",
+                    only: Some(
+                        1,
+                    ),
+                },
+            ),
+            extra: {},
+        },
+        Track {
+            id: "t6",
+            name: "歌のバス",
+            kind: Bus,
+            color: "",
+            source: None,
+            clips: [],
+            channel: Channel {
+                gain_db: 1.5,
+                pan: 0.0,
+                width: 1.0,
+                mute: false,
+                solo: false,
+                invert: false,
+                inserts: [],
+                sends: [],
+                output: None,
+                cue: false,
+                extra: {},
+            },
+            lanes: [],
+            fixed: false,
+            part: "",
+            mic: None,
+            extra: {},
+        },
+        Track {
+            id: "t7",
+            name: "リバーブ",
+            kind: Bus,
+            color: "",
+            source: None,
+            clips: [],
+            channel: Channel {
+                gain_db: 0.0,
+                pan: 0.0,
+                width: 1.0,
+                mute: false,
+                solo: false,
+                invert: false,
+                inserts: [
+                    Insert {
+                        id: 1,
+                        on: true,
+                        fx: Builtin {
+                            kind: "reverb",
+                            values: {
+                                "mix": 100.0,
+                            },
+                        },
+                        ara: false,
+                    },
+                ],
+                sends: [],
+                output: None,
+                cue: false,
+                extra: {},
+            },
+            lanes: [],
+            fixed: false,
+            part: "",
+            mic: None,
+            extra: {},
+        },
+    ],
+    master: Channel {
+        gain_db: -1.0,
+        pan: 0.0,
+        width: 1.0,
+        mute: false,
+        solo: false,
+        invert: false,
+        inserts: [
+            Insert {
+                id: 1,
+                on: true,
+                fx: Builtin {
+                    kind: "limiter",
+                    values: {
+                        "ceiling": -1.0,
+                    },
+                },
+                ara: false,
+            },
+        ],
+        sends: [],
+        output: None,
+        cue: false,
+        extra: {},
+    },
+    master_lanes: [
+        Lane {
+            param: "gain",
+            on: true,
+            points: [
+                Point {
+                    at: 0,
+                    value: 0.0,
+                    shape: Line,
+                },
+                Point {
+                    at: 3840,
+                    value: -60.0,
+                    shape: Line,
+                },
+            ],
+        },
+    ],
+    cue: Cue {
+        gain_db: -3.0,
+        click: Click {
+            on: true,
+            gain_db: -9.0,
+            accent: false,
+            count_in: 2,
+            divide: 3,
+        },
+    },
+    tags: {
+        "album": "アルバム",
+        "album_artist": "アルバムアーティスト",
+        "artist": "アーティスト",
+        "comment": "コメント",
+        "composer": "作曲",
+        "date": "2026",
+        "genre": "Pop",
+        "lyricist": "作詞",
+        "title": "曲名",
+        "track": "1",
+    },
+    cover: Some(
+        Picture {
+            path: "D:\\rec\\cover.png",
+            relative_path: Some(
+                "cover.png",
+            ),
+            home_path: Some(
+                "E:\\cover.png",
+            ),
+            extra: {},
+        },
+    ),
+    view: {
+        "open": String("c1"),
+    },
+    extra: {},
+    rest: {},
+    mended: false,
+}

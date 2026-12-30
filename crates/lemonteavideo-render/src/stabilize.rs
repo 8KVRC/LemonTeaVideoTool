@@ -251,7 +251,7 @@ mod tests {
         use lemonteavideo_core::command::{Command, Editor};
         use lemonteavideo_core::{Deinterlace, MediaInfo, SequenceSettings, SourceFx, TrackKind, VideoInfo};
         let r = Rational::integer;
-        let vi = |idx: u32| VideoInfo { stream_index: idx, audio_streams: Vec::new(), codec: "h264".into(), width: 1440, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() };
+        let vi = |idx: u32| VideoInfo { stream_index: idx, audio_streams: Vec::new(), codec: "h264".into(), width: 1440, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None };
         let info = MediaInfo { video_tracks: vec![vi(0), vi(1)], duration: r(100), video: Some(vi(0)), audio: vec![] };
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m = ed.apply(Command::AddMedia { path: "rec.ts".into(), info: Some(info), proxy: None, fingerprint: None }).unwrap().created[0].clone();
@@ -284,7 +284,7 @@ mod tests {
         use lemonteavideo_core::command::{Command, Editor};
         use lemonteavideo_core::{MediaInfo, SequenceSettings, VideoInfo};
         let r = Rational::integer;
-        let vi = VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default() };
+        let vi = VideoInfo { stream_index: 0, audio_streams: Vec::new(), codec: "h264".into(), width: 1920, height: 1080, frame_rate: r(30), pix_fmt: "yuv420p".into(), vfr_suspected: false, alpha: None, still: false, color_space: None, scan: None, sample_aspect: None, hdr: None, vr: Default::default(), turn: Default::default(), fill: None };
         let path = format!("zoom-test-{}-{:?}.mov", std::process::id(), std::time::SystemTime::now());
         let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
         let m = ed.apply(Command::AddMedia { path, info: Some(MediaInfo { video_tracks: vec![], duration: r(10), video: Some(vi), audio: vec![] }), proxy: None, fingerprint: None }).unwrap().created[0].clone();

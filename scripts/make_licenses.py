@@ -10,6 +10,8 @@
 - FFmpeg/                      … LGPL v3・GPL v3 の全文、ソースの入手先、組み込まれたライブラリの一覧
 - NVIDIA-CUDA.txt / Microsoft-VC-runtime.txt … 同梱する再頒布可能なファイルについて
 - plugin-interfaces/            … プラグインのホストの定義の元にしたもの (CLAP・VST3 SDK・OpenFX のヘッダー)
+- MuseScore_General.md          … 音声編集の GM の音色
+- ITA_corpus.txt               … 録音の「ITA コーパスの収録」の文章
 
 必要なもの: cargo (PATH に)、deps/ffmpeg (FFmpeg の共有ビルド)、~/.cargo/registry に依存のソース (ビルド済みならある)
 """
@@ -364,6 +366,10 @@ def main():
     shutil.copytree(ROOT / "assets" / "licenses" / "plugin-interfaces", out / "plugin-interfaces", dirs_exist_ok=True)
     # 同梱の GUI のフォント (Noto Sans CJK、SIL OFL 1.1)
     shutil.copy(ROOT / "assets" / "fonts" / "NotoSansCJK-LICENSE.txt", out / "NotoSansCJK-OFL.txt")
+    # 音声編集の GM の音色 (MIT。著作権と許諾の表示を必ず添える)
+    shutil.copy(ROOT / "assets" / "licenses" / "MuseScore_General" / "LICENSE.md", out / "MuseScore_General.md")
+    # 録音の「ITA コーパスの収録」の文章 (Unlicense。exe に入っている)
+    shutil.copy(ROOT / "assets" / "licenses" / "ITA_corpus" / "LICENCE.txt", out / "ITA_corpus.txt")
 
     if cuda:
         (out / "NVIDIA-CUDA.txt").write_text("""cudart64_*.dll、cublas64_*.dll、cublasLt64_*.dll について
@@ -393,12 +399,14 @@ Copyright Microsoft Corporation. All rights reserved.
 - Rust のライブラリ {n} 個 (egui、whisper-rs、ffmpeg-next など) … Rust-crates.txt
   whisper.cpp / ggml (MIT)、egui の既定のフォント (Ubuntu Font Licence、SIL OFL 1.1 ほか) もこの中にあります
 - Rust の標準ライブラリ … Rust-std.html
+- ITA コーパスの文章 (録音の「ITA コーパスの収録」): Unlicense (パブリックドメイン) … ITA_corpus.txt
 
 ■ 同梱したファイル
 - FFmpeg (ffmpeg.exe、ffprobe.exe、av*.dll、sw*.dll): LGPL v3 … FFmpeg フォルダ
   ソースの入手先は FFmpeg/SOURCE.txt、FFmpeg に組み込まれたライブラリは FFmpeg/THIRD-PARTY.txt
 {cuda_line}- msvcp140.dll、vcruntime140*.dll: Microsoft のライセンス条項 … Microsoft-VC-runtime.txt
 - fonts/NotoSansCJK-Regular.ttc (画面のフォント Noto Sans CJK): SIL Open Font License 1.1 … NotoSansCJK-OFL.txt
+- soundfonts/MuseScore_General.sf3 (音声編集の GM の音色): MIT … MuseScore_General.md
 
 ■ 同梱しないもの
 - 自動文字起こしのモデル (OpenAI Whisper large-v3-turbo、Silero VAD。どちらも MIT): 初めて使うときにダウンロードします
