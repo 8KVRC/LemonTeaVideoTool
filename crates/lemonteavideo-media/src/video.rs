@@ -281,8 +281,6 @@ pub struct VideoDecoder {
     stream_kind: crate::hw::StreamKind,
     /// FFmpeg が GPU での準備に失敗してソフトウェアのデコードに切り替えた（経路がこの形式に対応していない）
     hw_unsupported: bool,
-    /// `hw` の経路で読めないときに、次に試す経路
-    kinds_left: Vec<crate::hw::HwKind>,
     /// ファイルに書かれた範囲がフルレンジか（QTGMC の経路で使う。ふつうの経路はフレームの印で決める）
     stream_full: bool,
     tb_raw: ff::Rational,
@@ -761,7 +759,6 @@ impl VideoDecoder {
             // SAFETY: 開いているストリームの codecpar を読むだけ
             .map(|s| Matrix::of_photo(unsafe { (*s.parameters().as_ptr()).color_space as i32 }));
         Ok(VideoDecoder {
-            kinds_left: hw.as_ref().and_then(|h| kinds.iter().position(|k| *k == h.kind())).map_or(Vec::new(), |i| kinds[i + 1..].to_vec()),
             hw,
             has_alpha,
             stream_kind,
@@ -1180,11 +1177,9 @@ impl VideoDecoder {
             Err(e) if self.hw.is_some() && self.vs.is_none() && crate::read_error(&self.ictx).is_none() => {
                 let k = self.hw_kind().unwrap();
                 let kind = k.label();
+                eprintln!("{kind} でのデコードに失敗したので、CPU で開き直します ({}): {e}", self.reopen.0.display());
                 // AV1 の GPU 用のデコーダー（FFmpeg の av1）はソフトウェアに切り替えられず、GPU が対応していないと最初からエラーになる
                 let av1 = self.dec.id() == ff::codec::Id::AV1 && self.hw_frames == 0;
-                // Vulkan がこの形式に対応していないだけなら、次の経路（Radeon の自動では DirectX 12）を試す。ほかは CPU で
-                let next = if (self.hw_unsupported || av1) && k == crate::hw::HwKind::Vulkan { std::mem::take(&mut self.kinds_left) } else { Vec::new() };
-                eprintln!("{kind} でのデコードに失敗したので、{} で開き直します ({}): {e}", next.first().map_or("CPU", |n| n.label()), self.reopen.0.display());
                 if self.hw_unsupported || av1 {
                     // 経路がこの形式に対応していないだけ: 経路は止めず、この形式だけ以後は CPU で読む。
                     // ほかにも GPU のデコーダーを開いているときは、GPU のメモリが足りなかっただけのことがあるので覚えない（今回だけ CPU で読む）
@@ -1195,8 +1190,7 @@ impl VideoDecoder {
                     eprintln!("{kind} は、このあと開く素材には使いません");
                 }
                 let (path, w, h, fit) = self.reopen.clone();
-                let mut d = self.reopen_with(&path, w, h, fit, &next, Some(self.fx.as_ref().unwrap_or(&lemonteavideo_core::SourceFx::default())))?;
-                // 次の GPU の経路にも (RGB にする行列は、GPU の処理の側が持つ)
+                let mut d = self.reopen_with(&path, w, h, fit, &[], Some(self.fx.as_ref().unwrap_or(&lemonteavideo_core::SourceFx::default())))?;
                 d.set_matrix(self.matrix);
                 d.fast_scale = self.fast_scale;
                 d.hw_frames = self.hw_frames;
@@ -1204,8 +1198,7 @@ impl VideoDecoder {
                 let at = self.skip_until.or(self.last_t.map(|t| t + self.frame_dur)).unwrap_or(0.0);
                 d.seek(at)?;
                 *self = d;
-                // 次の経路でも読めなければ、また開き直す（経路は減っていくので、最後は CPU）
-                if next.is_empty() { self.next_frame_inner() } else { self.next_frame_or_reopen() }
+                self.next_frame_inner()
             }
             r => r,
         }

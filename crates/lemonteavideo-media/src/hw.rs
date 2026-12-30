@@ -9,8 +9,8 @@
 //! D3D12VA・Vulkan は縮小した形式（nv12 / p010）のまま取り出し、出力の形式への変換は CPU（小さくしたあとなので軽い）。
 //! 4:4:4 は D3D12VA・Vulkan では GPU で扱えない（D3D12VA は GPU でデコードしない、Vulkan は縮小・取り出しで失敗する）ので、次の経路へ回す。
 //!
-//! 使う経路は全機能共通の設定（設定ファイルの "decode_path"）: 自動（CUDA → D3D12VA → Vulkan の順に、装置を作れた経路。Radeon は
-//! Vulkan を D3D12VA より先に。`auto_order`）・各経路だけ・CPU。CPU へ戻すのは 3 段: (1) `probe` で試験用の小さな動画を各経路でデコードし、使えない経路は環境設定で選べなくする
+//! 使う経路は全機能共通の設定（設定ファイルの "decode_path"）: 自動（CUDA → D3D12VA → Vulkan の順に、装置を作れた経路）・
+//! 各経路だけ・CPU。CPU へ戻すのは 3 段: (1) `probe` で試験用の小さな動画を各経路でデコードし、使えない経路は環境設定で選べなくする
 //! （自動でも飛ばす） (2) 素材を開くときに装置を作れない・その形式を扱えないときは次の経路（最後は CPU） (3) 再生中に失敗したら
 //! その素材を CPU で開き直す（`VideoDecoder`）。
 //!
@@ -69,7 +69,11 @@ impl DecodePath {
     /// 試す順の GPU の経路（CPU なら空）
     pub fn order(self) -> &'static [HwKind] {
         match self {
-            DecodePath::Auto => auto_order(RENDER_GPU.lock().unwrap().as_ref().map(|g| g.1)),
+            // どの会社の GPU でも同じ順。1.0.1〜1.1.0 では、Radeon だけ Vulkan が先だった: RX 7900 XTX で、ドライバーの縮小を使う D3D12VA の絵が、
+            // たまに帯の形に壊れた（1 万 4 千枚に 24〜36 枚）ので、自前の縮小（`d3d12_read`）を同じ GPU で確かめるまでのこと。
+            // 確かめた結果（2026-12-26・12-31）: 2 万枚あまりで 1 枚も壊れず、NVIDIA・Intel と 1 ビットも違わない（ただし 12-26 は、ドライバーの縮小でも
+            // 壊れなかった）。Vulkan は、8K を 4 本同時に読むと半分の速さ（2 つある映像の回路を 1 つしか使わないとみられる）で、縮め方も双線形
+            DecodePath::Auto => &[HwKind::Cuda, HwKind::D3d12, HwKind::Vulkan],
             DecodePath::Cuda => &[HwKind::Cuda],
             DecodePath::D3d12 => &[HwKind::D3d12],
             DecodePath::Vulkan => &[HwKind::Vulkan],
@@ -85,18 +89,6 @@ impl DecodePath {
             DecodePath::Vulkan => Some(HwKind::Vulkan),
             _ => None,
         }
-    }
-}
-
-/// 自動で試す順。`vendor`: 合成に使う GPU のベンダーの番号（分からなければ None）。Radeon は Vulkan を先に: RX 7900 XTX で、ドライバーの縮小を
-/// 使う D3D12VA は絵がたまに壊れた（1 万 4 千枚に 24〜36 枚）が、Vulkan は 1 枚も壊れたことがない。自前の縮小にした D3D12VA（`d3d12_read`）も、
-/// 2 万枚を読んで 1 枚も壊れず、NVIDIA と同じ絵になったが、同じ日は前の読み方でも壊れなかったので、直ったとは言い切れない（2026-12-26 の
-/// 2 回目の結果）。Vulkan のほうが 2 割ほど遅い
-fn auto_order(vendor: Option<u32>) -> &'static [HwKind] {
-    const AMD: u32 = 0x1002;
-    match vendor {
-        Some(AMD) => &[HwKind::Cuda, HwKind::Vulkan, HwKind::D3d12],
-        _ => &[HwKind::Cuda, HwKind::D3d12, HwKind::Vulkan],
     }
 }
 
@@ -1658,8 +1650,6 @@ mod tests {
     #[test]
     fn order_skips_failed_probe() {
         assert_eq!(DecodePath::Auto.order(), &[HwKind::Cuda, HwKind::D3d12, HwKind::Vulkan]);
-        // Radeon は Vulkan を D3D12VA より先に
-        assert_eq!([auto_order(Some(0x1002)), auto_order(Some(0x8086)), auto_order(None)], [&[HwKind::Cuda, HwKind::Vulkan, HwKind::D3d12][..], DecodePath::Auto.order(), DecodePath::Auto.order()]);
         assert!(DecodePath::Cpu.order().is_empty());
         for p in DecodePath::ALL {
             assert_eq!(DecodePath::from_str(p.as_str()), p);

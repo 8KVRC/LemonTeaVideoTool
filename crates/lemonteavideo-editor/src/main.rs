@@ -1410,7 +1410,7 @@ impl App {
             _ => tr!("そのほか"),
         };
         let mut text = String::from(
-            tr!("GPU でデコード・縮小する方法です。自動では CUDA → DirectX 12 → Vulkan の順 (AMD の GPU では Vulkan を DirectX 12 より先) に使えるものを使い、どれも使えないときは CPU で読みます。DirectX 12・Vulkan は 4:2:0 の素材だけ (4:4:4 は CPU など)。途中で失敗した素材は CPU で開き直します。内蔵 GPU で画面を描いているときは、自動では DirectX 12・Vulkan を使わず CPU で読みます (使うときは DirectX 12 か Vulkan を選んでください)。表示が崩れるときは CPU を選んでください。全機能共通の設定で、次に開く素材から効きます。"),
+            tr!("GPU でデコード・縮小する方法です。自動では CUDA → DirectX 12 → Vulkan の順に使えるものを使い、どれも使えないときは CPU で読みます。DirectX 12・Vulkan は 4:2:0 の素材だけ (4:4:4 は CPU など)。途中で失敗した素材は CPU で開き直します。内蔵 GPU で画面を描いているときは、自動では DirectX 12・Vulkan を使わず CPU で読みます (使うときは DirectX 12 か Vulkan を選んでください)。表示が崩れるときは CPU を選んでください。全機能共通の設定で、次に開く素材から効きます。"),
         );
         text.push_str(&tf!("
 画面の描画は Vulkan のときは Vulkan、それ以外は DirectX 12 (今: {})", running.map(api).unwrap_or("CPU")));

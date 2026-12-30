@@ -261,7 +261,7 @@
   "GPU での書き出しの写しに失敗: {e}": "GPU 导出的复制失败: {e}",
   "GPU でデコード": "用 GPU 解码",
   "GPU でデコードできません": "无法用 GPU 解码",
-  "GPU でデコード・縮小する方法です。自動では CUDA → DirectX 12 → Vulkan の順 (AMD の GPU では Vulkan を DirectX 12 より先) に使えるものを使い、どれも使えないときは CPU で読みます。DirectX 12・Vulkan は 4:2:0 の素材だけ (4:4:4 は CPU など)。途中で失敗した素材は CPU で開き直します。内蔵 GPU で画面を描いているときは、自動では DirectX 12・Vulkan を使わず CPU で読みます (使うときは DirectX 12 か Vulkan を選んでください)。表示が崩れるときは CPU を選んでください。全機能共通の設定で、次に開く素材から効きます。": "用 GPU 进行解码和缩小的方法。自动时按 CUDA → DirectX 12 → Vulkan 的顺序 (AMD GPU 则先用 Vulkan，再用 DirectX 12) 使用可用的方法，都不可用时使用 CPU 读取。DirectX 12 和 Vulkan 仅支持 4:2:0 素材 (4:4:4 等使用 CPU)。中途失败的素材会改用 CPU 重新打开。用集成 GPU 绘制界面时，自动不会使用 DirectX 12 和 Vulkan，而是使用 CPU 读取 (要使用请选择 DirectX 12 或 Vulkan)。显示异常时请选择 CPU。这是所有功能共用的设置，从下次打开的素材起生效。",
+  "GPU でデコード・縮小する方法です。自動では CUDA → DirectX 12 → Vulkan の順に使えるものを使い、どれも使えないときは CPU で読みます。DirectX 12・Vulkan は 4:2:0 の素材だけ (4:4:4 は CPU など)。途中で失敗した素材は CPU で開き直します。内蔵 GPU で画面を描いているときは、自動では DirectX 12・Vulkan を使わず CPU で読みます (使うときは DirectX 12 か Vulkan を選んでください)。表示が崩れるときは CPU を選んでください。全機能共通の設定で、次に開く素材から効きます。": "用 GPU 进行解码和缩小的方法。自动时按 CUDA → DirectX 12 → Vulkan 的顺序使用可用的方法，都不可用时使用 CPU 读取。DirectX 12 和 Vulkan 仅支持 4:2:0 素材 (4:4:4 等使用 CPU)。中途失败的素材会改用 CPU 重新打开。用集成 GPU 绘制界面时，自动不会使用 DirectX 12 和 Vulkan，而是使用 CPU 读取 (要使用请选择 DirectX 12 或 Vulkan)。显示异常时请选择 CPU。这是所有功能共用的设置，从下次打开的素材起生效。",
   "GPU で扱える大きさ ({max}) を超えています: {w}x{h}": "超出 GPU 可处理的大小 ({max}): {w}x{h}",
   "GPU のデコーダーで開けない素材のため": "素材无法用 GPU 解码器打开",
   "GPU のフレームを取り出せません ({r})": "无法取出 GPU 帧 ({r})",
