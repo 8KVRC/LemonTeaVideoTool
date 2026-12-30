@@ -27,12 +27,12 @@ fn drawn(lines: usize, fills: usize) -> Animation {
         items.push(Item::new(Shape::Path { d, fill: Some(lemonteavideo_core::animation::Paint::Color(color)), line: None, rule: Default::default() }));
     }
     for _ in 0..lines {
-        let (mut x, mut y, mut a) = (r() * 1920.0, r() * 1080.0, r() * 6.28);
+        let (mut x, mut y, mut a) = (r() * 1920.0, r() * 1080.0, r() * std::f64::consts::TAU);
         let points = Points::new((0..40).map(|i| {
             a += (r() - 0.5) * 0.7;
             x += a.cos() * 12.0;
             y += a.sin() * 12.0;
-            [x, y, 0.2 + (i as f64 / 39.0 * 3.1416).sin()]
+            [x, y, 0.2 + (i as f64 / 39.0 * std::f64::consts::PI).sin()]
         }));
         items.push(Item::new(Shape::Stroke { points, size: 6.0, color: Rgba([26, 33, 69, 255]) }));
     }

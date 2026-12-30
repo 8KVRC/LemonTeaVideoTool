@@ -14,7 +14,7 @@
 #   7. (2026-12-18 に追加) GPU が 2 枚以上の PC: タイルの素材をタイルごとに GPU を変えて読む (LEMONTEAVIDEO_TILE_GPUS)。
 #      NVIDIA の GPU が 2 枚以上なら、16K の書き出しを GPU ごとに帯を担当する形 (LEMONTEAVIDEO_EXPORT_GPUS) と 1 台で比べる
 #   8. (2026-12-30 に追加) 合成の試験のプログラム (gpu_check.exe。トランジション・文字の動き・エフェクト・VR などの全種を GPU と CPU で比べる)、
-#      新しい機能の版の書き出しと再生、VP9 と AV1 のデコード、書き出しの種類 (legacy・web・ProRes・FFV1・アルファマット)、変換、
+#      新しい機能の版の書き出しと再生、VP9 と AV1 のデコード、書き出しの種類 (legacy・web・ProRes・FFV1・アルファマット・HTML)、変換、
 #      音声編集と録音の画面・100 トラックの曲の重さ。コアが 1 種類だけの CPU では「CPU の使い分け」を飛ばす
 #
 # 結果は RESULT.txt（と画像の RESULT_images.zip）にまとめる。
@@ -608,7 +608,7 @@ LogRun '新しい機能を 4K で (GPU で合成、エンコードなし)' (Run 
 LogRun 'VR を 8K で 1 秒分 (GPU で合成、エンコードなし)' (Run $cli @('export', $projVr, '-o', $nullOut, '--from', '1.5', '--duration', '1', '--args', '-f null') @{ LEMONTEAVIDEO_PROFILE = '1' }) ($filt + '|切り替')
 
 # ---------------------------------------------------------------------------
-Section '書き出しの種類 (legacy・web・master の全部の形式、1080、2 秒)'
+Section '書き出しの種類 (legacy・web・master の全部の形式、1080、2 秒。HTML も)'
 # 使えない GPU のエンコーダーは、使えるもの (なければ CPU) に替わる。「使ったエンコーダー」で分かる
 $fCases = @(
     @{ Name = 'legacy MP4 (H.264 + AAC)'; Args = @('--preset', 'legacy'); Ext = 'mp4' },
@@ -634,6 +634,14 @@ foreach ($c in $fCases) {
     Log ("   形式: {0}" -f (VideoInfo $o))
     if ($c.Alpha) { Log ("   アルファマット: {0}" -f (VideoInfo $a)) }
     Remove-Item $o, $a -ErrorAction SilentlyContinue
+}
+# HTML への書き出し: 映像は WebM (AV1 か VP9。GPU で作れなければ CPU)、文字とアニメーションはベクターのまま
+foreach ($h in @(@{ Name = 'HTML (動画は AV1、全体)'; Set = '{"video_cap":1920}' }, @{ Name = 'HTML (動画は VP9、全体)'; Set = '{"video_cap":1920,"video":"vp9"}' })) {
+    $dir = Join-Path $work 'out\html'
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    LogRun $h.Name (Run $cli @('html', $proj, '-o', $dir, '--proxy', '--settings', $h.Set)) '使えないので|書き出しました|失敗|Error|error|panicked'
+    foreach ($f in (Get-ChildItem -File -Recurse $dir -Include '*.webm' -ErrorAction SilentlyContinue)) { Log ("   {0}: {1}" -f $f.Name, (VideoInfo $f.FullName)) }
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------------------

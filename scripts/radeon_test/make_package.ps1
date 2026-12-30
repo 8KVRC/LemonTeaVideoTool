@@ -142,7 +142,8 @@ Write-Host 'media: できました'
 Copy-Item (Join-Path $PSScriptRoot 'run_test.ps1'), (Join-Path $PSScriptRoot 'shader_check.ps1') (Join-Path $pkg 'tools')
 Copy-Item (Join-Path $PSScriptRoot $(if ($Shaders) { 'run_shader_check.bat' } else { 'run_test.bat' })) $pkg
 $readme = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $(if ($Shaders) { 'README_SHADERS_JA.txt' } else { 'README_JA.txt' })), [Text.Encoding]::UTF8)
-$readme = $readme.Replace('{VERSION}', "$date (コミット $commit)").Replace("`r`n", "`n").Replace("`n", "`r`n")
+$appVer = ((& (Join-Path $rel 'lemonteavideo-cli.exe') --version) -split ' ')[-1]
+$readme = $readme.Replace('{VERSION}', "$appVer / $date (コミット $commit)").Replace("`r`n", "`n").Replace("`n", "`r`n")
 [IO.File]::WriteAllText((Join-Path $pkg 'README_JA.txt'), $readme, (New-Object Text.UTF8Encoding($true)))
 & py (Join-Path $repo 'scripts\make_licenses.py') (Join-Path $pkg 'licenses')
 if ($LASTEXITCODE -ne 0) { throw 'licenses を作れません' }
