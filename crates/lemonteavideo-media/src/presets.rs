@@ -560,6 +560,24 @@ pub fn video_args_for(codec: &str, cq: u32, backend: Backend) -> Vec<String> {
     }
 }
 
+/// 映像の引数の画質を、NVENC の -cq の目盛りに直す（`video_args_for` の逆。差し替えた先のエンコーダーに、同じ画質を渡すため）。
+/// 分からなければ 23
+fn cq_from(args: &[String]) -> u32 {
+    let of = |k: &str| args.windows(2).rev().find(|w| w[0] == k).and_then(|w| w[1].parse::<f64>().ok()).filter(|q| *q >= 0.0);
+    let enc = args.windows(2).find(|w| w[0] == "-c:v").map_or("", |w| w[1].as_str());
+    let own = match enc {
+        "av1_amf" => of("-qp_p").or_else(|| of("-qp_i")).map(|q| q / 4.0),
+        "av1_qsv" => of("-global_quality").map(|q| q * 63.0 / 51.0),
+        "libx264" => of("-crf").map(|q| q + 3.0),
+        "libx265" => of("-crf").map(|q| q + 2.0),
+        "libsvtav1" | "libaom-av1" => of("-crf"),
+        e if e.ends_with("_amf") => of("-qp_p").or_else(|| of("-qp_i")),
+        e if e.ends_with("_qsv") => of("-global_quality"),
+        _ => None,
+    };
+    own.or_else(|| of("-cq")).or_else(|| of("-qp")).map_or(23, |q| q.round() as u32)
+}
+
 /// 映像の引数を、画質がほとんど変わらない範囲で速い設定にする（「変換」。書き出しは画質を優先した設定のまま）。
 /// NVENC の p5・先読みだけは、p7・2 パスと大きさも SSIM もほぼ同じで 3 倍速い（8K の録画を 4K の H.265 に。236 と 235 MB、SSIM 0.991 どうし）
 pub fn faster(args: &mut Vec<String>) {
@@ -848,12 +866,18 @@ fn size_can_change(args: &[String], w: u32, h: u32) -> bool {
     (w % 64 != 0 || h % 16 != 0) && args.windows(2).any(|a| a[0] == "-c:v" && a[1].starts_with("av1_"))
 }
 
-/// AV1 の生のデータ（OBU の並び）の、絵の大きさ
-fn obu_size(data: Vec<u8>) -> Option<(u32, u32)> {
+/// `w` x `h` を頼んで、できた大きさが、エンコーダーが画素を足したものか（64 x 16 の倍数にする分より少ない）。
+/// 大きさを変えるフィルターを自分で書いた引数では、できた大きさが違っても、頼んだとおり
+fn padded((rw, rh): (u32, u32), w: u32, h: u32) -> bool {
+    (rw, rh) != (w, h) && (w..w + 64).contains(&rw) && (h..h + 16).contains(&rh)
+}
+
+/// 映像のファイル（Matroska）の中身の、絵の大きさ。入れ物に書いてある大きさではなく、映像のデータから
+fn coded_size(data: Vec<u8>) -> Option<(u32, u32)> {
     use ffmpeg_next as ff;
     crate::init();
     let io = ff::format::context::StreamIo::from_read_seek(std::io::Cursor::new(data)).ok()?;
-    let ictx = ff::format::input_from_stream(io, Some("a.obu"), None).ok()?;
+    let ictx = ff::format::input_from_stream(io, Some("a.mkv"), None).ok()?;
     let p = ictx.streams().best(ff::media::Type::Video)?.parameters();
     // SAFETY: `p` が生きている間に読む
     let (w, h) = unsafe { ((*p.as_ptr()).width, (*p.as_ptr()).height) };
@@ -903,11 +927,10 @@ fn try_encoder(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fm
         cmd.output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
     };
     if size_can_change(args, w, h)
-        && let Some((rw, rh)) = run("obu").and_then(obu_size)
+        && let Some((rw, rh)) = run("matroska").and_then(coded_size)
     {
-        return if (rw, rh) == (w, h) { Tried::Works } else { Tried::Resized(rw, rh) };
+        return if padded((rw, rh), w, h) { Tried::Resized(rw, rh) } else { Tried::Works };
     }
-    // 生の AV1 を書けない古い ffmpeg では、大きさは分からない
     if run("null").is_some() { Tried::Works } else { Tried::Fails }
 }
 
@@ -1008,12 +1031,19 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
     } else {
         return (args.to_vec(), Some(tf!("映像のエンコーダー {enc} を使えません")));
     };
-    let cq = if family == "vp9" { vp9_crf(args.iter().map(|a| a.as_str())) } else { args.iter().position(|a| a == "-cq" || a == "-qp").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(23) };
+    let cq = if family == "vp9" { vp9_crf(args.iter().map(|a| a.as_str())) } else { cq_from(args) };
     // 音声などの部分（-c:a か -an から後ろ。custom のコンテナの -f も含む。NVENC だけの分割エンコードの指定は除く）
     let ca = args.iter().position(|a| a == "-c:a" || a == "-an").unwrap_or(args.len());
     let mut rest: Vec<String> = args[ca..].to_vec();
     if let Some(i) = rest.iter().position(|a| a == "-split_encode_mode") {
         rest.drain(i..(i + 2).min(rest.len()));
+    }
+    // その前に自分で書いた、エンコーダーによらない指定（フィルター・大きさ・コマの速さ）も残す。GPU の上で動くフィルターは、ほかのエンコーダーに渡せない
+    let on_gpu = |f: &str| ["hwupload", "hwmap", "hwdownload", "_cuda", "_npp", "_qsv", "_amf", "_vulkan", "_d3d1", "_vaapi", "_opencl"].iter().any(|k| f.contains(k));
+    for i in (0..ca.saturating_sub(1)).rev() {
+        if matches!(args[i].as_str(), "-vf" | "-filter:v" | "-s" | "-s:v" | "-r" | "-r:v") && !on_gpu(&args[i + 1]) {
+            rest.splice(0..0, [args[i].clone(), args[i + 1].clone()]);
+        }
     }
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
     let order = [Backend::Qsv, Backend::Amf, Backend::Nvenc, Backend::Cpu].into_iter().filter(|b| backends_for(family).contains(b));
@@ -1454,12 +1484,17 @@ mod tests {
         let a = |s: &str| split_args(s);
         assert!(size_can_change(&a("-c:v av1_amf"), 1920, 1080) && size_can_change(&a("-c:v av1_nvenc"), 1080, 1920));
         assert!(!size_can_change(&a("-c:v av1_amf"), 3840, 2160) && !size_can_change(&a("-c:v hevc_amf"), 1920, 1080) && !size_can_change(&a("-c:v libsvtav1"), 1920, 1080));
-        // できた大きさを、AV1 のデータから読む
-        for (w, h) in [(322, 182), (1920, 1082)] {
-            let o = std::process::Command::new(&ff).args(["-v", "error", "-f", "lavfi", "-i", &format!("color=s={w}x{h}:r=30"), "-frames:v", "1", "-c:v", "libsvtav1", "-preset", "12", "-f", "obu", "-"]).output().unwrap();
-            assert_eq!(obu_size(o.stdout), Some((w, h)));
-        }
-        assert_eq!((obu_size(Vec::new()), obu_size(vec![0; 64])), (None, None));
+        // できた大きさを、映像のデータから読む: 入れ物に 1080 と書いてあっても、データが 1082 なら 1082 (Radeon RX 7000 で作ったものと同じ形)
+        let o = std::process::Command::new(&ff).args(["-v", "error", "-f", "lavfi", "-i", "color=s=1920x1082:r=30", "-frames:v", "2", "-c:v", "libsvtav1", "-preset", "12", "-f", "matroska", "-"]).output().unwrap();
+        assert_eq!(coded_size(o.stdout.clone()), Some((1920, 1082)));
+        let mut lie = o.stdout;
+        let at = lie.windows(4).position(|x| x == [0xba, 0x82, 0x04, 0x3a]).expect("PixelHeight");
+        lie[at + 3] = 0x38;
+        assert_eq!(coded_size(lie), Some((1920, 1082)));
+        assert_eq!((coded_size(Vec::new()), coded_size(vec![0; 64])), (None, None));
+        // エンコーダーが足した分だけを見る。自分で書いたフィルターで大きさを変えたものは、そのまま
+        assert!(padded((1920, 1082), 1920, 1080) && padded((1920, 1088), 1920, 1080) && padded((1088, 1920), 1080, 1920));
+        assert!([(1920, 1080), (1280, 720), (3840, 2160), (1080, 1920), (1984, 1080), (1920, 1096)].iter().all(|s| !padded(*s, 1920, 1080)));
         let Some(enc) = ["av1_nvenc", "av1_qsv", "av1_amf"].into_iter().find(|e| one_frame_works(&ff, &device_args(&ff, e), e)) else {
             return lemonteavideo_core::testsupport::skip_optional("AV1 を作れる GPU");
         };
@@ -1469,6 +1504,44 @@ mod tests {
         let (args, note) = ensure_encoder(&ff, &odd, 1920, 1080, "yuv420p");
         assert!(args[1] != enc && encoder_works(&ff, &args, 1920, 1080, "yuv420p"), "{args:?}");
         assert!(note.as_ref().is_some_and(|n| n.contains("1920x1082") && n.contains(enc)), "{note:?}");
+        // 画質と、自分で書いたフィルターは、差し替えても同じ
+        assert!(cq_from(&args) == 30 && args.windows(2).any(|a| a == ["-vf", "pad=1920:1082"]), "{args:?}");
+        let small = a(&format!("-vf scale=1280:720 -c:v {enc} -cq 30 -an"));
+        assert_eq!(ensure_encoder(&ff, &small, 1920, 1080, "yuv420p"), (small.clone(), None));
+    }
+
+    /// エンコーダーを差し替えても、画質は同じ（どの会社の GPU の引数からでも。QSV の AV1 は、目盛りが粗いので 1 までずれる）
+    #[test]
+    fn quality_survives_another_encoder() {
+        for codec in ["h264", "hevc", "av1"] {
+            for b in [Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Cpu, Backend::CpuAom] {
+                for cq in 5..=51 {
+                    let args = video_args_for(codec, cq, b);
+                    assert!(cq_from(&args).abs_diff(cq) <= (args[1] == "av1_qsv") as u32, "{codec} {b:?} {cq}: {args:?} → {}", cq_from(&args));
+                }
+            }
+        }
+        let a = |s: &str| split_args(s);
+        assert_eq!([cq_from(&a("-c:v av1_nvenc -b:v 5M")), cq_from(&a("-c:v h264_nvenc -cq 20.6")), cq_from(&a("-c:v hevc_vaapi -qp 19"))], [23, 21, 19]);
+        let ff = crate::builder::find_ffmpeg();
+        if !ff.exists() {
+            return;
+        }
+        // この PC で使えない会社のエンコーダーから。web の AV1 (画質 35) が、前は 23 になっていた
+        for enc in ["av1_amf", "av1_qsv", "av1_nvenc"].into_iter().filter(|e| !one_frame_works(&ff, &device_args(&ff, e), e)) {
+            let b = if enc == "av1_amf" { Backend::Amf } else if enc == "av1_qsv" { Backend::Qsv } else { Backend::Nvenc };
+            let mut args = a("-vf hflip -r 24");
+            args.extend(video_args_for("av1", 35, b));
+            args.extend(a("-c:a libopus"));
+            let (got, note) = ensure_encoder(&ff, &args, 640, 368, "yuv420p");
+            assert!(note.is_some() && got[1] != enc && cq_from(&got) == 35, "{enc}: {got:?}");
+            assert!(got.ends_with(&a("-vf hflip -r 24 -c:a libopus")), "{got:?}");
+        }
+        // GPU の上で動くフィルターは残さない
+        if !one_frame_works(&ff, &device_args(&ff, "av1_amf"), "av1_amf") {
+            let (got, _) = ensure_encoder(&ff, &a("-vf hwupload,scale_vulkan=640:368 -c:v av1_amf -an"), 640, 368, "yuv420p");
+            assert!(!got.contains(&"-vf".to_string()), "{got:?}");
+        }
     }
 
     /// 使えないエンコーダーを指定したら、同じコーデックの使えるエンコーダーに差し替える（ffmpeg が見つからなければ飛ばす）
