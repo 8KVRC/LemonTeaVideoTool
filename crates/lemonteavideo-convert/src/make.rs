@@ -652,7 +652,7 @@ impl Make {
             }
             a.extend(s(&["-maxrate", &max, "-bufsize", &buf]));
         }
-        if self.codec == Codec::H264 && e != Encoder::Qsv {
+        if self.codec == Codec::H264 && e != Encoder::Qsv && !a.iter().any(|x| x == "-profile:v") {
             a.extend(s(&["-profile:v", "high"]));
         }
         // iPhone・Mac の標準の再生ソフトは、この印がないと開かない

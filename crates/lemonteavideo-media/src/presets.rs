@@ -539,6 +539,10 @@ pub fn video_args_for(codec: &str, cq: u32, backend: Backend) -> Vec<String> {
             if !av1 {
                 v.extend(s(&["-qp_b", &q]));
             }
+            // H.264 は、何も言わないと Main になる（NVENC・QSV は High。同じ画質なら High の方が小さい）
+            if codec == "h264" {
+                v.extend(s(&["-profile:v", "high"]));
+            }
             v
         }
         // QSV: ICQ（global_quality。どのコーデックも 1〜51 の目盛り）。AV1 の -cq は 0〜63 の目盛りなので 51 / 63 倍
@@ -1426,6 +1430,8 @@ mod tests {
             let p = find(id).unwrap();
             let amf = build_with(p, Backend::Amf, None, None, &[]);
             assert!(amf.windows(2).any(|w| w == ["-quality", "high_quality"]), "{id}: {amf:?}");
+            // H.264 は High で (NVENC・QSV は、何も言わなくても High)
+            assert_eq!(amf.windows(2).filter(|w| *w == ["-profile:v", "high"]).count(), (id == "legacy") as usize, "{id}: {amf:?}");
             let qsv = build_with(p, Backend::Qsv, None, None, &[]);
             assert!(qsv.windows(2).any(|w| w == ["-preset", "veryslow"]), "{id}: {qsv:?}");
 
