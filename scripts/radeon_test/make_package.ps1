@@ -136,6 +136,22 @@ Remove-Item $fxCheck
 if (-not $fxOk) { throw 'プロジェクトが読めません: compose_fx.ltvproj' }
 # 地デジの録画に近い MPEG-2 の .ts (1080i 29.97・長い GOP・MP2、開始時刻 1000 秒)、10 秒。D3D12VA の MPEG-2 とシークの確かめ用
 if (-not $Shaders) { FF @('-t', '10', '-i', $src, '-vf', 'scale=1920:1080,fps=30000/1001,setfield=tff', '-c:v', 'mpeg2video', '-b:v', '15M', '-g', '15', '-bf', '2', '-flags', '+ilme+ildct', '-field_order', 'tt', '-c:a', 'mp2', '-b:a', '192k', '-ac', '2', '-output_ts_offset', '1000', '-f', 'mpegts', (Join-Path $media 'mpeg2_1080i.ts')) }
+# DirectX 12 で読んで縮めた絵の要約 (どの会社の GPU でも同じになるはず。run_test.ps1 が比べる)
+if (-not $Shaders) {
+    $right = @()
+    $so = Join-Path $stage 'd3d12_out.txt'
+    $se = Join-Path $stage 'd3d12_err.txt'
+    $env:LEMONTEAVIDEO_DECODE_PATH = 'd3d12va'
+    foreach ($f in 'cam1.mov', 'hevc10_4k.mov', 'h264_4k.mp4', 'vp9_4k.webm', 'av1_4k.mp4') {
+        $p = Start-Process -FilePath (Join-Path $bin 'decode_bench.exe') -ArgumentList ('"' + (Join-Path $media $f) + '" 960 540 yuv 300') -NoNewWindow -PassThru -Wait -RedirectStandardOutput $so -RedirectStandardError $se
+        $t = [IO.File]::ReadAllText($so, [Text.Encoding]::UTF8)
+        if ($t -match '最後の経路 DirectX 12' -and $t -match '要約 ([0-9a-f]+)') { $right += "$f $($Matches[1])" } else { Write-Warning "$f は、この PC の DirectX 12 で読めないので、絵を比べません" }
+    }
+    Remove-Item env:LEMONTEAVIDEO_DECODE_PATH
+    Remove-Item $so, $se
+    [IO.File]::WriteAllLines((Join-Path $media 'd3d12.txt'), [string[]]$right)
+    Write-Host "DirectX 12 の絵の要約: $($right.Count) 本"
+}
 Write-Host 'media: できました'
 
 # --- tools・説明・ライセンス --------------------------------------------------

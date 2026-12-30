@@ -126,9 +126,29 @@ function CleanLines([string]$text) {
     return $out
 }
 
+# 気になる所。その場に書いて、まとめにもう一度並べる (結果を読む人が見落とさないように)
+$marks = New-Object System.Collections.Generic.List[string]
+function Mark([string]$label, [string]$s) {
+    Log "   ★ $s"
+    $marks.Add(("[{0}] {1}: {2}" -f $script:step, $label, $s))
+}
+# できた動画 (VideoInfo の行) が、頼んだ大きさとフレームの数か。エラーを出さずに違う大きさで作るエンコーダーがある (Radeon RX 7000 の AV1 の 1080 など)
+function CheckVideo([string]$label, [string]$info, [string]$size, [int]$frames = 0) {
+    $m = [regex]::Match($info, 'width=(\d+) height=(\d+)')
+    if (-not $m.Success) { Mark $label '動画ができていません'; return }
+    $got = "$($m.Groups[1].Value)x$($m.Groups[2].Value)"
+    if ($got -ne $size) { Mark $label "大きさが違います: $got ($size のはず)" }
+    $n = [regex]::Match($info, 'nb_read_packets=(\d+)')
+    if ($frames -gt 0 -and $n.Success -and [int]$n.Groups[1].Value -ne $frames) { Mark $label "フレームの数が違います: $($n.Groups[1].Value) ($frames のはず)" }
+}
+
 function LogRun([string]$label, $r, [string]$filter = '') {
     $status = if ($r.TimedOut) { '時間切れ' } elseif ($r.Code -eq 0) { 'OK' } else { "終了コード $($r.Code)" }
     Log ("-- {0}: {1}、{2:N1} 秒" -f $label, $status, $r.Secs)
+    if ($status -ne 'OK') { $marks.Add(("[{0}] {1}: {2}" -f $script:step, $label, $status)) }
+    # 画面の自己テストの記録: 「エラー Some(...)」「GPU の失敗 Some(...)」「設定の失敗 n 回、GPU のエラー … n 回」。音の途切れ
+    $x = [regex]::Match("$($r.Out)`n$($r.Err)", 'エラー Some\(.*|GPU の失敗 Some\(.*|設定の失敗 [1-9]\d* 回.*|GPU のエラー \(失敗を含む\) [1-9]\d* 回|.*途切れ [1-9]\d*')
+    if ($x.Success) { $marks.Add(("[{0}] {1}: {2}" -f $script:step, $label, $x.Value.Trim())) }
     # パニックしたら、その続きの行 (エラーの中身。複数行) も絞らずに残す (最大 40 行)
     $tail = 0
     foreach ($l in (CleanLines ($r.Out + "`n" + $r.Err))) {
@@ -176,8 +196,10 @@ function CompareVideo([string]$a, [string]$b) {
 }
 # 絵の違うフレーム (30 dB より下) があれば、その番号を書いて、一番違うフレームの両方の絵を画像に入れる (あとから原因を調べられるように)
 function KeepBadFrame([string]$a, [string]$b, [string]$tag, [string]$cmp) {
-    $m = [regex]::Match($cmp, '一番低いフレーム ([\d.]+) dB')
-    if (-not $m.Success -or [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) -ge 30) { return }
+    $m = [regex]::Match($cmp, '一番低いフレーム ([\d.]+|inf) dB')
+    if (-not $m.Success) { Mark "GPU と CPU の絵の見比べ ($tag)" '比べられません'; return }
+    if ($m.Groups[1].Value -eq 'inf' -or [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) -ge 30) { return }
+    Mark "GPU と CPU の絵の見比べ ($tag)" "絵が違います (一番低いフレーム $($m.Groups[1].Value) dB)"
     # フレームごとの PSNR (ffmpeg の stats_file はパスの「:」を扱いにくいので、標準出力に書かせる)
     $r = Run $ffmpeg @('-hide_banner', '-v', 'error', '-i', $a, '-i', $b, '-lavfi', '[0:v][1:v]psnr=stats_file=-', '-f', 'null', '-')
     $worst = -1; $low = 1000.0; $list = @()
@@ -255,10 +277,18 @@ $clips = @(
     @{ Name = '4K AV1 (第 11 世代までの Intel・RX 5000 までの Radeon は CPU で読むはず)'; File = 'av1_4k.mp4'; W = 960; H = 540 },
     @{ Name = '1080 HEVC 4:4:4 (D3D12VA・Vulkan では CPU で読むはず)'; File = 'i444.mov'; W = 960; H = 540 }
 )
+# DirectX 12 で読んで縮めた絵は、どの会社の GPU でも 1 ビットも違わない (縮小は自前のシェーダー)。開発用の PC で読んだ絵の要約 (d3d12.txt) と比べる
+$right = @{}
+$rightFile = Join-Path $media 'd3d12.txt'
+if (Test-Path $rightFile) { foreach ($l in [IO.File]::ReadAllLines($rightFile)) { $w = $l -split ' '; if ($w.Count -eq 2) { $right[$w[0]] = $w[1] } } }
 foreach ($c in $clips) {
     foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $r = Run $decode @((Join-Path $media $c.File), "$($c.W)", "$($c.H)", 'yuv', '300') @{ LEMONTEAVIDEO_DECODE_PATH = $path }
-        LogRun ("{0} → {1}x{2} / 設定 {3}" -f $c.Name, $c.W, $c.H, $path) $r '経路|fps|飛び|失敗|panicked|error'
+        $name = "{0} → {1}x{2} / 設定 {3}" -f $c.Name, $c.W, $c.H, $path
+        LogRun $name $r '経路|fps|飛び|失敗|panicked|error'
+        if ($path -eq 'd3d12va' -and $right[$c.File] -and $r.Out -match '最後の経路 DirectX 12') {
+            if ($r.Out -match "要約 $($right[$c.File])") { Log '   絵: 開発用の PC と 1 ビットも違わない' } else { Mark $name '絵が、開発用の PC で読んだものと違います' }
+        }
     }
 }
 # 8K を 4 本同時に（マルチカメラの再生に近い）
@@ -629,10 +659,17 @@ foreach ($c in $fCases) {
     $a = Join-Path $work ("out\kind_{0}.alpha.{1}" -f $k, $c.Ext)
     Remove-Item $o, $a -ErrorAction SilentlyContinue
     $size = if ($c.Size) { $c.Size } else { 'fhd' }
+    $want = @{ 'fhd' = '1920x1080'; '480' = '720x400'; '240' = '352x198' }[$size]
     $more = if ($c.Fps) { @('--fps', $c.Fps) } else { @() }
-    LogRun $c.Name (Run $cli (@('export', $proj, '-o', $o, '--from', '4', '--duration', '2', '--proxy', '--size', $size) + $more + $c.Args)) '使えないので|書き出しました|失敗|Error|error|panicked'
-    Log ("   形式: {0}" -f (VideoInfo $o))
-    if ($c.Alpha) { Log ("   アルファマット: {0}" -f (VideoInfo $a)) }
+    LogRun $c.Name (Run $cli (@('export', $proj, '-o', $o, '--from', '4', '--duration', '2', '--proxy', '--size', $size) + $more + $c.Args)) '使えないので|にしてしまうので|書き出しました|失敗|Error|error|panicked'
+    $info = VideoInfo $o
+    Log ("   形式: {0}" -f $info)
+    CheckVideo $c.Name $info $want $(if ($c.Fps) { 60 } else { 120 })
+    if ($c.Alpha) {
+        $info = VideoInfo $a
+        Log ("   アルファマット: {0}" -f $info)
+        CheckVideo "$($c.Name) のアルファマット" $info $want 120
+    }
     Remove-Item $o, $a -ErrorAction SilentlyContinue
 }
 # HTML への書き出し: 映像は WebM (AV1 か VP9。GPU で作れなければ CPU)、文字とアニメーションはベクターのまま
@@ -640,7 +677,11 @@ foreach ($h in @(@{ Name = 'HTML (動画は AV1、全体)'; Set = '{"video_cap":
     $dir = Join-Path $work 'out\html'
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     LogRun $h.Name (Run $cli @('html', $proj, '-o', $dir, '--proxy', '--settings', $h.Set)) '使えないので|書き出しました|失敗|Error|error|panicked'
-    foreach ($f in (Get-ChildItem -File -Recurse $dir -Include '*.webm' -ErrorAction SilentlyContinue)) { Log ("   {0}: {1}" -f $f.Name, (VideoInfo $f.FullName)) }
+    foreach ($f in (Get-ChildItem -File -Recurse $dir -Include '*.webm' -ErrorAction SilentlyContinue)) {
+        $info = VideoInfo $f.FullName
+        Log ("   {0}: {1}" -f $f.Name, $info)
+        CheckVideo $h.Name $info '1920x1080'
+    }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 
@@ -678,8 +719,10 @@ foreach ($c in $eCases) {
     Remove-Item $o -ErrorAction SilentlyContinue
     $r = Run $cli @('export', $proj, '-o', $o, '--from', '0', '--duration', '2', '--bit-depth', $c.Depth, '--args', "-c:v $($c.Enc) -c:a aac -b:a 192k")
     $status = if ($r.TimedOut) { '時間切れ' } elseif ($r.Code -eq 0) { 'OK' } else { "失敗 (終了コード $($r.Code))" }
-    Log ("-- {0} {1}-bit: {2}、{3:N1} 秒 / {4}" -f $c.Enc, $c.Depth, $status, $r.Secs, (VideoInfo $o))
-    foreach ($l in @(CleanLines ($r.Out + "`n" + $r.Err) | Where-Object { $_ -match '使えないので' } | Select-Object -Last 1)) { Log ("   差し替え: {0}" -f ($l -replace '^.*映像のエンコーダー', '映像のエンコーダー')) }
+    $info = VideoInfo $o
+    Log ("-- {0} {1}-bit: {2}、{3:N1} 秒 / {4}" -f $c.Enc, $c.Depth, $status, $r.Secs, $info)
+    CheckVideo "$($c.Enc) $($c.Depth)-bit" $info '3840x2160' 120
+    foreach ($l in @(CleanLines ($r.Out + "`n" + $r.Err) | Where-Object { $_ -match '使えないので|にしてしまうので' } | Select-Object -Last 1)) { Log ("   差し替え: {0}" -f ($l -replace '^.*映像のエンコーダー', '映像のエンコーダー')) }
     if ($r.Code -ne 0) {
         # 失敗の理由 (最後の数行)
         $why = @(CleanLines ($r.Out + "`n" + $r.Err) | Where-Object { $_ -match 'Error|error|失敗|not|unsupported|No device|panicked' })
@@ -718,12 +761,20 @@ public static class ImgDiff {
     }
 }
 "@
+# 画面の画像を 2 枚見比べる。はっきり違う画素 (差が 32 を超える) が 0.5% を超えたら、気になる所に (今までの Radeon・Intel では 0.0〜0.1%)
+function CompareShots([string]$label, [string]$g, [string]$c) {
+    if (-not ((Test-Path $g) -and (Test-Path $c))) { Mark "画面の見比べ ($label)" '画像ができていません'; return }
+    $d = [ImgDiff]::Compare($g, $c)
+    Log "   見比べ (${label}): $d"
+    $m = [regex]::Match($d, '32 を超える ([\d.]+)%')
+    if (-not $m.Success -or [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) -gt 0.5) { Mark "画面の見比べ ($label)" "GPU と CPU の絵が違います ($d)" }
+}
 foreach ($at in @('2.5', '5.6')) {
     $g = Join-Path $shots "still_$($at)_gpu.png"
     $c = Join-Path $shots "still_$($at)_cpu.png"
     LogRun ("{0} 秒 GPU" -f $at) (Run $editor @($proj, '--autotest', $g, '--autotest-still', '--at', $at) @{} 180) 'autotest|画面の描画|失敗|panicked'
     LogRun ("{0} 秒 CPU" -f $at) (Run $editor @($proj, '--autotest', $c, '--autotest-still', '--at', $at, '--cpu-compose') @{} 180) 'autotest|画面の描画|失敗|panicked'
-    if ((Test-Path $g) -and (Test-Path $c)) { Log ("   見比べ ({0} 秒): {1}" -f $at, [ImgDiff]::Compare($g, $c)) } else { Log '   画像ができませんでした' }
+    CompareShots "$at 秒" $g $c
 }
 # 表示の倍率が 100% でない PC では、100% の PC と同じ画素数の窓・プレビューでも見比べる (--ui-zoom)
 if ($uiScale -ne 100) {
@@ -733,21 +784,21 @@ if ($uiScale -ne 100) {
         $c = Join-Path $shots "still_$($at)_100_cpu.png"
         LogRun ("{0} 秒 GPU (100% 相当)" -f $at) (Run $editor @($proj, '--autotest', $g, '--autotest-still', '--at', $at, '--ui-zoom', $z) @{} 180) 'autotest|失敗|panicked'
         LogRun ("{0} 秒 CPU (100% 相当)" -f $at) (Run $editor @($proj, '--autotest', $c, '--autotest-still', '--at', $at, '--ui-zoom', $z, '--cpu-compose') @{} 180) 'autotest|失敗|panicked'
-        if ((Test-Path $g) -and (Test-Path $c)) { Log ("   見比べ ({0} 秒、100% 相当): {1}" -f $at, [ImgDiff]::Compare($g, $c)) } else { Log '   画像ができませんでした' }
+        CompareShots "$at 秒、100% 相当" $g $c
     }
 }
 $g = Join-Path $shots 'still_original_gpu.png'
 $c = Join-Path $shots 'still_original_cpu.png'
 LogRun '元素材 (プロキシ OFF) 2.5 秒 GPU' (Run $editor @($proj, '--autotest', $g, '--autotest-still', '--at', '2.5', '--proxy-off') @{} 180) 'autotest|失敗|panicked'
 LogRun '元素材 (プロキシ OFF) 2.5 秒 CPU' (Run $editor @($proj, '--autotest', $c, '--autotest-still', '--at', '2.5', '--proxy-off', '--cpu-compose') @{} 180) 'autotest|失敗|panicked'
-if ((Test-Path $g) -and (Test-Path $c)) { Log ("   見比べ (元素材): {0}" -f [ImgDiff]::Compare($g, $c)) }
+CompareShots '元素材' $g $c
 # 色拡張 (10-bit・色補正。GPU は Rgba32Float) と HDR (PQ) のタイムラインのプレビュー
 foreach ($v in @(@{ Name = '色拡張'; Proj = $projColor; Tag = 'color' }, @{ Name = 'HDR (PQ)'; Proj = $projHdr; Tag = 'hdr' })) {
     $g = Join-Path $shots "still_$($v.Tag)_gpu.png"
     $c = Join-Path $shots "still_$($v.Tag)_cpu.png"
     LogRun ("{0} 4.5 秒 GPU" -f $v.Name) (Run $editor @($v.Proj, '--autotest', $g, '--autotest-still', '--at', '4.5') @{} 180) 'autotest|色拡張|失敗|panicked'
     LogRun ("{0} 4.5 秒 CPU" -f $v.Name) (Run $editor @($v.Proj, '--autotest', $c, '--autotest-still', '--at', '4.5', '--cpu-compose') @{} 180) 'autotest|失敗|panicked'
-    if ((Test-Path $g) -and (Test-Path $c)) { Log ("   見比べ ({0}): {1}" -f $v.Name, [ImgDiff]::Compare($g, $c)) } else { Log '   画像ができませんでした' }
+    CompareShots $v.Name $g $c
 }
 # 新しい画面: 作画 (アニメーション)・自作のトランジション・VR の見回し。画面ごとに何枚か撮る
 LogRun 'アニメーションの作画の画面' (Run $editor @($proj, '--autotest', (Join-Path $shots 'draw.png'), '--autotest-animation') @{} 240) '失敗|panicked|GPU のエラー|サーフェス'
@@ -781,11 +832,12 @@ LogRun '再生しながら画面を動かす' (Run $daw @($song, '--autotest-ben
 $o = Join-Path $work 'out\song.wav'
 Remove-Item $o -ErrorAction SilentlyContinue
 LogRun '書き出し (1 分の曲を WAV に)' (Run $daw @('--render', $song, $o) @{} 300) '失敗|panicked|error|できません'
-if (Test-Path $o) { Log ("   できたファイル {0:N0} MB" -f ((Get-Item $o).Length / 1MB)) } else { Log '   ファイルができませんでした' }
+if (Test-Path $o) { Log ("   できたファイル {0:N0} MB" -f ((Get-Item $o).Length / 1MB)) } else { Mark '曲の書き出し' 'ファイルができていません' }
 Remove-Item $o -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------------------
 Section 'まとめ'
+if ($marks.Count -eq 0) { Log '気になる所: なし' } else { Log "気になる所: $($marks.Count) 件"; foreach ($m in $marks) { Log "  ★ $m" } }
 $zip = Join-Path $root 'RESULT_images.zip'
 Remove-Item $zip -ErrorAction SilentlyContinue
 try { Compress-Archive -Path (Join-Path $shots '*.png') -DestinationPath $zip -ErrorAction Stop; Log "画面の画像: $zip" } catch { Log "画像をまとめられません: $_" }

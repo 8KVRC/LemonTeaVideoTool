@@ -112,7 +112,8 @@ VCVARS_USER_VERSION = "14.44"
 
 ### 協力者に頼む GPU の試験
 
-- `scripts/radeon_test/make_package.ps1`: NVIDIA 以外の GPU の PC で、読み込み・合成・書き出しなどを一通り確かめるキット
+- `scripts/radeon_test/make_package.ps1`: NVIDIA 以外の GPU の PC で、読み込み・合成・書き出しなどを一通り確かめるキット。
+  結果の最後に「気になる所」をまとめる (失敗したもの・頼んだ大きさやフレームの数と違う動画・GPU と CPU の絵の違い・DirectX 12 で読んだ絵の違い)
 - `scripts/radeon_test/make_package.ps1 -Shaders`: 小さなキット。シェーダーを 1 つずつ作る時間、合成の試験を 1 つずつ、新しいトランジションなどの再生だけを見る
 - `scripts/radeon_test/make_fx_package.ps1`: DirectX 12 で読んだ絵がたまに帯の形に壊れる件 (RX 7900 XTX) を調べる小さなキット。
   同じ書き出しを読み方を変えながら交互に繰り返し、読んだ絵の中身を 1 枚ずつ比べて、違う絵を残す
