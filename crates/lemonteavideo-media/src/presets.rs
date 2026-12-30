@@ -991,6 +991,17 @@ pub fn kvazaar_fit(args: &[String], w: u32, h: u32, up: bool) -> Option<(Vec<Str
     Some((a, (fw, fh)))
 }
 
+/// Kvazaar に渡す前に、自分で書いた大きさの指定（`-vf`・`-s`）の先も 8 の倍数にする（`kvazaar_fit` は、頼んだ大きさだけを見る）
+fn kvazaar_own_size(a: &mut [String]) {
+    for i in 0..a.len().saturating_sub(1) {
+        if matches!(a[i].as_str(), "-vf" | "-filter:v") {
+            a[i + 1] += ",scale=w=trunc(iw/8)*8:h=trunc(ih/8)*8:flags=lanczos";
+        } else if let ("-s" | "-s:v", Some((Ok(w), Ok(h)))) = (a[i].as_str(), a[i + 1].split_once('x').map(|(w, h)| (w.parse::<u32>(), h.parse::<u32>()))) {
+            a[i + 1] = format!("{}x{}", (w / 8 * 8).max(8), (h / 8 * 8).max(8));
+        }
+    }
+}
+
 /// 書き出しの前に、引数の映像のエンコーダーが使えるか確かめ、使えなければ同じコーデックの使えるエンコーダー
 /// （Intel QSV → AMD AMF → NVIDIA NVENC → CPU の順）に差し替える。差し替えたときは、そのことを知らせる文も返す。
 /// プリセットは NVENC を前提にしているので、NVIDIA 以外の PC で既定のまま書き出せるように
@@ -1063,6 +1074,9 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         let mut a = v.clone();
         a.extend(rest.iter().cloned());
         let fitted = kvazaar_fit(&a, w, h, true);
+        if fitted.is_none() && v[1] == "libkvazaar" {
+            kvazaar_own_size(&mut a);
+        }
         let name = fitted.as_ref().map_or_else(|| v[1].clone(), |(_, s)| format!("{} ({}x{})", v[1], s.0, s.1));
         if let Some(a) = working_args(fitted.map_or(a, |f| f.0), |a| encoder_works(ffmpeg, a, w, h, pix_fmt)) {
             let note = match resized.take() {
@@ -1536,6 +1550,14 @@ mod tests {
             let (got, note) = ensure_encoder(&ff, &args, 640, 368, "yuv420p");
             assert!(note.is_some() && got[1] != enc && cq_from(&got) == 35, "{enc}: {got:?}");
             assert!(got.ends_with(&a("-vf hflip -r 24 -c:a libopus")), "{got:?}");
+        }
+        // CPU の H.265 (Kvazaar) は、8 の倍数の大きさしか受け取れない。自分で書いた大きさも合わせる
+        for own in ["-vf scale=1000:562", "-s 1000x562"] {
+            let mut args = a("-c:v libkvazaar -kvazaar-params preset=ultrafast,qp=30");
+            args.extend(a(own));
+            assert!(!encoder_works(&ff, &args, 640, 368, "yuv420p"), "{own}: そのままで使えるなら、合わせなくてよい");
+            kvazaar_own_size(&mut args);
+            assert!(encoder_works(&ff, &args, 640, 368, "yuv420p"), "{args:?}");
         }
         // GPU の上で動くフィルターは残さない
         if !one_frame_works(&ff, &device_args(&ff, "av1_amf"), "av1_amf") {
