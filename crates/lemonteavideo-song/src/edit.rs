@@ -1344,7 +1344,7 @@ mod tests {
         let (mut e, t, a, _) = start();
         let m = e.apply(op(json!({ "op": "add_media", "media": { "id": "", "path": "a.wav", "secs": 30.0, "rate": 48000 } }))).unwrap().created[0].clone();
         // 120 bpm なので、2 拍 = 1 秒。素材の 5 秒目から 10 秒を、4 拍目に置く
-        let mut put = |e: &mut Editor, more: serde_json::Value| {
+        let put = |e: &mut Editor, more: serde_json::Value| {
             let mut audio = json!({ "media": m, "from": 5.0, "secs": 10.0, "fade_in": 0.5, "fade_out": 1.0 });
             audio.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             e.apply(op(json!({ "op": "add_clips", "track": a, "clips": [{ "id": "", "at": 4 * TICKS, "audio": audio }] }))).unwrap().created[0].clone()
