@@ -7,7 +7,7 @@
 # 同じ書き出し (0〜8 秒、1 回に約 600 枚) を、読み方を変えながら交互に繰り返し、読んだ絵の中身を 1 枚ずつ比べる。
 #   old   前の読み方 (1.0.0 と同じ。ドライバーの縮小)。今日も同じことが起きているかを見る
 #   new   DirectX 12 で読み、縮小はこのソフトの計算で行う
-#   auto  次の版の「自動」(AMD の GPU では Vulkan で読む)。合成は DirectX 12
+#   vulkan  Vulkan で読む (今まで一度も壊れていない)。合成は DirectX 12
 # 前の確かめと条件をそろえて、奇数の巡では合成の命令を細かく分け、偶数の巡では分けない。
 # 結果は RESULT_FX.txt と、違う絵の RESULT_FX_images.zip。この PC の設定は変えない (設定・キャッシュは展開したフォルダの work の中)。
 #   -Rounds 回数  -MaxMinutes この分数を過ぎたら切り上げ  -Only old,new (絞る)  -SelfTest (絵の違いの調べ方の確認。わざと 1 枚違うことにする)
@@ -79,9 +79,9 @@ function Majority($logs) {
 $cases = @(
     @{ Id = 'old'; Name = 'DirectX 12: 前の読み方 (1.0.0 と同じ)'; Path = 'd3d12va'; Read = 'ffmpeg' },
     @{ Id = 'new'; Name = 'DirectX 12: 縮小をこのソフトの計算にしたもの'; Path = 'd3d12va'; Read = 'own' },
-    @{ Id = 'auto'; Name = '次の版の「自動」'; Path = 'auto'; Read = 'own' }
+    @{ Id = 'vulkan'; Name = 'Vulkan'; Path = 'vulkan'; Read = 'own' }
 )
-$order = 'old', 'new', 'auto', 'new', 'auto', 'new'
+$order = 'old', 'new', 'vulkan', 'new', 'vulkan', 'new'
 $byId = @{}
 foreach ($c in $cases) {
     if (-not $c.From) { $c.From = '0' }

@@ -149,6 +149,9 @@ function LogRun([string]$label, $r, [string]$filter = '') {
     # 画面の自己テストの記録: 「エラー Some(...)」「GPU の失敗 Some(...)」「設定の失敗 n 回、GPU のエラー … n 回」。音の途切れ
     $x = [regex]::Match("$($r.Out)`n$($r.Err)", 'エラー Some\(.*|GPU の失敗 Some\(.*|設定の失敗 [1-9]\d* 回.*|GPU のエラー \(失敗を含む\) [1-9]\d* 回|.*途切れ [1-9]\d*')
     if ($x.Success) { $marks.Add(("[{0}] {1}: {2}" -f $script:step, $label, $x.Value.Trim())) }
+    # GPU のデコーダーが途中で失敗して、CPU で開き直したもの (最後まで読めるので、終了コードは 0)。わざと失敗させる項目は除く
+    $x = [regex]::Match("$($r.Out)`n$($r.Err)", '.*でのデコードに失敗したので、CPU で開き直します.*')
+    if ($x.Success -and "$($r.Out)$($r.Err)" -match 'は、このあと開く素材には使いません' -and $x.Value -notmatch '試験用の失敗') { $marks.Add(("[{0}] {1}: {2}" -f $script:step, $label, $x.Value.Trim())) }
     # パニックしたら、その続きの行 (エラーの中身。複数行) も絞らずに残す (最大 40 行)
     $tail = 0
     foreach ($l in (CleanLines ($r.Out + "`n" + $r.Err))) {
@@ -321,14 +324,20 @@ Section 'DirectX 12 で同じ動画を何度も読む (絵がたまに壊れな�
 $pair = @('cam1.mov', 'cam3.mov')
 $seen = @{ new = @{}; old = @{} }
 $runs = @{ new = 0; old = 0 }
+$noOld = $false
 $sw = [Diagnostics.Stopwatch]::StartNew()
 for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
-    $way = if ($i % 4 -eq 0) { 'old' } else { 'new' }
+    $way = if ($i % 4 -eq 0 -and -not $noOld) { 'old' } else { 'new' }
     $e = @{ LEMONTEAVIDEO_DECODE_PATH = 'd3d12va'; LEMONTEAVIDEO_BENCH_FILES = (($pair | ForEach-Object { Join-Path $media $_ }) -join ';') }
     if ($way -eq 'old') { $e['LEMONTEAVIDEO_D3D12_READ'] = 'ffmpeg' }
     $r = Run $decode @((Join-Path $media 'cam1.mov'), '3840', '2160', 'yuv', '300', '2') $e
     $found = [regex]::Matches($r.Out, '\d+: (\d+) frames .*経路 DirectX 12 .*要約 ([0-9a-f]{16}) (\S+)')
-    if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) { LogRun "DirectX 12 で 2 本同時に ($i 回目)" $r '経路|frames|失敗|panicked|error'; Log '   DirectX 12 で読めないので、ここまで'; break }
+    if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) {
+        if ($way -eq 'old') { $noOld = $true; Log '   前の読み方では読めないので、今の読み方だけで続けます'; continue }
+        LogRun "DirectX 12 で 2 本同時に ($i 回目)" $r '経路|frames|失敗|panicked|error'
+        if ($runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$i 回目で、DirectX 12 で読めなくなりました" } else { Log '   この GPU では、DirectX 12 で読めないので飛ばします' }
+        break
+    }
     $runs[$way]++
     foreach ($m in $found) { $k = "$($m.Groups[3].Value) $($m.Groups[2].Value)"; $seen[$way][$k] = 1 + $seen[$way][$k] }
 }
