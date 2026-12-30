@@ -14,7 +14,7 @@
 
 use crate::decor::{Tone, mix, mix3, rnd, smooth};
 use crate::wide::{Area, near};
-use lemonteavideo_core::TransitionKind;
+use lemonteavideo_core::{TransitionKind, effects::cell_of};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// 種類の番号（GPU の `fs_stage`・`fs_mix` の m.x と同じ）
@@ -372,7 +372,8 @@ fn cells(p: &[f32; 20]) -> [i32; 4] {
         return [0, 0, nx as i32, ny as i32];
     }
     let (cw, ch) = (p[0] / nx, p[1] / ny);
-    [(p[16] / cw).floor() as i32, (p[17] / ch).floor() as i32, (p[18] / cw).ceil() as i32, (p[19] / ch).ceil() as i32]
+    // 切り上げは、符号を逆にして
+    [cell_of(p[16], cw) as i32, cell_of(p[17], ch) as i32, -cell_of(-p[18], cw) as i32, -cell_of(-p[19], ch) as i32]
 }
 /// ピース (i, j) の外への距離（`u`・`v` はますの左上から。ます 1 つ分が 1）。`all` は並んでいる範囲（端の辺はまっすぐ）
 fn jigsaw(i: i32, j: i32, u: f32, v: f32, all: [i32; 4]) -> f32 {

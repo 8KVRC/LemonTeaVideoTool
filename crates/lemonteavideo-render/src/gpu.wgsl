@@ -699,7 +699,8 @@ fn noise(x: i32, y: i32, s: u32) -> f32 {
     return f32(h >> 8u) / 16777216.0 - 0.5;
 }
 
-// 幅 b (> 0) のますに分けたとき、a が入るますの番号（core の `effects::cell_of` と同じ）
+// 幅 b (> 0) のますに分けたとき、a が入るますの番号（core の `effects::cell_of` と同じ）。
+// まわりのますも見て描くもの（果物の列・パズルのピースなど）は、1 つずれても絵が変わらないので、ふつうの floor にしている
 fn cell_of(a: f32, b: f32) -> f32 {
     let q = a / b;
     return floor(q + abs(q) * 5.0e-7);
@@ -2852,7 +2853,7 @@ fn sg_cells() -> vec4<i32> {
         return vec4<i32>(vec2<i32>(0), vec2<i32>(u.b.xy));
     }
     let cell = u.a.xy / u.b.xy;
-    return vec4<i32>(vec4<f32>(floor(u.e.xy / cell), ceil(u.e.zw / cell)));
+    return vec4<i32>(vec4<f32>(cell_of(u.e.x, cell.x), cell_of(u.e.y, cell.y), -cell_of(-u.e.z, cell.x), -cell_of(-u.e.w, cell.y)));
 }
 fn sg_leave(v: f32) -> f32 {
     if (v < 0.0) {
