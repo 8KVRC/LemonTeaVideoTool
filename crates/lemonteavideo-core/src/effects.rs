@@ -1398,6 +1398,19 @@ pub fn hash_u(x: u32) -> u32 {
     (w >> 22) ^ w
 }
 
+/// 幅 `b` (> 0) のますに分けたとき、`a` が入るますの番号（ノイズの粒・モザイク・走査線など。GPU の `cell_of` と同じ）。
+/// ちょうど割り切れる所では、GPU によって割り算の答えが最後の桁で違い（Radeon など）、1 つ手前のますになることがあるので、
+/// ごく近くまで来ていれば、割り切れたものとする
+#[inline(always)]
+pub fn cell_of(a: f32, b: f32) -> f32 {
+    cell_at(a / b)
+}
+
+#[inline(always)]
+fn cell_at(q: f32) -> f32 {
+    (q + q.abs() * 5.0e-7).floor()
+}
+
 /// 雑音（-0.5〜0.5。GPU の `noise` と同じ）
 #[inline(always)]
 pub fn noise(x: i32, y: i32, s: u32) -> f32 {
@@ -1408,6 +1421,24 @@ pub fn noise(x: i32, y: i32, s: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 割り算の答えが最後の桁で違っても（GPU によって違う）、同じますになる
+    #[test]
+    fn cells_do_not_depend_on_the_last_bit_of_a_division() {
+        let mut moved = 0;
+        for b in [0.5f32, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.3, 4.75, 7.5, 9.1, 10.0, 16.0, 33.3, 41.0, 49.0] {
+            for a in (-2048..8192).filter(|x| *x != 0).map(|x| x as f32 * 0.5) {
+                let q = a / b;
+                for off in [-2, -1, 1, 2] {
+                    let r = f32::from_bits(q.to_bits().wrapping_add_signed(off));
+                    assert_eq!(cell_at(r), cell_of(a, b), "{a} / {b} ({off})");
+                    moved += (r.floor() != q.floor()) as u32;
+                }
+            }
+        }
+        assert!(moved > 1000, "切り捨てるだけだと違うものを、試していない");
+        assert_eq!([0.0, 2.9, 3.0, -0.1, -3.0, -3.1].map(|a| cell_of(a, 3.0)), [0.0, 0.0, 1.0, -1.0, -1.0, -2.0]);
+    }
 
     #[test]
     fn serde_round_trip_with_colors() {

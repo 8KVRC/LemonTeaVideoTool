@@ -895,7 +895,7 @@ impl Program {
         let ga = d[H_GRAIN];
         if ga > 0.0 {
             let sz = d[H_GRAIN + 1] * size[1] / 1080.0;
-            let (gx, gy) = ((pos[0] / sz.max(1e-3)).floor() as i32, (pos[1] / sz.max(1e-3)).floor() as i32);
+            let (gx, gy) = (crate::effects::cell_of(pos[0], sz.max(1e-3)) as i32, crate::effects::cell_of(pos[1], sz.max(1e-3)) as i32);
             let seed = (d[H_GRAIN + 3] as u32) * 4;
             let n0 = noise(gx, gy, seed);
             let cr = d[H_GRAIN + 2];

@@ -699,6 +699,12 @@ fn noise(x: i32, y: i32, s: u32) -> f32 {
     return f32(h >> 8u) / 16777216.0 - 0.5;
 }
 
+// 幅 b (> 0) のますに分けたとき、a が入るますの番号（core の `effects::cell_of` と同じ）
+fn cell_of(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    return floor(q + abs(q) * 5.0e-7);
+}
+
 fn curve(t: u32, ch: u32, x: f32) -> f32 {
     let xc = clamp(x, 0.0, 1.0);
     let f = xc * 1023.0;
@@ -1041,8 +1047,8 @@ fn grade_out(cm: bool, c: vec3<f32>, pos: vec2<f32>, size: vec2<f32>) -> vec3<f3
     let ga = pg(12u);
     if (ga > 0.0) {
         let sz = pg(13u) * size.y / 1080.0;
-        let gx = i32(floor(pos.x / max(sz, 1e-3)));
-        let gy = i32(floor(pos.y / max(sz, 1e-3)));
+        let gx = i32(cell_of(pos.x, max(sz, 1e-3)));
+        let gy = i32(cell_of(pos.y, max(sz, 1e-3)));
         let seed = u32(pg(15u)) * 4u;
         let n0 = noise(gx, gy, seed);
         let cr = pg(14u);
@@ -1402,7 +1408,7 @@ fn fx_block(pos: vec2<f32>, s: f32, sd: u32, soft: f32) -> f32 {
     ty = ty * ty * (3.0 - 2.0 * ty);
     let i0 = i32(fi);
     let j0 = i32(fj);
-    let hard = noise(i32(floor(pos.x / s)), i32(floor(pos.y / s)), sd) + 0.5;
+    let hard = noise(i32(cell_of(pos.x, s)), i32(cell_of(pos.y, s)), sd) + 0.5;
     let v00 = noise(i0, j0, sd) + 0.5;
     let v10 = noise(i0 + 1, j0, sd) + 0.5;
     let v01 = noise(i0, j0 + 1, sd) + 0.5;
@@ -1411,13 +1417,6 @@ fn fx_block(pos: vec2<f32>, s: f32, sd: u32, soft: f32) -> f32 {
     let bot = v01 + (v11 - v01) * tx;
     let sm = top + (bot - top) * ty;
     return hard + (sm - hard) * soft;
-}
-
-fn fx_rem(a: f32, b: f32) -> f32 {
-    // Rust の rem_euclid と同じ（b > 0）
-    let r = a - b * trunc(a / b);
-    if (r < 0.0) { return r + b; }
-    return r;
 }
 
 fn fx_point(c: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
@@ -1446,8 +1445,8 @@ fn fx_point(c: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
         case 5u: { return mix(c, u.b.xyz, u.a.x); }
         case 6u: {
             let s = u.a.y;
-            let cx = i32(floor(pos.x / s));
-            let cy = i32(floor(pos.y / s));
+            let cx = i32(cell_of(pos.x, s));
+            let cy = i32(cell_of(pos.y, s));
             let seed = u32(u.a.w);
             let mono = u.a.z >= 0.5;
             let n = vec3<f32>(noise(cx, cy, fx_seed(seed, 0u, mono)), noise(cx, cy, fx_seed(seed, 1u, mono)), noise(cx, cy, fx_seed(seed, 2u, mono)));
@@ -1537,7 +1536,7 @@ fn fx_warp_src(pos: vec2<f32>, w: f32, h: f32) -> vec3<f32> {
         return vec3<f32>((u.b.x * x + u.b.y * y + u.b.z) / ww, (u.b.w * x + u.c.x * y + u.c.y) / ww, 1.0);
     } else if (k == 5.0) {
         let s = u.b.x;
-        return vec3<f32>(floor((pos.x - w * 0.5) / s) * s + s * 0.5 + w * 0.5, floor((pos.y - h * 0.5) / s) * s + s * 0.5 + h * 0.5, 1.0);
+        return vec3<f32>(cell_of(pos.x - w * 0.5, s) * s + s * 0.5 + w * 0.5, cell_of(pos.y - h * 0.5, s) * s + s * 0.5 + h * 0.5, 1.0);
     }
     return vec3<f32>(pos, 1.0);
 }
@@ -1559,7 +1558,7 @@ fn fs_fx(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             // 走査線: 線の高さの中の絵を縦に平均して 1 本の中身にし、ビームの形で暗くする (CPU の `fx.rs` の op::SCANLINES と同じ)
             let period = u.a.y;
             let v = p.y + u.a.w;
-            let ln = floor(v / period);
+            let ln = cell_of(v, period);
             let top = ln * period - u.a.w;
             let n = clamp(i32(ceil(period)), 1, 64);
             var l = vec4<f32>(0.0);
@@ -2051,7 +2050,7 @@ fn dc_burst(p: vec2<f32>, r: f32, c0: vec3<f32>, c1: vec3<f32>, k: vec4<f32>) ->
         let i0 = floor((base + turn) * cnt);
         for (var o = -1; o <= 1; o = o + 1) {
             var i = i0 + f32(o);
-            i = i - floor(i / cnt) * cnt;
+            i = i - cell_of(i, cnt) * cnt;
             let id = u32(i) + ring * 100u;
             let ang = ((i + 0.5 + 0.55 * (dc_rnd(seed + 7u, id) - 0.5)) / cnt - 0.5 - turn) * DC_TAU;
             let dir = vec2<f32>(cos(ang), sin(ang));
@@ -3395,7 +3394,7 @@ fn fr_wedge(p: vec2<f32>, r: f32, thin: f32) -> vec3<f32> {
     let q = a - f - 0.5;
     let spoke = r * sin((0.5 - abs(q)) * DC_TAU / 10.0);
     let e = dc_smin(dc_smin(spoke - 0.026 * thin, 0.80 - r, 0.10), r - 0.13 * thin, 0.08);
-    return vec3<f32>(e, f - 10.0 * floor(f / 10.0), q);
+    return vec3<f32>(e, f - 10.0 * cell_of(f, 10.0), q);
 }
 // 果肉のつぶ: (粒の濃さ, 粒の中の位置, 粒の番号)
 fn fr_grain(p: vec2<f32>, o: vec2<f32>) -> vec4<f32> {

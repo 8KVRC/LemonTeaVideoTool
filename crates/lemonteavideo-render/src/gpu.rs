@@ -6177,6 +6177,8 @@ mod tests {
             cases.push((format!("blend {}", m.label()), Vec::new(), *m));
         }
         cases.push(("blend+fx".into(), vec![VideoEffect::new(EffectKind::Invert, 1)], BlendMode::Difference));
+        // 違うものがあっても最後まで比べて、まとめて出す（ほかの人の PC の GPU で確かめるときに、1 回で全部分かるように）
+        let mut bad = Vec::new();
         for (name, fx, blend) in cases {
             let frames = scene(fx, blend);
             let mut a = Vec::new();
@@ -6185,13 +6187,16 @@ mod tests {
                 let (ca, b) = run(&frames, ext);
                 let (max, mean, over) = diff(&ca, &b, 2);
                 eprintln!("エフェクト {name} (色拡張 {ext}): max {max} mean {mean:.4} over2 {over:.6}");
-                assert!(mean < 0.3 && over < 3e-3, "{name} (色拡張 {ext}): max {max} mean {mean} over {over}");
+                if !(mean < 0.3 && over < 3e-3) {
+                    bad.push(format!("{name} (色拡張 {ext}): max {max} mean {mean} over {over}"));
+                }
                 a = ca;
             }
             // 何かが変わっている（文字のパスは既定の値でも並びが変わる。既定のマスクは文字より大きいので変わらない）
             // 既定の値で何もしないもの: マスク（文字より大きい）・3D 回転（0 度）・文字のアニメーション（進み 100%）・光の筋（しきい値より暗い）
             assert!(["mask", "transform_3d", "text_animate", "light_rays"].contains(&name.as_str()) || diff(&plain, &a, 2).1 > 0.01, "{name} で絵が変わっていない");
         }
+        assert!(bad.is_empty(), "CPU と違う絵:\n{}", bad.join("\n"));
     }
 
     /// 下の映像を読む文字の見本を書き出す（`LTV_BACKDROP_DUMP=<フォルダ>`。CPU の合成。幅・高さ (4 バイトずつ) と RGBA）

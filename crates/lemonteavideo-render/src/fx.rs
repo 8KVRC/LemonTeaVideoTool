@@ -2,7 +2,7 @@
 //! GPU の `gpu.wgsl` の `fs_fx` と同じ式（段ごとに、作業の画像 `a`・`b` を読んで `out` に書く）。
 //! 画像はプリマルチプライドの RGBA（f32）、画素の中心は (x + 0.5, y + 0.5)。
 
-use lemonteavideo_core::effects::{FxProgram, OUTLINE_NONE, Pass, blend1, noise, op, warp};
+use lemonteavideo_core::effects::{FxProgram, OUTLINE_NONE, Pass, blend1, cell_of, noise, op, warp};
 use rayon::prelude::*;
 
 /// 画像の外の読み方: 0 = 透明、1 = 端の画素を延ばす、2 = 繰り返す
@@ -88,7 +88,7 @@ fn point(o: u32, p: &[f32], c: [f32; 3], pos: [f32; 2]) -> [f32; 3] {
         op::FILL => mix3(c, col(4), p[0]),
         op::NOISE => {
             let s = p[1];
-            let (cx, cy) = ((pos[0] / s).floor() as i32, (pos[1] / s).floor() as i32);
+            let (cx, cy) = (cell_of(pos[0], s) as i32, cell_of(pos[1], s) as i32);
             let seed = p[3] as u32;
             let mono = p[2] >= 0.5;
             let mut o = c;
@@ -109,7 +109,7 @@ fn point(o: u32, p: &[f32], c: [f32; 3], pos: [f32; 2]) -> [f32; 3] {
             let (mut tx, mut ty) = (fx - i0, fy - j0);
             tx = tx * tx * (3.0 - 2.0 * tx);
             ty = ty * ty * (3.0 - 2.0 * ty);
-            let (hi, hj) = ((pos[0] / s).floor() as i32, (pos[1] / s).floor() as i32);
+            let (hi, hj) = (cell_of(pos[0], s) as i32, cell_of(pos[1], s) as i32);
             let (i0, j0) = (i0 as i32, j0 as i32);
             let mut o = c;
             for k in 0..3 {
@@ -132,7 +132,7 @@ fn point(o: u32, p: &[f32], c: [f32; 3], pos: [f32; 2]) -> [f32; 3] {
 #[inline(always)]
 fn scan_line(p: &[f32], y: f32) -> (f32, i32) {
     let period = p[1];
-    let n = ((y + p[3]) / period).floor();
+    let n = cell_of(y + p[3], period);
     (n * period - p[3], (period.ceil() as i32).clamp(1, 64))
 }
 
@@ -142,7 +142,7 @@ fn scan_line(p: &[f32], y: f32) -> (f32, i32) {
 fn scan_beam(p: &[f32], y: f32) -> f32 {
     let period = p[1];
     let v = y + p[3];
-    let d = ((v - (v / period).floor() * period) / period - 0.5).abs() * 2.0;
+    let d = ((v - cell_of(v, period) * period) / period - 0.5).abs() * 2.0;
     let wb = 1.0 - p[2];
     let k = wb.min(1.0 - wb);
     if k <= 1.0e-6 {
@@ -219,7 +219,7 @@ fn warp_src(p: &[f32], pos: [f32; 2], w: f32, h: f32) -> Option<[f32; 2]> {
         Some([(p[4] * x + p[5] * y + p[6]) / ww, (p[7] * x + p[8] * y + p[9]) / ww])
     } else if k == warp::MOSAIC {
         let s = p[4];
-        Some([((pos[0] - w * 0.5) / s).floor() * s + s * 0.5 + w * 0.5, ((pos[1] - h * 0.5) / s).floor() * s + s * 0.5 + h * 0.5])
+        Some([cell_of(pos[0] - w * 0.5, s) * s + s * 0.5 + w * 0.5, cell_of(pos[1] - h * 0.5, s) * s + s * 0.5 + h * 0.5])
     } else {
         Some(pos)
     }
