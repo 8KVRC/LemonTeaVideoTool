@@ -142,8 +142,11 @@ if (-not $Shaders) {
     $so = Join-Path $stage 'd3d12_out.txt'
     $se = Join-Path $stage 'd3d12_err.txt'
     $env:LEMONTEAVIDEO_DECODE_PATH = 'd3d12va'
-    foreach ($f in 'cam1.mov', 'hevc10_4k.mov', 'h264_4k.mp4', 'vp9_4k.webm', 'av1_4k.mp4') {
-        $p = Start-Process -FilePath (Join-Path $bin 'decode_bench.exe') -ArgumentList ('"' + (Join-Path $media $f) + '" 960 540 yuv 300') -NoNewWindow -PassThru -Wait -RedirectStandardOutput $so -RedirectStandardError $se
+    # 名前だけのものは 960x540、「@」の付くものはその大きさ (何度も読む項目で使う)
+    foreach ($f in 'cam1.mov', 'hevc10_4k.mov', 'h264_4k.mp4', 'vp9_4k.webm', 'av1_4k.mp4', 'cam1.mov@3840x2160', 'cam3.mov@3840x2160') {
+        $name, $size = $f -split '@'
+        $size = if ($size) { $size -replace 'x', ' ' } else { '960 540' }
+        $p = Start-Process -FilePath (Join-Path $bin 'decode_bench.exe') -ArgumentList ('"' + (Join-Path $media $name) + "`" $size yuv 300") -NoNewWindow -PassThru -Wait -RedirectStandardOutput $so -RedirectStandardError $se
         $t = [IO.File]::ReadAllText($so, [Text.Encoding]::UTF8)
         if ($t -match '最後の経路 DirectX 12' -and $t -match '要約 ([0-9a-f]+)') { $right += "$f $($Matches[1])" } else { Write-Warning "$f は、この PC の DirectX 12 で読めないので、絵を比べません" }
     }

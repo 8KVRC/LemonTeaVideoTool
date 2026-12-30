@@ -51,7 +51,7 @@ $env:PATH = "$bin;$env:PATH"
 $env:LTV_TEST_ROOT = $root  # gpu_check.exe が testmedia を探す所
 # インターネットから落とした ZIP を展開すると exe に「ブロック」の印が付くことがあるので外す（このフォルダの中だけ）
 Get-ChildItem -Recurse -File $root -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_D3D12_READ', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
 if ($Gpu) { $env:LEMONTEAVIDEO_COMPOSE_GPU = $Gpu; $env:LEMONTEAVIDEO_SCREEN_GPU = $Gpu }
 
 # Windows の表示の倍率 (100% = 96 dpi)。動画編集の画面のプレビューの大きさが変わるので、結果に書き、100% 相当でも見比べる
@@ -183,6 +183,10 @@ $song = Join-Path $media 'song_100.ltvsong'
 $seek = Join-Path $bin 'seek_check.exe'
 $ffprobe = Join-Path $bin 'ffprobe.exe'
 if ($Shaders) { . (Join-Path $PSScriptRoot 'shader_check.ps1'); return }
+# DirectX 12 で読んで縮めた絵は、どの会社の GPU でも 1 ビットも違わない (縮小は自前のシェーダー)。開発用の PC で読んだ絵の要約 (d3d12.txt) と比べる
+$right = @{}
+$rightFile = Join-Path $media 'd3d12.txt'
+if (Test-Path $rightFile) { foreach ($l in [IO.File]::ReadAllLines($rightFile)) { $w = $l -split ' '; if ($w.Count -eq 2) { $right[$w[0]] = $w[1] } } }
 
 # 2 つの動画を ffmpeg の PSNR で比べる (inf なら同じ。10-bit も)。フレーム数も
 function CompareVideo([string]$a, [string]$b) {
@@ -277,10 +281,6 @@ $clips = @(
     @{ Name = '4K AV1 (第 11 世代までの Intel・RX 5000 までの Radeon は CPU で読むはず)'; File = 'av1_4k.mp4'; W = 960; H = 540 },
     @{ Name = '1080 HEVC 4:4:4 (D3D12VA・Vulkan では CPU で読むはず)'; File = 'i444.mov'; W = 960; H = 540 }
 )
-# DirectX 12 で読んで縮めた絵は、どの会社の GPU でも 1 ビットも違わない (縮小は自前のシェーダー)。開発用の PC で読んだ絵の要約 (d3d12.txt) と比べる
-$right = @{}
-$rightFile = Join-Path $media 'd3d12.txt'
-if (Test-Path $rightFile) { foreach ($l in [IO.File]::ReadAllLines($rightFile)) { $w = $l -split ' '; if ($w.Count -eq 2) { $right[$w[0]] = $w[1] } } }
 foreach ($c in $clips) {
     foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $r = Run $decode @((Join-Path $media $c.File), "$($c.W)", "$($c.H)", 'yuv', '300') @{ LEMONTEAVIDEO_DECODE_PATH = $path }
@@ -311,6 +311,38 @@ foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $fps += ("{0} fps ({1})" -f $m.Groups[1].Value, $k.Groups[1].Value)
     }
     Log ("-- 8K を 4 本同時に 960x540 / 設定 {0}: {1:N1} 秒 / 1 本ずつ {2}" -f $path, $sw.Elapsed.TotalSeconds, ($fps -join '、'))
+}
+
+# ---------------------------------------------------------------------------
+Section 'DirectX 12 で同じ動画を何度も読む (絵がたまに壊れないか。3 分まで)'
+# 1.0.0 は縮小をドライバーに任せていて、RX 7900 XTX では、縮めた絵がごくまれに (数百枚に 1 枚) 帯の形に壊れた。今の読み方 (自前の縮小) で壊れないかを、
+# そのときと同じ形 (8K を 2 本同時に 4K へ) で何度も読んで確かめる。4 回に 1 回は前の読み方で: 前の読み方だけが壊れれば、直っている証拠になる。
+# どちらも壊れなければ、この日は起きなかっただけかもしれない
+$pair = @('cam1.mov', 'cam3.mov')
+$seen = @{ new = @{}; old = @{} }
+$runs = @{ new = 0; old = 0 }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
+    $way = if ($i % 4 -eq 0) { 'old' } else { 'new' }
+    $e = @{ LEMONTEAVIDEO_DECODE_PATH = 'd3d12va'; LEMONTEAVIDEO_BENCH_FILES = (($pair | ForEach-Object { Join-Path $media $_ }) -join ';') }
+    if ($way -eq 'old') { $e['LEMONTEAVIDEO_D3D12_READ'] = 'ffmpeg' }
+    $r = Run $decode @((Join-Path $media 'cam1.mov'), '3840', '2160', 'yuv', '300', '2') $e
+    $found = [regex]::Matches($r.Out, '\d+: (\d+) frames .*経路 DirectX 12 .*要約 ([0-9a-f]{16}) (\S+)')
+    if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) { LogRun "DirectX 12 で 2 本同時に ($i 回目)" $r '経路|frames|失敗|panicked|error'; Log '   DirectX 12 で読めないので、ここまで'; break }
+    $runs[$way]++
+    foreach ($m in $found) { $k = "$($m.Groups[3].Value) $($m.Groups[2].Value)"; $seen[$way][$k] = 1 + $seen[$way][$k] }
+}
+foreach ($way in @('new', 'old')) {
+    $name = if ($way -eq 'new') { '今の読み方' } else { '前の読み方 (1.0.0。比べる用)' }
+    $bad = 0
+    foreach ($f in $pair) {
+        $got = @($seen[$way].GetEnumerator() | Where-Object { $_.Key.StartsWith("$f ") } | Sort-Object Value -Descending)
+        # 正しい絵: 今の読み方は開発用の PC の要約 (なければ、いちばん多いもの)。前の読み方は GPU の会社で違うので、いちばん多いもの
+        $ok = if ($way -eq 'new' -and $right["$f@3840x2160"]) { $right["$f@3840x2160"] } elseif ($got.Count) { ($got[0].Key -split ' ')[1] } else { '' }
+        foreach ($g in $got) { if (($g.Key -split ' ')[1] -ne $ok) { $bad += $g.Value } }
+    }
+    Log ("-- {0}: 2 本を {1} 回 ({2:N0} 枚)、絵の違うもの {3} 本" -f $name, $runs[$way], (600 * $runs[$way]), $bad)
+    if ($way -eq 'new' -and $bad -gt 0) { Mark 'DirectX 12 で何度も読む' "絵の違うものが $bad 本あります (前の読み方だけの問題のはず)" }
 }
 
 # ---------------------------------------------------------------------------
