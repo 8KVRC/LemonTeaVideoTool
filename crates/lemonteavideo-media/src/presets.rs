@@ -829,9 +829,40 @@ pub fn available(ffmpeg: &std::path::Path, p: &Preset) -> Vec<Backend> {
         .collect()
 }
 
+/// 試しに符号化した結果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tried {
+    Works,
+    /// 頼んだ大きさでは作れず、エラーも出さずに、この大きさにする
+    Resized(u32, u32),
+    Fails,
+}
+
+/// できた大きさも見るか。Radeon RX 7000 の AV1 は、幅が 64、高さが 16 の倍数でないと、画素を足した大きさになる（1920x1080 → 1920x1082）。
+/// ffmpeg はそれを知らせず、入れ物には頼んだ大きさを書く。ほかの会社の GPU の AV1 も、同じように見ておく
+fn size_can_change(args: &[String], w: u32, h: u32) -> bool {
+    (w % 64 != 0 || h % 16 != 0) && args.windows(2).any(|a| a[0] == "-c:v" && a[1].starts_with("av1_"))
+}
+
+/// AV1 の生のデータ（OBU の並び）の、絵の大きさ
+fn obu_size(data: Vec<u8>) -> Option<(u32, u32)> {
+    use ffmpeg_next as ff;
+    crate::init();
+    let io = ff::format::context::StreamIo::from_read_seek(std::io::Cursor::new(data)).ok()?;
+    let ictx = ff::format::input_from_stream(io, Some("a.obu"), None).ok()?;
+    let p = ictx.streams().best(ff::media::Type::Video)?.parameters();
+    // SAFETY: `p` が生きている間に読む
+    let (w, h) = unsafe { ((*p.as_ptr()).width, (*p.as_ptr()).height) };
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
 /// 映像のエンコーダーの引数 `args`（音声などを含んでよい）で、`w` x `h` の 2 フレームを実際に符号化できるか
-/// （エンコーダーがない・その GPU がない・その大きさや 4:4:4 に対応しないなどを、書き出しの前に確かめる）
+/// （エンコーダーがない・その GPU がない・その大きさや 4:4:4 に対応しない・違う大きさになるなどを、書き出しの前に確かめる）
 pub fn encoder_works(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fmt: &str) -> bool {
+    try_encoder(ffmpeg, args, w, h, pix_fmt) == Tried::Works
+}
+
+fn try_encoder(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fmt: &str) -> Tried {
     // マルチパスの印は、書き出すときに 1 回目と 2 回目に分ける (ここでは 1 回で試す)
     // CoreAudio AAC だけの指定（-aac_at_mode など）は、aac_at のない ffmpeg では知らないオプションで失敗するので外す
     let mut args = crate::passes::strip(args);
@@ -849,22 +880,31 @@ pub fn encoder_works(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, 
     let mut dev = args.to_vec();
     add_device_args(ffmpeg, &mut dev);
     dev.truncate(dev.len() - args.len());
-    let mut cmd = std::process::Command::new(ffmpeg);
-    crate::ffmpeg_exe::avoid_kvazaar_crash(&mut cmd);
-    cmd.args(&dev)
-        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=c=black:s={w}x{h}:r=30"), "-frames:v", "2", "-pix_fmt", pix_fmt])
-        .args(args)
-        .args(["-an", "-f", "null", "-"])
-        // 標準入力を渡さない（MCP では AI との通信のパイプなので、ffmpeg が要求の頭を読んでしまう）
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
+    // 符号化できれば、`to` の形にしたもの
+    let run = |to: &str| {
+        let mut cmd = std::process::Command::new(ffmpeg);
+        crate::ffmpeg_exe::avoid_kvazaar_crash(&mut cmd);
+        cmd.args(&dev)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=c=black:s={w}x{h}:r=30"), "-frames:v", "2", "-pix_fmt", pix_fmt])
+            .args(args)
+            .args(["-an", "-f", to, "-"])
+            // 標準入力を渡さない（MCP では AI との通信のパイプなので、ffmpeg が要求の頭を読んでしまう）
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    };
+    if size_can_change(args, w, h)
+        && let Some((rw, rh)) = run("obu").and_then(obu_size)
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        return if (rw, rh) == (w, h) { Tried::Works } else { Tried::Resized(rw, rh) };
     }
-    cmd.status().is_ok_and(|s| s.success())
+    // 生の AV1 を書けない古い ffmpeg では、大きさは分からない
+    if run("null").is_some() { Tried::Works } else { Tried::Fails }
 }
 
 /// GPU が対応していないかもしれない所を外した引数。外すものがなければ None
@@ -939,10 +979,16 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
     if Codec::from_encoder(&enc).and_then(Codec::os_encoder).is_some_and(|k| k.encoder() == enc) {
         return (args.to_vec(), None);
     }
+    // 違う大きさになるエンコーダーと、その大きさ
+    let resized = std::cell::Cell::new(None);
     // GPU のエンコーダーの上限を超える大きさはタイルに分けて書く（`export_tile_grid`）ので、タイルの大きさで確かめる
     let encoder_works = |ffmpeg: &std::path::Path, a: &[String], w: u32, h: u32, pix_fmt: &str| {
         let (tw, th) = grid(a, w, h).map_or((w, h), |(c, r)| (w / c, h / r));
-        encoder_works(ffmpeg, a, tw, th, pix_fmt)
+        let r = try_encoder(ffmpeg, a, tw, th, pix_fmt);
+        if let (Tried::Resized(rw, rh), Some(i)) = (r, a.iter().position(|x| x == "-c:v")) {
+            resized.set(Some((a[i + 1].clone(), rw, rh)));
+        }
+        r == Tried::Works
     };
     if let Some(a) = working_args(args.to_vec(), |a| encoder_works(ffmpeg, a, w, h, pix_fmt)) {
         return (a, None);
@@ -985,7 +1031,10 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         let fitted = kvazaar_fit(&a, w, h, true);
         let name = fitted.as_ref().map_or_else(|| v[1].clone(), |(_, s)| format!("{} ({}x{})", v[1], s.0, s.1));
         if let Some(a) = working_args(fitted.map_or(a, |f| f.0), |a| encoder_works(ffmpeg, a, w, h, pix_fmt)) {
-            let note = tf!("映像のエンコーダー {enc} がこの PC では使えないので、{} で書き出しました", name);
+            let note = match resized.take() {
+                Some((e, rw, rh)) => tf!("この PC の {e} は、{w}x{h} の動画を {rw}x{rh} にしてしまうので、{} で書き出しました", name),
+                None => tf!("映像のエンコーダー {enc} がこの PC では使えないので、{} で書き出しました", name),
+            };
             return (a, Some(note));
         }
     }
@@ -1387,6 +1436,33 @@ mod tests {
             assert!(working_args(amf, |_| false).is_none());
             assert!(working_args(qsv, |_| false).is_none());
         }
+    }
+
+    /// GPU の AV1 のエンコーダーが、頼んだ大きさと違う大きさで作ったら（Radeon RX 7000 の 1080）、使わずに、別のもので正しい大きさにする
+    #[test]
+    fn av1_of_another_size_is_not_used() {
+        let ff = crate::builder::find_ffmpeg();
+        if !ff.exists() {
+            return;
+        }
+        let a = |s: &str| split_args(s);
+        assert!(size_can_change(&a("-c:v av1_amf"), 1920, 1080) && size_can_change(&a("-c:v av1_nvenc"), 1080, 1920));
+        assert!(!size_can_change(&a("-c:v av1_amf"), 3840, 2160) && !size_can_change(&a("-c:v hevc_amf"), 1920, 1080) && !size_can_change(&a("-c:v libsvtav1"), 1920, 1080));
+        // できた大きさを、AV1 のデータから読む
+        for (w, h) in [(322, 182), (1920, 1082)] {
+            let o = std::process::Command::new(&ff).args(["-v", "error", "-f", "lavfi", "-i", &format!("color=s={w}x{h}:r=30"), "-frames:v", "1", "-c:v", "libsvtav1", "-preset", "12", "-f", "obu", "-"]).output().unwrap();
+            assert_eq!(obu_size(o.stdout), Some((w, h)));
+        }
+        assert_eq!((obu_size(Vec::new()), obu_size(vec![0; 64])), (None, None));
+        let Some(enc) = ["av1_nvenc", "av1_qsv", "av1_amf"].into_iter().find(|e| one_frame_works(&ff, &device_args(&ff, e), e)) else {
+            return lemonteavideo_core::testsupport::skip_optional("AV1 を作れる GPU");
+        };
+        // 足した大きさになる GPU のまね: 下に 2 行足してから渡す
+        let odd = a(&format!("-vf pad=1920:1082 -c:v {enc} -cq 30 -an"));
+        assert_eq!(try_encoder(&ff, &odd, 1920, 1080, "yuv420p"), Tried::Resized(1920, 1082));
+        let (args, note) = ensure_encoder(&ff, &odd, 1920, 1080, "yuv420p");
+        assert!(args[1] != enc && encoder_works(&ff, &args, 1920, 1080, "yuv420p"), "{args:?}");
+        assert!(note.as_ref().is_some_and(|n| n.contains("1920x1082") && n.contains(enc)), "{note:?}");
     }
 
     /// 使えないエンコーダーを指定したら、同じコーデックの使えるエンコーダーに差し替える（ffmpeg が見つからなければ飛ばす）
