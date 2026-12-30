@@ -211,7 +211,8 @@ fn transparent_files_look_the_same_when_used_again() {
         ("prores-hq", Alpha::MatteOnBlack, Chroma::Yuv422, 0.4),
         ("prores-hq", Alpha::Matte, Chroma::Yuv422, 0.4),
     ] {
-        for g in [None, gpu.clone()] {
+        // CPU で合成したものと、GPU があれば GPU で合成したもの
+        for g in std::iter::once(None).chain(gpu.clone().map(Some)) {
             let k = Master::by_id(id).unwrap();
             let name = format!("{id} {alpha:?} {chroma:?} {}", if g.is_some() { "GPU" } else { "CPU" });
             let out = dir.join(format!("{}.{}", name.replace(' ', "-"), k.extension()));
@@ -225,6 +226,11 @@ fn transparent_files_look_the_same_when_used_again() {
                 _ => None,
             };
             assert_eq!((i.audio.len(), v.alpha.is_some(), v.fill), (1, alpha == Alpha::Inside, fill), "{name}: {}", v.pix_fmt);
+            // 4:4:4 の H.265 は、GPU のエンコーダーでしか作れない。代わりに CPU で作ったもの (4:2:0) は、絵を比べられない
+            if id == "hevc" && !v.pix_fmt.starts_with("yuv444") {
+                lemonteavideo_core::testsupport::skip_optional("4:4:4 の H.265 を作れる GPU のエンコーダー");
+                continue;
+            }
             // ほかの映像に重ねる: 中に入れたものはそのまま、別に出したものは、2 つを組にしたグループを
             let m = load(&mut ed, &out);
             let top = if alpha == Alpha::Inside {

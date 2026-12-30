@@ -706,12 +706,16 @@ mod tests {
     /// 昔からの形は、入り切る所まで。文字の途中では切らない
     #[test]
     fn short_tags_are_cut_between_letters() {
-        let long = "あ".repeat(40);
-        let b = id3v1(&[("title", &long), ("artist", "x"), ("track", "7"), ("date", "2026-12-30")]);
-        let one = ansi("あ");
-        let n = 30 / one.len();
-        assert_eq!((&b[..3], &b[3..3 + n * one.len()], &b[93..97], b[126]), (&b"TAG"[..], &one.repeat(n)[..], &b"2026"[..], 7));
-        assert!(b[3 + n * one.len()..33].iter().all(|v| *v == 0) && b[33] == b'x' && b[34] == 0);
+        // 「あ」は日本語の Windows、「é」は西欧の Windows で表せる（表せない所では、空になる）
+        for one in ["あ", "é", "A"] {
+            let long = one.repeat(40);
+            let b = id3v1(&[("title", &long), ("artist", "x"), ("track", "7"), ("date", "2026-12-30")]);
+            let one = ansi(one);
+            let n = if one.is_empty() { 0 } else { 30 / one.len() };
+            assert_eq!((&b[..3], &b[3..3 + n * one.len()], &b[93..97], b[126]), (&b"TAG"[..], &one.repeat(n)[..], &b"2026"[..], 7));
+            assert!(b[3 + n * one.len()..33].iter().all(|v| *v == 0) && b[33] == b'x' && b[34] == 0);
+        }
+        assert_eq!(ansi("A"), b"A");
         // 日付は、年と、日・月に分かれる
         let d = id3(&[("date", "2026-12-30")], None);
         let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
