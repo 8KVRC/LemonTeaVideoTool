@@ -118,6 +118,11 @@ impl GroupTrim {
     }
 }
 
+/// タイムライン設定を変えるコマンドか
+fn sets(c: &Command) -> bool {
+    matches!(c, Command::SetTimelineSettings { .. } | Command::PatchTimelineSettings { .. })
+}
+
 /// 書き出し中のシーケンスと素材の中身（編集の前後で比べる）
 type LockedSnapshot = (Vec<(String, Option<lemonteavideo_core::Sequence>)>, Vec<(String, Option<lemonteavideo_core::Media>)>);
 
@@ -877,15 +882,15 @@ impl Doc {
 
     pub fn apply(&mut self, cmd: Command) -> Result<Outcome, String> {
         let cmd = self.bp_filter(cmd)?;
-        let had = matches!(cmd, Command::SetTimelineSettings { .. }).then_some(self.editor.project.animations.len());
+        let set = sets(&cmd);
         let r = self.guarded(|e| e.apply(cmd).map_err(|e| e.to_string()));
-        self.note_split(had);
+        self.note_split(set && r.as_ref().is_ok_and(|o| !o.created.is_empty()));
         r
     }
 
-    /// タイムライン設定の縦横比を変えて、ほかのタイムラインのアニメーションが写しに分かれたら、知らせる（`had` は、変える前の数）
-    fn note_split(&mut self, had: Option<usize>) {
-        if had.is_some_and(|n| self.editor.project.animations.len() > n) {
+    /// タイムライン設定の縦横比を変えて、ほかのタイムラインのアニメーションが写しに分かれたら、知らせる
+    fn note_split(&mut self, split: bool) {
+        if split {
             self.last_notice = Some(tr!("ほかのタイムラインでも使っているアニメーションは、そちらの見た目が変わらないように、写しに分けました").into());
         }
     }
@@ -900,10 +905,9 @@ impl Doc {
             return Ok(vec![]);
         }
         let cmds = cmds.into_iter().map(|c| self.bp_filter(c)).collect::<Result<Vec<_>, _>>()?;
-        // アニメーションを作る・足すコマンドと一緒なら、増えたのがどちらか分からないので、知らせない
-        let had = cmds.iter().all(|c| matches!(c, Command::SetTimelineSettings { .. } | Command::SetMediaFx { .. })).then_some(self.editor.project.animations.len());
+        let set: Vec<bool> = cmds.iter().map(sets).collect();
         let r = self.guarded(|e| e.apply_batch(cmds).map_err(|e| e.to_string()));
-        self.note_split(had);
+        self.note_split(r.as_ref().is_ok_and(|v| set.iter().zip(v).any(|(s, o)| *s && !o.created.is_empty())));
         r
     }
 

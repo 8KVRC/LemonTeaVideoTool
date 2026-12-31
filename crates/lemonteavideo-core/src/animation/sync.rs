@@ -14,8 +14,9 @@ fn tidy(v: f64, k: f64) -> f64 {
     (v * k).round() / k
 }
 
-/// 配置を合わせる前の広さと、そこから今までの倍率（`Animation::extra`。`[幅, 高さ, 倍率]`）。クリップの `LayoutBase` と同じく、いつも元の広さ
-/// からの倍率を決めるのに使う（1 段ごとに決めると、縦横比を変えて戻したときに、絵が元に戻らない）
+/// 配置を合わせる前の広さと、そこから今までの倍率・今の広さ（`Animation::extra`。`[幅, 高さ, 倍率, 今の幅, 今の高さ]`）。クリップの
+/// `LayoutBase` と同じく、いつも元の広さからの倍率を決めるのに使う（1 段ごとに決めると、縦横比を変えて戻したときに、絵が元に戻らない）。
+/// 今の広さが違えば、この項目を知らない版（1.1.0）で直したものなので、使わない
 pub(super) const BASE: &str = "sync_base";
 
 /// 画像の素材の ID → その大きさ
@@ -198,28 +199,28 @@ pub(crate) fn follow(p: &mut Project, id: &str, mode: LayoutAdjust, keep: Option
     let sizes: Sizes = p.animations[i].media_ids().into_iter().filter_map(|m| p.media(m)?.stream_out(None).map(|v| (m.to_string(), [v.width as f64, v.height as f64]))).collect();
     let a = &mut p.animations[i];
     let fresh = fresh || keep.is_some();
-    let old = a.extra.shift_remove(BASE).and_then(|v| serde_json::from_value::<(u32, u32, f64)>(v).ok()).filter(|b| !fresh && b.0 > 0 && b.1 > 0 && b.2 > 0.0);
+    let old = a.extra.shift_remove(BASE).and_then(|v| serde_json::from_value::<(u32, u32, f64, u32, u32)>(v).ok()).filter(|b| !fresh && b.0 > 0 && b.1 > 0 && b.2 > 0.0 && (b.3, b.4) == from);
     let (base, was) = old.map_or((from, 1.0), |b| ((b.0, b.1), b.2));
     let total = if same_aspect(from, to) { same_aspect_ratio(mode, base, from, to, was) } else { mode.ratio(base, to) };
     let k = total / was;
     a.resize(to, k, &sizes);
     if !fresh && (base, total) != (to, 1.0) {
-        a.extra.insert(BASE.into(), serde_json::json!([base.0, base.1, total]));
+        a.extra.insert(BASE.into(), serde_json::json!([base.0, base.1, total, to.0, to.1]));
     }
     rescale_clips(p, id, k, keep);
 }
 
 /// 縦横比が変わると、ステージの外に出た所は描かれない。同期の相手 `timeline_id` のほかのタイムライン（グループも）にも置いてあれば、
-/// 前の広さのままの写しを作って、そちらのクリップに使う（そちらの見た目が変わらないように）
-fn split_off(p: &mut Project, id: &str, timeline_id: &str) {
-    let (Some(at), Some(s)) = (p.animations.iter().position(|a| a.id == id), p.sequence(timeline_id)) else { return };
+/// 前の広さのままの写しを作って、そちらのクリップに使う（そちらの見た目が変わらないように）。返すのは、写しの ID
+fn split_off(p: &mut Project, id: &str, timeline_id: &str) -> Option<String> {
+    let (at, s) = (p.animations.iter().position(|a| a.id == id)?, p.sequence(timeline_id)?);
     let a = &p.animations[at];
     if same_aspect((a.width, a.height), (s.settings.width, s.settings.height)) {
-        return;
+        return None;
     }
     let others: Vec<String> = p.sequences.iter().filter(|s| s.id != timeline_id && a.placed_in(s)).map(|s| s.id.clone()).collect();
     if others.is_empty() {
-        return;
+        return None;
     }
     let mut copy = a.clone();
     copy.extra.shift_remove(BASE);
@@ -233,7 +234,9 @@ fn split_off(p: &mut Project, id: &str, timeline_id: &str) {
             animation_id.clone_from(&copy.id);
         }
     }
+    let new = copy.id.clone();
     p.animations.insert(at + 1, copy);
+    Some(new)
 }
 
 /// アニメーションの中身を `k` 倍にした分だけ、置いたクリップの拡大を割って、見た目の大きさを保つ
@@ -269,14 +272,16 @@ fn rescale_clips(p: &mut Project, id: &str, k: f64, keep: Option<&str>) {
     }
 }
 
-/// タイムライン `timeline_id` の設定が変わった: 同期しているアニメーションを合わせる
-pub(crate) fn settings_changed(p: &mut Project, timeline_id: &str, adjust: Option<LayoutAdjust>) {
+/// タイムライン `timeline_id` の設定が変わった: 同期しているアニメーションを合わせる。返すのは、ほかのタイムラインのために分けた写しの ID
+pub(crate) fn settings_changed(p: &mut Project, timeline_id: &str, adjust: Option<LayoutAdjust>) -> Vec<String> {
     let ids: Vec<String> = p.animations.iter().filter(|a| a.follows() == Some(timeline_id)).map(|a| a.id.clone()).collect();
+    let mut copies = Vec::new();
     for id in ids {
-        split_off(p, &id, timeline_id);
+        copies.extend(split_off(p, &id, timeline_id));
         // 配置を合わせないときは、解像度の比（比率だけを変えたなら 1 倍）で
         follow(p, &id, adjust.unwrap_or(LayoutAdjust::Frame), adjust.is_none().then_some(timeline_id), false);
     }
+    copies
 }
 
 /// タイムライン `timeline_id` がなくなった: 同じ設定のタイムラインがほかにあれば、それと同期する。なければ、今の解像度とフレームレートのまま、同期をやめる

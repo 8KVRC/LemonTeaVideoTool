@@ -2749,10 +2749,10 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 s.tracks[ti].clips[ci].link = link.clone();
             }
         }
-        Command::SetTimelineSettings { timeline_id, settings, adjust } => set_timeline_settings(p, timeline_id, settings, *adjust)?,
+        Command::SetTimelineSettings { timeline_id, settings, adjust } => out.created.extend(set_timeline_settings(p, timeline_id, settings, *adjust)?),
         Command::PatchTimelineSettings { timeline_id, settings, adjust } => {
             let cur = p.sequence(timeline_id).ok_or_else(|| nf("timeline", timeline_id))?.settings.clone();
-            set_timeline_settings(p, timeline_id, &settings.apply(&cur), *adjust)?;
+            out.created.extend(set_timeline_settings(p, timeline_id, &settings.apply(&cur), *adjust)?);
         }
         Command::RenameMarkersByColor { timeline_id, color, names } => {
             if color.as_ref().is_some_and(|c| !MARKER_COLORS.iter().any(|(n, _)| n == c)) {
@@ -3722,8 +3722,6 @@ fn new_plugin_keyframes_ok(old: &[crate::plugin::PluginEffect], new: &[crate::pl
     Ok(())
 }
 
-/// シーケンスの設定を `settings` にする (`Command::SetTimelineSettings` / `PatchTimelineSettings`)。
-/// 値の範囲・拡張機能をオフにできるか・グループのグレードを確かめてから置き換え、`adjust` があれば配置を合わせる
 /// タイムラインの設定の、0 で割るなどで落ちる値を断る
 fn check_settings(settings: &SequenceSettings) -> CResult<()> {
     if settings.width == 0 || settings.height == 0 || settings.width % 2 != 0 || settings.height % 2 != 0 {
@@ -3816,7 +3814,10 @@ fn apply_length_plan(s: &mut Sequence, plan: &crate::lengths::LengthPlan) -> CRe
     Ok(())
 }
 
-fn set_timeline_settings(p: &mut Project, timeline_id: &str, settings: &SequenceSettings, adjust: Option<LayoutAdjust>) -> CResult<()> {
+/// シーケンスの設定を `settings` にする (`Command::SetTimelineSettings` / `PatchTimelineSettings`)。
+/// 値の範囲・拡張機能をオフにできるか・グループのグレードを確かめてから置き換え、`adjust` があれば配置を合わせる。
+/// 返すのは、ほかのタイムラインの見た目が変わらないように分けた、アニメーションの写しの ID
+fn set_timeline_settings(p: &mut Project, timeline_id: &str, settings: &SequenceSettings, adjust: Option<LayoutAdjust>) -> CResult<Vec<String>> {
     check_settings(settings)?;
     let l = settings.loudness;
     if l.target_lufs.is_some_and(|v| !crate::TARGET_LUFS_RANGE.contains(&v)) || l.peak_db.is_some_and(|v| !crate::PEAK_DB_RANGE.contains(&v)) {
@@ -3877,8 +3878,7 @@ fn set_timeline_settings(p: &mut Project, timeline_id: &str, settings: &Sequence
     crate::plugin::keep_uids(&s.settings.audio_plugins, &mut settings.audio_plugins);
     s.settings = settings.clone();
     adjust_layout(p, timeline_id, from, (settings.width, settings.height), adjust);
-    crate::animation::settings_changed(p, timeline_id, adjust);
-    Ok(())
+    Ok(crate::animation::settings_changed(p, timeline_id, adjust))
 }
 
 /// クリップの置く所・素材の範囲の頭・長さを変える (トリム)。逆再生のクリップのキーフレームはタイムラインの同じ時刻に残す

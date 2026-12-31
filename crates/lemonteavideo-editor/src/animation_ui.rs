@@ -416,6 +416,32 @@ mod tests {
         assert_eq!(ids(&d, &first).len(), 3, "今の相手のグループも出す");
     }
 
+    /// タイムライン設定の窓から縦横比を変えても、ほかのタイムラインのアニメーションを写しに分けたことを知らせる
+    #[test]
+    fn splitting_a_shared_animation_is_told() {
+        let mut d = Doc::new_empty();
+        create(&mut d, AnimationKind::Animation).unwrap();
+        let first = d.seq_id.clone();
+        let a = d.editor.project.animations[0].id.clone();
+        let source = || ClipSource::Animation { animation_id: a.clone(), play: ClipPlay::Loop, snap_frames: false };
+        d.place(source()).unwrap();
+        let second = d.apply(Command::CreateTimeline { name: "2".into(), settings: None }).unwrap().created[0].clone();
+        let set = |d: &mut Doc, w: u32, h: u32| {
+            let old = d.editor.project.sequence(&first).unwrap().settings.clone();
+            let new = lemonteavideo_core::SequenceSettings { width: w, height: h, ..old.clone() };
+            let settings = lemonteavideo_core::SequenceSettingsPatch::diff(&old, &new);
+            d.last_notice = None;
+            let c = [Command::PatchTimelineSettings { timeline_id: first.clone(), settings, adjust: Some(Default::default()) }, Command::RenameTimeline { timeline_id: first.clone(), name: format!("{w}") }];
+            d.apply_batch(c.to_vec()).unwrap();
+            d.last_notice.is_some()
+        };
+        let (w, h) = (d.seq().settings.width, d.seq().settings.height);
+        assert!(!set(&mut d, h, w), "1 か所だけなら、分けない");
+        let track_id = d.apply(Command::AddTrack { timeline_id: second.clone(), kind: lemonteavideo_core::TrackKind::Video, name: "V".into() }).unwrap().created[0].clone();
+        d.apply(Command::AddClip { timeline_id: second.clone(), track_id, source: source(), start: Rational::ZERO, source_in: Rational::ZERO, duration: Rational::ONE, link: None }).unwrap();
+        assert!(!set(&mut d, h * 2, w * 2) && set(&mut d, w, h) && d.editor.project.animations.len() == 2);
+    }
+
     /// 一覧の右クリックの「タイムライン設定と同期」: タイムラインが 1 つなら押すたびにオン・オフ、いくつもあれば相手を選ぶ
     #[test]
     fn the_menu_picks_a_partner() {

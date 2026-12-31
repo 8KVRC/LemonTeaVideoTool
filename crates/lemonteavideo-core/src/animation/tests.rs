@@ -844,8 +844,11 @@ fn other_timelines_keep_their_picture_when_the_shape_changes() {
     assert_eq!((ed.project.animations.len(), source(&ed, &b.0)), (1, id.clone()));
     resize(&mut ed, &a.0, 1920, 1080, 24, Some(crate::command::LayoutAdjust::Fill));
     let before = ed.project.clone();
-    resize(&mut ed, &a.0, 1080, 1920, 24, Some(crate::command::LayoutAdjust::Fill));
+    let tall = SequenceSettings { width: 1080, height: 1920, ..before.sequence(&a.0).unwrap().settings.clone() };
+    let made = ed.apply(Command::SetTimelineSettings { timeline_id: a.0.clone(), settings: tall, adjust: Some(crate::command::LayoutAdjust::Fill) }).unwrap().created;
     let copy = source(&ed, &b.0);
+    // 画面と AI は、これで知らせる
+    assert_eq!(made, [copy.clone()]);
     assert!(ed.project.animations.len() == 2 && copy != id && source(&ed, &a.0) == id);
     let c = ed.project.animation(&copy).unwrap();
     // 写しは、もう一方のタイムラインと同期する
@@ -854,6 +857,31 @@ fn other_timelines_keep_their_picture_when_the_shape_changes() {
     // 1 回で戻る（ID の番号だけは、使い回さないように進んだまま）
     assert!(ed.undo());
     assert!(Project { next_id: before.next_id, ..ed.project.clone() } == before);
+}
+
+/// 途中で、合わせ始める前の広さを知らない版（1.1.0）で解像度を変えていても、そのときの大きさから続ける
+#[test]
+fn an_older_version_in_between_does_not_confuse_the_size() {
+    use crate::command::LayoutAdjust;
+    let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
+    let tl = timeline(&mut ed, 1920, 1080, 24);
+    let x = lemon();
+    let id = ed.apply(Command::CreateAnimation { timeline_id: Some(tl.0.clone()), name: "絵".into(), kind: None, width: Some(1920), height: Some(1080), frame_rate: Some(Rational::integer(24)), length: None, root: Some(x.root.clone()), symbols: x.symbols.clone() }).unwrap().created[0].clone();
+    let of = |ed: &Editor| ed.project.animation(&id).unwrap().clone();
+    // 絵の横の広がり
+    let width = |a: &Animation| {
+        let x: Vec<f64> = marks(a, 24.0, [300.0, 200.0]).0.iter().map(|p| p[0]).collect();
+        x.iter().fold(f64::MIN, |m, v| m.max(*v)) - x.iter().fold(f64::MAX, |m, v| m.min(*v))
+    };
+    resize(&mut ed, &tl.0, 1080, 1920, 24, Some(LayoutAdjust::Fill));
+    let base = of(&ed).extra[super::sync::BASE].clone();
+    let tall = width(&of(&ed));
+    // 前の版: 中身も広さも 2 倍にするが、覚えてある値は、そのまま
+    resize(&mut ed, &tl.0, 2160, 3840, 24, Some(LayoutAdjust::Fill));
+    ed.project.animations[0].extra.insert(super::sync::BASE.into(), base);
+    assert!((width(&of(&ed)) - tall * 2.0).abs() < 0.01 * tall);
+    resize(&mut ed, &tl.0, 1080, 1920, 24, Some(LayoutAdjust::Fill));
+    assert!((width(&of(&ed)) - tall).abs() < 0.01 * tall, "{} {tall}", width(&of(&ed)));
 }
 
 /// 正しくない値は、落ちずに断る。フレームレートを変えて端数が出ても、くり返しの頭の絵が、終わりに一瞬出ない
@@ -878,6 +906,9 @@ fn odd_rates_are_refused_or_rounded_quietly() {
         let last = b.clip_frame_until(one - Rational::new(1, 100_000), one, ClipPlay::Loop, false).rem_euclid(b.length() as f64);
         assert!(last > b.length() as f64 - 1.5, "{from} → {to}: {last} / {}", b.length());
     }
+    // くり返しの頭で作った静止画は、頭の絵（終わりの端数ではない）
+    let head = Rational::new(2 * len as i64, 1) / a.frame_rate;
+    assert_eq!(a.clip_frame_until(head, head, ClipPlay::Loop, false), 2.0 * len);
     // 途中で切ったものは、そのまま
     assert_eq!(a.clip_frame_until(Rational::new(1, 2), Rational::integer(1), ClipPlay::Loop, false), a.clip_frame(Rational::new(1, 2), ClipPlay::Loop, false));
 }

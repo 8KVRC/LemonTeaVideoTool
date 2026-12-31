@@ -507,7 +507,8 @@ animations[] {id: "an1", name, kind, width, height, frame_rate, timeline_id, roo
 │                 そのタイムラインの設定を変えると、編集コマンドが、見た目を変えずに width・height・frame_rate と中の座標・太さ・at・length を直す
 │                 (だから、描くときには見なくてよい)。省略・もうない id なら、開いたときに、同じ解像度・フレームレートのタイムラインがあれば、
 │                 それと同期する (いくつもあれば、置いてあるものを先に)
-│   sync_base? = [幅, 高さ, 倍率]。縦横比を変えて配置を合わせている間の、合わせ始める前の広さと、今の倍率 (1.1.1 から)
+│   sync_base? = [幅, 高さ, 倍率, 今の幅, 今の高さ]。縦横比を変えて配置を合わせている間の、合わせ始める前の広さと、今の倍率 (1.1.1 から)。
+│                 今の広さが width・height と違えば、この項目を知らない版で直したものなので、使わない
 │   root = ステージ (一番外側のシンボル) の id
 └─ symbols[] {id, name, length, layers[]}   部品。ステージも。id は、このアニメーションの中で重ならない名前。length = 長さ (フレーム。1 以上)
     └─ layers[] {id, name, cels[], opacity, blend, mask, mask_invert, hidden, locked}   後ろのものほど上に重なる。id は、このシンボルの中で重ならない名前

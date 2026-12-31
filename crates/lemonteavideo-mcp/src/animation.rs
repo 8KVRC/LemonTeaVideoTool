@@ -218,14 +218,18 @@ pub fn notes(an: &Animation) -> String {
     format!("\n注意 (シンボル/レイヤー/at):\n- {}{more}", n[..n.len().min(12)].join("\n- "))
 }
 
-/// 編集したアニメーションの注意（`edit` の答えに付ける）。タイムライン設定を変えたときは、同期しているアニメーションの今の広さと fps も
-pub fn edited_notes(p: &Project, cmds: &[Command]) -> String {
+/// 編集したアニメーションの注意（`edit` の答えに付ける）。タイムライン設定を変えたときは、同期しているアニメーションの今の広さと fps・
+/// 分けた写しも
+pub fn edited_notes(p: &Project, cmds: &[Command], outs: &[lemonteavideo_core::command::Outcome]) -> String {
     let mut ids: Vec<String> = Vec::new();
     let mut synced = String::new();
-    for c in cmds {
+    for (c, o) in cmds.iter().zip(outs) {
         if let Command::SetTimelineSettings { timeline_id, .. } | Command::PatchTimelineSettings { timeline_id, .. } = c {
             for a in p.animations.iter().filter(|a| a.follows() == Some(timeline_id)) {
                 synced += &format!("\nアニメーション {} は {timeline_id} と同期していて、今は {}x{} {} fps です (変わったときは、座標・太さ・フレームの番号も直っています。続けて直すなら get_animation で読み直す)", a.id, a.width, a.height, a.frame_rate.as_f64());
+            }
+            for id in &o.created {
+                synced += &format!("\nアニメーション {id} は、ほかのタイムラインでの見た目が変わらないように分けた写しです (縦横比が変わったため。そちらのクリップは、写しを使っています)");
             }
             continue;
         }
@@ -475,6 +479,16 @@ mod tests {
         assert!(data(&e, 0).contains(&format!("\"timeline_id\":\"{tl}\"")) && !data(&e, 1).contains("timeline_id"));
         let r = run(&mut e, json!([{"op": "patch_timeline_settings", "timeline_id": tl, "settings": {"width": 3840, "height": 2160, "frame_rate": "60"}}])).unwrap();
         assert!(r.contains(&format!("アニメーション {} は {tl} と同期していて、今は 3840x2160 60 fps です", ids[0])) && !r.contains(&format!("アニメーション {} ", ids[1])), "{r}");
+        // ほかのタイムラインにも置いたものを、縦横比を変えて分けたら、写しも分かる
+        run(&mut e, json!([{"op": "create_timeline", "name": "u"}])).unwrap();
+        let other = e.project.sequences.last().unwrap().id.clone();
+        run(&mut e, json!([{"op": "add_track", "timeline_id": other, "kind": "video", "name": "V"}])).unwrap();
+        let track = e.project.sequence(&other).unwrap().tracks[0].id.clone();
+        run(&mut e, json!([{"op": "add_clip", "timeline_id": other, "track_id": track, "source": {"type": "animation", "animation_id": ids[0]}, "start": "0", "source_in": "0", "duration": "1"}])).unwrap();
+        let r = run(&mut e, json!([{"op": "patch_timeline_settings", "timeline_id": tl, "settings": {"width": 2160, "height": 3840}, "adjust": "fill"}])).unwrap();
+        let copy = e.project.animations.iter().map(|a| &a.id).find(|a| !ids.contains(a)).unwrap();
+        assert!(r.contains(&format!("アニメーション {copy} は、ほかのタイムラインでの見た目が変わらないように分けた写しです")) && r.contains("2160x3840"), "{r}");
+        run(&mut e, json!([{"op": "patch_timeline_settings", "timeline_id": tl, "settings": {"width": 3840, "height": 2160}, "adjust": "fill"}])).unwrap();
         run(&mut e, json!([{"op": "set_animation", "animation_id": ids[0], "timeline_id": ""}])).unwrap();
         assert!(!line(&e, 0).contains("同期") && line(&e, 0).contains("3840x2160 60 fps 120 フレーム"), "{}", line(&e, 0));
     }

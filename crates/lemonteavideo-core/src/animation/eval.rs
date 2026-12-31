@@ -710,9 +710,12 @@ impl Animation {
     }
 
     /// 素材の中の時刻 `end` で終わるクリップの、`local` に見せるフレーム。くり返しの終わりに、1 フレームに満たない端数があるときは、頭の絵に
-    /// 戻らず、最後の絵のまま（フレームレートを変えると、1 回分の長さで置いたクリップでも、端数が出る）
+    /// 戻らず、最後の絵のまま（フレームレートを変えると、1 回分の長さで置いたクリップでも、端数が出る）。静止画は、`end` が `local` と同じ
     pub fn clip_frame_until(&self, local: Rational, end: Rational, play: ClipPlay, snap: bool) -> f64 {
         let t = self.clip_frame(local, play, snap);
+        if local >= end {
+            return t;
+        }
         let (len, all) = (self.length() as f64, (end * self.frame_rate).as_f64());
         let whole = ((all + 1e-6) / len).floor() * len;
         let short = play == ClipPlay::Loop && whole > 0.0 && all - whole < 1.0 - 1e-6;

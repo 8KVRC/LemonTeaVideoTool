@@ -913,7 +913,7 @@ pub fn edit_result(project: &Project, parsed: &[Command], r: std::result::Result
                     writeln!(out, "{}: OK 作成 {}", i + 1, r.created.join(", "))?;
                 }
             }
-            out += crate::animation::edited_notes(project, parsed).trim_start();
+            out += crate::animation::edited_notes(project, parsed, &outs).trim_start();
             Ok(out)
         }
         Err(e) => {
