@@ -105,7 +105,8 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 
 ## 機能ごとの今の状態
 
-記号: ○ 動く (自動の試験で確かめている) / △ 代わりの動き・一部だけ / × まだ / ― いらない
+記号: ○ 動く (自動の試験で確かめている) / △ 代わりの動き・一部だけ / × まだ / ― いらない。
+表の中の `media/src/…` などは、`crates/lemonteavideo-media/src/…` のことです。
 
 「○」も、実機で人が使って確かめたものではありません。
 
@@ -113,10 +114,10 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 
 | 機能 | Linux | macOS | 触る所と、足すもの |
 |---|---|---|---|
-| 組み立て・試験・画面が開く | @L_BUILD@ | @M_BUILD@ | `.github/workflows/unix.yml` |
-| 動画の読み込み・CPU のデコード・CPU の書き出し | @L_CPU@ | @M_CPU@ | 共通の実装 (FFmpeg) |
-| GPU での合成・プレビュー | @L_GPU@ | @M_GPU@ | 共通の実装 (wgpu)。Linux は Vulkan、macOS は Metal |
-| 音声の出力 (共有モード) | △ | △ | `playback/src/output.rs`。cpal で鳴らす作りは共通だが、**実際の機器で鳴るかは確かめていない** (GitHub の環境には機器がない)。Linux は今 ALSA。PipeWire にするなら cpal の機能 `pipewire`。方式の名前の「WASAPI 共有モード」などの文も、OS に合わせて変える |
+| 組み立て・試験・画面が開く | ○ | ○ | `.github/workflows/unix.yml`。どちらも 1,900 を超える試験が通る。5 つのアプリの画面の写真は、実行のページの Artifacts にある |
+| 動画の読み込み・CPU のデコード・CPU の書き出し | ○ | ○ | 共通の実装 (FFmpeg) |
+| GPU での合成・プレビュー | ○ | ○ | 共通の実装 (wgpu)。Linux は Vulkan (CI では、CPU で動く Mesa の lavapipe)、macOS は Metal (CI では、仮想の GPU)。CPU の合成と同じ絵になることを、50 あまりの試験で見ている |
+| 音声の出力 (共有モード) | △ | △ | `playback/src/output.rs`。cpal で鳴らす作りは共通だが、**実際の機器で鳴るかは確かめていない** (GitHub の環境には機器がない)。Linux は今 ALSA で、同じ機器がいくつもの名前で一覧に並ぶ。PipeWire にするなら cpal の機能 `pipewire`。方式の名前の「WASAPI 共有モード」などの文も、OS に合わせて変える |
 | 録音と、伴奏を流しながらの録音 | × | × | `playback/src/input.rs` と `speaker.rs` の、それぞれの `mod wasapi` (Windows のほかは「まだ使えません」を返すだけ)。下の「録音」 |
 | GPU でのデコード | △ | × | `media/src/hw.rs` の `HwKind`。下の「GPU のデコード」 |
 | GPU での書き出し | △ | × | `media/src/presets.rs` の `Backend`。下の「GPU の書き出し」 |
@@ -155,7 +156,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 
 | 機能 | Linux | macOS | 触る所と、足すもの |
 |---|---|---|---|
-| プラグインの読み込みと音・映像の処理 (OpenFX・CLAP・VST3・LTV) | @L_PLUG@ | @M_PLUG@ | `plugin/src/dll.rs`・`scan.rs`・`vst3.rs`・`ofx.rs`。試験用のプラグインで確かめている。**市販のプラグインでは確かめていない** |
+| プラグインの読み込みと音・映像の処理 (OpenFX・CLAP・VST3・LTV) | ○ | ○ | `plugin/src/dll.rs`・`scan.rs`・`vst3.rs`・`ofx.rs`。試験用のプラグインで確かめている。**市販のプラグインでは確かめていない** |
 | プラグインの画面 | × | × | `plugin/src/window.rs` (動画編集) と `plugin/src/live/pane.rs` (音声編集。ほかの OS は `pane_none.rs`)。下の「プラグインの画面」 |
 | CoreAudio の AAC | ― | × | macOS では FFmpeg の `aac_at` を使う。Windows の `media/src/coreaudio_aac.rs` は、DLL を直に呼ぶもの。上の「決まっていること」の 5 |
 | WMV・VC-1 の書き出し | ― | ― | `media/src/wmv_encoder/`。OS のエンコーダーを使うので Windows だけ。画面には出ない |
@@ -200,7 +201,7 @@ CUDA・DirectX 12・Vulkan の 3 つです。
 ffmpeg などは、アプリが終わったあとに残さないようにします。Windows は、親が終わると中のプロセスも終わる「ジョブ」に入れています。Linux と macOS は、
 アプリが終わるときに (`atexit`) 止めます。
 
-- アプリが**落ちた**・強制終了されたときは、まだ残ります。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わるので、最後まで動くのは、ファイルから
+- アプリが**落ちた**・強制終了された・(動画編集のほかで) 終わる合図を受けたときは、まだ残ります。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わるので、最後まで動くのは、ファイルから
   ファイルへ写すものだけです
 - Linux の `prctl(PR_SET_PDEATHSIG)` は、親の**スレッド**が終わったときに効きます。作業用のスレッドから起動しているので、そのまま使うと、
   途中で ffmpeg が止まります

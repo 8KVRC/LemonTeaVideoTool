@@ -167,6 +167,9 @@ pub struct AutoSave {
     _lock: Option<std::fs::File>,
     seen: u64,
     at: Instant,
+    /// 裏で書いているもの（終わる前に待つ。`last`）
+    #[cfg(not(windows))]
+    writing: Option<std::thread::JoinHandle<()>>,
 }
 
 /// 残っていた自動保存
@@ -189,7 +192,15 @@ impl AutoSave {
             Some(d.join(format!("{}-{t}", std::process::id())))
         });
         let l = base.as_ref().and_then(|b| lemonteavideo_core::io::lock_file(&b.with_extension("lock")).ok());
-        AutoSave { round: Default::default(), base, _lock: l, seen: 0, at: Instant::now() }
+        AutoSave {
+            round: Default::default(),
+            base,
+            _lock: l,
+            seen: 0,
+            at: Instant::now(),
+            #[cfg(not(windows))]
+            writing: None,
+        }
     }
 
     /// 変わっていれば、30 秒ごとに書く（書くのは裏で）
@@ -200,7 +211,7 @@ impl AutoSave {
         let (song, info) = (doc.song().clone(), json!({ "name": doc.title(), "path": doc.path }));
         let round = self.round.clone();
         let now = round.load(std::sync::atomic::Ordering::Acquire);
-        std::thread::spawn(move || {
+        let _job = std::thread::spawn(move || {
             if io::save(&song, &b.with_extension(io::EXT)).is_ok() {
                 let _ = std::fs::write(b.with_extension("json"), info.to_string());
             }
@@ -208,13 +219,18 @@ impl AutoSave {
                 forget(&b);
             }
         });
+        #[cfg(not(windows))]
+        (self.writing = Some(_job));
     }
 
     /// 閉じてよいかを聞けずに終わるとき: 保存していなければ、次に開いたときに戻せるように、今すぐ書く
     #[cfg(not(windows))]
     pub fn last(&mut self, doc: &Doc) {
+        // 同じファイルに、裏でも書いている途中かもしれない
+        if let Some(t) = self.writing.take() {
+            let _ = t.join();
+        }
         let Some(b) = self.base.clone().filter(|_| doc.dirty()) else { return self.close() };
-        // 裏で書いている途中のものがあっても、あとから書いたほうが残る
         if io::save(doc.song(), &b.with_extension(io::EXT)).is_ok() {
             let _ = std::fs::write(b.with_extension("json"), json!({ "name": doc.title(), "path": doc.path }).to_string());
         }
