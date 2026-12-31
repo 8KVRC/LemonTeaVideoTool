@@ -838,7 +838,8 @@ fn drag(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, rows: &
     if down {
         cx.view.drag = drag;
     } else {
-        cx.doc.end_live();
+        // 窓を開いている間ずっと続く操作（位置合わせ・ノーマライズ）は、終えない
+        cx.doc.end_drag();
     }
 }
 

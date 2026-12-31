@@ -55,6 +55,8 @@ pub struct Level {
     loud: Vec<Option<Loud>>,
     gains: Vec<Option<Gain>>,
     how: How,
+    /// ARA2 のプラグインで編集してあるクリップの数（編集する前の音で測る）
+    outside: usize,
 }
 
 /// 窓を閉じた・別の曲を開いたら、測るのをやめる
@@ -70,6 +72,10 @@ fn gain(c: &Clip) -> f64 {
 
 /// 選んでいる音声のクリップの、音量をそろえ始める
 pub fn start(ctx: &egui::Context, cx: &mut Cx) {
+    // 窓を開いたまま、もう一度始めた: 前の窓で変えた分を戻してから
+    if let Some(mut l) = cx.view.level.take() {
+        l.back(cx);
+    }
     let clips: Vec<Arc<Clip>> = cx.doc.picked().into_iter().map(|x| x.1).filter(|c| c.as_audio().is_some()).collect();
     if clips.is_empty() {
         return cx.say(tr!("音声のクリップを選んでください"));
@@ -77,8 +83,9 @@ pub fn start(ctx: &egui::Context, cx: &mut Cx) {
     cx.doc.end_live();
     let (stop, done): (Arc<AtomicBool>, Arc<AtomicUsize>) = Default::default();
     let (song, bank, list, s, n) = (cx.doc.song().clone(), cx.player.bank().clone(), clips.clone(), stop.clone(), done.clone());
+    let outside = clips.iter().filter(|c| level::edited_outside(&song, c)).count();
     let job = behind(ctx, move || level::measure_all(&song, &bank, &list, &s, &n));
-    cx.view.level = Some(Level { last: clips.clone(), clips, job: Some(job), done, stop, loud: vec![], gains: vec![], how: How::load() });
+    cx.view.level = Some(Level { last: clips.clone(), clips, job: Some(job), done, stop, loud: vec![], gains: vec![], how: How::load(), outside });
 }
 
 impl Level {
@@ -101,6 +108,15 @@ impl Level {
         self.last = self.clips.iter().filter_map(|c| cx.doc.song().clip(&c.id).cloned()).collect();
     }
 
+    /// 変える前の音量に戻して、終える
+    fn back(&mut self, cx: &mut Cx) {
+        if !self.gains.is_empty() {
+            let old = self.clips.iter().map(|c| (c.id.clone(), gain(c))).collect();
+            self.set(cx, old);
+        }
+        cx.doc.end_live();
+    }
+
     /// 結果を短く
     fn summary(&self) -> String {
         let v: Vec<(f64, f64)> = self.clips.iter().zip(&self.gains).filter_map(|(c, g)| Some((gain(c), (*g)?.db))).collect();
@@ -121,7 +137,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx) {
     // 窓を開いたまま、クリップを分けた・動かした・消した・取り消した
     if l.last.iter().any(|c| cx.doc.song().clip(&c.id) != Some(c)) {
         cx.doc.end_live();
-        return cx.complain(tr!("クリップが変わったので、音量をそろえるのをやめました"));
+        // そろえた音量は、その操作の前の段に残っている（取り消したのなら、もう戻っている）
+        let kept = l.clips.iter().any(|c| cx.doc.song().clip(&c.id).is_some_and(|n| gain(n) != gain(c)));
+        return cx.complain(if kept { tr!("クリップが変わったので、窓を閉じました。音量は、そろえた大きさのままです") } else { tr!("クリップが変わったので、音量をそろえるのをやめました") });
     }
     if let Some(r) = l.job.as_ref().and_then(|r| r.try_recv().ok()) {
         l.job = None;
@@ -171,7 +189,11 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx) {
         ui.add_space(8.0);
         ui.label(RichText::new(l.summary()).strong());
         let (short, silent) = (l.gains.iter().flatten().filter(|g| g.limited).count(), l.gains.iter().filter(|g| g.is_none()).count());
-        for (n, t) in [(short, tf!("{} 個は、上限に届くので、そこまでにしました", short)), (silent, tf!("音のないクリップ {} 個は、そのままです", silent))] {
+        for (n, t) in [
+            (short, tf!("{} 個は、上限に届くので、そこまでにしました", short)),
+            (silent, tf!("音のないクリップ {} 個は、そのままです", silent)),
+            (l.outside, tf!("ARA2 のプラグインで編集したクリップ {} 個は、編集する前の音で測っています", l.outside)),
+        ] {
             if n > 0 {
                 ui.add(egui::Label::new(RichText::new(t).color(Pal::of(ui).warn())).wrap());
             }
@@ -193,14 +215,12 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx) {
         cx.view.level = Some(l);
         return;
     };
-    if keep {
-        l.how.save();
-        let t = l.summary();
-        cx.say(t);
-    } else if !l.gains.is_empty() {
-        let old = l.clips.iter().map(|c| (c.id.clone(), gain(c))).collect();
-        l.set(cx, old);
+    if !keep {
+        return l.back(cx);
     }
+    l.how.save();
+    let t = l.summary();
+    cx.say(t);
     cx.doc.end_live();
 }
 
@@ -263,6 +283,21 @@ mod tests {
         // 窓を開いている間に、ほかの操作で変わったら、やめる
         frame(&mut cx);
         assert!(cx.view.level.is_none() && cx.message.as_ref().is_some_and(|m| m.1));
+        // 開いたままもう一度始めても、やめれば、いちばん初めの音量に戻る。段も残らない
+        let steps = cx.doc.editor.depth();
+        begin(&mut cx);
+        assert_eq!(gains(&cx), [19.0, 7.0]);
+        begin(&mut cx);
+        assert_eq!(gains(&cx), [19.0, 7.0]);
+        let mut l = cx.view.level.take().unwrap();
+        l.back(&mut cx);
+        assert_eq!((gains(&cx), cx.doc.editor.depth()), (vec![3.0, 0.0], steps));
+        // そろえたまま動かしたら、窓だけ閉じる
+        begin(&mut cx);
+        let id = cx.doc.song().tracks[0].clips[0].id.clone();
+        cx.doc.apply(Op::SetClips { clips: vec![ClipChange { id, name: Some("動かした".into()), ..Default::default() }] });
+        frame(&mut cx);
+        assert!(cx.view.level.is_none() && gains(&cx) == [19.0, 7.0] && cx.message.is_some());
         // 選んでいなければ、始めない
         cx.doc.clips.clear();
         start(&ctx, &mut cx);

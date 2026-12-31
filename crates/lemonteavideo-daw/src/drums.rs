@@ -457,7 +457,7 @@ pub fn input(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, track: &Track, clip:
         }
         cx.view.roll_drag = RollDrag::Cells(d);
     } else {
-        cx.doc.end_live();
+        cx.doc.end_drag();
     }
 }
 

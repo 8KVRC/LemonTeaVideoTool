@@ -6677,5 +6677,7 @@
   "音の始まりなどに吸い付けずに動かす": "Move without snapping to sound starts and edges",
   "入力に選んだ機器が、つながっていません。つなぐか、ほかの入力を選んでください": "The device chosen as the input is not connected. Connect it, or choose another input",
   "入力に選んだ「{}」が、つながっていません。つなぐか、ほかの入力を選んでください": "“{}”, chosen as the input, is not connected. Connect it, or choose another input",
-  "選んだ機器": "Chosen device"
+  "選んだ機器": "Chosen device",
+  "クリップが変わったので、窓を閉じました。音量は、そろえた大きさのままです": "The clips changed, so the window was closed. The volume stays at the matched level",
+  "ARA2 のプラグインで編集したクリップ {} 個は、編集する前の音で測っています": "{} clips edited with an ARA2 plugin are measured by their sound before editing"
 }

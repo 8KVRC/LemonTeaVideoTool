@@ -1313,6 +1313,11 @@ mod tests {
     fn start() -> (Editor, String, String, String) {
         let mut e = Editor::new(Song::default());
         let r = e.apply_all(vec![
+    /// 取り消せる段の数
+    pub fn depth(&self) -> usize {
+        self.undo.len()
+    }
+
             op(json!({ "op": "add_track", "track": { "id": "", "name": "メロディー", "kind": "notes" } })),
             op(json!({ "op": "add_track", "track": { "id": "", "name": "歌", "kind": "audio" } })),
             op(json!({ "op": "add_track", "track": { "id": "", "name": "響き", "kind": "bus" } })),

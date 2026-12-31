@@ -63,7 +63,15 @@ pub fn measure(song: &Arc<Song>, bank: &Bank, clip: &Clip, stop: &AtomicBool) ->
 
 /// いくつかのクリップを測る。`done` は、測り終わった数
 pub fn measure_all(song: &Arc<Song>, bank: &Bank, clips: &[Arc<Clip>], stop: &AtomicBool, done: &AtomicUsize) -> Result<Vec<Option<Loud>>> {
-    clips.par_iter().map(|c| measure(song, bank, c, stop).inspect(|_| _ = done.fetch_add(1, Ordering::Relaxed))).collect()
+    let all = || clips.par_iter().map(|c| measure(song, bank, c, stop).inspect(|_| _ = done.fetch_add(1, Ordering::Relaxed))).collect();
+    // 測る側は、音ができるのを待つ。音を作る側は全体のスレッドプールで計算するので、そこで待つと、全部がふさがって、どちらも進まなくなる
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()).min(clips.len()).max(1);
+    rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("sound-level-{i}")).build().map_err(|e| e.to_string())?.install(all)
+}
+
+/// クリップをまるごと編集するプラグイン（ARA2）で直してあるか。測るときは、直す前の音になる
+pub fn edited_outside(song: &Song, clip: &Clip) -> bool {
+    clip.as_audio().is_some_and(|a| a.ara.is_some()) && song.tracks.iter().any(|t| t.channel.inserts.iter().any(|i| i.ara && i.on) && t.clips.iter().any(|c| c.id == clip.id))
 }
 
 /// そろえたときの音量。`list` は、今の音量（dB）と、その前の大きさ（音がないものは None で、そのままにする）。
@@ -133,6 +141,33 @@ mod tests {
         assert_eq!(v, [Some(Gain { db: 4.0, limited: true }); 2]);
         let v = gains(&[(40.0, l(-60.0, -70.0, 1.0)), (0.0, l(-60.0, -70.0, 1.0))], Aim::Peak(-1.0), true);
         assert_eq!(v, [Some(Gain { db: 48.0, limited: true }), Some(Gain { db: 8.0, limited: true })]);
+    }
+
+    /// 音の作り直しが要るクリップが、CPU のコアより多くても、待ち合いにならずに終わる
+    #[test]
+    fn many_unmade_clips_do_not_wait_for_each_other() {
+        let d = std::env::temp_dir().join(format!("ltv-level-many-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("a.wav");
+        let mut w = lemonteavideo_media::wav_file::WavFile::create(&p, 48000, 1, 32, true).unwrap();
+        w.write(&sound(&[(0.5, 0.5)], 48000).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        w.finish().unwrap();
+        let mut e = Editor::new(Song::default());
+        let m = e.apply(Op::AddMedia { media: Media { path: p.to_string_lossy().into_owned(), secs: 0.5, rate: 48000, channels: 1, ..Default::default() } }).unwrap().created[0].clone();
+        let t = e.apply(Op::AddTrack { track: Track { kind: TrackKind::Audio, ..Default::default() }, index: None }).unwrap().created[0].clone();
+        // どれも高さが違うので、1 つずつ作る
+        let n = rayon::current_num_threads() + 6;
+        let list = (0..n).map(|i| Clip::audio(TICKS * 2 * i as i64, AudioClip { pitch: 0.1 + i as f64 * 0.05, ..AudioClip::new(&m, 0.0, 0.5) })).collect();
+        e.apply(Op::AddClips { track: t, clips: list }).unwrap();
+        let (song, b, stop, done) = (e.song().clone(), Bank::new(48000, Processing::Float32, None), Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s, k) = (stop.clone(), done.clone());
+        std::thread::spawn(move || tx.send(measure_all(&song, &b, &song.tracks[0].clips, &s, &k)));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(100));
+        stop.store(true, Ordering::Relaxed);
+        let v = r.unwrap_or_else(|_| panic!("終わらない ({} / {n})", done.load(Ordering::Relaxed))).unwrap();
+        assert!(v.len() == n && v.iter().all(|l| near(l.unwrap().peak, -5.6, 0.8)), "{v:?}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// 測った大きさは、クリップの範囲だけのもので、今の音量・フェード・トラックの音量には関係ない。そろえると、本当にその大きさで鳴る

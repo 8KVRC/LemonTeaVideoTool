@@ -32,6 +32,15 @@ pub struct Align {
 
 /// 歌のクリップの位置を調べ始める
 pub fn start(ctx: &egui::Context, cx: &mut Cx, clip: &Arc<Clip>, range: f64) {
+    // 窓を開いたまま、もう一度始めた: 前の窓で動かした分を戻してから
+    if let Some(a) = cx.view.align.take() {
+        a.stop.store(true, Ordering::Relaxed);
+        if !a.list.is_empty() {
+            shift(cx, &a.clip, 0.0);
+        }
+    }
+    cx.doc.end_live();
+    let Some(clip) = cx.doc.song().clip(&clip.id).cloned() else { return };
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     let (song, bank, c, s, ctx) = (cx.doc.song().clone(), cx.player.bank().clone(), clip.clone(), stop.clone(), ctx.clone());
@@ -39,8 +48,7 @@ pub fn start(ctx: &egui::Context, cx: &mut Cx, clip: &Arc<Clip>, range: f64) {
         let _ = tx.send(align::find(&song, &bank, &c, range, &s));
         ctx.request_repaint();
     });
-    cx.doc.end_live();
-    cx.view.align = Some(Align { clip: clip.clone(), last: clip.clone(), job: Some(rx), stop, list: vec![], order: vec![], now: 0 });
+    cx.view.align = Some(Align { clip: clip.clone(), last: clip, job: Some(rx), stop, list: vec![], order: vec![], now: 0 });
 }
 
 impl Align {

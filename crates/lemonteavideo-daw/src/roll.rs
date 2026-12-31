@@ -756,8 +756,9 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
             if p.cells() { cx.view.drums.top += y } else { cx.view.roll_top -= y }
         }
         cx.view.roll_drag = drag;
-    } else {
-        cx.doc.end_live();
+    } else if !matches!(drag, RollDrag::None) {
+        // ここのドラッグだけを終える（ほかの欄で続いている操作を、最後の 1 回の前に切らないように）
+        cx.doc.end_drag();
     }
     if r.double_clicked() && cx.view.tool == Tool::Select && over.is_none() && t >= clip.at as f64 {
         let s = snap_down(map, t, step);
