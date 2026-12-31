@@ -11521,6 +11521,10 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
         self.show_prefs = false;
         self.prefs_draft = None;
         self.prefs_ai_trust = None;
+        // 画面を開いている間に、音声編集で共通の設定を変えていれば、そちらに合わせてから（触っていないものを、古い値で書き戻さないように）
+        if self.autotest.is_none() {
+            self.follow_shared();
+        }
         let before = self.prefs.clone();
         self.prefs.merge_changes(&base, &draft);
         plugin_ui::save_mcp_trust(self.prefs.allow_ai, Some(ai_trust));

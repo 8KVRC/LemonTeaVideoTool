@@ -197,6 +197,7 @@ impl Prefs {
     pub fn take_convert_experience(&mut self) -> Option<Experience> {
         let v = self.others.remove(lemonteavideo_ui::experience::CONVERT_KEY)?;
         if let Some(p) = path() {
+            let _one = lemonteavideo_media::ffmpeg_exe::settings_lock();
             if let Some(mut all) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok()) {
                 all.remove(lemonteavideo_ui::experience::CONVERT_KEY);
                 let _ = lemonteavideo_media::ffmpeg_exe::write_whole(&p, &serde_json::to_string_pretty(&all).unwrap_or_default());
@@ -227,8 +228,10 @@ impl Prefs {
         let (Ok(Value::Object(b)), Ok(Value::Object(e)), Ok(Value::Object(mut cur))) = (serde_json::to_value(base), serde_json::to_value(edited), serde_json::to_value(&*self)) else {
             return;
         };
+        // （音声の出力の方式と機器は、組で 1 つの設定。片方だけを写すと、開いている間に音声編集で変えていたとき、合わない組になる）
+        let output = Self::OUTPUT.iter().any(|k| b.get(*k) != e.get(*k));
         for (k, v) in e {
-            if b.get(&k) != Some(&v) {
+            if b.get(&k) != Some(&v) || output && Self::OUTPUT.contains(&k.as_str()) {
                 cur.insert(k, v);
             }
         }
@@ -240,11 +243,16 @@ impl Prefs {
 
     /// 音声編集でも変えられる項目。読み込んだあとに、音声編集で変えていることがあるので、`save` では書かず、ここで変えたときだけ書く（`save_shared`）
     const SHARED: [&str; 3] = ["audio_output_mode", "audio_output_device", "allow_ai"];
+    /// 音声の出力の方式と機器（いつも組で）
+    const OUTPUT: [&str; 2] = ["audio_output_mode", "audio_output_device"];
 
-    /// 音声編集でも変えられる項目のうち、`before` から変えたものを保存する
+    /// 音声編集でも変えられる項目のうち、`before`（ファイルの今の値。`take_shared` のあとのもの）から変えたものを保存する
     pub fn save_shared(&self, before: &Prefs) {
-        let (Ok(a), Ok(b)) = (serde_json::to_value(before), serde_json::to_value(self)) else { return };
-        for k in Self::SHARED.iter().filter(|k| a[**k] != b[**k]) {
+        let v = |p: &Prefs| serde_json::to_value(p).unwrap_or_default();
+        let (a, b) = (v(before), v(self));
+        let changed = |k: &str| a[k] != b[k];
+        let output = Self::OUTPUT.iter().any(|k| changed(k));
+        for k in Self::SHARED.iter().filter(|k| if Self::OUTPUT.contains(k) { output } else { changed(k) }) {
             lemonteavideo_media::ffmpeg_exe::write_setting(k, b[*k].clone());
         }
     }
@@ -267,6 +275,7 @@ impl Prefs {
     /// 保存する。ほかの機能（変換・テーマの切り替えなど）が読み込んだあとに書いた項目は、ファイルにある今の値を残す
     pub fn save(&self) {
         if let Some(p) = path() {
+            let _one = lemonteavideo_media::ffmpeg_exe::settings_lock();
             let text = std::fs::read_to_string(&p).ok();
             let (out, broken) = self.merged_file(text.as_deref());
             if broken {
@@ -332,6 +341,11 @@ mod tests {
         assert!(live.wheel_vertical && live.new_color_extended && !live.new_edit_extended);
         assert_eq!(live.monitor_split, 0.3);
         assert_eq!(live.recent, vec!["a.ltvproj".to_string()]);
+        // 音声の出力は、機器だけを変えても、方式と組で写す
+        let out = |m: &str, d: &str| Prefs { audio_output_mode: m.into(), audio_output_device: d.into(), ..base.clone() };
+        let mut live = out("asio", "asio:x");
+        live.merge_changes(&out("wasapi_shared", "a"), &out("wasapi_shared", "b"));
+        assert_eq!((live.audio_output_mode.as_str(), live.audio_output_device.as_str()), ("wasapi_shared", "b"));
         // 変えていない項目は写さない
         let mut live2 = Prefs { snapping: false, ..base.clone() };
         live2.merge_changes(&base, &edited);

@@ -91,8 +91,7 @@ impl Prefs {
                     for m in &methods {
                         let on = used.is_some_and(|u| u.0.id == m.0.id);
                         if ui.selectable_label(on, &m.1).on_hover_text(format!("{} ({})", m.0.name, m.0.vendor)).clicked() && !on {
-                            let back = OutputSettings::back(OutputMode::Plugin).filter(|d| output::parse_plugin_device(d).is_some_and(|x| x.0 == m.0.id));
-                            put(OutputMode::Plugin, &back.unwrap_or_else(|| outputs::first(&m.0)));
+                            put(OutputMode::Plugin, &OutputSettings::back_to(&m.0.id).unwrap_or_else(|| outputs::first(&m.0)));
                         }
                     }
                 });

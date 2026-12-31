@@ -563,8 +563,7 @@ pub fn output_methods(ui: &mut egui::Ui, mode: &mut lemonteavideo_playback::outp
         let on = *mode == OutputMode::Plugin && out::parse_plugin_device(device).is_some_and(|x| x.0 == p.id);
         if ui.radio(on, name).on_hover_text(format!("{}  ({})", p.name, p.vendor)).clicked() && !on {
             out::OutputSettings::leave(device);
-            let back = out::OutputSettings::back(OutputMode::Plugin).filter(|d| out::parse_plugin_device(d).is_some_and(|x| x.0 == p.id));
-            (*mode, *device) = (OutputMode::Plugin, back.unwrap_or_else(|| lemonteavideo_ui::outputs::first(p)));
+            (*mode, *device) = (OutputMode::Plugin, out::OutputSettings::back_to(&p.id).unwrap_or_else(|| lemonteavideo_ui::outputs::first(p)));
         }
         let note = if p.description.is_empty() { tr!("開けないときは共有モードで鳴らして理由を出します").to_string() } else { tf!("{} (開けないときは共有モードで鳴らして理由を出します)", p.description) };
         ui.label(RichText::new(note).small().weak());

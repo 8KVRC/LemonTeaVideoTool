@@ -30,6 +30,12 @@ pub fn settings_file() -> Option<PathBuf> {
     Some(p)
 }
 
+/// 設定ファイルを読んでから書くまでの間、持っておく（別のスレッドで同時に書くと、片方がなくなる）
+pub fn settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 設定ファイルの 1 つの項目を読む
 pub fn read_setting(key: &str) -> Option<serde_json::Value> {
     let s = std::fs::read_to_string(settings_file()?).ok()?;
@@ -40,12 +46,19 @@ pub fn read_setting(key: &str) -> Option<serde_json::Value> {
 /// 設定ファイルの 1 つの項目だけを書き換える（ほかの項目はそのまま）。ファイルが JSON の項目の集まりとして読めないときは、
 /// 書き換える前に `settings.json.broken` へ写しを残す（`keep_broken`）
 pub fn write_setting(key: &str, value: serde_json::Value) {
+    edit_setting(key, |_| Some(value));
+}
+
+/// 設定ファイルの 1 つの項目を、今の値から作る（`f` が None なら、変えない）
+pub fn edit_setting(key: &str, f: impl FnOnce(Option<serde_json::Value>) -> Option<serde_json::Value>) {
     let Some(p) = settings_file() else { return };
+    let _one = settings_lock();
     let text = std::fs::read_to_string(&p).ok();
     let mut v: serde_json::Value = text.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| serde_json::json!({}));
     if !v.is_object() {
         v = serde_json::json!({});
     }
+    let Some(value) = f(v.get(key).cloned()) else { return };
     if text.as_deref().is_some_and(|s| !s.trim().is_empty() && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).is_err()) {
         keep_broken(&p);
     }
