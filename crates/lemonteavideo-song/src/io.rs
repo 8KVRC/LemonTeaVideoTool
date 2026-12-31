@@ -259,8 +259,9 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
             // 開いたときから見つからないもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）
             let near = rel.take().map(|r| dir.join(r)).filter(|_| !Path::new(p.as_str()).exists());
             let at = near.as_deref().unwrap_or(Path::new(p.as_str()));
-            // (絶対パスでないものは、ほかの OS の場所)
-            let r = lemonteavideo_core::io::relative_path(dir, at).filter(|_| at.is_absolute());
+            // (絶対パスでないものと、Linux・macOS で見た Windows の場所からは、数えられない)
+            let here = at.is_absolute() && (cfg!(windows) || to_windows_path(&at.to_string_lossy()).is_none());
+            let r = lemonteavideo_core::io::relative_path(dir, at).filter(|_| here);
             // ドライブが違って相対にできなくても、あるはずの場所は忘れない（自動保存は、曲と別のドライブのことが多い）
             *rel = r.or(near).map(|r| r.to_string_lossy().replace('\\', "/"));
         });
@@ -438,8 +439,10 @@ mod tests {
             assert_eq!(rel(&auto), "Q:/work/素材/歌.wav");
             assert_eq!(load(&auto).unwrap().media[0].relative_path.as_deref(), Some("Q:\\work\\素材\\歌.wav"));
         } else {
-            save(&media("C:/素材/歌.wav", None), &auto).unwrap();
-            assert_eq!(rel(&auto), "");
+            for p in ["C:/素材/歌.wav", "//nas/素材/歌.wav"] {
+                save(&media(p, None), &auto).unwrap();
+                assert_eq!(rel(&auto), "", "{p}");
+            }
         }
         // 開いたあとで、元の場所に素材が戻れば、そこから数える
         let back = at("戻る");

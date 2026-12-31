@@ -736,7 +736,7 @@ impl Make {
         a.push(if decode == Decode::Cuda { self.work.cuda(self.size, self.deep) } else { self.work.cpu(self.size, if self.deep { "yuv420p10le" } else { "yuv420p" }, lut) });
         a.extend(video.iter().cloned());
         // MKV にするときも、途中の MOV を通ると (`exec::split_coreaudio`)、コンテナには残らない
-        let mid_mov = self.mid_ext() == "mov" && self.audio.iter().any(|x| x == "aac_at");
+        let mid_mov = self.mid_ext() == "mov" && self.pre.iter().chain(&self.audio).any(|x| x == "aac_at");
         if self.stereo && (self.marks_vr || self.ext == "mov" || matches!(self.ext, "mkv" | "webm") && !mid_mov) {
             a.extend(one_stereo(video));
         }
@@ -2034,6 +2034,21 @@ mod tests {
         assert!(matches!(to("mp4"), Action::Drop(_)) && matches!(to("mov"), Action::Drop(_) | Action::Copy));
         let d = decide(&l, &[true; 3], AUTO, &want(Purpose::Any), AacEncoder::Ffmpeg);
         assert!(!d.plan.outputs[0].args.contains(&"0:1".to_string()), "{:?}", d.plan.outputs);
+    }
+
+    /// 3D の動画を MPEG-2 の MKV にするとき: 左右・上下のメタデータは、コンテナだけに残す。CoreAudio AAC を使うと、途中の MOV でコンテナのものが
+    /// 消えるので、映像の中のものを残す
+    #[test]
+    fn stereo_marks_are_kept_somewhere() {
+        let mut l = file("mkv", "h264", (1920, 1080), 24, &["dts"], 60.0, 100.0);
+        l.video.as_mut().unwrap().stereo = true;
+        let w = Want { custom: Custom { container: VIDEO_FORMATS.iter().position(|f| f.ext == "mkv").unwrap(), video: VideoMode::Make(Codec::H262), audio: AudioMode::Convert(AudioFormat::Aac), ..Want::default().custom }, ..want(Purpose::Custom) };
+        for (aac, inside) in [(AacEncoder::Ffmpeg, false), (AacEncoder::CoreAudio, true)] {
+            let a = decide(&l, &l.first_choice(), AUTO, &w, aac).plan.outputs[0].args.clone();
+            assert_eq!(!a.contains(&"-bsf:v".to_string()), inside, "{a:?}");
+        }
+        l.video.as_mut().unwrap().stereo = false;
+        assert!(!go(&l, w).plan.outputs[0].args.contains(&"-bsf:v".to_string()));
     }
 
     /// 切り抜きの印のある入れ物: 決めた大きさのとおりに読む指定を、入力の前に付ける

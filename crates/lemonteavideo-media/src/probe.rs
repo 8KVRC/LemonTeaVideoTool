@@ -100,7 +100,11 @@ fn stereo_marks(ictx: &mut ff::format::context::Input, stream: usize) -> Option<
     };
     let mut dec = ff::codec::context::Context::from_parameters(par).ok()?.decoder().video().ok()?;
     let mut frame = ff::frame::Video::empty();
-    let mut packets = ictx.packets().filter(|(s, _)| s.index() == stream).map(|(_, p)| p);
+    // FFmpeg で読めない映像（32K の HEVC など）で、大きなファイルを終わりまで読まないように
+    const ENOUGH: usize = 100;
+    const BROKEN: usize = 5;
+    let mut packets = ictx.packets().filter(|(s, _)| s.index() == stream).map(|(_, p)| p).take(ENOUGH);
+    let mut broken = 0;
     loop {
         let sent = match packets.next() {
             Some(p) => dec.send_packet(&p),
@@ -109,8 +113,9 @@ fn stereo_marks(ictx: &mut ff::format::context::Input, stream: usize) -> Option<
         if dec.receive_frame(&mut frame).is_ok() {
             break;
         }
-        // 終わりまで送っても出てこない
-        if sent == Err(ff::Error::Eof) {
+        broken += matches!(sent, Err(e) if e != ff::Error::Other { errno: ff::error::EAGAIN }) as usize;
+        // 全部送っても出てこない
+        if sent == Err(ff::Error::Eof) || broken >= BROKEN {
             return None;
         }
     }

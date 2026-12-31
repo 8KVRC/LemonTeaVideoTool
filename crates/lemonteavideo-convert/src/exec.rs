@@ -371,10 +371,14 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
     unreachable!("上で返す")
 }
 
-/// 作り直した映像が、1 コマでも入っているか。何も書かないまま、ffmpeg が成功で終わることがある (短い動画の H.266・読み始められない映像など。
-/// どちらも起きない設定にしてあるが、念のため)
+/// 作り直した映像が、1 コマでも入っているか (なければ、できたファイルは消す)。何も書かないまま、ffmpeg が成功で終わることがある (短い動画の H.266・
+/// 読み始められない映像など。どちらも起きない設定にしてあるが、念のため)
 pub fn has_picture(output: &Path) -> Result<(), String> {
-    if lemonteavideo_media::probe::has_picture(output) { Ok(()) } else { Err(tr!("映像を作れませんでした (エンコーダーが何も書きませんでした)").into()) }
+    if lemonteavideo_media::probe::has_picture(output) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(output);
+    Err(tr!("映像を作れませんでした (エンコーダーが何も書きませんでした)").into())
 }
 
 /// `make` の進み具合を、(作り直した回数, その回の 0〜1) に分ける
@@ -1062,14 +1066,16 @@ mod tests {
             out
         };
         // コンテナだけ・両方・映像の中だけ
-        let plain = run_ff("-f lavfi -i testsrc2=s=320x160:r=25:d=1 -c:v mpeg4 -q:v 3 -g 10", "plain.mkv");
+        let plain = run_ff("-f lavfi -i testsrc2=s=320x160:r=25:d=1 -f lavfi -i sine=440:r=48000:d=1 -c:v mpeg4 -q:v 3 -g 10 -c:a mp2", "plain.mkv");
         let boxed = run_ff(&format!("-i {} -c copy -metadata:s:v:0 stereo_mode=left_right", plain.display()), "box.mkv");
-        let twice = run_ff(&format!("-i {} -c:v mpeg2video -q:v 3", boxed.display()), "twice.mkv");
-        let inside = run_ff(&format!("-bsf:0 filter_units=remove_types=178 -i {} -c:v mpeg2video -q:v 3", twice.display()), "inside.mpg");
+        let twice = run_ff(&format!("-i {} -c:v mpeg2video -q:v 3 -c:a copy", boxed.display()), "twice.mkv");
+        let inside = run_ff(&format!("-bsf:0 filter_units=remove_types=178 -i {} -c:v mpeg2video -q:v 3 -c:a copy", twice.display()), "inside.mpg");
         let flags = |p: &Path| lemonteavideo_media::probe::picture_flags(p, 0).unwrap();
         assert_eq!([&boxed, &twice, &inside].map(|p| (flags(p).stereo, flags(p).stereo_twice.is_some())), [(true, false), (true, true), (true, false)]);
         let custom = |ext: &str, video| Want { purpose: Purpose::Custom, keep: false, custom: Custom { container: VIDEO_FORMATS.iter().position(|f| f.ext == ext).unwrap(), video, audio: AudioMode::Keep, ..Want::default().custom }, ..Default::default() };
         let mut wants = vec![custom("mkv", VideoMode::Make(Codec::H262)), custom("mkv", VideoMode::Raw("mpeg2video")), custom("mp4", VideoMode::Raw("mpeg2video")), custom("mpg", VideoMode::Make(Codec::H262)), Want { purpose: Purpose::Web, ..Default::default() }];
+        // 映像を先に作ってから、元の音声とまとめるもの (AVI と WMV には、立体のメタデータを書く所がない)
+        wants.extend([custom("avi", VideoMode::Make(Codec::Cinepak)), custom("wmv", VideoMode::Make(Codec::Wmv))]);
         if lemonteavideo_core::testsupport::encoder_here("libopenh264") == "libx264" {
             wants.extend(["mkv", "mov", "mp4"].map(|e| custom(e, VideoMode::Raw("libx264"))));
         }
@@ -1080,8 +1086,9 @@ mod tests {
                     let l = look(src).unwrap();
                     let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::Ffmpeg);
                     let o = &d.plan.outputs[0];
-                    let out = dir.join(format!("out.{}", o.ext));
-                    let what = format!("{} → {} {vr:?} {:?}", src.file_name().unwrap().to_string_lossy(), o.ext, o.args);
+                    let ext = o.ext.clone();
+                    let out = dir.join(format!("out.{ext}"));
+                    let what = format!("{} → {ext} {vr:?} {:?}", src.file_name().unwrap().to_string_lossy(), o.args);
                     let go = AtomicBool::new(false);
                     match &d.kind {
                         Kind::Make(m) => super::make(&ff, None, src, &out, m, &go, &mut |_| {}).map(|_| ()),
@@ -1091,8 +1098,8 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                     // 3D であることは残り、そのまま ffmpeg で読める
                     let f = flags(&out);
-                    assert_eq!((f.stereo, f.stereo_twice), (true, None), "{what}");
-                    let o = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-fps_mode", "passthrough", "-f", "framecrc", "-"]).output().unwrap();
+                    assert_eq!((f.stereo, f.stereo_twice), (!matches!(ext.as_str(), "avi" | "wmv"), None), "{what}");
+                    let o = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-map", "0:v", "-fps_mode", "passthrough", "-f", "framecrc", "-"]).output().unwrap();
                     assert!(o.stderr.is_empty(), "{what}: {}", String::from_utf8_lossy(&o.stderr));
                     assert_eq!(String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).count(), 25, "{what}");
                 }

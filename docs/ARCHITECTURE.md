@@ -281,7 +281,8 @@ CUDA のデコーダーは、どれも GPU の primary context で動かす (`hw
 D3D12VA の縮小は、FFmpeg の `scale_d3d12` (D3D12 のビデオプロセッサー = ドライバーの縮小) を使わず、`d3d12_read.rs` の計算シェーダーで行う (横と縦に分けた
 Lanczos。CPU・CUDA と同じ縮め方)。ドライバーの縮小は、RX 7900 XTX で絵がたまに帯の形に暗く・明るくなり (縦横 64 に割った境目で、同時に読んだ別の素材にも
 同じ位置に出る)、UHD 630 でたまに空の絵を返し、NVIDIA では BT.2020 のタグのある映像が全部 0 になった。`LEMONTEAVIDEO_D3D12_READ=ffmpeg` で前の読み方に戻せる (比べるとき)。
-Vulkan の縮小は双線形しか選べないので、一度に半分より小さくせず、半分ずつ重ねる (`hw::vulkan_scale`)。
+Vulkan の縮小は双線形しか選べないので、一度に半分より小さくせず、半分ずつ重ねる (`hw::vulkan_scale`)。GPU の上では横 64・縦 16 の倍数の大きさにして、残りは取り出してから CPU で
+合わせ、同じ大きさなら縮小を通さない (`VULKAN_GRID`。NVIDIA のドライバーでは、倍数でないと絵が伸びて端が切れる)。
 CPU へ戻すのは 3 段: `hw::probe` (同梱の ffmpeg で作った試験用の動画を各経路でデコード。使えない経路は選べなくし、自動でも飛ばす)、
 開くとき (装置を作れない・扱えない形式なら次の経路)、読んでいる途中 (失敗したら `VideoDecoder` が CPU で開き直して続きから)。
 画面の描画 (wgpu) の API もこれにそろえる (Vulkan を選んだときは Vulkan、ほかは DirectX 12。`lemonteavideo_ui::wgpu_backend`、書き出し用の `gpu::Gpu::headless` も同じ)。

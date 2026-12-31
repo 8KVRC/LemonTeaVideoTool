@@ -783,7 +783,8 @@ pub fn build_args(
         a.extend(["-f".into(), "nut".into(), "-i".into(), "-".into()]);
     }
     let main = main_video(input);
-    a.extend(main.iter().flat_map(|m| m.flags.input_args(m.stream)));
+    // (タイルの素材では、このファイルからは音声だけを使う)
+    a.extend(main.iter().filter(|_| merged.is_none()).flat_map(|m| m.flags.input_args(m.stream)));
     // 回転の情報（スマートフォンの縦撮りなど）で ffmpeg に絵を回させない: このアプリは元素材を回さずに読むので、向きと大きさをそろえる
     a.push("-noautorotate".into());
     // 向きを直して作るときは、元のメタデータを外す（残すと、ほかのソフトがもう一度回して見せる）
