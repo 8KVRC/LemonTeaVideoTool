@@ -104,7 +104,7 @@ fn track(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: &Arc<Track>) {
             cx.doc.live("width", vec![Op::SetChannel { track: t.id.clone(), change: lemonteavideo_song::edit::ChannelChange { width: Some(mono), ..Default::default() } }]);
         }
         if r.drag_stopped() || r.lost_focus() {
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
         let mut inv = t.channel.invert;
         if ui.checkbox(&mut inv, tr!("位相を反転")).on_hover_text(tr!("波形を上下逆にします。2 本のマイクの音が打ち消し合うときに")).changed() {
@@ -289,7 +289,7 @@ fn number(ui: &mut egui::Ui, cx: &mut Cx, key: &str, mut v: f64, set: impl for<'
         cx.doc.live(key, make(v));
     }
     if r.drag_stopped() || r.lost_focus() {
-        cx.doc.end_live();
+        cx.doc.end_drag();
     }
 }
 
@@ -458,11 +458,12 @@ fn notes(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>) {
             ui.label(tr!("音の高さ"));
             let (drums, slicer) = (t.is_drums(), t.slicer().cloned());
             // スライスの名前でも選べる。「1」「A2」のような名前を、鍵の番号や音名として読まないように、名前を先に
-            let named = slicer.clone().filter(|_| drums);
+            // 同じ名前がいくつもあれば、今の鍵（欄に触れただけで、別の鍵に変わらないように）
+            let named = slicer.clone().filter(|_| drums).map(|p| (p, first.key));
             number(ui, cx, "note-key", first.key as f64, |d| d.speed(0.1).range(0..=127).custom_formatter(move |v, _| match &slicer {
                 Some(p) => crate::slicer_ui::key_name(p, v as u8).filter(|_| drums),
                 None => lemonteavideo_song::theory_names::drum(v as u8).filter(|_| drums).map(String::from),
-            }.unwrap_or_else(|| theory::shown(v as u8, flat))).custom_parser(move |s| named.as_ref().and_then(|p| p.slices.iter().map(|x| x.keys[0]).find(|k| crate::slicer_ui::key_name(p, *k).is_some_and(|n| n == s.trim()))).or_else(|| theory::read_shown(s)).map(|k| k as f64).or_else(|| s.parse().ok())), |k| set(&|_| NoteChange { key: Some(k as u8), ..Default::default() }));
+            }.unwrap_or_else(|| theory::shown(v as u8, flat))).custom_parser(move |s| named.as_ref().and_then(|(p, now)| crate::slicer_ui::key_named(p, s, *now)).or_else(|| theory::read_shown(s)).map(|k| k as f64).or_else(|| s.parse().ok())), |k| set(&|_| NoteChange { key: Some(k as u8), ..Default::default() }));
             ui.end_row();
         }
         ui.label(tr!("音の強さ"));

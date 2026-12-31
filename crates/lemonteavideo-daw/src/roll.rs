@@ -1003,7 +1003,7 @@ fn lane_part(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, clip: &Clip, n: &Not
             Act::Press => {}
             Act::Live(p) => drop(cx.doc.live("control", vec![set(p)])),
             Act::Set(p) => drop(cx.doc.apply(set(p))),
-            Act::End => cx.doc.end_live(),
+            Act::End => cx.doc.end_drag(),
         }
     }
 }

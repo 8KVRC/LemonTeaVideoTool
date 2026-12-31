@@ -749,7 +749,7 @@ pub fn inspect(ui: &mut egui::Ui, cx: &mut Cx) {
                 cx.doc.live(&format!("voice-{i}"), vec![Op::EditVoice { clip: clip.id.clone(), set }]);
             }
             if r.drag_stopped() || r.lost_focus() {
-                cx.doc.end_live();
+                cx.doc.end_drag();
             }
             ui.end_row();
         }

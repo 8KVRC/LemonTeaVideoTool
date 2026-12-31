@@ -107,6 +107,7 @@ impl Doc {
         self.done(r)
     }
 
+    /// 続いている操作を終える（窓を開いている間ずっと続く操作の、その窓から）。つまみや点を離したときは `end_drag`
     pub fn end_live(&mut self) {
         self.editor.end_live();
     }

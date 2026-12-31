@@ -266,9 +266,10 @@ fn open_after(cx: &mut Cx, m: &str, on: Option<String>, range: Option<(f64, f64)
 
 /// もうあるスライサーのトラックを開く
 pub fn show_track(cx: &mut Cx, id: &str) {
-    // 前の窓で聞いていた素材を止める
-    cx.player.listen(None);
-    let (snap, auto) = (cx.view.slicer.snap.take(), cx.view.slicer.auto.clone());
+    let mut old = std::mem::take(&mut cx.view.slicer);
+    // 前の窓で鳴らしていた素材とスライスを止める
+    old.hush(cx);
+    let Look { snap, auto, .. } = old;
     cx.view.slicer = Look { track: Some(id.into()), snap, auto, ..Default::default() };
 }
 
@@ -312,11 +313,20 @@ pub fn try_notes(cx: &mut Cx, id: &str, nth: usize) {
     if let Some(s) = p.slices.get(nth) {
         look.melody(cx, &p, s);
     }
+    if cx.view.slicer.track.is_none() {
+        cx.view.slicer = look;
+    }
 }
 
 /// 鍵の名前（スライサーのトラックなら、割り当てたスライスの名前）
 pub fn key_name(p: &Slicer, key: u8) -> Option<String> {
     p.at(key).next().map(|s| if s.name.is_empty() { tf!("{} スライス {}", theory::shown(key, false), s.id) } else { s.name.clone() })
+}
+
+/// スライスの名前 `s` の鍵。同じ名前がいくつもあれば、`now`（今の鍵）を先に
+pub fn key_named(p: &Slicer, s: &str, now: u8) -> Option<u8> {
+    let is = |k: &u8| key_name(p, *k).is_some_and(|n| n == s.trim());
+    Some(now).filter(is).or_else(|| p.slices.iter().map(|x| x.keys[0]).find(is))
 }
 
 /// 窓を出す
@@ -326,6 +336,8 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx, reels: &Reels) {
     // 窓の中で、別のトラックを開いたとき
     if cx.view.slicer.track.is_none() && cx.view.slicer.ask.is_none() {
         cx.view.slicer = look;
+    } else {
+        look.hush(cx);
     }
 }
 
@@ -1069,7 +1081,7 @@ impl Look {
         };
         let done = |cx: &mut Cx, r: &egui::Response| {
             if r.drag_stopped() || r.lost_focus() {
-                cx.doc.end_live();
+                cx.doc.end_drag();
             }
         };
         egui::Grid::new("slice-values").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
@@ -1117,7 +1129,7 @@ impl Look {
                                 Some(v) => all(cx, "root", &|s| s.root = Some(v)),
                                 None => cx.complain(tr!("高さが分かりませんでした。声や、1 つの楽器の音で試してください")),
                             }
-                            cx.doc.end_live();
+                            cx.doc.end_drag();
                         }
                     });
                     ui.end_row();
@@ -1153,7 +1165,7 @@ impl Look {
         let mut back = first.reverse;
         if ui.checkbox(&mut back, tr!("逆から鳴らす")).changed() {
             all(cx, "back", &|s| s.reverse = back);
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
         let first = first.clone();
         if list.len() == 1 && first.keys[0] == first.keys[1] {
@@ -1621,6 +1633,14 @@ mod tests {
         l.hush(&mut s.cx);
         assert!(l.ringing().is_none() && s.cx.view.touch.as_ref().is_some_and(|t| t.0 == "another"));
         s.cx.view.slicer = l;
+        // スライスを鳴らしたまま別のトラックを開いても、止まる
+        let mut l = std::mem::take(&mut s.cx.view.slicer);
+        l.ring(&mut s.cx, &t, &x);
+        s.cx.view.slicer = l;
+        assert!(s.cx.view.touch.as_ref().is_some_and(|k| k.0 == t.id));
+        show_track(&mut s.cx, &t.id);
+        assert!(s.cx.view.touch.is_none() && s.cx.view.slicer.ringing().is_none());
+        s.until(|l, cx| l.media.is_some() && cx.player.bank().pending() == 0);
         // 何も選んでいなければ、素材を聞く
         s.cx.view.slicer.pick.clear();
         s.key(Key::Space, Modifiers::NONE);
@@ -1638,6 +1658,15 @@ mod tests {
         assert!(s.cx.player.listening().is_none());
         drop(s);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// 同じ名前のスライスがあっても、欄に触れただけでは、鍵は変わらない
+    #[test]
+    fn a_shared_name_means_the_key_it_is_on() {
+        let mut p = Slicer::spread("m", &[(0.0, 0.1), (0.2, 0.1), (0.4, 0.1)], 36);
+        (p.slices[0].name, p.slices[2].name) = ("あ".into(), "あ".into());
+        assert_eq!([38, 36, 37].map(|now| key_named(&p, " あ ", now)), [Some(38), Some(36), Some(36)]);
+        assert_eq!((key_named(&p, &key_name(&p, 37).unwrap(), 36), key_named(&p, "い", 36)), (Some(37), None));
     }
 
     #[test]

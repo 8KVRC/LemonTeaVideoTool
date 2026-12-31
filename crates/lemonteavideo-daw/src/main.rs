@@ -793,7 +793,7 @@ impl App {
             }));
         }
         if r.drag_stopped() || r.lost_focus() {
-            self.cx.doc.end_live();
+            self.cx.doc.end_drag();
         }
         r.context_menu(|ui| {
             let bar = self.cx.doc.map().bar_of(at).0;

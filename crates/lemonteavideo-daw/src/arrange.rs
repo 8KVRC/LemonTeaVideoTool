@@ -1279,7 +1279,7 @@ fn track_head(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, i: usize, r: Rec
             cx.doc.live("gain", vec![Op::SetChannel { track: t.id.clone(), change: ChannelChange { gain_db: Some(g), ..Default::default() } }]);
         }
         if s.drag_stopped() {
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
         let mid = line.center().y;
         p.rect_filled(Rect::from_min_max(pos2(line.left(), mid - 1.5), pos2(line.right(), mid + 1.5)), 1.5, pal.gray(24));

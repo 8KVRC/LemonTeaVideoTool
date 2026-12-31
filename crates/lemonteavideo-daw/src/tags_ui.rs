@@ -110,7 +110,7 @@ impl TagsUi {
             cx.doc.live(&format!("tag-{key}"), vec![Op::SetTags { tags: [(key.to_string(), Some(text.clone()))].into(), cover: None }]);
         }
         if r.lost_focus() {
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
     }
 

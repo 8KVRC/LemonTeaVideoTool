@@ -121,7 +121,7 @@ fn strip(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: Option<(usize, &Ar
             set_channel(cx, &id, ChannelChange { pan: Some(if v.abs() < 1.5 { 0.0 } else { v }), ..Default::default() }, true);
         }
         if r.drag_stopped() {
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
         ui.label(RichText::new(pan_text(c.pan)).size(10.5).weak());
     });
@@ -153,7 +153,7 @@ fn strip(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: Option<(usize, &Ar
             set_channel(cx, &id, ChannelChange { gain_db: Some(g), ..Default::default() }, true);
         }
         if r.drag_stopped() {
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
         let (m, r) = ui.allocate_exact_size(vec2(14.0, size.y), Sense::click());
         if let Some(l) = cx.levels.get(&id) {
@@ -175,7 +175,7 @@ fn strip(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: Option<(usize, &Ar
         set_channel(cx, &id, ChannelChange { gain_db: Some(v), ..Default::default() }, r.dragged());
     }
     if r.drag_stopped() {
-        cx.doc.end_live();
+        cx.doc.end_drag();
     }
     if let Some((_, t)) = t {
         output(ui, cx, song, t);
@@ -280,7 +280,7 @@ fn sends(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, track: &str, c: &Chan
                 cx.doc.live(&format!("send-{track}-{i}"), vec![Op::SetSends { track: track.into(), sends: v }]);
             }
             if r.drag_stopped() {
-                cx.doc.end_live();
+                cx.doc.end_drag();
             }
             let r = ui.add(egui::Label::new(RichText::new(&name).size(10.5)).truncate().sense(Sense::click()));
             r.context_menu(|ui| {
@@ -418,7 +418,7 @@ fn monitor(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, h: f32) {
         cx.doc.live("cue", vec![Op::SetCue { cue }]);
     }
     if r.drag_stopped() {
-        cx.doc.end_live();
+        cx.doc.end_drag();
     }
     ui.label(RichText::new(format!("{} dB", parts::db_text(g))).size(10.5).weak());
     ui.add_space(4.0);

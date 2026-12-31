@@ -59,7 +59,7 @@ fn write_back(cx: &mut Cx, list: Vec<Change>) {
             continue;
         }
         if !cx.view.plugs.last.as_ref().is_some_and(|l| l.0 == k && l.1.elapsed() < SAME) {
-            cx.doc.end_live();
+            cx.doc.end_drag();
         }
         cx.doc.live(&format!("plug-{}-{:?}", k.track, k.insert), vec![op]);
         cx.view.plugs.last = Some((k, Instant::now()));

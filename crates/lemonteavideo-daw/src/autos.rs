@@ -287,7 +287,7 @@ pub fn lane(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, t: &Trac
             }
             Act::Live(p) => drop(cx.doc.live("lane", vec![set(p)])),
             Act::Set(p) => drop(cx.doc.apply(set(p))),
-            Act::End => cx.doc.end_live(),
+            Act::End => cx.doc.end_drag(),
         }
     }
 }
