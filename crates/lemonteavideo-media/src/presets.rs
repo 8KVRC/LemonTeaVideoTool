@@ -1070,9 +1070,9 @@ fn try_encoder(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fm
 /// - AMF: 画質の段階を 1 つ下げる（high_quality → quality）。high_quality は新しい段階なので、古い ffmpeg は名前を知らず、
 ///   GPU やドライバーによっては断られることがある
 /// - QSV の VP9: QP を直接渡すのをやめる（`-qsv_params` のない古い ffmpeg など。画質は高く、大きめになる。`vp9_qsv_args`）
-/// - NVENC の H.265: B フレームと時間方向の適応量子化を外す（はじめの GTX 1650 など、前の世代の NVENC を積んだものは、H.265 では
-///   対応していなくて、頼むと開けない。外さないと、GPU で作れるのに CPU の遅い作り方になる）
-/// - NVENC: それでも駄目なら、いちばん上の段階（p7・p6）を p5 に
+/// - NVENC: いちばん上の段階（p7・p6）を p5 に（p7 は、新しい世代の NVENC 向け）
+/// - NVENC の H.265: それでも駄目なら、B フレームと時間方向の適応量子化を外す（はじめの GTX 1650 など、前の世代の NVENC を積んだものは、
+///   H.265 では対応していなくて、頼むと開けない。外さないと、GPU で作れるのに CPU の遅い作り方になる）
 fn step_down(args: &[String]) -> Option<Vec<String>> {
     let mut a = args.to_vec();
     if let Some(i) = args.windows(2).position(|w| w[0] == "-quality" && w[1] == "high_quality") {
@@ -1083,25 +1083,25 @@ fn step_down(args: &[String]) -> Option<Vec<String>> {
         a.drain(i..i + 2);
         return Some(a);
     }
-    if args.iter().any(|x| x == "hevc_nvenc") {
-        for (k, off) in [("-bf", "0"), ("-bf:v", "0"), ("-temporal-aq", "0"), ("-temporal_aq", "0")] {
-            for i in 0..a.len().saturating_sub(1) {
-                if a[i] == k {
-                    a[i + 1] = off.into();
-                }
+    if let Some(i) = args.windows(2).position(|w| w[0] == "-preset" && matches!(w[1].as_str(), "p7" | "p6")).filter(|_| args.iter().any(|x| x.ends_with("_nvenc"))) {
+        a[i + 1] = "p5".into();
+        return Some(a);
+    }
+    if !args.iter().any(|x| x == "hevc_nvenc") {
+        return None;
+    }
+    for (k, off) in [("-bf", "0"), ("-bf:v", "0"), ("-temporal-aq", "0"), ("-temporal_aq", "0")] {
+        for i in 0..a.len().saturating_sub(1) {
+            if a[i] == k {
+                a[i + 1] = off.into();
             }
         }
-        // B フレームを参照に使う指定も
-        while let Some(i) = a.windows(2).position(|w| w[0] == "-b_ref_mode" && w[1] != "disabled") {
-            a[i + 1] = "disabled".into();
-        }
-        if a != args {
-            return Some(a);
-        }
     }
-    let i = a.windows(2).position(|w| w[0] == "-preset" && matches!(w[1].as_str(), "p7" | "p6")).filter(|_| args.iter().any(|x| x.ends_with("_nvenc")))?;
-    a[i + 1] = "p5".into();
-    Some(a)
+    // B フレームを参照に使う指定も
+    while let Some(i) = a.windows(2).position(|w| w[0] == "-b_ref_mode" && w[1] != "disabled") {
+        a[i + 1] = "disabled".into();
+    }
+    (a != args).then_some(a)
 }
 
 /// `works` で符号化できる引数と、外した段の数。そのままで駄目なら、GPU が対応していないかもしれない所を、1 段ずつ外して試す（`step_down`）
@@ -1916,16 +1916,20 @@ mod tests {
         assert!(formats_have_chroma("    Supported pixel formats: rgb24 argb rgb555be pal8 gray", Yuv444));
     }
 
-    /// NVENC が開けないときは、古い世代の GPU にない機能を外して試す: H.265 の B フレーム、いちばん上の段階（p7）の順に
+    /// NVENC が開けないときは、古い世代の GPU にない機能を外して試す: いちばん上の段階（p7）、H.265 の B フレームの順に
     #[test]
-    fn nvenc_steps_down_without_b_frames() {
+    fn nvenc_steps_down_to_what_the_gpu_can_do() {
         let a = split_args("-c:v hevc_nvenc -preset p5 -bf 2 -b_ref_mode middle -temporal-aq 1 -spatial-aq 1 -cq 18 -c:a aac");
         let used = working_args(a.clone(), |x| !x.windows(2).any(|w| w[0] == "-bf" && w[1] != "0")).unwrap();
         assert_eq!(join_args(&used), "-c:v hevc_nvenc -preset p5 -bf 0 -b_ref_mode disabled -temporal-aq 0 -spatial-aq 1 -cq 18 -c:a aac");
         assert_eq!(working_args(a.clone(), |_| true), Some(a));
         assert_eq!(step_down(&split_args("-c:v h264_nvenc -bf 2")), None);
         assert_eq!(step_down(&split_args("-c:v hevc_nvenc -cq 18")), None);
-        // p7 も断られるもの。H.264 の B フレームはそのまま
+        // p7 だけが断られるなら、B フレームは残す
+        let hevc = video_args_for("hevc", 14, Backend::Nvenc);
+        let (used, steps) = working_steps(hevc, |x| !x.iter().any(|a| a == "p7")).unwrap();
+        assert!(steps == 1 && join_args(&used).contains("-preset p5 ") && join_args(&used).ends_with("-temporal-aq 1 -bf 2"), "{used:?}");
+        // どちらも断られるもの。H.264 の B フレームはそのまま
         let low = |x: &[String]| !x.iter().any(|a| a == "p7") && (x[1] == "h264_nvenc" || !x.windows(2).any(|w| w[0] == "-bf" && w[1] != "0"));
         for (codec, want, n) in [("hevc", "-preset p5 -tune hq -rc constqp -qp 14 -multipass fullres -rc-lookahead 29 -spatial-aq 1 -temporal-aq 0 -bf 0", 2), ("h264", "-preset p5 -tune hq -rc vbr -cq 14 -b:v 0 -multipass fullres -rc-lookahead 29 -spatial-aq 1 -temporal-aq 1 -bf 2", 1)] {
             let a = video_args_for(codec, 14, Backend::Nvenc);
