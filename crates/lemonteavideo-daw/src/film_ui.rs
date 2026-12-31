@@ -2,6 +2,7 @@
 //!
 //! 何をいつ映すかは `lemonteavideo_song::film`（動画編集に渡すものと同じ）。
 
+use crate::rec_ui::pressed;
 use crate::reel::{self, Key, Reels, Screen};
 use crate::view::Cx;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, vec2};
@@ -14,6 +15,8 @@ use std::sync::Arc;
 
 /// 先に読んでおく区切りの数
 const AHEAD: usize = 120;
+/// 1 つの場面で、先に読んでおく長さ（秒）。長い場面の続きは、進んだら読む
+const LONG: f64 = 10.0;
 
 /// 絵を撮るときに、窓の中で 1 度だけ呼ぶもの（自己テスト）
 type Snap = Box<dyn FnOnce(&egui::Context)>;
@@ -22,8 +25,10 @@ type Snap = Box<dyn FnOnce(&egui::Context)>;
 struct Made {
     song: Arc<Song>,
     list: Vec<Reel>,
-    /// 全部のトラックの場面を、始まりの順に: (始まり, 素材, 素材の中の範囲)
-    order: Vec<(f64, Arc<str>, f64, f64)>,
+    /// 素材の ID → ファイル
+    paths: HashMap<String, Arc<str>>,
+    /// 全部のトラックの場面を、始まりの順に: (始まり, トラックの番号, 場面の番号)
+    order: Vec<(f64, usize, usize)>,
 }
 
 #[derive(Default)]
@@ -55,32 +60,37 @@ fn now(r: &Reel, t: f64) -> Option<&Shot> {
 
 fn make(song: &Arc<Song>) -> Made {
     let list = film::reels(song);
-    let mut order: Vec<(f64, Arc<str>, f64, f64)> = Vec::new();
-    let mut paths: HashMap<&str, Arc<str>> = HashMap::new();
-    for s in list.iter().flat_map(|r| &r.shots) {
-        let Some(m) = song.media(&s.media) else { continue };
-        let p = paths.entry(&s.media).or_insert_with(|| m.path.as_str().into()).clone();
-        let used = if s.repeat { s.secs } else { ((s.stop - s.start) * s.speed).min(s.secs) };
-        let (a, b) = if s.reverse { (s.from + s.secs - used, s.from + s.secs) } else { (s.from, s.from + used) };
-        order.push((s.start, p, a, b));
-    }
+    let paths = song.media.iter().map(|m| (m.id.clone(), m.path.as_str().into())).collect();
+    let mut order: Vec<(f64, usize, usize)> = list.iter().enumerate().flat_map(|(i, r)| r.shots.iter().enumerate().map(move |(k, s)| (s.start, i, k))).collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    drop(paths);
-    Made { song: song.clone(), list, order }
+    Made { song: song.clone(), list, paths, order }
 }
 
 impl Made {
-    /// `t` 秒から先に要る所（曲の終わりまで足りていれば、頭からも）
+    /// 場面 `s` の、曲の `t` 秒から先に要る所を、要る順に（`LONG` 秒分まで）
+    fn ahead(&self, s: &Shot, t: f64) -> Vec<Key> {
+        let Some(p) = self.paths.get(&s.media) else { return Vec::new() };
+        let used = if s.repeat { s.secs } else { ((s.stop - s.start) * s.speed).min(s.secs) };
+        let (a, b) = if s.reverse { (s.from + s.secs - used, s.from + s.secs) } else { (s.from, s.from + used) };
+        let at = source(s, t.max(s.start)).clamp(a, b);
+        if s.reverse {
+            let mut v: Vec<Key> = Key::span(p, a.max(at - LONG), at.max(a)).collect();
+            v.reverse();
+            v.extend(Key::span(p, at, b.min(at + LONG)).filter(|_| s.repeat));
+            return v;
+        }
+        // くり返すものは、頭からも
+        Key::span(p, at, b.min(at + LONG)).chain(Key::span(p, a, at.min(a + LONG)).filter(|_| s.repeat)).collect()
+    }
+
+    /// `t` 秒から先に要る所: 映っている場面の続き、これから始まる場面（曲の終わりまで足りていれば、頭からも）の順
     fn wants(&self, t: f64) -> Vec<Key> {
-        let i = self.order.partition_point(|o| o.0 <= t).saturating_sub(self.list.len());
         let mut seen = HashSet::new();
-        let mut v = Vec::new();
-        for (_, p, a, b) in self.order[i..].iter().chain(&self.order[..i]) {
-            for k in Key::span(p, *a, *b) {
-                if seen.insert(k.clone()) {
-                    v.push(k);
-                }
-            }
+        let mut v: Vec<Key> = Vec::new();
+        let i = self.order.partition_point(|o| o.0 <= t);
+        let next = self.order[i..].iter().chain(&self.order[..i]).map(|(_, r, k)| &self.list[*r].shots[*k]);
+        for (s, t) in self.list.iter().filter_map(|r| now(r, t)).map(|s| (s, t)).chain(next.map(|s| (s, s.start))) {
+            v.extend(self.ahead(s, t).into_iter().filter(|k| seen.insert(k.clone())));
             if v.len() >= AHEAD {
                 break;
             }
@@ -123,7 +133,8 @@ impl Film {
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daw-film"), b, |ui, _class| {
             let v = ui.ctx().clone();
             if v.input(|i| i.viewport().close_requested()) {
-                self.open = false;
+                // 次に開くときは、全画面でない窓から
+                (self.open, self.full) = (false, false);
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
                 let area = ui.max_rect();
@@ -134,7 +145,7 @@ impl Film {
                     self.full = !self.full;
                     v.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full));
                 }
-                if v.input(|i| i.key_pressed(egui::Key::Space)) {
+                if pressed(&v, egui::Key::Space) {
                     cx.play(!playing);
                 }
                 let empty = self.made.as_ref().is_none_or(|m| m.list.is_empty());
@@ -173,7 +184,7 @@ impl Film {
             let Some(a) = media(s) else { continue };
             let screen = self.screens.entry(r.track.clone()).or_default();
             // まだ読めていなければ、前のコマのまま
-            if let Some(f) = reels.frame(&a.path.as_str().into(), source(s, t)) {
+            if let Some(f) = reels.frame(&a.path.as_str().into(), source(s, t), s.from) {
                 screen.show(ctx, &f, reel::matrix(a));
             }
             screen.paint(p, reel::inside(cell, reel::aspect(a)), s.flip);
@@ -208,6 +219,31 @@ impl Film {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 映っている場面の続きから先に読む。長い場面も、進んだ所から
+    #[test]
+    fn what_is_on_the_screen_is_read_first() {
+        let shot = |media: &str, start: f64, end: f64, from: f64, secs: f64| Shot { clip: "c".into(), note: 1, round: 0, slice: 1, media: media.into(), start, stop: end, end, from, secs, speed: 1.0, reverse: false, repeat: false, flip: false };
+        // 90 秒の場面と、細かく鳴る場面
+        let long = Reel { track: "a".into(), name: String::new(), shots: vec![shot("m1", 0.0, 90.0, 100.0, 90.0)] };
+        let quick = Reel { track: "b".into(), name: String::new(), shots: (0..180).map(|i| shot("m2", i as f64 * 0.5, i as f64 * 0.5 + 0.5, i as f64, 0.5)).collect() };
+        let song = Arc::new(Song::default());
+        let paths: HashMap<String, Arc<str>> = [("m1", "a.mp4"), ("m2", "b.mp4")].map(|(a, b)| (a.to_string(), b.into())).into();
+        let mut order: Vec<(f64, usize, usize)> = std::iter::once((0.0, 0, 0)).chain((0..180).map(|i| (i as f64 * 0.5, 1, i))).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let m = Made { song, list: vec![long, quick], paths, order };
+        for t in [0.0, 30.2, 60.7, 85.0] {
+            let v = m.wants(t);
+            let of = |p: &str, a: f64| Key::span(&p.into(), a, a).next().unwrap();
+            let place = |k: Key| v.iter().position(|x| *x == k).unwrap_or(usize::MAX);
+            assert!(place(of("a.mp4", 100.0 + t)) == 0 && place(of("a.mp4", (105.0 + t).min(189.9))) < 30, "{t}");
+            assert!(place(of("b.mp4", (t / 0.5).floor())) < 30 && v.len() < AHEAD + 30, "{t}");
+        }
+        // 逆からは、後ろから前へ。くり返すものは、頭も
+        let back = Shot { reverse: true, ..shot("m1", 0.0, 3.0, 10.0, 3.0) };
+        assert_eq!(m.ahead(&back, 0.0).first(), Key::span(&"a.mp4".into(), 12.9, 12.9).next().as_ref());
+        assert_eq!(m.ahead(&Shot { repeat: true, ..shot("m1", 0.0, 9.0, 10.0, 3.0) }, 2.0).len(), 6);
+    }
 
     #[test]
     fn the_picture_follows_the_sound() {

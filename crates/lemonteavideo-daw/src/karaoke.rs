@@ -107,7 +107,8 @@ impl Karaoke {
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daw-karaoke"), b, |ui, _class| {
             let v = ui.ctx().clone();
             if v.input(|i| i.viewport().close_requested()) {
-                self.open = false;
+                // 次に開くときは、全画面でない窓から
+                (self.open, self.full) = (false, false);
             }
             let back = match set.back {
                 Back::Dark => Color32::from_rgb(18, 20, 28),

@@ -898,6 +898,7 @@ impl App {
                 ui.colored_label(Pal::of(ui).err(), tf!("読めないファイルがあります: {} ({e})", p.display()));
                 if ui.small_button(tr!("もう一度")).clicked() {
                     self.cx.player.bank().retry();
+                    self.reels.refresh();
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -917,7 +918,9 @@ impl App {
                         r.on_hover_text(w);
                     }
                 } else if self.test.is_none() {
-                    ui.colored_label(Pal::of(ui).warn(), tr!("音の出る機器がありません"));
+                    // 機器の遅れを測っている間は、出力を閉じている
+                    let measuring = self.rec.gear.measure.as_ref().is_some_and(|m| m.job.is_some());
+                    if measuring { ui.weak(tr!("測っています...")) } else { ui.colored_label(Pal::of(ui).warn(), tr!("音の出る機器がありません")) };
                 }
             });
         });
@@ -1198,6 +1201,7 @@ impl eframe::App for App {
         if focused && !self.focused {
             let (bank, song) = (self.cx.player.bank().clone(), self.cx.doc.song().clone());
             std::thread::spawn(move || bank.refresh(&song));
+            self.reels.refresh();
         }
         self.focused = focused;
         if self.test.is_none() {

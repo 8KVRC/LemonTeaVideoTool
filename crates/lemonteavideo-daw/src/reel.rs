@@ -6,6 +6,7 @@ use lemonteavideo_song::Media;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// 1 度に読む長さ（秒）
 pub const CHUNK: f64 = 0.5;
@@ -20,6 +21,8 @@ const THUMB: (u32, u32) = (192, 108);
 const THUMBS: usize = 600;
 /// 続きから読んだ方が、頭出しをするより速い間（秒）
 const NEAR: f64 = 1.5;
+/// 頼まれるものがなければ、これだけ待ってからファイルを閉じる（開いたままだと、消す・名前を変えることができない）
+const REST: Duration = Duration::from_secs(4);
 
 /// 読む所: ファイルと、`CHUNK` の何番目か
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +59,10 @@ struct State {
     /// 小さい絵（素材の時刻は、ミリ秒で）
     ask: Vec<Small>,
     small: HashMap<Small, (Option<Arc<RgbaFrame>>, u64)>,
+    /// 読んだファイルの、そのときの大きさと更新日時
+    files: HashMap<Arc<str>, Option<(u64, SystemTime)>>,
+    /// 書き換えられたものがあった回数（増えたら、開いたままのファイルを開き直す）
+    turn: u64,
     started: bool,
     quit: bool,
 }
@@ -101,6 +108,11 @@ impl State {
     }
 }
 
+/// ファイルの大きさと更新日時
+fn stamp(path: &str) -> Option<(u64, SystemTime)> {
+    std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+}
+
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
@@ -144,8 +156,39 @@ impl Reels {
         }
     }
 
-    /// 素材の `t` 秒のコマ（まだ読んでいなければ None）
-    pub fn frame(&self, path: &Arc<str>, t: f64) -> Option<Pic> {
+    /// 読んだあとで書き換えられたファイルと、読めなかったファイルを、読み直す（窓に戻ってきたとき・「もう一度」のときに）
+    pub fn refresh(&self) {
+        let me = self.0.clone();
+        // ネットワークのドライブもあるので、裏で確かめる
+        std::thread::spawn(move || {
+            let old: Vec<(Arc<str>, Option<(u64, SystemTime)>)> = me.state.lock().unwrap().files.iter().map(|(p, s)| (p.clone(), *s)).collect();
+            let new: Vec<Arc<str>> = old.into_iter().filter(|(p, s)| stamp(p) != *s).map(|x| x.0).collect();
+            let mut s = me.state.lock().unwrap();
+            let mut freed = 0;
+            s.chunks.retain(|k, x| {
+                let keep = match x {
+                    Slot::Loading => true,
+                    Slot::Failed => false,
+                    Slot::Ready(v, _) => {
+                        let gone = new.contains(&k.0);
+                        freed += if gone { bytes(v) } else { 0 };
+                        !gone
+                    }
+                };
+                keep
+            });
+            s.held -= freed;
+            s.small.retain(|k, x| x.0.is_some() && !new.contains(&k.0));
+            s.files.retain(|p, _| !new.contains(p));
+            s.turn += !new.is_empty() as u64;
+            drop(s);
+            me.wake.notify_all();
+            me.ctx.request_repaint();
+        });
+    }
+
+    /// 素材の `t` 秒のコマ（まだ読んでいなければ None）。`from` は場面の頭（1 つおきに読んだコマで、前の場面のものを出さないように）
+    pub fn frame(&self, path: &Arc<str>, t: f64, from: f64) -> Option<Pic> {
         let mut s = self.0.state.lock().unwrap();
         s.clock += 1;
         let now = s.clock;
@@ -156,7 +199,10 @@ impl Reels {
             Some(v.clone())
         };
         let here = get(k)?;
-        let i = here.partition_point(|f| f.pts_secs <= t + 1e-4);
+        let mut i = here.partition_point(|f| f.pts_secs <= t + 1e-4);
+        if i < here.len() && (i > 0 && here[i - 1].pts_secs < from - 2e-3 || i == 0 && here[0].pts_secs - from < GAP && from < here[0].pts_secs) {
+            i += 1;
+        }
         if i > 0 {
             return Some(Pic(here, i - 1));
         }
@@ -208,6 +254,10 @@ struct Open {
 }
 
 fn open(path: &Arc<str>, size: (u32, u32)) -> Option<Open> {
+    // スマートフォンの縦の動画・インターレース・画素が正方形でない動画は、映すときの形で（素材の `video` の大きさと同じ決まり）
+    if let Some(fx) = lemonteavideo_media::probe::probe(Path::new(&**path)).ok().and_then(|i| i.video).map(|v| lemonteavideo_core::SourceFx::auto_for(&v)).filter(|f| f.changes_picture()) {
+        lemonteavideo_media::source_fx::register(Path::new(&**path), Some(fx));
+    }
     let v = VideoDecoder::open_hw(Path::new(&**path), size.0, size.1, OutFormat::Yuv420p, false).ok()?;
     Some(Open { path: path.clone(), v, left: None, at: 0.0 })
 }
@@ -226,6 +276,23 @@ impl Open {
         let f = self.left.take().or_else(|| self.v.next_frame().ok().flatten())?;
         self.at = f.pts_secs;
         Some(f)
+    }
+
+    /// `t` 秒より前の、最後のコマ（映像が、音声より先に終わる動画で、そのあとに出すもの）
+    fn last(&mut self, t: f64) -> Option<RgbaFrame> {
+        for back in [1.0, 8.0, f64::MAX] {
+            self.left = None;
+            self.at = (t - back).max(0.0);
+            self.v.seek(self.at).ok()?;
+            let mut last = None;
+            while let Some(f) = self.next().filter(|f| f.pts_secs <= t) {
+                last = Some(f);
+            }
+            if last.is_some() || self.at <= 0.0 && back > t {
+                return last;
+            }
+        }
+        None
     }
 }
 
@@ -261,13 +328,16 @@ fn read(slot: &mut Option<Open>, k: &Key) -> Option<Vec<RgbaFrame>> {
             v.push(f);
         }
     }
+    if v.is_empty() && o.left.is_none() {
+        v.extend(o.last(b));
+    }
     Some(v)
 }
 
 fn frames(me: &Shared) {
     lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Background);
     lemonteavideo_media::hw::quick_start_thread();
-    let mut slot = None;
+    let (mut slot, mut turn): (Option<Open>, u64) = (None, 0);
     loop {
         let k = {
             let mut s = me.state.lock().unwrap();
@@ -276,12 +346,20 @@ fn frames(me: &Shared) {
                     return;
                 }
                 if let Some(k) = s.next() {
+                    if std::mem::replace(&mut turn, s.turn) != s.turn {
+                        slot = None;
+                    }
                     break k;
                 }
-                s = me.wake.wait(s).unwrap();
+                let (g, t) = me.wake.wait_timeout(s, REST).unwrap();
+                s = g;
+                if t.timed_out() {
+                    slot = None;
+                }
             }
         };
         let t = std::time::Instant::now();
+        let old = stamp(&k.0);
         let r = read(&mut slot, &k);
         // 確かめ用: 読むのに掛かった時間を書く
         if std::env::var_os("LEMONTEAVIDEO_DEBUG_PREVIEW").is_some() {
@@ -289,6 +367,7 @@ fn frames(me: &Shared) {
         }
         let mut s = me.state.lock().unwrap();
         let now = s.clock;
+        s.files.insert(k.0.clone(), old);
         match r {
             Some(v) => {
                 s.held += bytes(&v);
@@ -305,7 +384,7 @@ fn frames(me: &Shared) {
 fn thumbs(me: &Shared) {
     lemonteavideo_media::cpu::place_thread(lemonteavideo_media::cpu::Work::Background);
     lemonteavideo_media::hw::quick_start_thread();
-    let mut slot = None;
+    let (mut slot, mut turn): (Option<Open>, u64) = (None, 0);
     loop {
         let k = {
             let mut s = me.state.lock().unwrap();
@@ -315,18 +394,26 @@ fn thumbs(me: &Shared) {
                 }
                 // 新しく頼まれたもの（今見えている所）から
                 if let Some(k) = s.ask.pop() {
+                    if std::mem::replace(&mut turn, s.turn) != s.turn {
+                        slot = None;
+                    }
                     break k;
                 }
-                s = me.wake.wait(s).unwrap();
+                let (g, t) = me.wake.wait_timeout(s, REST).unwrap();
+                s = g;
+                if t.timed_out() {
+                    slot = None;
+                }
             }
         };
         let t = k.1 as f64 / 1000.0;
+        let old = stamp(&k.0);
         // 頼んだ時刻を過ぎる手前のコマ
         let f = take(&mut slot, &k.0, THUMB, t).then(|| {
             let o = slot.as_mut()?;
-            let mut f = o.next()?;
+            let Some(mut f) = o.next() else { return o.last(t) };
             while f.pts_secs < t - 1e-3 {
-                let n = o.next()?;
+                let Some(n) = o.next() else { break };
                 if n.pts_secs > t + 1e-3 {
                     o.left = Some(n);
                     break;
@@ -337,6 +424,7 @@ fn thumbs(me: &Shared) {
         });
         let mut s = me.state.lock().unwrap();
         let now = s.clock;
+        s.files.insert(k.0.clone(), old);
         s.small.insert(k, (f.flatten().map(Arc::new), now));
         if s.small.len() > THUMBS {
             let mut v: Vec<u64> = s.small.values().map(|x| x.1).collect();
@@ -453,7 +541,7 @@ mod tests {
         let at = [secs * 0.6, 0.0, secs * 0.3, secs * 0.3 + 0.7];
         r.want("a", at.iter().flat_map(|t| Key::span(&path, *t, t + 0.2)).collect());
         for t in at {
-            let f = wait(|| r.frame(&path, t));
+            let f = wait(|| r.frame(&path, t, 0.0));
             let f = &f.0[f.1];
             assert!(f.pts_secs <= t + 1e-3 && f.pts_secs > t - 0.08 || t == 0.0 && f.pts_secs < 0.1, "{t}: {}", f.pts_secs);
             assert!(f.width <= SIZE.0 && f.height <= SIZE.1 && f.data.len() == OutFormat::Yuv420p.frame_bytes(f.width, f.height));
@@ -466,9 +554,57 @@ mod tests {
         let none: Arc<str> = "Z:/ない.mp4".into();
         r.want("b", Key::span(&none, 0.0, 0.1).collect());
         wait(|| r.failed(&none, 0.0).then_some(()));
-        assert!(r.frame(&none, 0.0).is_none());
+        assert!(r.frame(&none, 0.0, 0.0).is_none());
         assert_eq!(Key::span(&path, 0.4, 1.0).map(|k| k.1).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(Key::span(&path, 1.0, 1.0).map(|k| k.1).collect::<Vec<_>>(), [2]);
+    }
+
+    /// 縦に撮った動画は立てて、映像が先に終わる動画は最後のコマで、60 fps の動画は場面の中のコマだけを出す。書き換えたら、読み直す
+    #[test]
+    fn odd_files_are_shown_as_they_should_be() {
+        let ff = lemonteavideo_media::ffmpeg_exe::find();
+        let d = std::env::temp_dir().join(format!("ltv-reel-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let make = |name: &str, args: &[&str]| -> Arc<str> {
+            let p = d.join(name);
+            assert!(std::process::Command::new(&ff).args(["-v", "error", "-y"]).args(args).arg(&p).status().unwrap().success(), "{name}");
+            p.to_string_lossy().into()
+        };
+        // 上が赤・下が青の、60 fps で 1 秒の映像と、3 秒の音声
+        let film = ["-f", "lavfi", "-i", "color=red:s=320x90:r=60:d=1,format=yuv420p,pad=320:180:0:0:blue", "-f", "lavfi", "-i", "sine=440:d=3", "-c:v", "mpeg4", "-q:v", "2", "-g", "30", "-c:a", "aac"];
+        let plain = make("a.mp4", &film);
+        let tall = make("tall.mp4", &["-display_rotation", "90", "-i", &plain, "-c", "copy"]);
+        let r = Reels::new(&egui::Context::default());
+        let get = |p: &Arc<str>, t: f64, from: f64| {
+            r.want("a", Key::span(p, t, t + 0.01).collect());
+            let f = wait(|| r.frame(p, t, from));
+            let f = &f.0[f.1];
+            (f.width, f.height, f.pts_secs)
+        };
+        let f = get(&plain, 0.2, 0.0);
+        assert!(f.0 > f.1 && (f.2 - 0.2).abs() < 0.04, "{f:?}");
+        let f = get(&tall, 0.2, 0.0);
+        assert!(f.1 > f.0, "{f:?}");
+        // 音声だけが続く所
+        for t in [1.2, 2.6] {
+            let f = get(&plain, t, 0.9);
+            assert!(f.2 > 0.9 && f.2 <= 1.0, "{t}: {f:?}");
+            assert!(wait(|| r.small(&plain, t)).pts_secs > 0.9);
+        }
+        // どのコマから始まる場面でも、その前のコマは出さない
+        for k in 6..18 {
+            let from = k as f64 / 60.0;
+            assert!(get(&plain, from, from).2 > from - 2e-3, "{k}");
+        }
+        // 書き換えると、新しい方が出る
+        std::thread::sleep(Duration::from_millis(20));
+        let small = make("b.mp4", &["-f", "lavfi", "-i", "testsrc=s=160x160:r=30:d=1", "-c:v", "mpeg4"]);
+        wait(|| std::fs::copy(&*small, &*plain).ok());
+        r.refresh();
+        r.want("a", Key::span(&plain, 0.2, 0.21).collect());
+        wait(|| r.frame(&plain, 0.2, 0.0).filter(|f| f.0[f.1].width == f.0[f.1].height).map(|_| ()));
+        drop(r);
+        wait(|| std::fs::remove_dir_all(&d).ok());
     }
 
     /// 持っておく量を超えたら、使っていないものから捨てる

@@ -1041,7 +1041,7 @@ impl Look {
         let mut want: Vec<Part> = Part::span(&path, t, t + 0.6).collect();
         want.extend(more.into_iter().flat_map(|(a, b)| Part::span(&path, a, b).collect::<Vec<_>>()).filter(|k| !want.contains(k)).collect::<Vec<_>>());
         reels.want("slicer", want);
-        if let Some(f) = reels.frame(&path, t) {
+        if let Some(f) = reels.frame(&path, t, picked.filter(|s| s.media == m.id && t >= s.from).map_or(0.0, |s| s.from)) {
             self.screen.show(ui.ctx(), &f, reel::matrix(m));
         }
         if reels.failed(&path, t) {
