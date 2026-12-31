@@ -5709,7 +5709,7 @@
   "選ぶ (V): 何もない所からドラッグすると、囲んで選ぶ": "Select (V): drag from an empty spot to select everything inside the frame",
   "消す (E): なぞった音符を消す": "Erase (E): erases the notes you drag over",
   "そろえる": "Quantize",
-  "始まりを、上の「合わせる」の間隔に近づけます (選んでいなければ全部)": "Moves the starts toward the \"Snap\" grid above (all notes when nothing is selected)",
+  "始まりを、上の「合わせる」の間隔 (自動なら 1/16) に近づけます (選んでいなければ全部)": "Moves the starts toward the \"Snap\" grid above (1/16 when it is automatic). All notes when nothing is selected",
   "ぴったり (Q)": "Exactly (Q)",
   "長さもそろえる": "Quantize the lengths too",
   "1 オクターブ上へ (Shift+↑)": "Up one octave (Shift+↑)",
@@ -6810,5 +6810,8 @@
   "ドライバーが受け付けない値です": "The driver does not accept this value",
   "機器が動いていません": "The device is not running",
   "理由は分かりません": "The reason is unknown",
-  "ASIO のドライバーで鳴らすプログラム (asio フォルダ) だけは、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。": "Only the program that plays through ASIO drivers (the asio folder) is under GPL 3.0. Its source code and the full license text are in that folder."
+  "ASIO のドライバーで鳴らすプログラム (asio フォルダ) だけは、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。": "Only the program that plays through ASIO drivers (the asio folder) is under GPL 3.0. Its source code and the full license text are in that folder.",
+  "途中までしか写せませんでした": "Only part of the file could be copied",
+  "フォントを指定しない (その PC の標準のフォント)": "Do not specify a font (the standard font of each PC)",
+  "再生位置が、開いているクリップより後ろです。クリップの中に置いてください": "The playhead is past the open clip. Place it inside the clip"
 }

@@ -292,6 +292,8 @@ pub struct View {
     pub smooth: f32,
     /// ピアノロールのドラッグを始めたときの、クリップの長さ
     pub roll_len: Tick,
+    /// そのとき隠れていた音符（`roll::hidden`）
+    pub roll_hidden: Vec<(u32, Tick)>,
     /// 次に描く音符の長さと強さ（最後に触ったものに合わせる）
     pub last_len: Tick,
     pub last_vel: u8,
@@ -313,8 +315,8 @@ pub struct View {
     pub touch: Option<(String, u8, Instant)>,
     /// 音を切らずに進めた先（`Cx::nudge`）
     pub nudged: Option<f64>,
-    /// ピアノロールが追いかけた `nudged`
-    pub nudge_seen: Option<f64>,
+    /// ステップ入力で進んだ（ピアノロールが追いかけたら、false に戻す）
+    pub stepped: bool,
     /// 1 音ずつに分けるように頼んだクリップ
     pub sing_ask: Option<String>,
     pub compose: crate::compose::Compose,
@@ -401,6 +403,7 @@ impl Default for View {
             grab: None,
             smooth: crate::setting(SMOOTH, |v| v.as_f64()).map_or(crate::curve::SMOOTH, |v| v.clamp(0.0, 100.0) as f32),
             roll_len: 0,
+            roll_hidden: vec![],
             last_len: TICKS,
             last_vel: 100,
             cursor: 0.0,
@@ -413,7 +416,7 @@ impl Default for View {
             roll_fit: None,
             touch: None,
             nudged: None,
-            nudge_seen: None,
+            stepped: false,
             sing_ask: None,
             compose: Default::default(),
             transpose: Default::default(),

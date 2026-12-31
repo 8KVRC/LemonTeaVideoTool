@@ -190,8 +190,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
     // 弾いて録っている間は、クリップの終わりを越えても追いかけて、弾いた鍵が見えるようにする
     let taking = cx.view.rec.live.as_ref().is_some_and(|l| l.notes && l.track == track.id);
     // ステップ入力で進んだときも
-    let stepped = cx.view.nudged.is_some() && cx.view.nudged != cx.view.nudge_seen;
-    cx.view.nudge_seen = cx.view.nudged;
+    let stepped = std::mem::take(&mut cx.view.stepped);
     if taking || stepped {
         let x = cx.view.roll.x(now);
         if !(0.0..grid_r.width() * 0.96).contains(&x) {
@@ -313,7 +312,7 @@ fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Cl
         ui.separator();
         snap_picker(ui, "roll-snap", &mut cx.view.roll_snap);
         ui.menu_button(tr!("そろえる"), |ui| {
-            ui.label(egui::RichText::new(tr!("始まりを、上の「合わせる」の間隔に近づけます (選んでいなければ全部)")).small().weak());
+            ui.label(egui::RichText::new(tr!("始まりを、上の「合わせる」の間隔 (自動なら 1/16) に近づけます (選んでいなければ全部)")).small().weak());
             for (k, t) in [(1.0, tr!("ぴったり (Q)")), (0.75, "75%"), (0.5, "50%")] {
                 if ui.button(t).clicked() {
                     quantize(cx, map, k, false);
@@ -383,6 +382,24 @@ pub fn targets(cx: &Cx) -> Option<(String, Tick, Vec<Note>)> {
 
 pub fn quantize(cx: &mut Cx, map: &TimeMap, strength: f64, lengths: bool) {
     let Some((clip, at, v)) = targets(cx) else { return };
+    let song = cx.doc.song().clone();
+    let Some((track, c)) = song.tracks.iter().find_map(|t| Some((t, t.clips.iter().find(|c| c.id == clip)?))) else { return };
+    let Some(n) = c.as_notes() else { return };
+    // 終わりの手前の音は、そろえると、鳴らない所（クリップの終わりちょうど）に来ることがある。
+    // くり返すもの（くり返しの範囲で録ったものも）なら、頭の音。くり返しの範囲の頭が、このクリップにないなら、そのまま。ほかは次の小節の頭の音なので、クリップを伸ばす
+    enum Over {
+        /// くり返しの頭（クリップの中の位置）と長さ
+        Head(Tick, Tick),
+        Stay,
+        Grow,
+    }
+    let over = match (n.cycle.filter(|k| *k > 0), cx.view.cycle.filter(|r| cx.view.cycle_on && r.1 == c.end(map))) {
+        (Some(k), _) => Over::Head(0, k),
+        (None, Some(r)) if r.0 >= c.at && r.1 > r.0 => Over::Head(r.0 - c.at, r.1 - r.0),
+        (None, Some(_)) => Over::Stay,
+        (None, None) => Over::Grow,
+    };
+    let (last, mut end) = (n.cycle.unwrap_or(n.len), 0);
     let set = v
         .iter()
         .map(|x| {
@@ -391,10 +408,20 @@ pub fn quantize(cx: &mut Cx, map: &TimeMap, strength: f64, lengths: bool) {
             let step = if cx.view.roll_snap == crate::view::Snap::Auto { TICKS / 4 } else { cx.view.roll_snap.step(&cx.view.roll, map, t) };
             let to = t as f64 + (snap(map, t as f64, step) - t) as f64 * strength;
             let len = if lengths { ((x.len as f64 / step as f64).round() as Tick).max(1) * step } else { x.len };
-            NoteChange { id: x.id, at: Some((to.round() as Tick - at).max(0)), len: Some(len), ..Default::default() }
+            let mut to = (to.round() as Tick - at).max(0);
+            if x.at < last && to >= last {
+                match over {
+                    Over::Head(a, k) => to = a + (to - a) % k,
+                    Over::Stay => to = x.at,
+                    Over::Grow => end = end.max(to + len),
+                }
+            }
+            NoteChange { id: x.id, at: Some(to), len: Some(len), ..Default::default() }
         })
         .collect();
-    cx.doc.apply(Op::EditNotes { clip, add: vec![], set, remove: vec![] });
+    let mut ops = vec![Op::EditNotes { clip: clip.clone(), add: vec![], set, remove: vec![] }];
+    ops.extend(grow(c, n, n.len, room(track, c, n, map), map, end));
+    cx.doc.apply_all(ops);
 }
 
 /// 高さ（半音）と時刻をずらす
@@ -607,13 +634,28 @@ pub fn key_side(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, p: &Place, track: &
     }
 }
 
-/// クリップの終わりを越えたら、その小節の終わりまで伸ばす。`len` は、今のクリップの長さ（ドラッグの間は、始めたときの長さ）
-pub fn grow(clip: &Clip, n: &NotesClip, len: Tick, map: &TimeMap, end: Tick) -> Option<Op> {
+/// 縮めて隠した音符の、番号と位置（クリップの中）
+pub fn hidden(n: &NotesClip) -> Vec<(u32, Tick)> {
+    n.list.iter().filter(|x| x.at >= n.len).map(|x| (x.id, x.at)).collect()
+}
+
+/// 隠した音符 `v` のうち、いちばん前（なければ `Tick::MAX`）。`moving` は、今動かしている音符か
+pub fn nearest(v: &[(u32, Tick)], moving: impl Fn(u32) -> bool) -> Tick {
+    v.iter().filter(|x| !moving(x.0)).map(|x| x.1).min().unwrap_or(Tick::MAX)
+}
+
+/// 小節の終わりまで伸ばすときに、越えないようにする所（クリップの中の位置）: 隠した音符と、後ろのクリップ
+pub fn room(track: &Track, clip: &Clip, n: &NotesClip, map: &TimeMap) -> Tick {
+    let next = track.clips.iter().map(|c| c.at).filter(|t| *t >= clip.end(map)).min();
+    nearest(&hidden(n), |_| false).min(next.map_or(Tick::MAX, |t| t - clip.at))
+}
+
+/// クリップの終わりを越えたら、その小節の終わりまで伸ばす。`len` は、今のクリップの長さ（ドラッグの間は、始めたときの長さ）。
+/// `room` は越えない所（隠した音符が、また鳴り出さないように。置いた音符の終わりまでは、いつも伸ばす）
+pub fn grow(clip: &Clip, n: &NotesClip, len: Tick, room: Tick, map: &TimeMap, end: Tick) -> Option<Op> {
     (n.cycle.is_none() && end > len).then(|| {
         let (a, b) = map.bar_of(clip.at + end);
-        // （縮めて隠した音符が、また鳴り出さないように、その手前まで）
-        let hidden = n.list.iter().map(|x| x.at).filter(|at| *at >= n.len).min().map_or(Tick::MAX, |t| clip.at + t);
-        let to = if a == clip.at + end { a } else { b }.min(hidden.max(clip.at + end));
+        let to = if a == clip.at + end { a } else { b }.min(clip.at.saturating_add(room.max(end)));
         Op::SetClips { clips: vec![ClipChange { id: clip.id.clone(), len: Some(to - clip.at), ..Default::default() }] }
     })
 }
@@ -653,7 +695,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
     let next_id = n.last_id() + 1;
     if pressed && r.hovered() && r.contains_pointer() {
         let multi = mods.shift || mods.command;
-        cx.view.roll_len = n.len;
+        (cx.view.roll_len, cx.view.roll_hidden) = (n.len, hidden(n));
         cx.view.roll_drag = match (cx.view.tool, over) {
             (Tool::Erase, _) => RollDrag::EraseNotes(vec![]),
             (_, Some((i, _))) if multi && !mods.alt => {
@@ -709,7 +751,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
                 } else {
                     ops.push(edit(vec![], from.iter().map(|x| NoteChange { id: x.id, at: Some(to(x).0), key: Some(to(x).1), ..Default::default() }).collect(), vec![]));
                 }
-                ops.extend(grow(clip, n, cx.view.roll_len, map, end));
+                ops.extend(grow(clip, n, cx.view.roll_len, nearest(&cx.view.roll_hidden, |id| !*copy && from.iter().any(|x| x.id == id)), map, end));
                 cx.doc.live("notes-move", ops);
                 let now = to(&x).1;
                 if down && cx.view.touch.as_ref().is_none_or(|t| t.1 != now) && n.list.iter().find(|y| y.id == *note).is_none_or(|y| y.key != now) {
@@ -742,7 +784,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
                     cx.view.last_len = if *left { (x.len - d).max(least) } else { (x.len + d).max(least) };
                     let end = from.iter().map(|x| x.at + x.len + if *left { 0 } else { d }).max().unwrap_or(0);
                     let mut ops = vec![edit(vec![], set, vec![])];
-                    ops.extend(grow(clip, n, cx.view.roll_len, map, end));
+                    ops.extend(grow(clip, n, cx.view.roll_len, nearest(&cx.view.roll_hidden, |id| from.iter().any(|x| x.id == id)), map, end));
                     cx.doc.live("notes-length", ops);
                 }
             }
@@ -756,7 +798,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
             // 同じドラッグの中では、毎回同じ番号になる（始めたときの曲から作り直すので）
             let id = if cx.doc.notes.len() == 1 { *cx.doc.notes.first().unwrap() } else { x.id };
             let mut ops = vec![edit(vec![Note { id, ..x }], vec![], vec![])];
-            ops.extend(grow(clip, n, cx.view.roll_len, map, *start - clip.at + len));
+            ops.extend(grow(clip, n, cx.view.roll_len, nearest(&cx.view.roll_hidden, |_| false), map, *start - clip.at + len));
             if cx.doc.live("notes-new", ops).is_some() {
                 cx.doc.notes = [id].into();
             }
@@ -800,7 +842,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
         let s = snap_down(map, t, step);
         let x = Note { id: next_id, ..Note::new(s - clip.at, cx.view.last_len.max(1), p.key(at.y), cx.view.last_vel) };
         let mut ops = vec![edit(vec![x.clone()], vec![], vec![])];
-        ops.extend(grow(clip, n, n.len, map, x.at + x.len));
+        ops.extend(grow(clip, n, n.len, nearest(&hidden(n), |_| false), map, x.at + x.len));
         cx.doc.apply_all(ops);
         cx.doc.notes = [next_id].into();
     }
@@ -915,7 +957,7 @@ fn put(cx: &mut Cx, c: &Clip, n: &NotesClip, map: &TimeMap, at: Tick) {
     let end = add.iter().map(|x| x.at + x.len).max().unwrap_or(0);
     let ids = add.iter().map(|x| x.id).collect();
     let mut ops = vec![Op::EditNotes { clip: c.id.clone(), add, set: vec![], remove: vec![] }];
-    ops.extend(grow(c, n, n.len, map, end));
+    ops.extend(grow(c, n, n.len, nearest(&hidden(n), |_| false), map, end));
     if cx.doc.apply_all(ops).is_some() {
         cx.doc.notes = ids;
     }

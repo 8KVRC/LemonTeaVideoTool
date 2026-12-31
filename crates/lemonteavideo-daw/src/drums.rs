@@ -83,6 +83,12 @@ pub fn rows(cx: &Cx, n: &NotesClip) -> Vec<u8> {
     }
 }
 
+/// 曲の `at` に置く、`key` の音の長さ。スライスは、終わりまで鳴る長さに（次に同じスライスを鳴らすと、前の音は止まる）。ほかは `usual`
+pub fn hit(track: &Track, map: &TimeMap, at: Tick, key: u8, usual: Tick) -> Tick {
+    let secs = track.slicer().and_then(|p| p.at(key).next()).map(|s| s.secs);
+    secs.map_or(usual, |s| (map.tick(map.secs(at as f64) + s).round() as Tick - at).max(1))
+}
+
 /// マスの幅。「合わせる」が自動なら、16 分音符
 pub fn step(cx: &Cx, map: &TimeMap, at: Tick) -> Tick {
     match cx.view.roll_snap {
@@ -402,7 +408,7 @@ pub fn input(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, track: &Track, clip:
         if how != How::Erase {
             cx.touch(&track.id, key, vel);
         }
-        cx.view.roll_len = n.len;
+        (cx.view.roll_len, cx.view.roll_hidden) = (n.len, roll::hidden(n));
         cx.doc.notes.clear();
         cx.view.roll_drag = RollDrag::Cells(Cells { key, how, vel, x: at.x, from: c, first: n.last_id() + 1, seen: vec![], add: vec![], set: vec![], gone: vec![] });
     }
@@ -422,12 +428,7 @@ pub fn input(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, track: &Track, clip:
         let here: Vec<u32> = of(d.key, c).map(|x| x.id).collect();
         match d.how {
             How::Put if here.is_empty() => {
-                // スライスは、終わりまで鳴る長さに（次に同じスライスを鳴らすと、前の音は止まる）
-                let secs = track.slicer().and_then(|p| p.at(d.key).next()).map(|s| s.secs);
-                let len = secs.map_or(p.cell.min(TICKS / 8), |s| {
-                    let at = clip.at + c;
-                    (map.tick(map.secs(at as f64) + s).round() as Tick - at).max(1)
-                });
+                let len = hit(track, map, clip.at + c, d.key, p.cell.min(TICKS / 8));
                 d.add.push(Note { id: d.first + d.add.len() as u32, ..Note::new(c, len, d.key, d.vel) });
                 changed = true;
             }
@@ -446,7 +447,7 @@ pub fn input(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, track: &Track, clip:
     if changed {
         let end = d.add.iter().map(|x| x.at + x.len).max().unwrap_or(0);
         let mut ops = vec![Op::EditNotes { clip: clip.id.clone(), add: d.add.clone(), set: d.set.clone(), remove: d.gone.clone() }];
-        ops.extend(roll::grow(clip, n, cx.view.roll_len, map, end));
+        ops.extend(roll::grow(clip, n, cx.view.roll_len, roll::nearest(&cx.view.roll_hidden, |_| false), map, end));
         cx.doc.live("cells", ops);
     }
     if down {

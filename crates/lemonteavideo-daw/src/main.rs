@@ -552,6 +552,7 @@ impl App {
         if self.midi_rec.on() && !self.midi_rec.stop(&mut self.cx) {
             return;
         }
+        self.midi_rec.done = false;
         match self.cx.doc.undo(redo) {
             Some(w) => self.cx.say(if redo { tf!("やり直しました: {w}") } else { tf!("取り消しました: {w}") }),
             None => self.cx.say(if redo { tr!("やり直すものがありません") } else { tr!("取り消すものがありません") }),
@@ -688,7 +689,8 @@ impl App {
                 (Key::B, false, _) => (self.cx.view.tool, self.cx.view.hand) = (Tool::Draw, Hand::Draw),
                 (Key::V, false, _) => (self.cx.view.tool, self.cx.view.hand) = (Tool::Select, Hand::Select),
                 (Key::E, false, _) => self.cx.view.tool = Tool::Erase,
-                (Key::Q, false, _) if roll => {
+                // （録り終わったあとは、並びの側に触っていても、選んである録った音符をそろえられる）
+                (Key::Q, false, _) if roll || self.cx.view.pane == Pane::Roll && !self.cx.doc.notes.is_empty() => {
                     let map = self.cx.doc.map();
                     roll::quantize(&mut self.cx, &map, 1.0, false);
                 }
@@ -1345,8 +1347,9 @@ impl eframe::App for App {
         self.midi.tick(ctx, &mut self.cx, self.midi_rec.on());
         self.cx.view.rec.hand = self.midi_track();
         self.midi_rec.tick(&mut self.cx);
-        if std::mem::take(&mut self.midi_rec.done) {
-            (self.focus, self.cx.view.pane) = (Focus::Roll, Pane::Roll);
+        if std::mem::take(&mut self.midi_rec.done) && self.cx.view.pane != Pane::Roll {
+            // （隠れている間は休んでいたステップ入力が、動き出さないように）
+            (self.cx.view.pane, self.cx.view.midi.step) = (Pane::Roll, false);
         }
         self.rec.tick(ctx, &mut self.cx);
         if self.checked.elapsed().as_secs_f32() > 1.0 {
