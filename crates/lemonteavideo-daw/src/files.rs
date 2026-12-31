@@ -181,17 +181,6 @@ fn dir() -> Option<PathBuf> {
     lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("song-autosave"))
 }
 
-fn lock(p: &Path) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(0);
-    }
-    o.open(p)
-}
-
 impl AutoSave {
     pub fn new(on: bool) -> AutoSave {
         let base = dir().filter(|_| on).and_then(|d| {
@@ -199,7 +188,7 @@ impl AutoSave {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             Some(d.join(format!("{}-{t}", std::process::id())))
         });
-        let l = base.as_ref().and_then(|b| lock(&b.with_extension("lock")).ok());
+        let l = base.as_ref().and_then(|b| lemonteavideo_core::io::lock_file(&b.with_extension("lock")).ok());
         AutoSave { round: Default::default(), base, _lock: l, seen: 0, at: Instant::now() }
     }
 
@@ -255,7 +244,7 @@ impl AutoSave {
             .map(|f| f.path())
             .filter(|p| ext(p) == "json" && p.with_extension(io::EXT).is_file())
             // 開いたままなら、ほかの窓が使っている
-            .filter(|p| lock(&p.with_extension("lock")).is_ok())
+            .filter(|p| lemonteavideo_core::io::lock_file(&p.with_extension("lock")).is_ok())
             .filter_map(|p| {
                 let j: Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
                 Some(Left { file: p.with_extension(io::EXT), name: j["name"].as_str().unwrap_or("").into(), path: j["path"].as_str().map(PathBuf::from) })

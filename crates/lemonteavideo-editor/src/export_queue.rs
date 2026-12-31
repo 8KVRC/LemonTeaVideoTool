@@ -362,14 +362,7 @@ fn lock_path() -> PathBuf {
 /// ほかから開けないようにロックのファイルを開く（キューの画面が開いている間持つ）
 pub fn open_lock() -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir())?;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
-    let f = o.open(lock_path())?;
-    #[cfg(not(windows))]
-    f.try_lock()?;
-    Ok(f)
+    lemonteavideo_core::io::lock_file(&lock_path())
 }
 
 /// キューの画面が開いているか

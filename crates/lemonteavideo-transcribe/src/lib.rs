@@ -196,10 +196,10 @@ unsafe extern "C" fn abort_if_set(p: *mut std::ffi::c_void) -> bool {
     unsafe { (*(p as *const std::sync::atomic::AtomicBool)).load(std::sync::atomic::Ordering::Relaxed) }
 }
 
-/// whisper.cpp に渡せるパス。whisper.cpp は 2 つ組みの UTF-16 になる文字（𠮷・絵文字など）のパスで C++ の例外を投げて
-/// アプリごと止まるので、そのときは 8.3 形式の名前にし、それもなければエラーにする
+/// whisper.cpp に渡せるパス。Windows の whisper.cpp は 2 つ組みの UTF-16 になる文字（𠮷・絵文字など）のパスで C++ の例外を投げて
+/// アプリごと止まるので、そのときは 8.3 形式の名前にし、それもなければエラーにする（ほかの OS では、UTF-8 のまま渡せる）
 fn whisper_path(p: &Path) -> Result<String> {
-    let ok = |s: &str| s.chars().all(|c| (c as u32) < 0x1_0000);
+    let ok = |s: &str| cfg!(not(windows)) || s.chars().all(|c| (c as u32) < 0x1_0000);
     let err = || TranscribeError::Model(p.display().to_string(), tr!("モデルの場所に、文字起こしで使えない文字 (絵文字など) があります。環境変数 LEMONTEAVIDEO_MODELS で別のフォルダを指定してください").into());
     let s = p.to_str().ok_or_else(err)?;
     if ok(s) {

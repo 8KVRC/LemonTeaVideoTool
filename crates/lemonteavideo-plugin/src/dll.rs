@@ -105,6 +105,11 @@ fn sym_raw(h: usize, name: &str) -> Option<*const c_void> {
     (!p.is_null()).then_some(p as *const c_void)
 }
 
+/// この OS での DLL のファイル名（`ltv_samples` → `ltv_samples.dll`・`libltv_samples.so`・`libltv_samples.dylib`）
+pub fn file_name(lib: &str) -> String {
+    format!("{}{lib}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
+}
+
 /// プラグインの場所から、実際に読み込むファイル。フォルダの形（バンドル）なら、その中の、この OS のもの:
 /// VST3 は `Contents/x86_64-win/名前.vst3`・`Contents/x86_64-linux/名前.so`・`Contents/MacOS/名前`。macOS の CLAP も `Contents/MacOS/名前`
 pub fn binary(p: &Path) -> PathBuf {

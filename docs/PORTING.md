@@ -68,6 +68,25 @@ cargo test --workspace --no-default-features
 8. OS の機能を呼ぶための部品は、Windows は `windows-sys`・`windows`、Linux と macOS は `libc` を使っています。ほかの部品を足すときは、
    使う OS だけの依存にし (`[target.'cfg(…)'.dependencies]`)、`crates/lemonteavideo-ui/src/credits.rs` の一覧にも足す
 
+## もうある部品
+
+OS ごとの違いは、次の部品の中に入れてあります。同じことをするときは、これを使ってください (OS の機能やコマンドを、その場で呼ばない)。
+
+| したいこと | 部品 |
+|---|---|
+| 設定・作業用のデータの場所、同梱のフォントの場所 | `lemonteavideo_core::dirs` |
+| ビデオ・ミュージック・ドキュメントの場所、ドライブの空き | `lemonteavideo_media::folders` |
+| 今の日時 (現地の時刻)、世界標準時との差 | `lemonteavideo_media::clock` |
+| ffmpeg の実行ファイル (名前・探し方) | `lemonteavideo_media::ffmpeg_exe` |
+| 子のプロセスを、別のスレッドから止める・アプリと一緒に終わらせる | `lemonteavideo_media::child` |
+| 書き出しの間、スリープを止める | `lemonteavideo_media::awake` |
+| ほかから開けないロックのファイル | `lemonteavideo_core::io::lock_file` |
+| ほかのプロセスが動いているか・いつ始まったか | `lemonteavideo_link::process` |
+| フォルダを開く・ファイルの場所を開く・ごみ箱へ移す | `lemonteavideo_ui::os_shell` |
+| 同じフォルダの別のアプリを開く | `lemonteavideo_ui::launch_sibling` |
+| 文字のフォントを名前で探す | `lemonteavideo_render::fonts::locate` |
+| プラグインのファイル (DLL・.so・.dylib) を読む | `lemonteavideo_plugin::dll` |
+
 ## 機能ごとの今の状態
 
 記号: ○ 動く (自動の試験で確かめている) / △ 代わりの動き・一部だけ / × まだ / ― いらない
@@ -94,14 +113,14 @@ cargo test --workspace --no-default-features
 | キーの割り当て | ○ | △ | 操作は Command キーで動く (egui の `Modifiers::command`)。画面の文は「Ctrl+S」のままなので、macOS では「⌘S」と出したい。`Modifiers::ctrl` を直に見ている所が数か所ある (`keyframe_ui.rs`・`timeline_ui.rs`・`transform_ui.rs`) |
 | 別窓 (ダイアログ・パネル) | △ | △ | `editor/src/dialog_win.rs`。Windows では、ダイアログの持ち主をメインの窓にして、いつも前に出している。ほかの OS では、後ろに隠れることがある。Wayland では、窓の位置を読むことも決めることもできない (覚えた位置に出す・窓から窓へ運ぶ操作が動かない) |
 | OS に聞くマウスの位置 | △ | △ | `ui/src/os_pointer.rs`。ほかのアプリからファイルを運んでくる間、窓にポインターの動きが届かないときに使う。ない OS では egui の位置で代わりにする |
-| ペン (筆圧) | × | × | winit が筆圧を渡すかどうかから確かめる。受ける側は `Event::Touch::force` (ARCHITECTURE.md の「ペン」)。`editor/src/draw/pen.rs` は Windows の合図を消すだけで、ほかの OS では要らない |
+| ペン (筆圧) | × | × | マウスと同じ描き方はできる。今使っている winit 0.30 は、Linux (X11) と macOS では筆圧を渡さない (`Touch::force` がいつも空)。winit の側が先に要る。受ける側は ARCHITECTURE.md の「ペン」。`editor/src/draw/pen.rs` は Windows の合図を消すだけで、ほかの OS では要らない |
 | フォルダを開く・ファイルの場所を開く・ごみ箱へ移す | △ | △ | `ui/src/os_shell.rs`。書いてあるが、実機では確かめていない (`xdg-open`・`gio trash` / `open`・Finder) |
 | 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く |
 | スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit`、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
-| ログアウトのときの自動保存 | × | × | `editor/src/session_end.rs`。Linux は SIGTERM を受けて `write_now` を呼ぶ。macOS は winit が終わりの知らせをどう渡すかから |
+| ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM) を受けて書く。macOS のログアウトは、合図の前に、アプリを終わらせる頼み (Apple イベント) が来るので、winit がそれをどう渡すかを確かめる |
 | 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
-| 子のプロセスを一緒に終わらせる | × | × | `media/src/child.rs` の `tie`。下の「子のプロセス」 |
+| 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
 
 ### 3. 速さと、GPU の細かい所 (なくても使える)
@@ -160,15 +179,18 @@ CUDA・DirectX 12・Vulkan の 3 つです。
 
 ### 子のプロセス
 
-ffmpeg などは、アプリが落ちたときに残さないようにしたいものです。Windows は、親が終わると中のプロセスも終わる「ジョブ」に入れています。
+ffmpeg などは、アプリが終わったあとに残さないようにします。Windows は、親が終わると中のプロセスも終わる「ジョブ」に入れています。Linux と macOS は、
+アプリが終わるときに (`atexit`) 止めます。
 
+- アプリが**落ちた**ときは、まだ残ります。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わるので、最後まで動くのは、ファイルから
+  ファイルへ写すものだけです
 - Linux の `prctl(PR_SET_PDEATHSIG)` は、親の**スレッド**が終わったときに効きます。作業用のスレッドから起動しているので、そのまま使うと、
   途中で ffmpeg が止まります
-- 今は何もしていません。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わります。ファイルからファイルへ写すものだけが、最後まで動きます
 
 ### プラグインの画面
 
-- CLAP と VST3 の画面は、窓に貼り付ける形です。Linux は X11 (`x11` / `X11EmbedWindowID`)、macOS は `NSView` です
+- CLAP と VST3 の画面は、ホストの窓に貼り付ける形です。Linux は X11 の窓 (CLAP の `x11`・VST3 の `X11EmbedWindowID`)、macOS は NSView (CLAP の `cocoa`・
+  VST3 の `NSView`) を渡します
 - Windows では、プラグインの「メインのスレッド」を専用に 1 本作っています (`plugin/src/live/desk.rs`)。**macOS の画面は、プロセスの最初のスレッドでしか
   扱えません。** そこは winit が使っているので、`desk` の仕事を winit のスレッドで回す作りに変える必要があります
 - Linux の VST3 は、ホストが `IRunLoop` (ファイルの見張りとタイマー) を渡す必要があります
@@ -182,6 +204,7 @@ ffmpeg などは、アプリが落ちたときに残さないようにしたい�
 - パッケージの形 (Linux: AppImage・Flatpak・tar / macOS: `.app` を入れた dmg)。同梱するものは、`scripts/package.ps1` を見ると分かります
   (FFmpeg・`fonts`・音色・ライセンスの文)
 - FFmpeg の LGPL ビルドの用意 (macOS は配られているものがないので、自分で作る。`--enable-gpl` と `--enable-nonfree` を付けない)
+- 同梱するライセンスの文 (`scripts/make_licenses.py` は、今は Windows の依存だけを集める。`TARGET`)
 - macOS の署名と公証 (Apple の開発者の登録が要る)
 
 ## 組み立ての、細かい話

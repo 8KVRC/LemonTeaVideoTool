@@ -454,6 +454,20 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// ロックのファイルを開く（なければ作る）。持っている間は、ほかのプロセスも、このプロセスの別の所も開けない。使っているプロセスが
+/// 終わったかを調べるのにも使う（落ちても、OS が放す）
+pub fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    let f = o.open(path)?;
+    // Windows のほかには「ほかから開けない開き方」がないので、ロックを掛ける
+    #[cfg(not(windows))]
+    f.try_lock()?;
+    Ok(f)
+}
+
 /// ファイル `path` を、別のファイルで置き換えられるか（ほかのソフトが、消されない開き方で開いていないか）。なければ Ok。
 /// 長い書き出しの前に確かめる（終わってから失敗すると、全部がむだになる）
 pub fn replaceable(path: &Path) -> std::io::Result<()> {
@@ -811,7 +825,9 @@ pub fn find_spare_proxy(media_path: &Path, source_fx: Option<&str>) -> Option<Pa
 /// 同じフォルダに、拡張子だけ違う同じ名前の動画があるか（a.mov と a.mp4）
 fn has_twin(media_path: &Path) -> bool {
     let own = media_path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    PROXY_READ_EXTS.iter().any(|e| *e != own && media_path.with_extension(e).is_file())
+    // 大文字と小文字を区別する OS では、カメラの付ける大文字の拡張子 (IMG_1.MP4) も見る
+    let there = |e: &str| media_path.with_extension(e).is_file() || cfg!(not(windows)) && media_path.with_extension(e.to_uppercase()).is_file();
+    PROXY_READ_EXTS.iter().any(|e| *e != own && there(e))
 }
 
 /// 規約の場所のプロキシの拡張子（探す順）。今作るのは .mkv、.mov・.mp4 は以前に作ったもの・ほかで作ったもの（作り直さずにそのまま使う）
@@ -950,6 +966,16 @@ pub fn missing_luts(p: &Project) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_lock_is_held_by_one() {
+        let p = std::env::temp_dir().join(format!("ltv-lock-{}", std::process::id()));
+        let a = lock_file(&p).unwrap();
+        assert!(lock_file(&p).is_err());
+        drop(a);
+        drop(lock_file(&p).unwrap());
+        std::fs::remove_file(&p).unwrap();
+    }
+
     /// Windows の絶対パスは、区切りだけを変えて持ち、元に戻せる。ほかのものは変えない
     #[test]
     fn windows_paths_turn_and_return() {
@@ -995,7 +1021,7 @@ mod tests {
         // アルファマットの名前
         assert_eq!(alpha_matte_path(Path::new("C:/a/rec 1.2.mov")), Path::new("C:/a/rec 1.2.alpha.mov"));
         let pair = |m: &str, v: &str| is_alpha_matte_of(Path::new(m), Path::new(v));
-        assert!(pair("C:/a/Rec.alpha.mov", "C:/a/rec.mov") && pair("C:\\a\\rec.ALPHA.mp4", "c:/a/rec.flv"));
+        assert!(pair("C:/a/Rec.alpha.mov", "C:/a/rec.mov") && (cfg!(not(windows)) || pair("C:\\a\\rec.ALPHA.mp4", "c:/a/rec.flv")));
         assert!(!pair("C:/b/rec.alpha.mov", "C:/a/rec.mov") && !pair("C:/a/rec2.alpha.mov", "C:/a/rec.mov") && !pair("C:/a/rec.mov", "C:/a/rec.alpha.mov"));
         assert!(looks_like_proxy_file(Path::new("D:/別の場所/cam1_PROXY.mov")));
         assert!(!looks_like_proxy_file(Path::new("C:/a/Proxies/cam1.mov")));
@@ -1006,7 +1032,7 @@ mod tests {
     fn relative() {
         let r = relative_path(Path::new("C:/a/b/proj"), Path::new("C:/a/c/x.mov")).unwrap();
         assert_eq!(to_slash(r), "../../c/x.mov");
-        assert!(relative_path(Path::new("C:/a"), Path::new("D:/x.mov")).is_none());
+        assert!(cfg!(not(windows)) || relative_path(Path::new("C:/a"), Path::new("D:/x.mov")).is_none());
     }
 
     /// ファイル名だけのパスでも、プロジェクトのフォルダが分かり、素材の相対パスを作れる

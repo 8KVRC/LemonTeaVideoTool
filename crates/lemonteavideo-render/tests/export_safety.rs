@@ -75,7 +75,7 @@ fn refuses_media_and_missing_folder() {
     let len = std::fs::metadata(&own).unwrap().len();
     let (ed, s) = project(&own, TrackKind::Video);
     // 大文字と小文字・途中の「.」が違っても同じファイル
-    let same = d.0.join(".").join("OWN.mov");
+    let same = d.0.join(".").join(if d.0.join("OWN.mov").exists() { "OWN.mov" } else { "own.mov" });
     let e = run(&ed, &spec(&s, &same, FFV1)).unwrap_err();
     assert!(e.contains("素材と同じファイル"), "{e}");
     assert_eq!(std::fs::metadata(&own).unwrap().len(), len);

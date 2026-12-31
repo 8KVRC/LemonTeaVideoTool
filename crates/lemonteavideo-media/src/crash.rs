@@ -148,6 +148,10 @@ pub fn write_report(kind: &str, body: &str) -> Option<PathBuf> {
             let _ = writeln!(t, "  {f}");
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = writeln!(t, "\n呼び出しの流れ:\n{}", std::backtrace::Backtrace::force_capture());
+    }
     std::fs::write(&path, t).ok()?;
     Some(path)
 }

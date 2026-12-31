@@ -708,8 +708,8 @@ pub fn autotest_setup() -> Option<PathBuf> {
     std::fs::create_dir_all(&tmp).ok()?;
     let mut n = 0;
     let mut copied = Vec::new();
-    for (src, names) in [("lemonteavideo_plugin_testkit.dll", &["test_effects.clap", "test_effects.ofx"][..]), ("ltv_samples.dll", &["ltv_samples.ltvplugin"][..])] {
-        let s = dir.join(src);
+    for (src, names) in [("lemonteavideo_plugin_testkit", &["test_effects.clap", "test_effects.ofx"][..]), ("ltv_samples", &["ltv_samples.ltvplugin"][..])] {
+        let s = dir.join(lemonteavideo_plugin::dll::file_name(src));
         if s.is_file() {
             for name in names {
                 if std::fs::copy(&s, tmp.join(name)).is_ok() {

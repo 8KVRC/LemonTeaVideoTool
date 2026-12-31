@@ -38,20 +38,16 @@ impl Work {
     fn new() -> std::io::Result<Work> {
         let root = std::env::temp_dir().join("lemonteavideo-benchmark");
         std::fs::create_dir_all(&root)?;
-        // 動いているものは lock を開いたままなので消せない
+        // 動いているものは lock を開いたままなので、開けない
         for e in std::fs::read_dir(&root)?.flatten().map(|e| e.path()) {
             let lock = e.join("lock");
-            if lock.exists() && std::fs::remove_file(&lock).is_ok() {
+            if lock.exists() && lemonteavideo_core::io::lock_file(&lock).is_ok() {
                 let _ = std::fs::remove_dir_all(&e);
             }
         }
         let dir = root.join(std::process::id().to_string());
         std::fs::create_dir_all(&dir)?;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
-        let lock = o.open(dir.join("lock"))?;
+        let lock = lemonteavideo_core::io::lock_file(&dir.join("lock"))?;
         Ok(Work { dir, lock: Some(lock) })
     }
 }

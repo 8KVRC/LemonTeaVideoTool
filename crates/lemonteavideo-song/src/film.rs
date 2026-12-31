@@ -665,7 +665,8 @@ mod tests {
         let mut s = song(vec![(kit(), vec![Note::new(0, HALF, FIRST, 100), Note::new(TICKS, HALF, FIRST + 1, 100)])]);
         Arc::make_mut(&mut s.media[0]).path = "C:/v/a.mp4".into();
         let mut e = core::Editor::new(project());
-        e.project.media.push(media("m8", r"C:\v\a.mp4", film(1280, 720)));
+        // Windows のほかでは、どちらも `/` にして持っている（`core::io::from_windows_path`）
+        e.project.media.push(media("m8", if cfg!(windows) { r"C:\v\a.mp4" } else { "C:/v/a.mp4" }, film(1280, 720)));
         run(&mut e, &s);
         let id = e.project.song_film("m7").unwrap().id.clone();
         let of = |e: &core::Editor| e.project.sequence(&id).unwrap().tracks[0].clips.iter().map(|c| (c.source.clone(), c.transform.as_ref().map(|t| t.scale))).collect::<Vec<_>>();

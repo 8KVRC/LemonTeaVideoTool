@@ -75,12 +75,20 @@ fn stat(p: &Path) -> Stat {
     }
 }
 
-/// ファイルのあるドライブ（か共有フォルダ）の名前。相対のパスは空
+/// ファイルのあるドライブ（か共有フォルダ）の名前。相対のパスは空。Linux・macOS は、外のドライブや共有フォルダをつなぐ、決まりの場所
+/// （`/mnt/名前`・`/Volumes/名前`・`/media/人/名前`・`/run/media/人/名前`）ごと。ほかは空
 fn root_of(p: &Path) -> String {
-    match p.components().next() {
-        Some(Component::Prefix(x)) => x.as_os_str().to_string_lossy().to_lowercase(),
-        _ => String::new(),
+    if let Some(Component::Prefix(x)) = p.components().next() {
+        return x.as_os_str().to_string_lossy().to_lowercase();
     }
+    let parts: Vec<&str> = p.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    let deep = match parts[..] {
+        ["/", "mnt" | "Volumes", _, ..] => 3,
+        ["/", "media", _, _, ..] => 4,
+        ["/", "run", "media", _, _, ..] => 5,
+        _ => return String::new(),
+    };
+    parts[1..deep].join("/")
 }
 
 impl Cache {
@@ -233,8 +241,13 @@ mod tests {
     /// ドライブ・共有フォルダごとに分ける
     #[test]
     fn roots() {
-        assert_eq!(root_of(Path::new(r"C:\a\b.mp4")), "c:");
-        assert_eq!(root_of(Path::new(r"\\NAS\share\b.mp4")), r"\\nas\share");
-        assert_eq!(root_of(Path::new("b.mp4")), "");
+        let of = |p: &str| root_of(Path::new(p));
+        if cfg!(windows) {
+            assert_eq!((of(r"C:\a\b.mp4"), of(r"\\NAS\share\b.mp4")), ("c:".into(), r"\\nas\share".into()));
+        } else {
+            assert_eq!((of("/home/a/b.mp4"), of("/mnt/nas/a/b.mp4"), of("/media/a/usb/b.mp4")), ("".into(), "mnt/nas".into(), "media/a/usb".into()));
+            assert_eq!((of("/run/media/a/usb/b.mp4"), of("/Volumes/USB/b.mp4")), ("run/media/a/usb".into(), "Volumes/USB".into()));
+        }
+        assert_eq!(of("b.mp4"), "");
     }
 }

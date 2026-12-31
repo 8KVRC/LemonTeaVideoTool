@@ -1929,7 +1929,8 @@ mod tests {
         let rows = |img: &RgbaImage| (0..img.h).filter(|&y| { let p = at(img, y); p[3] == 255 && (p[0] > 40 || p[2] > 40) }).collect::<Vec<_>>();
         let whole = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(0.0, 0.0))).unwrap();
         let ys = rows(&whole);
-        let (top, bottom) = (at(&whole, ys[0]), at(&whole, *ys.last().unwrap()));
+        // いちばん端の行は、縁取りと混ざっていることがある
+        let (top, bottom) = (at(&whole, ys[1]), at(&whole, ys[ys.len() - 2]));
         assert!(top[0] > 150 && top[2] < 100 && bottom[2] > 150 && bottom[0] < 100, "{top:?} {bottom:?}");
         // 行ごと: 2 行目の上端は赤に近い
         let lines = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(1.0, 0.0))).unwrap();

@@ -23,9 +23,10 @@ fn vals(v: &[(&str, f64)]) -> BTreeMap<String, f64> {
 /// 試験用のプラグインの DLL（cargo が作ったもののうち一番新しいもの）
 fn testkit_dll() -> Option<PathBuf> {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
-    let mut c: Vec<PathBuf> = vec![target.join("lemonteavideo_plugin_testkit.dll"), target.join("deps").join("lemonteavideo_plugin_testkit.dll")];
+    let name = dll::file_name("lemonteavideo_plugin_testkit");
+    let mut c: Vec<PathBuf> = vec![target.join(&name), target.join("deps").join(&name)];
     if let Ok(rd) = std::fs::read_dir(target.join("build").join("lemonteavideo-plugin-testkit")) {
-        c.extend(rd.flatten().map(|e| e.path().join("out").join("lemonteavideo_plugin_testkit.dll")));
+        c.extend(rd.flatten().map(|e| e.path().join("out").join(&name)));
     }
     c.into_iter().filter(|p| p.is_file()).max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }

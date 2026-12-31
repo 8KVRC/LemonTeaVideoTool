@@ -1,6 +1,5 @@
 //! ARA2 のホスト（`live::ara`）: 試験用のプラグイン（VST3 と CLAP）で、クリップの音声と曲の情報を渡し、クリップごとの編集を受け取って、
 //! 取り消し・分ける・書き出し（別の置き場）でも同じ音になることを確かめる
-#![cfg(windows)]
 
 use lemonteavideo_core::{AraData, AraEdit, PluginEffect};
 use lemonteavideo_plugin::live::ara::*;

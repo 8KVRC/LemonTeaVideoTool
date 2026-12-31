@@ -56,11 +56,11 @@ fn finds_by_content_and_name() {
     let noinfo = t.put("素材/bgm.WAV", b"music");
     t.put("素材/readme.txt", b"x");
     let w = [
-        wanted(&t, "m1", r"D:\rec\1日目\cam1.mov", Some(b"camera one")),
-        wanted(&t, "m2", r"D:\rec\2日目\cam2.mov", Some(b"camera two!")),
-        wanted(&t, "m3", r"D:\rec\cam3.mov", Some(b"camera three")),
-        wanted(&t, "m4", r"D:\rec\BGM.wav", None),
-        wanted(&t, "m5", r"D:\rec\nothing.mov", Some(b"gone")),
+        wanted(&t, "m1", "D:/rec/1日目/cam1.mov", Some(b"camera one")),
+        wanted(&t, "m2", "D:/rec/2日目/cam2.mov", Some(b"camera two!")),
+        wanted(&t, "m3", "D:/rec/cam3.mov", Some(b"camera three")),
+        wanted(&t, "m4", "D:/rec/BGM.wav", None),
+        wanted(&t, "m5", "D:/rec/nothing.mov", Some(b"gone")),
     ];
     let p = Progress::default();
     let r: Vec<_> = search(&w, &t.0, &p).into_iter().map(|f| (f.media_id, f.path, f.same)).collect();
@@ -87,7 +87,7 @@ fn look_alikes_are_not_called_the_same() {
     let (vocal, chorus) = (stem(1), stem(2));
     let a = t.put("stems/01_chorus.wav", &chorus);
     let b = t.put("stems/02_vocal.wav", &vocal);
-    let w = [wanted(&t, "m1", r"D:\mix\vocal.wav", Some(&vocal)), wanted(&t, "m2", r"D:\mix\chorus.wav", Some(&chorus))];
+    let w = [wanted(&t, "m1", "D:/mix/vocal.wav", Some(&vocal)), wanted(&t, "m2", "D:/mix/chorus.wav", Some(&chorus))];
     let mut r = find(&w, &t.0);
     assert!(r.iter().all(|x| !x.2), "{r:?}");
     r.sort_by(|x, y| x.1.cmp(&y.1));
@@ -106,10 +106,10 @@ fn picks_the_closest_copy() {
     t.put("backup/day2/clip.mov", same);
     let near = t.put("backup/day1/clip.mov", same);
     t.put("clip.mov", same);
-    let w = [wanted(&t, "m1", r"D:\rec\day1\clip.mov", Some(same))];
+    let w = [wanted(&t, "m1", "D:/rec/day1/clip.mov", Some(same))];
     assert_eq!(find(&w, &t.0), vec![("m1".into(), near, true)]);
     // 前の場所の手がかりがなければ浅いもの
-    let w = [wanted(&t, "m1", r"D:\x\clip.mov", Some(same))];
+    let w = [wanted(&t, "m1", "D:/x/clip.mov", Some(same))];
     assert_eq!(find(&w, &t.0), vec![("m1".into(), t.0.join("clip.mov"), true)]);
 
     let t = Tmp::new("same-name");
@@ -130,7 +130,7 @@ fn does_not_follow_junctions() {
     let link = t.0.join("in").join("loop");
     let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&t.0).output().is_ok_and(|o| o.status.success());
     let p = Progress::default();
-    let r = search(&[wanted(&t, "m1", r"D:\clip.mov", Some(b"clip"))], &t.0, &p);
+    let r = search(&[wanted(&t, "m1", "D:/clip.mov", Some(b"clip"))], &t.0, &p);
     let folders = p.folders.load(Ordering::Relaxed);
     if ok {
         // リンクだけを消す（リンクの先は消さない）
@@ -176,8 +176,8 @@ fn relink(id: &str, path: &str, info: Option<MediaInfo>) -> Command {
 /// 映像と 2 本目の音声を置いたタイムライン
 fn project() -> (Editor, String, String) {
     let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
-    let px = ProxyRef { path: r"D:\rec\Proxies\cam1_Proxy.mkv".into(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None };
-    let m = ed.apply(Command::AddMedia { path: r"D:\rec\cam1.mov".into(), info: Some(info(Some(0), &[1, 2])), proxy: Some(px), fingerprint: None }).unwrap().created[0].clone();
+    let px = ProxyRef { path: "D:/rec/Proxies/cam1_Proxy.mkv".into(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None };
+    let m = ed.apply(Command::AddMedia { path: "D:/rec/cam1.mov".into(), info: Some(info(Some(0), &[1, 2])), proxy: Some(px), fingerprint: None }).unwrap().created[0].clone();
     let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
     for (kind, stream) in [(TrackKind::Video, None), (TrackKind::Audio, Some(2))] {
         let t = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind, name: "T".into() }).unwrap().created[0].clone();
@@ -209,7 +209,7 @@ fn moves_the_file_and_keeps_the_rest() {
     assert_eq!(ed.project.media, before.media);
     // 同じ場所なら、元に戻す履歴を増やさない
     let n = ed.revision;
-    assert!(ed.apply(relink(&m, r"D:\rec\cam1.mov", None)).unwrap().unchanged);
+    assert!(ed.apply(relink(&m, "D:/rec/cam1.mov", None)).unwrap().unchanged);
     assert_eq!(ed.revision, n);
     // プロキシを外す・替える
     ed.apply(Command::RelinkMedia { media_id: m.clone(), path: r"E:\b.mov".into(), info: None, fingerprint: None, proxy: None, clear_proxy: true }).unwrap();

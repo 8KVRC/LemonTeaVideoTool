@@ -728,7 +728,8 @@ mod tests {
         s.ui.start(&s.ctx.clone(), &d, &ids, new.clone());
         assert_eq!(s.wait(&mut d), (4, 3, 2));
         assert!(s.has(&tf!("{} 個の素材のうち、{found} 個が見つかりました", 4, found = 3)), "{:?}", s.texts);
-        for t in ["a.wav", r"1\a.wav", "別の名前.wav", tr!("中身も同じ"), tr!("中身が違います"), tr!("見つかりません")] {
+        let deep = Path::new("1").join("a.wav").display().to_string();
+        for t in ["a.wav", &deep, "別の名前.wav", tr!("中身も同じ"), tr!("中身が違います"), tr!("見つかりません")] {
             assert!(s.has(t), "「{t}」がない: {:?}", s.texts);
         }
         assert!(s.has(&tf!("長さ: {} → {}", "0:00:02.00", "0:00:05.00")));

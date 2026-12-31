@@ -1,6 +1,5 @@
 //! ARA2 のプラグインを、音声編集のエンジンで使う: クリップをまるごと渡して、音量・フェード・重なりが、そのまま鳴らすのと同じになること、
 //! 編集が曲に入り、書き出しでも同じ音になることを確かめる
-#![cfg(windows)]
 
 use lemonteavideo_core::PluginEffect;
 use lemonteavideo_plugin::{registry, vst3};

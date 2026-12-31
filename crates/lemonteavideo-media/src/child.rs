@@ -34,10 +34,27 @@ pub fn tie(child: &std::process::Child) {
     }
 }
 
-/// Windows のジョブにあたるものは、Linux・macOS にはない（アプリが落ちると、入力をファイルから読む ffmpeg は最後まで動く。
-/// 標準入力で受け取るものは、パイプが閉じて自分で終わる）。足すなら docs/PORTING.md の「子のプロセス」
-#[cfg(not(windows))]
-pub fn tie(_child: &std::process::Child) {}
+/// Windows のジョブにあたるものは、Linux・macOS にはないので、覚えておいて、このアプリが終わるときに止める。
+/// このアプリが落ちたときは止まらない（docs/PORTING.md の「子のプロセス」）
+#[cfg(unix)]
+pub fn tie(child: &std::process::Child) {
+    use std::sync::{Mutex, Once};
+    static KIDS: Mutex<Vec<Killer>> = Mutex::new(Vec::new());
+    static AT_EXIT: Once = Once::new();
+    extern "C" fn end() {
+        if let Ok(k) = KIDS.try_lock() {
+            k.iter().for_each(Killer::kill);
+        }
+    }
+    AT_EXIT.call_once(|| {
+        // SAFETY: end は、引数のない C の関数で、パニックしない
+        unsafe { libc::atexit(end) };
+    });
+    let mut k = KIDS.lock().unwrap_or_else(|e| e.into_inner());
+    // 終わりを受け取ったものは外す
+    k.retain(Killer::ours);
+    k.extend(Killer::new(child));
+}
 
 /// 起動した子のプロセスを、別のスレッドから止めるためのもの（`Child` を持っているスレッドが、書き込みや待ちで止まっていても効く）
 #[cfg(windows)]
@@ -66,14 +83,19 @@ impl Killer {
         child.id().try_into().ok().map(Killer)
     }
 
-    pub fn kill(&self) {
+    /// まだ自分の子か。`Child::wait` で終わりを受け取ったあとの番号は、ほかのプロセスが使っていることがある
+    fn ours(&self) -> bool {
         // SAFETY: info は書き込める siginfo_t。WNOWAIT なので、子の終わりは受け取らずに残る
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
-            // `Child::wait` で終わりを受け取ったあとの番号は、ほかのプロセスが使っていることがある。まだ自分の子のときだけ止める
-            if libc::waitid(libc::P_PID, self.0 as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 {
-                libc::kill(self.0, libc::SIGKILL);
-            }
+            libc::waitid(libc::P_PID, self.0 as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0
+        }
+    }
+
+    pub fn kill(&self) {
+        if self.ours() {
+            // SAFETY: 自分の子の番号に、終わらせる合図を送るだけ
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
         }
     }
 }
@@ -107,5 +129,38 @@ mod tests {
         }
         assert!(!c.wait().unwrap().success());
         k.kill();
+    }
+
+    /// アプリが終わると、入れた子も終わる。この試験のプログラムをもう 1 つ動かして、アプリの代わりにする
+    #[test]
+    fn a_tied_child_ends_with_the_app() {
+        const ROLE: &str = "LTV_TEST_TIED_CHILD";
+        // 放っておくと 60 秒動くもの
+        let long = || {
+            let mut c = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+            if cfg!(windows) { c.args(["-n", "60", "127.0.0.1"]) } else { c.arg("60") }.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            c
+        };
+        if std::env::var_os(ROLE).is_some() {
+            let c = long().spawn().unwrap();
+            tie(&c);
+            println!("child={}", c.id());
+            return;
+        }
+        let o = Command::new(std::env::current_exe().unwrap()).args(["--exact", "child::tests::a_tied_child_ends_with_the_app", "--nocapture"]).env(ROLE, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&o.stdout);
+        let pid: u32 = text.split("child=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("{text}"));
+        let alive = || {
+            let mut c = if cfg!(windows) { Command::new("tasklist") } else { Command::new("ps") };
+            let o = if cfg!(windows) { c.args(["/nh", "/fi", &format!("PID eq {pid}")]) } else { c.args(["-o", "stat=,comm=", "-p", &pid.to_string()]) }.output().unwrap();
+            let s = String::from_utf8_lossy(&o.stdout).into_owned();
+            // 終わりを受け取られていないだけのもの (Z) は、終わっている
+            (s.contains("ping") || s.contains("sleep")) && !s.trim_start().starts_with('Z')
+        };
+        let t = std::time::Instant::now();
+        while alive() {
+            assert!(t.elapsed().as_secs() < 10, "子が残っている ({pid})");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }

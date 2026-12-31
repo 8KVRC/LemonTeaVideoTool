@@ -78,6 +78,7 @@ LemonTea Video Tool のコードと文書は、主に AI (Anthropic の Claude C
 
 Rust で書いています。内部の名前 (クレートや exe の名前) は lemonteavideo です。
 ソースからのビルド・試験・配布物の作り方は [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) にあります。足りないものは `pwsh scripts/setup_dev.ps1` で確かめられます。
+Linux・macOS への移植を手伝ってくださる方への手引きは [docs/PORTING.md](docs/PORTING.md) です (まだ使える状態ではありません)。
 
 ```powershell
 pwsh scripts/fetch_ffmpeg.ps1                     # FFmpeg (deps/ffmpeg)

@@ -185,7 +185,9 @@ fn letters_become_the_same_shapes() {
         ("虹の字", style(json!({ "size": 100.0, "color": "#ffffff", "outline_width": 0.0, "parts": [{ "id": 1, "color": "#ff0000", "ranges": [[0, 3]], "gradient": { "color": "#0000ff", "angle": 30.0 } }] }))),
         ("縦書き。(ab)\nゃー", style(json!({ "size": 60.0, "color": "#108040", "outline_width": 0.0, "vertical": true }))),
     ];
-    for (t, st) in cases {
+    // 既定のフォントと、ほかの OS で既定になる同梱のフォント (輪郭の書き方が違う)
+    let fonts = |mut s: lemonteavideo_core::TextStyle| ["", lemonteavideo_core::dirs::BUNDLED_FONT].map(|f| { s.font = f.into(); s.clone() });
+    for (t, st) in cases.into_iter().flat_map(|(t, s)| fonts(s).map(|s| (t, s))) {
         let img = text.render(t, &st).unwrap();
         let o = text.outlines(t, &st).unwrap();
         let items: Vec<Value> = o.fills.iter().map(|(d, f)| json!({ "type": "path", "d": d, "fill": f })).collect();
@@ -201,7 +203,8 @@ fn letters_become_the_same_shapes() {
                 far += 1;
             }
         }
-        assert!(ink > 100_000 && off < ink / 40 && far == 0, "{t}: 濃さ {ink} 違い {off} 色の違う画素 {far}");
+        // 細い字は、縁の割合が大きい
+        assert!(ink > 100_000 && off < ink / if st.font.is_empty() && cfg!(windows) { 40 } else { 30 } && far == 0, "{t} {:?}: 濃さ {ink} 違い {off} 色の違う画素 {far}", st.font);
     }
 }
 

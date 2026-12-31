@@ -17,7 +17,7 @@ pub mod b64;
 pub mod clap;
 pub mod clap_abi;
 pub mod colour;
-mod dll;
+pub mod dll;
 pub mod gm;
 pub mod outputs;
 pub mod import;

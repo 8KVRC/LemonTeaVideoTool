@@ -1,5 +1,4 @@
 //! 音声編集のエンジンで、外部のプラグイン（試験用の音源とエフェクト）を使う: 遅れの補正・オートメーション・聞きながらの設定の変更・書き出し
-#![cfg(windows)]
 
 use lemonteavideo_core::PluginEffect;
 use lemonteavideo_plugin::{clap, registry, vst3};

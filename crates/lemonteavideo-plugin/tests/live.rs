@@ -1,18 +1,20 @@
 //! 音声編集のためのプラグインの実体（`live`）: 試験用の音源とエフェクトで、音符・値・曲の位置・遅れ・状態の書き戻しと、
 //! 画面と音の処理が同じ実体であることを確かめる
-#![cfg(windows)]
-
 use lemonteavideo_core::PluginEffect;
 use lemonteavideo_plugin::live::*;
 use lemonteavideo_plugin::{clap, registry, vst3};
-use lemonteavideo_plugin_testkit::tone::{AHEAD, LOOK, SEEN, VOLUME, WRONG, pane};
+#[cfg(windows)]
+use lemonteavideo_plugin_testkit::tone::pane;
+use lemonteavideo_plugin_testkit::tone::{AHEAD, LOOK, SEEN, VOLUME, WRONG};
 use lemonteavideo_plugin_testkit::{synth_clap, vst3_test};
 use std::path::Path;
+#[cfg_attr(not(windows), allow(unused_imports))] // 窓の試験だけが使うもの
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg_attr(not(windows), allow(unused_imports))]
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+#[cfg(windows)]
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 /// 試験用のプラグインが覚えていること（曲の位置など）は 1 つなので、順番に
 static ONE: Mutex<()> = Mutex::new(());
@@ -119,6 +121,7 @@ fn notes_and_values_land_on_their_samples() {
     assert_eq!(*WRONG.lock().unwrap(), Vec::<String>::new());
 }
 
+#[cfg(windows)]
 fn child(title: &str) -> HWND {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (t, c) = (wide(title), wide(pane::CLASS));
@@ -131,6 +134,7 @@ fn child(title: &str) -> HWND {
 }
 
 /// 画面で変えたことが、そのまま音になり（同じ実体）、状態として返ってくる。前の状態に戻せる
+#[cfg(windows)]
 #[test]
 fn the_window_and_the_sound_are_one() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());

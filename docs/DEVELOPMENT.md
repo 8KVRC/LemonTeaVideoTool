@@ -3,7 +3,7 @@
 LemonTea Video Tool (内部名 lemonteavideo) をソースから作る・試験する・配布物を作るための手順です。
 貢献のしかた (PR の決まり) は [CONTRIBUTING.md](../CONTRIBUTING.md) にあります。
 
-対象は Windows 11 (64 ビット) です。足りないものは `pwsh scripts/setup_dev.ps1` (最小のビルド) か
+対象は Windows 11 (64 ビット) です (Linux と macOS は [PORTING.md](PORTING.md))。足りないものは `pwsh scripts/setup_dev.ps1` (最小のビルド) か
 `pwsh scripts/setup_dev.ps1 -Full` (配布と同じビルド) で確かめられます (何も入れず、足りないものと入れ方を出すだけ)。
 
 ## 最小のビルド (CUDA・Vulkan なし)
@@ -169,10 +169,11 @@ pwsh scripts/benchmark/package.ps1 -Data target/bench_data_v1                   
 
 ## CI
 
-`.github/workflows/` (Windows のランナー):
+`.github/workflows/` (書いていないものは Windows のランナー):
 
 - `ci.yml`: core・sync の試験、ワークスペース全体の CPU のビルドと試験 (`--no-default-features --locked`。素材は `-Small`、飛ばした数を集計に出す)、
   clippy (警告だけ)、Vulkan 版のビルド (毎週と手動)、GPU の試験 (自前のランナー。用意してリポジトリの変数 `GPU_RUNNER` を `1` にすると動く。main への push と手動だけ。フォークからの PR では走らない)
+- `unix.yml`: Linux (Ubuntu) と macOS での、CPU のビルドと試験・画面の写真 (各アプリの `--autotest`)。写真と試験の記録は、実行のページの Artifacts に 14 日残る
 - `deny.yml`: cargo deny (`deny.toml`)。毎週と依存を変えたとき
 - `release.yml`: 上の「リリースの流れ」
 - FFmpeg の ZIP の URL・SHA-256 は `scripts/fetch_ffmpeg.ps1` の固定値 (別の ZIP を試すときだけ、リポジトリの変数 `FFMPEG_URL`・`FFMPEG_SHA256` で変える)。

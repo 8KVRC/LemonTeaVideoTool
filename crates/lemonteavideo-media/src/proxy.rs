@@ -1957,7 +1957,8 @@ mod tests {
 
     #[test]
     fn concat_entries() {
-        assert_eq!(concat_entry(Path::new(r"C:\a\it's_Proxy.part0.mkv"), Some(4.167)), "file 'C:\\a\\it'\\''s_Proxy.part0.mkv'\nduration 4.167000\n");
+        let (p, q) = if cfg!(windows) { (r"C:\a\it's_Proxy.part0.mkv", r"C:\a\it'\''s_Proxy.part0.mkv") } else { ("/a/it's_Proxy.part0.mkv", r"/a/it'\''s_Proxy.part0.mkv") };
+        assert_eq!(concat_entry(Path::new(p), Some(4.167)), format!("file '{q}'\nduration 4.167000\n"));
         let rel = concat_entry(Path::new("b.mkv"), None);
         assert!(rel.starts_with("file '") && rel.ends_with("b.mkv'\n") && Path::new(&rel[6..rel.len() - 2]).is_absolute(), "{rel}");
     }

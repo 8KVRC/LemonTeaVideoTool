@@ -1513,13 +1513,14 @@ mod tests {
         assert!(names.iter().all(|n| dir.join(n).is_dir()) && cube.exists(), "新しいものは残す");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
         std::fs::File::options().write(true).open(&cube).unwrap().set_modified(old).unwrap();
-        #[cfg(windows)]
         for n in names {
-            // フォルダの時刻を変えるには、フォルダを開く印が要る
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(dir.join(n)).unwrap().set_modified(old).unwrap();
-            }
+            let mut o = std::fs::OpenOptions::new();
+            // Windows でフォルダの時刻を変えるには、フォルダを開く印が要る
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::custom_flags(o.write(true), 0x0200_0000);
+            #[cfg(not(windows))]
+            o.read(true);
+            o.open(dir.join(n)).unwrap().set_modified(old).unwrap();
         }
         sweep(&dir);
         assert!(!cube.exists() && !dir.join(names[0]).exists() && dir.join(names[1]).is_dir() && dir.join(names[2]).is_dir());

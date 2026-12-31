@@ -111,7 +111,8 @@ impl Stage {
 
     /// 裏で描いている絵が届くまで進める
     fn rest(&mut self) {
-        for _ in 0..200 {
+        let began = std::time::Instant::now();
+        while began.elapsed().as_secs() < 30 {
             self.frame(vec![], Modifiers::NONE);
             if self.ui.paper.settled() {
                 self.frame(vec![], Modifiers::NONE);

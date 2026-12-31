@@ -3761,7 +3761,8 @@ pub(crate) mod tests {
         let (side_flat, side_bend) = (render(60.0, 55.0, 0.0), render(60.0, 55.0, 1.0));
         let (max, mean) = diff(&side_flat, &side_bend);
         eprintln!("横: max {max} mean {mean:.4}");
-        assert!(mean > 1.0, "横の文字が曲がっていない: max {max} mean {mean}");
+        // 既定のフォントの太さで変わる (游ゴシックの太字と、Noto Sans CJK の標準)
+        assert!(mean > 0.7, "横の文字が曲がっていない: max {max} mean {mean}");
     }
 
     #[track_caller]
@@ -4093,6 +4094,10 @@ pub(crate) mod tests {
     #[test]
     fn text_ink_center() {
         use lemonteavideo_core::TextVCenter;
+        // 行の高さの真ん中と、数字の見た目の真ん中がずれているフォントで確かめる
+        if !crate::text::font_available("yumin.ttf") {
+            return lemonteavideo_core::testsupport::skip_optional("游明朝 (yumin.ttf)");
+        }
         let (w, h) = (400u32, 300u32);
         let mut c = comp(w, h);
         // 白い画素の範囲の中心 (x, y)

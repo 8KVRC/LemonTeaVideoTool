@@ -514,6 +514,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     /// 同じ HDD かは、物理ディスクと種類で決める（この PC の実際のドライブで: SSD とネットワークの場所は同時に進める）
+    #[cfg(windows)]
     #[test]
     fn same_hdd_needs_one_disk_with_a_head() {
         let tmp = std::env::temp_dir();

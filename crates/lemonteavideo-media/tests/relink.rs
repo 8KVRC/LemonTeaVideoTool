@@ -41,7 +41,7 @@ fn checks_the_new_file() {
 
     // 前は D:\rec にあった素材
     let mut p = Project::new("t", SequenceSettings::default());
-    let add = Command::AddMedia { path: r"D:\rec\clip.mov".into(), info: Some(lemonteavideo_media::probe::probe(&cam1).unwrap()), proxy: Some(proxy(r"D:\rec\Proxies\clip_Proxy.mkv")), fingerprint: io::fingerprint(&cam1).ok() };
+    let add = Command::AddMedia { path: "D:/rec/clip.mov".into(), info: Some(lemonteavideo_media::probe::probe(&cam1).unwrap()), proxy: Some(proxy("D:/rec/Proxies/clip_Proxy.mkv")), fingerprint: io::fingerprint(&cam1).ok() };
     apply(&mut p, &add).unwrap();
     let mut m = p.media[0].clone();
 
@@ -58,7 +58,7 @@ fn checks_the_new_file() {
     // 手で選んだ別の名前のプロキシも、一緒に移っていれば見つける
     let hand = new.join("手で選んだ.mov");
     std::fs::rename(&near, &hand).unwrap();
-    m.proxy = Some(proxy(r"D:\rec\手で選んだ.mov"));
+    m.proxy = Some(proxy("D:/rec/手で選んだ.mov"));
     assert_eq!(parts(command(&m, &c)).0, Some(s(&hand)));
 
     // 中身が違う（長さなどは同じ）: 確かめが要る。前のプロキシは使わない
