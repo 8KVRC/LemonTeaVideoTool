@@ -843,9 +843,12 @@ impl Maker {
         let live = self.live();
         let short = self.link.short.load(Relaxed);
         // 短くしたせいで足りなくなったら、少しずつ長くする。弾いていない間に、また短く（弾いている間に戻すと、そのたびに途切れる）
-        if short > self.shorts && live {
-            (self.more, self.calm) = ((self.more + 8.0).min(self.ahead.ms() - self.ahead.live_ms()), Instant::now());
-        } else if self.more > 0.0 && !live && self.calm.elapsed().as_secs_f32() > CALM {
+        if live {
+            self.calm = Instant::now();
+            if short > self.shorts {
+                self.more = (self.more + 8.0).min(self.ahead.ms() - self.ahead.live_ms());
+            }
+        } else if self.more > 0.0 && self.calm.elapsed().as_secs_f32() > CALM {
             (self.more, self.calm) = ((self.more - 4.0).max(0.0), Instant::now());
         }
         self.shorts = short;
@@ -1227,8 +1230,10 @@ mod tests {
         assert_eq!((l.want(), m.more), (2400, 30.0));
         m.calm -= Duration::from_secs(CALM as u64 + 1);
         m.turn();
-        assert_eq!(m.more, 30.0);
         m.played = Some(Instant::now() - Duration::from_secs(LIVE as u64 + 1));
+        m.turn();
+        assert_eq!(m.more, 30.0);
+        m.calm -= Duration::from_secs(CALM as u64 + 1);
         m.turn();
         assert_eq!(m.more, 26.0);
     }
