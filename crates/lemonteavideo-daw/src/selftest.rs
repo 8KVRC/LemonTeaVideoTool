@@ -207,6 +207,22 @@ fn vocal() -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// 歌に、時刻の分かる絵を付けた動画（`LTV_TEST_FILM` があれば、その動画の写し）
+fn film() -> std::io::Result<PathBuf> {
+    let to = std::env::temp_dir().join(format!("lemonteavideo-autotest-{}.mp4", std::process::id()));
+    if let Some(f) = std::env::var_os("LTV_TEST_FILM") {
+        std::fs::copy(f, &to)?;
+        return Ok(to);
+    }
+    let v = vocal()?;
+    let exe = lemonteavideo_media::ffmpeg_exe::find();
+    let mut c = std::process::Command::new(exe);
+    c.args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-i"]).arg(&v).args(["-shortest", "-c:v", "mpeg4", "-q:v", "4", "-g", "90", "-c:a", "aac", "-b:a", "192k"]).arg(&to);
+    let r = c.status();
+    let _ = std::fs::remove_file(&v);
+    if r?.success() { Ok(to) } else { Err(std::io::Error::other("動画を作れません")) }
+}
+
 impl Test {
     pub fn new(out: PathBuf) -> Test {
         Test { out, stage: 0, since: Instant::now(), done: Arc::default(), vocal: None, hand: Default::default(), at: egui::Pos2::ZERO }
@@ -262,6 +278,11 @@ impl Test {
     pub fn step(&mut self, ctx: &egui::Context, app: &mut App) {
         let t = self.since.elapsed().as_secs_f64();
         let ready = self.done.load(Ordering::Acquire);
+        // 絵が撮れないなどで進まなくなったら、いつまでも待たない
+        if t > 40.0 {
+            println!("autotest: 場面 {} で進まなくなったので、終わります", self.stage);
+            std::process::exit(1);
+        }
         match self.stage {
             0 if t > 0.6 => self.shot(ctx, "start"),
             1 if ready => {
@@ -574,6 +595,62 @@ impl Test {
                         write_setting(OutputSettings::DEVICE_KEY, lemonteavideo_ui::outputs::first(p).into());
                     }
                     lemonteavideo_plugin::registry::register(l);
+                }
+                // 映像の付いた歌を作って、スライサーで切り分ける
+                match film() {
+                    Ok(p) => {
+                        crate::slicer_ui::add_files(&mut app.cx, &[p.clone()], None);
+                        app.cx.view.slicer.auto_now = true;
+                        self.vocal = Some(p);
+                    }
+                    Err(e) => println!("autotest: {e}"),
+                }
+                self.stage = 90;
+                self.since = Instant::now();
+            }
+            90 if t > 2.0 && app.cx.doc.selected().and_then(|t| t.slicer()).is_some_and(|p| !p.slices.is_empty()) || t > 20.0 => {
+                println!("autotest: スライス {}", app.cx.doc.selected().and_then(|t| t.slicer()).map_or(0, |p| p.slices.len()));
+                app.cx.view.slicer.snap = Some(self.shot_of("slicer"));
+            }
+            91 if ready => {
+                app.cx.seek(0.0);
+                if let Some(id) = app.cx.doc.track.clone() {
+                    crate::slicer_ui::try_notes(&mut app.cx, &id, 2);
+                    // メロディーのトラックに、音階を
+                    if let Some(m) = app.cx.doc.track.clone().filter(|m| *m != id) {
+                        let list = [60, 62, 64, 65, 67, 65, 64, 62].iter().enumerate().map(|(i, k)| Note::new(TICKS * i as i64 + TICKS / 2, TICKS / 2, *k, 100)).collect();
+                        app.cx.doc.apply(Op::AddClips { track: m, clips: vec![Clip::notes(0, TICKS * 8, list)] });
+                    }
+                    app.cx.doc.track = Some(id);
+                }
+                app.cx.view.film = true;
+                self.next();
+            }
+            92 if t > 2.0 => {
+                app.cx.view.slicer.snap = Some(self.shot_of("slicer_melody"));
+            }
+            93 if ready => {
+                app.cx.doc.apply(Op::SetScreen { screen: lemonteavideo_song::slicer::Screen::Split });
+                app.cx.seek(TICKS as f64 * 3.2);
+                self.next();
+            }
+            94 if t > 1.5 => {
+                app.film.snap = Some(self.shot_of("film"));
+            }
+            95 if ready => {
+                app.cx.play(true);
+                self.next();
+            }
+            96 if t > 2.0 => {
+                println!("autotest: スライサーの再生 途切れ {} / 山 {:?}", app.cx.player.dropouts(), app.cx.levels.get("master").map(|l| l.top));
+                app.cx.play(false);
+                self.shot(ctx, "slices");
+            }
+            97 if ready => {
+                app.cx.view.film = false;
+                app.cx.view.slicer = Default::default();
+                if let Some(p) = self.vocal.take() {
+                    let _ = std::fs::remove_file(p);
                 }
                 app.prefs.open = true;
                 self.stage = 34;

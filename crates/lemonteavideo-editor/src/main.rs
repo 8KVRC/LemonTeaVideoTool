@@ -518,6 +518,8 @@ struct App {
     relink: relink_ui::RelinkUi,
     /// 作曲プロジェクトから作った素材の見張り
     songs: song_ui::SongWatch,
+    /// 曲のスライサーの映像のグループを作る
+    films: song_ui::SongFilms,
     chapters: chapters_ui::ChaptersUi,
     /// マーカーの管理 (表と名前の一括適用)
     markers: marker_ui::MarkerUi,
@@ -2685,6 +2687,7 @@ impl App {
                     }
                     media_ui::MediaAction::FindInFolder(ids) => self.relink.pick_folder(ui.ctx(), doc, &ids),
                     media_ui::MediaAction::MakeMulticam(ids) => *make_multicam = Some(ids),
+                    media_ui::MediaAction::SongFilm(id) => doc.songs.push((id, true)),
                     media_ui::MediaAction::VrCameras(id) => self.vr_cameras = vr_ui::Cameras::new(doc, &id),
                     media_ui::MediaAction::SetVr(ids, vr) => *msg = Some(vr_space::set_kind(doc, &ids, vr).unwrap_or_else(|e| e)),
                     media_ui::MediaAction::Turn(ids, act) => *msg = Some(turn_ui::apply(doc, &ids, act).unwrap_or_else(|e| e)),
@@ -12568,6 +12571,7 @@ impl eframe::App for App {
             self.layout.save_if_changed(ctx);
         }
 
+        let mut need = Vec::new();
         if let Some(doc) = self.doc.as_mut() {
             // 書き出し中のタイムラインは編集できない (次のフレームの編集から)。断ったら下の欄に知らせる
             doc.export_lock = self.export.exporting_timeline(doc.id).map(|t| used_sequences(&doc.editor.project, &t)).unwrap_or_default();
@@ -12603,6 +12607,9 @@ impl eframe::App for App {
             if self.autotest.is_none() {
                 self.songs.show(ctx, doc, &mut self.relink, &mut self.message);
             }
+            // 読み込みや確認の画面が出ている間は、待つ
+            let busy = self.pending_match.is_some() || self.pending_import.is_some() || self.converting.is_some() || self.restoring.is_some() || self.import_ask.is_some() || self.relink.converting();
+            need = self.films.step(ctx, doc, busy, &mut self.message);
             self.chapters.show(ctx, doc, &mut self.message);
             self.markers.show(ctx, doc, &mut self.message);
             self.silence.show(ctx, doc, &mut self.message);
@@ -12614,6 +12621,9 @@ impl eframe::App for App {
             if let Some(n) = doc.last_notice.take() {
                 msg = Some(n);
             }
+        }
+        if !need.is_empty() {
+            self.run_import(need, ImportThen::Add);
         }
         self.prefs_window(ctx);
         // 自己テスト (`--autotest-ltv`) から頼まれた読み込み: タイムラインに落としたときと同じく、時刻 0 から並べる

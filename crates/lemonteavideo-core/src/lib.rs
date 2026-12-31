@@ -25,6 +25,7 @@ pub mod plugin;
 pub mod project;
 pub mod relink;
 pub mod sizes;
+pub mod song_film;
 pub mod source;
 #[doc(hidden)]
 pub mod testsupport;

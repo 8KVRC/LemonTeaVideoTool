@@ -87,7 +87,7 @@ impl Study {
     }
 
     /// 素材の `[a, b)`（サンプル）の中で、いちばん長く声が続く所の、周期の目印
-    pub(super) fn marks_in(&self, a: f64, b: f64) -> Option<Vec<f64>> {
+    pub(crate) fn marks_in(&self, a: f64, b: f64) -> Option<Vec<f64>> {
         self.runs.iter().map(|r| r.marks.iter().copied().filter(|m| (a..b).contains(m)).collect::<Vec<f64>>()).max_by_key(|m| m.len()).filter(|m| m.len() >= 4)
     }
 

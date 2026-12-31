@@ -142,6 +142,9 @@ fn catalog() -> Value {
         "tags": TAGS.iter().map(|t| t.0).collect::<Vec<_>>(),
         "style": backing::STYLES.iter().map(|s| s.id).collect::<Vec<_>>(),
         "part": names(Role::ALL),
+        "slicer_long": names(slicer::Long::ALL),
+        "slicer_after": names(slicer::After::ALL),
+        "screen": names(slicer::Screen::ALL),
     })
 }
 
@@ -162,6 +165,12 @@ fn names_are_kept() {
         each::<Stretch>(&want, "stretch");
         each::<Processing>(&want, "processing");
         each::<Role>(&want, "part");
+        // 1.1.1 から
+        if want.get("screen").is_some() {
+            each::<slicer::Long>(&want, "slicer_long");
+            each::<slicer::After>(&want, "slicer_after");
+            each::<slicer::Screen>(&want, "screen");
+        }
         for (k, notes) in want["scale"].as_object().unwrap() {
             let s: Scale = serde_json::from_value(json!(k)).unwrap_or_else(|e| panic!("音階 {k} が読めない: {e}"));
             assert_eq!((serde_json::to_value(s).unwrap(), json!(s.steps())), (json!(k), notes.clone()), "音階 {k} が変わった");
@@ -205,7 +214,7 @@ fn every_struct() -> Value {
     }]);
     json!({
         "format": "lemonteavideo.song", "schema_version": 1, "name": "全部の種類", "next_id": 50,
-        "settings": { "sample_rate": 96000, "audio_processing": "float64", "end": 245760, "tail": 3.5, "tuning": 442.0 },
+        "settings": { "sample_rate": 96000, "audio_processing": "float64", "end": 245760, "tail": 3.5, "tuning": 442.0, "screen": "split" },
         "tempo": [{ "at": 0, "bpm": 120.0, "ramp": true }, { "at": 30720, "bpm": 140.5 }],
         "meter": [{ "bar": 0, "num": 4, "den": 4 }, { "bar": 4, "num": 6, "den": 8 }],
         "keys": [{ "at": 0, "tonic": 9, "scale": "harmonic_minor" }, { "at": 30720, "tonic": 3, "scale": "major" }],
@@ -214,7 +223,7 @@ fn every_struct() -> Value {
         "markers": [{ "at": 7680, "name": "ここ" }],
         "media": [{
             "id": "m1", "path": "D:\\rec\\歌.wav", "relative_path": "歌.wav", "home_path": "E:\\歌.wav", "fingerprint": { "size": 1234, "sample_hash": "abcd" },
-            "secs": 30.5, "rate": 48000, "channels": 2, "codec": "pcm_s24le"
+            "secs": 30.5, "rate": 48000, "channels": 2, "codec": "pcm_s24le", "video": { "width": 1920, "height": 1080, "rate": "60000/1001" }
         }],
         "ara": [{ "archive": "com.example.archive.1", "source": "m1:1", "name": "s1", "stamp": "0123", "data": "eJwDAAAAAAE=" }],
         "tracks": [
@@ -223,6 +232,13 @@ fn every_struct() -> Value {
                 "type": "file", "path": "D:\\rec\\guitar.sf2", "relative_path": "guitar.sf2", "home_path": "E:\\guitar.sf2", "bank": 1, "program": 27, "name": "クリーン", "drums": true, "values": { "attack": 0.5 } } },
             { "id": "t3", "name": "シンセ", "kind": "notes", "channel": {}, "source": { "type": "synth", "preset": "bell", "values": { "cutoff": 4000.0 } } },
             { "id": "t4", "name": "音源", "kind": "notes", "channel": {}, "source": { "type": "plugin", "plugin": plugin("vst3:inst") } },
+            { "id": "t8", "name": "スライサー", "kind": "notes", "channel": {}, "source": { "type": "slicer", "slicer": {
+                "slices": [
+                    { "id": 1, "media": "m1", "from": 1.25, "secs": 0.5, "keys": [36, 36], "gain_db": -3.0, "name": "あ", "reverse": true },
+                    { "id": 2, "media": "m1", "from": 2.0, "secs": 0.75, "keys": [48, 72], "root": 57.25 }
+                ],
+                "stretch": "tape", "long": "hold", "whole": true, "film": { "on": false, "flip": true, "after": "clear" }
+            } } },
             {
                 "id": "t5", "name": "歌", "kind": "audio", "fixed": true, "mic": { "id": "{0.0.1.00000000}.{abc}", "name": "マイク", "only": 1 },
                 "clips": [{ "id": "c2", "at": 0, "audio": {
@@ -270,6 +286,7 @@ fn defaults() -> Value {
             { "id": "t3", "source": { "type": "file", "path": "D:\\rec\\guitar.sf2" } },
             { "id": "t4", "source": { "type": "synth", "preset": "bell" } },
             { "id": "t5", "source": { "type": "plugin", "plugin": { "id": "clap:inst" } } },
+            { "id": "t8", "source": { "type": "slicer", "slicer": { "slices": [{ "id": 1, "media": "m1", "from": 0.0, "secs": 1.0, "keys": [36, 36] }] } } },
             {
                 "id": "t6", "kind": "audio", "mic": {},
                 "clips": [

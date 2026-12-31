@@ -334,6 +334,9 @@ pub struct View {
     pub hearing: Option<Listening>,
     /// 録音
     pub rec: crate::song_rec::RecView,
+    /// スライサーの切り分ける窓と、映像の窓を出すか
+    pub slicer: crate::slicer_ui::Look,
+    pub film: bool,
     /// 試しに鳴らしている和音
     strum: Option<Strum>,
 }
@@ -417,6 +420,8 @@ impl Default for View {
             roll_rows: 24.0,
             hearing: None,
             rec: Default::default(),
+            slicer: Default::default(),
+            film: false,
             strum: None,
         }
     }
@@ -471,9 +476,9 @@ impl Cx {
         self.player.hold(None);
         self.player.play(false, Some(0));
         self.player.set_song(doc.song());
-        let snaps = (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h);
+        let snaps = (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film);
         self.view = View::default();
-        (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h) = snaps;
+        (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film) = snaps;
         self.levels.clear();
         self.doc = doc;
         self.sent = (self.doc.editor.revision(), None);
@@ -529,6 +534,10 @@ impl Cx {
         if let Some((t, key, at)) = self.view.touch.clone().filter(|t| t.2.elapsed().as_secs_f32() > 0.35) {
             let _ = at;
             self.player.send(&t, Kind::Off { note: u32::MAX, key });
+            // 最後まで鳴らすスライスも、離したら止める
+            if self.doc.song().track(&t).is_some_and(|t| t.slicer().is_some()) {
+                self.player.send(&t, Kind::Hush);
+            }
             self.view.touch = None;
         }
         if self.view.strum.as_ref().is_some_and(|s| s.until <= Instant::now())
@@ -613,6 +622,14 @@ impl Cx {
         }
         self.player.send(track, Kind::On { note: u32::MAX, key, vel: vel as f32 / 127.0, cents: 0.0 });
         self.view.touch = Some((track.into(), key, Instant::now()));
+    }
+
+    /// `secs` 秒の間、鳴らし続ける
+    pub fn touch_for(&mut self, track: &str, key: u8, vel: u8, secs: f64) {
+        self.touch(track, key, vel);
+        if let Some(t) = &mut self.view.touch {
+            t.2 += std::time::Duration::from_secs_f64((secs - 0.3).max(0.0));
+        }
     }
 
     /// 画面の鍵盤: 押している間、毎フレーム呼ぶ（押した瞬間に鳴り、離すと止まる）

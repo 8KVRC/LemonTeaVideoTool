@@ -4,7 +4,7 @@
 //! - 編集するとき: 範囲の外になる編集は、断る（`Editor`）
 
 use crate::edit::{MIN_DB, clean_channel, number_voice};
-use crate::model::{AudioClip, Body, Channel, Clip, Lane, Point, Song, Track, TrackKind, Voice};
+use crate::model::{AudioClip, Body, Channel, Clip, Lane, Point, Song, Source, Track, TrackKind, Voice};
 use crate::time::{MAX_BPM, MIN_BPM};
 use crate::{TICKS, Tick};
 use std::collections::BTreeMap;
@@ -158,6 +158,13 @@ impl Fix {
         if t.kind != TrackKind::Audio && t.channel.inserts.iter().any(|i| i.ara) {
             t.channel.inserts.iter_mut().for_each(|i| i.ara = false);
             self.0 = true;
+        }
+        if let Source::Slicer { slicer } = &mut t.source {
+            let mut x = slicer.as_ref().clone();
+            if x.settle() {
+                *slicer = Arc::new(x);
+                self.0 = true;
+            }
         }
         self.channel(&mut t.channel);
         self.lanes(&mut t.lanes);

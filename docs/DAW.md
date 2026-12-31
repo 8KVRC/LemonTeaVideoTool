@@ -45,6 +45,7 @@
 | カットツール: いらない部分を切る・分ける (協力者。2026-12-30) | 9 | 済み (`Op::CutClips`・`daw::arrange` の `knife`) |
 | 音量のノーマライズ (協力者。2026-12-30) | 9 | 済み (`sound::level`・`daw::level_ui`・AI の `normalize_clips`) |
 | MIDI CC と、プラグインなどのオートメーションの曲線を、ペンタブレットで描く (協力者の意見。2026-12-31) | 9 | 済み (`daw::curve`)。本物のペンでの確かめは、まだ |
+| 映像と音の両方をサンプラーで細切れにして、MIDI ノートで鳴らす (音 MAD。協力者の意見。2026-12-31) | 6・11 | 済み (スライサー。`song::slicer`・`song::film`・`sound::slicer`・`daw::slicer_ui`・`daw::film_ui`)。MIDI キーボードでの演奏は、入力の機器をまだ読んでいないので、できない |
 | 録音: 入力デバイスが受け付ける形式の上限に、自動で合わせる。はじめの設定は、高い周波数のノイズを避けて 48 kHz まで (ビット深度は上限)。手動でも、受け付ける形式から選べる。起動画面の「音声編集」の下にカード。保存は WAV・AIFF・WavPack・FLAC から選ぶ | 15 | 済み。曲のトラックへの録音は、まだ |
 
 ## 2. 作る順番
@@ -91,14 +92,15 @@
 Song {format: "lemonteavideo.song", schema_version, app_version, min_app_version, name, next_id, settings, tempo[], meter[], keys[], chords[], sections[], markers[],
       media[], ara[]? (ARA2 のプラグインが素材を調べた結果), tracks[], master (channel と同じ), master_lanes[], cue (自分だけの音), tags {title, artist, …}?, cover {path, …}? (書き出すファイルに書く、曲の情報とジャケット), view (画面の状態)}
   時刻は拍で数える: 4 分音符 = 3840 (TICKS)。整数。音声のクリップの中の位置だけは秒
-  settings {sample_rate, audio_processing ("float64" のときだけ書く), end? (曲の終わり), tail (余韻の秒), tuning (A4 の Hz)}
+  settings {sample_rate, audio_processing ("float64" のときだけ書く), end? (曲の終わり), tail (余韻の秒), tuning (A4 の Hz), screen? ("split" のときだけ。スライサーの映像の、画面の使い方)}
   tempo[] {at, bpm, ramp}      ramp = 次の点まで少しずつ変える
   meter[] {bar, num, den}      拍子。小節の番号 (0 から) で置く
   keys[]  {at, tonic, scale}   調
   chords[] {at, len, chord: "Am7/G"}、sections[] {at, kind, name?}
-  media[] {id, path, relative_path?, home_path?, fingerprint?, secs, rate, channels, codec?}
+  media[] {id, path, relative_path?, home_path?, fingerprint?, secs, rate, channels, codec?, video? {width, height, rate} (動画のファイルなら)}
   tracks[] {id, name, color?, kind: "notes"|"audio"|"bus", source? (音源), clips[], channel, lanes[] (オートメーション), fixed? (拍でなく秒に固定), part? (伴奏のパート), mic? {id, name, only?} (録るマイク)}
-  source {type: "gm"|"file"|"synth"|"plugin", …}
+  source {type: "gm"|"file"|"synth"|"plugin"|"slicer", …}
+    slicer {slices[] {id, media, from・secs (素材の中の秒), keys [下, 上], root? (もとの高さ), gain_db?, name?, reverse?}, stretch?, long? ("hold"・"repeat"), whole?, film? {on, flip, after}}   1.1.1 から
   channel {gain_db, pan (-100〜100), width, mute, solo, invert, inserts[], sends[] {to, gain_db}, output?, cue}
   clips[] {id, at, name?, color?, mute?, made? (自動作成の伴奏。edited = 手で直した)} と、notes か audio のどちらか
     notes: len, cycle? (くり返す長さ), list[] = [ID, 始まり, 長さ, 高さ, 強さ, {そのほか}]   始まりはクリップの頭から。そのほか = lyric・mute・cents
@@ -173,7 +175,20 @@ Song {format: "lemonteavideo.song", schema_version, app_version, min_app_version
   - 音声ファイルは、WAV は自前で、ほか (FLAC・Ogg など) は FFmpeg で、全部を並べて読む。メモリーの半分を超えそうな音色は、読み始める前に断る
   - 壊れたファイル 6 万個で、落ちない・数でない音を出さないことを確かめた (2026-12-30)
 - どの形式も、同じ形 (区間 = 鍵と強さの範囲・サンプル・ループ・音量の動き・フィルター・LFO) に直して、1 つのボイスで鳴らす
-- 自分で作る: 音声ファイルを鍵盤に並べるだけのサンプラー
+
+### スライサー (2026-12-31 に実装)
+
+動画・音声のファイルを切り分けて (スライス)、鍵に割り当て、音符で鳴らす。動画なら、映像も一緒に切り替わる。
+
+- データ (`song::slicer`): 音源の 1 種類 (`Source::Slicer`)。スライスは、素材の範囲と鍵の範囲を持つ。どのスライスも鍵が 1 つなら、ドラムと同じ扱い (マス目で見せる・調やコードで音を変えない・移調しない)。使っている素材は消せない
+- 音 (`sound::slicer`): 切り出したものを、サンプラーの区間 (`Zone`) にする。もとの高さの鍵は、素材の値をそのまま写す (端の 1 ms と 4 ms だけをなめらかに)。強さ 100 で、もとの音量
+  - 高さを変える鍵は、鍵ごとに先に作っておく (声は、音単位の編集と同じやり方。高さの分からない音は「曲・和音」のやり方に替える)。長いスライスでメモリーを使いすぎるときは、いくつかの鍵で 1 つの波形を使う。テープのやり方だけは、鳴らしながら速さを変える
+  - 音を伸ばす: 高さと大きさのいちばん動かない所を探して、声なら 1 周期ごとの波を行ったり来たりさせて (くり返しの長さは整数のサンプル)、ほかの音は重ねながらくり返す。高さを変えたあとは、継ぎ目のいちばん似ている所を探して合わせ直す
+  - スライスごとに覚えておくので、1 つを直しても、ほかは作り直さない。直している間は、前の音のまま鳴り続ける (`Parts::swap`)。同じスライスを続けて鳴らすと、前の音は止まる。再生を止めると、最後まで鳴らすものもすぐに消える
+  - 自動で切り分ける所: 急に変わる所 (スペクトルの変化) と、大きさがいったん下がって上がる所。近いものは早い方だけ。切る所は、そこから実際に鳴り始める所の、1 ms 手前までのいちばん静かなサンプル (音符とずれて聞こえないように)
+- 映像 (`song::film`): 音符から、場面の並びを作る。重なった所は新しい音の方。音声編集の窓も、動画編集に渡すものも、これを使う。タイムラインのコマに合わせるときは、スライスの外のコマを 1 つも映さない (試験で、全部のコマを確かめる)
+- コマ (`daw::reel`): 要る所を 0.5 秒ずつ、640x360 までの大きさで先に読んで、メモリーに置く (512 MB まで)。飛び飛びの所を映しても、待たずに出る
+- 画面 (`daw::slicer_ui`・`daw::film_ui`): 素材の波形・映像の並び・パッド・鳴らし方。端は、音の始まりとほかのスライスの端に吸い付く (Shift で外す)
 
 ### 計算で鳴らす生の楽器 (見送り)
 
@@ -359,6 +374,8 @@ JPEG と PNG は、元のバイトのまま入れる。一辺 3000・5 MB を超
   中間ファイルを作り、それを素材にする (LTV の「素材の読み込み」と同じしくみ。元のファイルは `imported_from` に残る)。画面・コマンドライン版・MCP のどれでも同じ
 - 中間ファイルの鍵は、曲・使っている音声と音色のファイル・GM の音色の設定から作る。作曲プロジェクトを保存し直すと、動画編集の画面 (`song_ui`) が「作曲プロジェクトが変わっています」と知らせ、
   「読み込み直す」で入れ替える (タイムラインのクリップはそのまま)
+- スライサーの映像 (`song_ui::SongFilms`・`core::song_film`): 曲を読み込むと、使っている動画を素材に足して、映像と音をまとめたグループを作る。曲をタイムラインに置いてあれば、その上に映像も並べる。
+  曲を直して読み込み直すと、並べ直す。同じ音符のクリップ (`Clip::extra` の `slice`) は、エフェクト・色・位置などを引き継ぎ、手で足したトラックとクリップも残す。素材の右クリックから、いつでも作り直せる
 - 中間ファイルは可逆なので、ビットパーフェクトのタイムラインでも使え、「優先する音声ファイル」にも選べる
 - 協力者に渡すときは、中間ファイル (WavPack) だけを入れ、元の作曲プロジェクトの場所と印を渡したプロジェクトに残す。返ってきたら、元の PC では作曲プロジェクトに戻る
 
@@ -366,7 +383,7 @@ JPEG と PNG は、元のバイトのまま入れる。一辺 3000・5 MB を超
 
 - 道具の中身は `sound::ai` (画面と MCP サーバーの両方が使う)。画面側の受け口は `daw::ai_host`、サーバー側の振り分けは `mcp::song`。つなぐ部品は `lemonteavideo-link` (動画編集と共通。接続先のファイルは `gui-song` に分ける)
 - 画面 (音声編集) が起動していれば、そこへつなぐ。なければ `.ltvsong` を直接編集する
-- 音声ファイルを足す (`import_audio`)・曲を読む・編集コマンドを送る・短い文字で音符を書く (`write_notes`)・歌の音を調べて直す・歌の位置を伴奏に合わせる (`align_voice`)・クリップの音量をそろえる (`normalize_clips`)・ハモリを作る・鳴らして確かめる (トラックごとのラウドネス・ピーク・低中高の割合)・書き出す・楽譜にする (`export_score`)・
+- 音声ファイルを足す (`import_audio`)・動画と音声を切り分ける (`slice_media`)・曲を読む・編集コマンドを送る・短い文字で音符を書く (`write_notes`)・歌の音を調べて直す・歌の位置を伴奏に合わせる (`align_voice`)・クリップの音量をそろえる (`normalize_clips`)・ハモリを作る・鳴らして確かめる (トラックごとのラウドネス・ピーク・低中高の割合)・書き出す・楽譜にする (`export_score`)・
   外部のプラグインを探す・足す・値を読む・決める (`sound::ai_plugs`。「-6 dB」のような文字は、プラグインに値へ直してもらう)
 
 ## 13. プラグイン・ARA2・遅延

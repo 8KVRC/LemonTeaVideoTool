@@ -4,6 +4,7 @@
 //! - トラック・クリップ・音符の並びは `Arc` で持つ。写しは軽く、変えたものだけが新しくなる（取り消しの段・再生のエンジンと、同じものを指す）
 //! - 知らない項目は `extra` に残して、そのまま書き戻す
 
+use crate::slicer::{Screen, Slicer, Video};
 use crate::theory::{Chord, Tonality};
 use crate::time::{Meter, TICKS, Tempo, Tick, TimeMap};
 use lemonteavideo_core::PluginEffect;
@@ -11,7 +12,7 @@ pub use lemonteavideo_core::{AraData, AraEdit};
 use lemonteavideo_core::project::Fingerprint;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 pub type Extra = Map<String, Value>;
@@ -77,6 +78,16 @@ mod arc_plugin {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<PluginEffect>, D::Error> {
         Ok(Arc::new(PluginEffect::deserialize(d)?))
+    }
+}
+
+mod arc_slicer {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &Arc<Slicer>, s: S) -> Result<S::Ok, S::Error> {
+        Slicer::serialize(v, s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Slicer>, D::Error> {
+        Ok(Arc::new(Slicer::deserialize(d)?))
     }
 }
 
@@ -248,6 +259,9 @@ pub struct Settings {
     /// 基準の高さ（A4 の Hz）
     #[serde(default = "a440")]
     pub tuning: f64,
+    /// スライサーの映像の、画面の使い方
+    #[serde(default, skip_serializing_if = "Screen::is_default")]
+    pub screen: Screen,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -264,7 +278,7 @@ fn a440() -> f64 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { sample_rate: 48000, audio_processing: Processing::default(), end: None, tail: 2.0, tuning: 440.0, extra: Map::new() }
+        Settings { sample_rate: 48000, audio_processing: Processing::default(), end: None, tail: 2.0, tuning: 440.0, screen: Screen::default(), extra: Map::new() }
     }
 }
 
@@ -359,6 +373,9 @@ pub struct Media {
     pub channels: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codec: String,
+    /// 動画のファイルなら、映像の大きさと速さ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -449,6 +466,7 @@ impl Track {
         match &self.source {
             Source::Gm { drums, .. } | Source::File { drums, .. } => *drums,
             Source::Synth { preset, .. } => preset.starts_with("drums"),
+            Source::Slicer { slicer } => slicer.is_kit(),
             _ => self.extra.get("drums").and_then(Value::as_bool).unwrap_or(false),
         }
     }
@@ -502,6 +520,11 @@ pub enum Source {
     Plugin {
         #[serde(with = "arc_plugin")]
         plugin: Arc<PluginEffect>,
+    },
+    /// 動画・音声を切り分けて、鍵に割り当てたもの
+    Slicer {
+        #[serde(with = "arc_slicer")]
+        slicer: Arc<Slicer>,
     },
 }
 
@@ -1284,6 +1307,39 @@ impl Song {
 
     pub fn section_at(&self, t: Tick) -> Option<&Section> {
         self.sections.iter().rev().find(|s| s.at <= t)
+    }
+
+    /// 鳴らすトラック（ミュート・ソロ）
+    pub fn audible(&self) -> HashSet<String> {
+        let solo: Vec<&str> = self.tracks.iter().filter(|t| t.channel.solo).map(|t| t.id.as_str()).collect();
+        let to = |t: &Track| -> Vec<String> { t.channel.output.iter().cloned().chain(t.channel.sends.iter().filter(|s| s.on).map(|s| s.to.clone())).filter(|_| !t.channel.cue).collect() };
+        let mut on: HashSet<String> = HashSet::new();
+        if solo.is_empty() {
+            on.extend(self.tracks.iter().map(|t| t.id.clone()));
+        } else {
+            // ソロのトラックと、その音が通る先
+            let mut open: Vec<String> = solo.iter().map(|s| s.to_string()).collect();
+            while let Some(id) = open.pop() {
+                if on.insert(id.clone())
+                    && let Some(t) = self.track(&id)
+                {
+                    open.extend(to(t));
+                }
+            }
+            // ソロのバスに入ってくる音
+            let mut open: Vec<String> = solo.iter().map(|s| s.to_string()).collect();
+            while let Some(id) = open.pop() {
+                for t in self.tracks.iter().filter(|t| to(t).contains(&id)) {
+                    if on.insert(t.id.clone()) {
+                        open.push(t.id.clone());
+                    }
+                }
+            }
+            // 自分だけの音は、ソロに関係なく聞こえる
+            on.extend(self.tracks.iter().filter(|t| t.channel.cue).map(|t| t.id.clone()));
+        }
+        on.retain(|id| self.track(id).is_some_and(|t| !t.channel.mute));
+        on
     }
 
     /// 最後のクリップの終わり

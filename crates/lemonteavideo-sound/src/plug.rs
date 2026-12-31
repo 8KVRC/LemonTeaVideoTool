@@ -56,7 +56,7 @@ pub fn all(song: &Song) -> Vec<(Key, &PluginEffect)> {
 
 /// 鳴らすのに要るものだけ（切ってあるエフェクト・鳴らないトラックのものは除く）
 pub fn heard(song: &Song) -> Vec<(Key, &PluginEffect)> {
-    let on = crate::engine::audible(song);
+    let on = song.audible();
     let used = |k: &Key| {
         let c = if k.track == MASTER { &song.master } else { &song.track(&k.track).expect("曲のトラック").channel };
         (k.track == MASTER || on.contains(&k.track)) && k.insert.is_none_or(|i| c.inserts.iter().any(|x| x.id == i && x.on))
@@ -294,6 +294,7 @@ impl<S: Float> Instrument<S> for PlugInst {
                     Kind::Cc { cc, .. } => What::Cc { cc, value: rest(cc) },
                     _ => continue,
                 },
+                Kind::Hush => continue,
             };
             self.list.push(Happening { at: e.at, what });
         }

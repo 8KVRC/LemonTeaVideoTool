@@ -31,6 +31,7 @@ const EDGE: f32 = 6.0;
 
 pub fn kind_icon(t: &Track) -> Icon {
     match t.kind {
+        TrackKind::Notes if t.slicer().is_some() => Icon::Razor,
         TrackKind::Notes if t.is_drums() => Icon::Drum,
         TrackKind::Notes => Icon::Piano,
         TrackKind::Audio => Icon::Mic,
@@ -588,6 +589,10 @@ fn clip_menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, c: &Arc
             if ui.selectable_label(a.bpm.is_some(), tr!("曲のテンポに合わせる")).on_hover_text(tr!("今の長さのまま、曲のテンポを変えると一緒に伸び縮みするようにします")).clicked() {
                 let bpm = if a.bpm.is_some() { None } else { Some(fit_bpm(c, a, map)) };
                 set(cx, &|_| ClipChange { bpm: Some(bpm), ..Default::default() });
+                close = true;
+            }
+            if ui.button(tr!("スライサーで切り分けて鳴らす...")).on_hover_text(tr!("このクリップの範囲を細かく分けて、音符で鳴らす新しいトラックを作ります。動画の素材なら、映像も使えます")).clicked() {
+                crate::slicer_ui::open(cx, &a.media, None, Some((a.from, a.from + a.secs)));
                 close = true;
             }
             if ui.button(tr!("位置を伴奏に合わせる...")).on_hover_text(tr!("歌のクリップを、ほかのトラックの拍と和音に合う所へ動かします。歌と伴奏の頭がそろっていないときに")).clicked() {
@@ -1321,6 +1326,10 @@ pub fn track_menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: &Arc<Trac
         && ui.button(tr!("クリップを全部選ぶ")).clicked()
     {
         cx.doc.clips = t.clips.iter().map(|c| c.id.clone()).collect();
+        ui.close();
+    }
+    if t.slicer().is_some() && ui.button(tr!("切り分ける画面を開く")).clicked() {
+        crate::slicer_ui::show_track(cx, &t.id);
         ui.close();
     }
     ui.separator();

@@ -262,13 +262,55 @@ pub fn add_media(editor: &mut Editor, a: &Value) -> Result<String> {
         lines.push(format!("{} ({desc})", p.display()));
     }
     let n = cmds.len();
+    let mut made = Vec::new();
     if n > 0 {
         for (r, l) in editor.apply_batch(cmds).map_err(|e| anyhow!("{e}"))?.iter().zip(lines) {
             writeln!(t, "{} {l}", r.created[0])?;
+            made.push(r.created[0].clone());
         }
     }
     t += &format!("{n} 件を登録しました");
+    // 作曲プロジェクトに、動画を切り分けて鳴らすトラック（スライサー）があれば、映像と音をまとめたグループも作る
+    for id in made {
+        match song_film(editor, &id) {
+            Ok(Some(g)) => write!(t, "\n{id} にはスライサーの映像があるので、映像と音をまとめたグループ {g} を作りました (タイムラインに置くときは、曲の代わりにこのグループを add_clip で)")?,
+            Ok(None) => {}
+            Err(e) => write!(t, "\n{id} のスライサーの映像は、グループにできませんでした: {e}")?,
+        }
+    }
     Ok(t)
+}
+
+/// 作曲プロジェクトから作った素材 `id` に、スライサーの映像があれば、使っている動画を素材に足して、映像のグループを作る（もうあれば作り直す）。
+/// グループの ID を返す（映像がなければ None）
+pub fn song_film(editor: &mut Editor, id: &str) -> Result<Option<String>> {
+    use lemonteavideo_song::film;
+    let Some(file) = editor.project.media(id).and_then(lemonteavideo_plugin::song::original).filter(|f| f.is_file()) else { return Ok(None) };
+    let song = lemonteavideo_song::io::load(&file).map_err(|e| anyhow!("{e}"))?;
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mut cmds = Vec::new();
+    for f in film::files(&song) {
+        let p = Path::new(&f);
+        // 見つからない動画は、映さない
+        if editor.project.media.iter().any(|m| same(&m.path, &f)) || !p.is_file() {
+            continue;
+        }
+        let info = lemonteavideo_media::probe::probe(p).with_context(|| format!("{f} を読めません"))?;
+        lemonteavideo_media::large::check_media(p, &info).map_err(|e| anyhow!("{e}"))?;
+        cmds.push(Command::AddMedia { path: f.clone(), info: Some(info), proxy: None, fingerprint: io::fingerprint(p).ok() });
+    }
+    let mark = editor.undo_mark();
+    if !cmds.is_empty() {
+        editor.apply_batch(cmds).map_err(|e| anyhow!("{e}"))?;
+    }
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    let settings = editor.project.settings.clone();
+    let made = match film::command(&song, &editor.project, id, &format!("{name} (映像)"), &settings) {
+        Some(c) => editor.apply(c).map_err(|e| anyhow!("{e}"))?.created.into_iter().next(),
+        None => None,
+    };
+    editor.join_undo(mark);
+    Ok(made)
 }
 
 pub fn summary(editor: &Editor, location: &str) -> Result<String> {
@@ -1255,6 +1297,48 @@ mod tests {
         assert!(opt_time(&json!({"t": 1e12}), "t").is_err());
         assert_eq!(opt_time(&json!({"t": "-0:00:02.000"}), "t").unwrap(), Some(r(-2)));
         get_timeline(&e.project, &json!({"timeline_id": tl})).unwrap();
+    }
+
+    /// 本物の音声編集の exe で: 動画を切り分けた曲を作って、動画編集の素材にして、絵と音を書き出す。
+    /// `LEMONTEAVIDEO_DAW` に音声編集の exe、`LTV_E2E_FILM` に音の入った動画、`LTV_E2E_OUT` に絵を置くフォルダ
+    #[test]
+    #[ignore]
+    fn a_sliced_song_comes_in_with_its_pictures() {
+        use lemonteavideo_sound::ai::{Work, call, finish};
+        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let (Some(video), Some(out)) = (var("LTV_E2E_FILM"), var("LTV_E2E_OUT")) else { return };
+        let bank = lemonteavideo_sound::bank::Bank::new(48000, Default::default(), None);
+        let mut song = lemonteavideo_song::Editor::new(lemonteavideo_song::Song::default());
+        let mut go = |tool: &str, a: Value| match call(&mut song, &bank, None, tool, &a) {
+            Work::Now(r) => r.unwrap(),
+            Work::Later(f) => f(&Default::default()).and_then(|r| finish(&mut song, r)).unwrap(),
+        };
+        println!("{}", go("slice_media", json!({"path": video, "how": "onsets", "name": "声"})));
+        go("write_notes", json!({"track_id": "t2", "bar": 1, "notes": "C2:0.5 C2:0.5 C#2:1 F2:1 F#2:1"}));
+        println!("{}", go("slice_media", json!({"path": video, "from": 0.54, "to": 0.66, "melody": true, "name": "メロディー"})));
+        let id = |s: &lemonteavideo_song::Editor, n: usize| s.song().tracks[n].id.clone();
+        let (a, b) = (id(&song, 0), id(&song, 1));
+        let mut go = |tool: &str, a: Value| match call(&mut song, &bank, None, tool, &a) {
+            Work::Now(r) => r.unwrap(),
+            Work::Later(f) => f(&Default::default()).and_then(|r| finish(&mut song, r)).unwrap(),
+        };
+        go("write_notes", json!({"track_id": b, "bar": 2, "notes": "C4:1 D4:1 E4:1 G4:1"}));
+        go("edit_song", json!({"commands": [{"op": "set_screen", "screen": "split"}]}));
+        println!("{} {}", a, go("song_summary", json!({})));
+        let file = out.join("切り分けた曲.ltvsong");
+        lemonteavideo_song::io::save(song.song(), &file).unwrap();
+        let mut e = Editor::new(Project::new("t", SequenceSettings { width: 1920, height: 1080, ..Default::default() }));
+        println!("{}", add_media(&mut e, &json!({"paths": [file]})).unwrap());
+        let m = e.project.media[0].id.clone();
+        let g = e.project.song_film(&m).expect("グループ").clone();
+        for t in &g.tracks {
+            println!("{:?} {} クリップ {}", t.kind, t.name, t.clips.len());
+        }
+        for (i, t) in [0.1, 0.35, 0.7, 1.2, 2.2, 2.9].into_iter().enumerate() {
+            let (png, ..) = render_frame(e.project.clone(), &g.id, t, 640, false).unwrap();
+            std::fs::write(out.join(format!("e2e_{i}.png")), png).unwrap();
+        }
+        println!("{}", export_video(&e.project, &json!({"timeline_id": g.id, "output": out.join("e2e.mp4"), "overwrite": true})).unwrap());
     }
 
     /// 書き出し・保存の先: 使っている素材には書かない。既にあるファイルは overwrite=true のときだけ

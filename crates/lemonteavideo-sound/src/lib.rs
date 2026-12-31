@@ -25,6 +25,7 @@ pub mod render;
 pub mod sheet;
 pub mod sing;
 pub mod sampler;
+pub mod slicer;
 pub mod src;
 pub mod stretch;
 pub mod synth;

@@ -2,6 +2,8 @@
 
 use crate::Float;
 use crate::fx::Ctx;
+use crate::sampler::Inst;
+use std::sync::Arc;
 
 /// 1 つのイベント。`at` は、今作っているブロックの中の位置（サンプル）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +27,8 @@ pub enum Kind {
     Param { key: u32, value: f64 },
     /// 送った値（`control` の番号）を、音源のはじめの値に戻す
     Rest(u8),
+    /// 離しても鳴り続ける音も、すぐに消す（スライサーの、再生を止めたとき・試し弾きを離したとき）
+    Hush,
 }
 
 /// ピッチベンドとプレッシャーの番号（コントロールチェンジは、その番号のまま）
@@ -64,6 +68,8 @@ pub trait Instrument<S: Float>: Send {
     fn tag(&self) -> u64 {
         0
     }
+    /// 音色を差し替える。鳴っている音は、そのまま続ける（サンプラーだけ。`Parts::swap` から）
+    fn swap(&mut self, _inst: Arc<Inst>, _tag: u64) {}
     /// 鳴っている音をすぐ止めて、はじめの状態に
     fn reset(&mut self);
     /// 遅れ（サンプル）

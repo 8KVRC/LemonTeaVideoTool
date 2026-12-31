@@ -24,6 +24,7 @@ lemonteavideo-media.workspace = true
 lemonteavideo-render.workspace = true
 lemonteavideo-playback.workspace = true
 lemonteavideo-plugin.workspace = true
+lemonteavideo-song.workspace = true
 anyhow.workspace = true
 eframe = "0.38"
 png = "0.18"

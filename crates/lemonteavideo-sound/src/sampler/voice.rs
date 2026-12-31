@@ -13,6 +13,8 @@ const VOICES: usize = 256;
 const SILENT: f64 = 1e-5;
 /// 離した音が消えるまでの、いちばん短い時間（秒）
 const SOFT: f32 = 0.008;
+/// 再生を止めたときに、鳴り続けるはずの音が消えるまで（秒）
+const HUSH: f32 = 0.03;
 
 /// 演奏で変わる値
 #[derive(Clone, Debug)]
@@ -350,7 +352,7 @@ impl Voice {
         let swap: f64 = z.cc_fade.iter().map(|(n, f)| cross(*f, h.cc[*n as usize & 127] as f64 * 127.0)).product();
         let k = self.mix * swap * m.amp * db(-(z.attenuation as f64 + m.attenuation).max(-24.0) + lfo * (z.lfo_gain as f64 + m.lfo_gain) + inst.gain_db as f64);
         let p = (z.pan as f64 + m.pan).clamp(-1.0, 1.0);
-        let sides = if self.sample.data.len() > 1 {
+        let sides = if self.sample.data.len() > 1 || z.plain {
             [(1.0 - p).min(1.0), (1.0 + p).min(1.0)]
         } else {
             let a = (p + 1.0) * PI / 4.0;
@@ -392,6 +394,7 @@ impl Voice {
             (z.loop_start as i64, z.loop_end as i64, z.end as f64, if z.cutoff.is_some() { z.poles.clamp(1, 3) as usize } else { 0 }, z.filter)
         };
         let stereo = sample.data.len() > 1;
+        let plain = self.inst.zones[self.zone].plain;
         for i in from..from + n {
             if self.left == 0 {
                 self.control(h, rate, false);
@@ -426,8 +429,13 @@ impl Voice {
                 }
             };
             let mut v = [0f64; 2];
-            v[0] = read(&sample.data[0]) as f64;
-            v[1] = if stereo { read(&sample.data[1]) as f64 } else { v[0] };
+            if plain && self.ratio == 1.0 && ph == 0.0 {
+                v[0] = self.at(&sample.data[0], ip, ls, le) as f64;
+                v[1] = if stereo { self.at(&sample.data[1], ip, ls, le) as f64 } else { v[0] };
+            } else {
+                v[0] = read(&sample.data[0]) as f64;
+                v[1] = if stereo { read(&sample.data[1]) as f64 } else { v[0] };
+            }
             for f in &mut self.filter[..filters] {
                 v[0] = f.run(0, v[0], kind);
                 v[1] = if stereo { f.run(1, v[1], kind) } else { v[0] };
@@ -464,12 +472,18 @@ pub struct Sampler {
     down: [bool; 128],
     rng: u64,
     age: u64,
+    /// 音色の番号（鳴らしながら差し替えるもの。ほかは 0）
+    tag: u64,
 }
 
 impl Sampler {
     pub fn new(inst: Arc<Inst>, rate: f64) -> Sampler {
         let (n, switch, hands) = (inst.zones.len(), inst.first_switch, Hands::of(&inst));
-        Sampler { inst, rate, voices: Vec::with_capacity(VOICES), hands, counts: vec![0; n], switch, down: [false; 128], rng: 0x9e37_79b9_7f4a_7c15, age: 0 }
+        Sampler { inst, rate, voices: Vec::with_capacity(VOICES), hands, counts: vec![0; n], switch, down: [false; 128], rng: 0x9e37_79b9_7f4a_7c15, age: 0, tag: 0 }
+    }
+
+    pub fn tagged(inst: Arc<Inst>, rate: f64, tag: u64) -> Sampler {
+        Sampler { tag, ..Sampler::new(inst, rate) }
     }
 
     pub fn inst(&self) -> &Arc<Inst> {
@@ -656,6 +670,7 @@ impl Sampler {
             Kind::Pressure(v) => self.hands.pressure = v,
             Kind::Rest(id) => self.event(Kind::of(id, Hands::of(&self.inst).cc.get(id as usize).copied().unwrap_or(0.0))),
             Kind::Param { .. } => {}
+            Kind::Hush => self.voices.iter_mut().for_each(|v| v.amp.choke(HUSH)),
         }
     }
 }
@@ -717,6 +732,15 @@ impl<S: Float> Instrument<S> for Sampler {
 
     fn active(&self) -> bool {
         !self.voices.is_empty()
+    }
+
+    fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    fn swap(&mut self, inst: Arc<Inst>, tag: u64) {
+        self.counts = vec![0; inst.zones.len()];
+        (self.inst, self.tag) = (inst, tag);
     }
 }
 

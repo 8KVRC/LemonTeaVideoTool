@@ -311,6 +311,16 @@ pub enum Command {
         #[serde(default)]
         settings: Option<SequenceSettings>,
     },
+    /// 作曲プロジェクトの素材 `media_id` の、スライサーの映像のグループを作る（もうあれば、中身を入れ替える。`song_film`）。
+    /// 曲の音も、同じグループに置く。`tracks` の ID は付け直す。created: [グループ]
+    SetSongFilm {
+        media_id: String,
+        name: String,
+        /// 新しく作るときの設定（None なら、プロジェクトの設定）
+        #[serde(default)]
+        settings: Option<SequenceSettings>,
+        tracks: Vec<Track>,
+    },
     /// シーケンスの名前を変える
     RenameTimeline {
         timeline_id: String,
@@ -1797,6 +1807,12 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             tracks.extend(audio);
             p.sequences.push(Sequence { id: seq_id.clone(), name: name.clone(), kind: SequenceKind::Group, settings, tracks, legacy_angles: vec![], markers: vec![], extra: Map::new() });
             out.created.push(seq_id);
+        }
+        Command::SetSongFilm { media_id, name, settings, tracks } => {
+            if let Some(s) = settings {
+                check_settings(s)?;
+            }
+            out.created.push(crate::song_film::set(p, media_id, name, settings.as_ref(), tracks)?);
         }
         Command::RenameTimeline { timeline_id, name } => {
             seq_mut(p, timeline_id)?.name = name.clone();

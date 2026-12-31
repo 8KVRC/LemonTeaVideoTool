@@ -258,7 +258,9 @@ pub fn wheel(ui: &mut egui::Ui, cx: &mut Cx, area: Rect, g: Rect) {
 }
 
 fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Clip, n: &NotesClip) {
-    let drums = cx.doc.opened().is_some_and(|(t, _)| t.is_drums());
+    let track = cx.doc.opened().map(|x| x.0);
+    let drums = track.as_ref().is_some_and(|t| t.is_drums());
+    let kit = track.as_ref().and_then(|t| t.slicer()).map(|p| p.as_ref());
     let cells = drums && cx.view.drums.on;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), BAR), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_height(BAR);
@@ -314,7 +316,7 @@ fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Cl
             let flat = song.key_at(clip.at + v[0].at).flats();
             let keys: Vec<(u8, f64)> = v.iter().map(|x| (x.key, x.len as f64)).collect();
             let kinds: BTreeSet<u8> = v.iter().map(|x| x.key % 12).collect();
-            let name = if drums { if kinds_of(&v) == 1 { crate::drums::name(v[0].key) } else { String::new() } } else if v.len() == 1 { theory::shown(v[0].key, flat) } else if kinds.len() > 1 { theory::detect(&keys).map_or(String::new(), |c| c.name(flat)) } else { String::new() };
+            let name = if drums { if kinds_of(&v) == 1 { crate::drums::name(kit, v[0].key) } else { String::new() } } else if v.len() == 1 { theory::shown(v[0].key, flat) } else if kinds.len() > 1 { theory::detect(&keys).map_or(String::new(), |c| c.name(flat)) } else { String::new() };
             ui.label(tf!("{} 個を選択中 {name}", v.len()));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -540,13 +542,14 @@ pub fn key_side(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, p: &Place, track: &
     let over = ui.ctx().pointer_hover_pos().filter(|o| p.keys.contains(*o)).map(|o| p.key(o.y));
     let ringing = cx.view.touch.as_ref().map(|t| t.1);
     q.rect_filled(p.keys, 0.0, pal.gray(30));
+    let kit = track.slicer().map(|p| p.as_ref());
     for k in lo..=hi {
         let row = Rect::from_min_size(pos2(p.keys.left(), p.row(k)), vec2(p.keys.width(), p.h));
         let lit = ringing == Some(k) || (over == Some(k) && r.hovered());
         if drums {
             q.rect_filled(row.shrink2(vec2(0.0, 0.5)), 0.0, if lit { pal.accent_fill(120) } else { pal.gray(if k % 2 == 0 { 50 } else { 46 }) });
             if p.h >= 10.0 {
-                text_in(&q, row.shrink2(vec2(5.0, 0.0)), &theory_names::drum(k).map_or_else(|| theory::shown(k, false), |n| n.to_string()), (p.h - 3.0).clamp(8.0, 11.5), if theory_names::drum(k).is_some() { pal.text() } else { pal.text_disabled() });
+                text_in(&q, row.shrink2(vec2(5.0, 0.0)), &crate::drums::name(kit, k), (p.h - 3.0).clamp(8.0, 11.5), if kit.map_or(theory_names::drum(k).is_some(), |p| p.at(k).next().is_some()) { pal.text() } else { pal.text_disabled() });
             }
             continue;
         }

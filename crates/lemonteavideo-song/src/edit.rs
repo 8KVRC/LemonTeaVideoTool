@@ -156,6 +156,8 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tuning: Option<f64>,
     },
+    /// スライサーの映像の、画面の使い方（"newest"・"split"）
+    SetScreen { screen: crate::slicer::Screen },
     /// 曲の情報（`model::TAGS`）。渡したものだけを変える。null か空の文字で消す
     SetTags {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -288,6 +290,7 @@ impl Op {
     pub fn label(&self) -> &'static str {
         match self {
             Op::SetSong { .. } => tr!("曲の設定"),
+            Op::SetScreen { .. } => tr!("画面の使い方"),
             Op::SetTags { .. } => tr!("曲の情報"),
             Op::SetTempo { .. } => tr!("テンポ"),
             Op::SetMeter { .. } => tr!("拍子"),
@@ -407,6 +410,7 @@ impl Song {
                     self.settings.tuning = t.clamp(220.0, 880.0);
                 }
             }
+            Op::SetScreen { screen } => self.settings.screen = screen,
             Op::SetTags { tags, cover } => {
                 for (k, v) in tags {
                     if !TAGS.iter().any(|t| t.0 == k) {
@@ -500,9 +504,8 @@ impl Song {
                 *m = Arc::new(media);
             }
             Op::RemoveMedia { ids } => {
-                let used = |id: &String| self.tracks.iter().flat_map(|t| &t.clips).any(|c| c.as_audio().is_some_and(|a| a.uses(id)));
-                if let Some(id) = ids.iter().find(|i| used(i)) {
-                    return Err(tf!("素材 {id} は、クリップで使っています"));
+                if let Some(id) = ids.iter().find(|i| self.uses_media(i)) {
+                    return Err(tf!("素材 {id} は、トラックで使っています"));
                 }
                 self.media.retain(|m| !ids.contains(&m.id));
                 self.ara.retain(|d| !ids.iter().any(|i| i == ara_media(&d.source)));
@@ -521,6 +524,7 @@ impl Song {
                     track.channel.inserts.iter_mut().for_each(|i| i.ara = false);
                 }
                 clean_channel(&mut track.channel);
+                self.check_source(&mut track.source)?;
                 let (id, output, sends) = (track.id.clone(), track.channel.output.take(), std::mem::take(&mut track.channel.sends));
                 out.created.push(id.clone());
                 out.created.extend(track.clips.iter().map(|c| c.id.clone()));
@@ -534,6 +538,10 @@ impl Song {
                 }
             }
             Op::SetTrack { id, name, color, source, fixed, index } => {
+                let mut source = source;
+                if let Some(s) = &mut source {
+                    self.check_source(s)?;
+                }
                 let t = self.track_mut(&id)?;
                 if let Some(n) = name {
                     t.name = n;
@@ -824,6 +832,21 @@ impl Song {
                 }
             }
         }
+    }
+
+    /// スライスに番号を付けて、素材があるかを確かめる
+    fn check_source(&self, s: &mut Source) -> Result<()> {
+        let Source::Slicer { slicer } = s else { return Ok(()) };
+        if let Some(x) = slicer.slices.iter().find(|x| self.media(&x.media).is_none()) {
+            return Err(gone(&tf!("素材 {}", x.media)));
+        }
+        if slicer.slices.len() > crate::slicer::MOST {
+            return Err(tf!("スライスは {} 個までです", crate::slicer::MOST));
+        }
+        if slicer.unnumbered() {
+            Arc::make_mut(slicer).number();
+        }
+        Ok(())
     }
 
     fn check_clip(&self, t: &Track, c: &Clip) -> Result<()> {

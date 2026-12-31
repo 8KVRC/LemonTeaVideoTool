@@ -206,6 +206,7 @@ mod tests {
                 "seek",
                 "select_clips",
                 "set_song_plugin",
+                "slice_media",
                 "split_voice",
                 "transcribe",
                 "transpose_song",

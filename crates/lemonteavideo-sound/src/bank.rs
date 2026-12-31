@@ -11,12 +11,14 @@ use crate::fx::{self, Effect};
 use crate::pcm::{Data, Pcm, Plane};
 use crate::sampler::{self, Inst, Sampler};
 use crate::sing::{self, Hold, Study};
+use crate::slicer::{self, Piece, Spec};
 use crate::{ara, plug, stretch, synth};
 use lemonteavideo_plugin::gm;
 use lemonteavideo_plugin::live::ara::Source as WholeSource;
 use lemonteavideo_media::wave::Wave;
 use lemonteavideo_song::model::{Body, Fx, Insert, Processing, Source, Stretch, Track, Voice, VoiceNote};
-use lemonteavideo_song::{Clip, Song, TICKS, TimeMap};
+use lemonteavideo_song::slicer::Video;
+use lemonteavideo_song::{Clip, Media, Slice, Slicer, Song, TICKS, TimeMap};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +89,10 @@ struct SoundKey {
     make: Make,
 }
 
+/// スライサーの、スライス 1 つの音（素材と、作り方）
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SliceKey(SoundKey, Spec);
+
 /// できあがった音声と、画面に描く波形
 #[derive(Clone, Debug)]
 pub struct Sound {
@@ -104,6 +110,7 @@ impl Sound {
 enum Task {
     Inst(InstKey),
     Sound(SoundKey),
+    Slice(SliceKey),
     /// 歌の高さを調べる（素材そのままの鍵で）
     Study(SoundKey),
     /// 画面に描く波形
@@ -119,6 +126,7 @@ struct State {
     /// 今、調べているもの
     studying: std::collections::HashSet<SoundKey>,
     sounds: HashMap<SoundKey, (Slot<Sound>, u64)>,
+    slices: HashMap<SliceKey, (Slot<Arc<Piece>>, u64)>,
     /// クリップごとの、最後に使えた音（作り直している間、代わりに鳴らす）
     recent: HashMap<String, (SoundKey, f64)>,
     /// ファイルから少しずつ読む素材の、全部をメモリーに置いたもの（音を作り直す間。新しい順に後ろ）
@@ -128,6 +136,8 @@ struct State {
     queue: VecDeque<Task>,
     workers: usize,
     clock: u64,
+    /// 前に片付けたときの `clock`
+    tidied: u64,
 }
 
 struct Inner {
@@ -216,7 +226,7 @@ impl Bank {
     /// 用意しているものの数
     pub fn pending(&self) -> usize {
         let s = self.0.state.lock().unwrap();
-        s.insts.values().filter(|x| matches!(x, Slot::Loading)).count() + s.sounds.values().filter(|x| matches!(x.0, Slot::Loading)).count()
+        s.insts.values().filter(|x| matches!(x, Slot::Loading)).count() + s.sounds.values().filter(|x| matches!(x.0, Slot::Loading)).count() + s.slices.values().filter(|x| matches!(x.0, Slot::Loading)).count()
     }
 
     /// 読めなかったもの（ファイル, 理由）
@@ -224,6 +234,7 @@ impl Bank {
         let s = self.0.state.lock().unwrap();
         let mut v: Vec<(PathBuf, String)> = s.insts.iter().filter_map(|(k, x)| if let Slot::Failed(e) = x { Some((k.0.clone(), e.clone())) } else { None }).collect();
         v.extend(s.sounds.iter().filter_map(|(k, x)| if let Slot::Failed(e) = &x.0 { Some((k.path.clone(), e.clone())) } else { None }));
+        v.extend(s.slices.iter().filter_map(|(k, x)| if let Slot::Failed(e) = &x.0 { Some((k.0.path.clone(), e.clone())) } else { None }));
         v.sort();
         v.dedup();
         v
@@ -235,6 +246,7 @@ impl Bank {
         s.insts.retain(|_, x| !matches!(x, Slot::Failed(_)));
         s.studies.retain(|_, x| !matches!(x, Slot::Failed(_)));
         s.sounds.retain(|_, x| !matches!(x.0, Slot::Failed(_)));
+        s.slices.retain(|_, x| !matches!(x.0, Slot::Failed(_)));
         self.0.version.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -261,6 +273,7 @@ impl Bank {
         s.insts.retain(|k, x| !old(&k.0) || matches!(x, Slot::Loading));
         s.studies.retain(|k, x| !old(&k.path) || matches!(x, Slot::Loading));
         s.sounds.retain(|k, x| !old(&k.path) || matches!(x.0, Slot::Loading));
+        s.slices.retain(|k, x| !old(&k.0.path) || matches!(x.0, Slot::Loading));
         s.wholes.retain(|x| !old(&x.0.path));
         s.recent.retain(|_, x| !old(&x.0.path));
         drop(s);
@@ -269,7 +282,7 @@ impl Bank {
 
     /// この曲の、ファイルから少しずつ読んでいる素材（書き出しの間に、読めなくなっていないかを見る）
     pub(crate) fn fars(&self, song: &Song) -> Vec<(PathBuf, Arc<Far>)> {
-        let (_, sounds) = self.view(song).needs();
+        let sounds = self.view(song).needs().sounds;
         let s = self.0.state.lock().unwrap();
         sounds.into_iter().filter_map(|k| if let Some((Slot::Ready(p), _)) = s.sounds.get(&k) { p.far().map(|f| (k.path, f.clone())) } else { None }).collect()
     }
@@ -392,6 +405,32 @@ impl Bank {
         None
     }
 
+    /// 素材そのままの音を、このスレッドで読む（もう読んであれば、それ）
+    pub fn load(&self, m: &Media, stop: &AtomicBool) -> Result<Arc<Pcm>> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(tr!("中止しました").into());
+        }
+        self.0.source(&View::media_key(m)).map(|s| s.pcm)
+    }
+
+    fn slice(&self, key: SliceKey) -> Option<Result<Arc<Piece>>> {
+        let mut s = self.0.state.lock().unwrap();
+        s.clock += 1;
+        let now = s.clock;
+        match s.slices.get_mut(&key) {
+            Some((Slot::Ready(p), at)) => {
+                *at = now;
+                return Some(Ok(p.clone()));
+            }
+            Some((Slot::Failed(e), _)) => return Some(Err(e.clone())),
+            Some(_) => return None,
+            None => {}
+        }
+        s.slices.insert(key.clone(), (Slot::Loading, now));
+        self.push(&mut s, Task::Slice(key));
+        None
+    }
+
     /// もうできている音だけ
     fn ready(&self, key: &SoundKey) -> Option<Sound> {
         match self.0.state.lock().unwrap().sounds.get(key) {
@@ -414,19 +453,19 @@ impl Bank {
         self.refresh(song);
         let view = self.view(song);
         view.ask();
-        let (insts, sounds) = view.needs();
+        let Needs { insts, sounds, slices } = view.needs();
         let mut s = self.0.state.lock().unwrap();
         loop {
             if stop.load(Ordering::Relaxed) || self.0.stop.load(Ordering::Relaxed) {
                 return Err(tr!("中止しました").into());
             }
             // 画面の側の片付けで外されたものは、頼み直す
-            if insts.iter().any(|k| !s.insts.contains_key(k)) || sounds.iter().any(|k| !s.sounds.contains_key(k)) {
+            if insts.iter().any(|k| !s.insts.contains_key(k)) || sounds.iter().any(|k| !s.sounds.contains_key(k)) || slices.iter().any(|k| !s.slices.contains_key(k)) {
                 drop(s);
                 view.ask();
                 s = self.0.state.lock().unwrap();
             }
-            if !insts.iter().any(|k| matches!(s.insts.get(k), Some(Slot::Loading))) && !sounds.iter().any(|k| matches!(s.sounds.get(k), Some((Slot::Loading, _)))) {
+            if !insts.iter().any(|k| matches!(s.insts.get(k), Some(Slot::Loading))) && !sounds.iter().any(|k| matches!(s.sounds.get(k), Some((Slot::Loading, _)))) && !slices.iter().any(|k| matches!(s.slices.get(k), Some((Slot::Loading, _)))) {
                 break;
             }
             s = self.0.done.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap().0;
@@ -434,6 +473,7 @@ impl Bank {
         // ほかの曲や、もう使っていないものの失敗は、数えない
         let mut v: Vec<(PathBuf, String)> = insts.iter().filter_map(|k| if let Some(Slot::Failed(e)) = s.insts.get(k) { Some((k.0.clone(), e.clone())) } else { None }).collect();
         v.extend(sounds.iter().filter_map(|k| if let Some((Slot::Failed(e), _)) = s.sounds.get(k) { Some((k.path.clone(), e.clone())) } else { None }));
+        v.extend(slices.iter().filter_map(|k| if let Some((Slot::Failed(e), _)) = s.slices.get(k) { Some((k.0.path.clone(), e.clone())) } else { None }));
         v.sort();
         v.dedup();
         Ok(v)
@@ -441,9 +481,9 @@ impl Bank {
 
     /// 鳴らすのに要るものが、全部そろっているか
     pub(crate) fn complete(&self, song: &Song) -> bool {
-        let (insts, sounds) = self.view(song).needs();
+        let n = self.view(song).needs();
         let s = self.0.state.lock().unwrap();
-        insts.iter().all(|k| matches!(s.insts.get(k), Some(Slot::Ready(_)))) && sounds.iter().all(|k| matches!(s.sounds.get(k), Some((Slot::Ready(_), _))))
+        n.insts.iter().all(|k| matches!(s.insts.get(k), Some(Slot::Ready(_)))) && n.sounds.iter().all(|k| matches!(s.sounds.get(k), Some((Slot::Ready(_), _)))) && n.slices.iter().all(|k| matches!(s.slices.get(k), Some((Slot::Ready(_), _))))
     }
 
     /// まだ作り始めていないもののうち、この曲で使わなくなったものを、順番待ちから外す（つまみを動かしている間に、通った値の分を全部は作らないように）
@@ -457,6 +497,11 @@ impl Bank {
         let gone: Vec<SoundKey> = s.queue.iter().filter_map(|t| if let Task::Sound(k) = t { Some(k) } else { None }).filter(|k| k.make != Make::Plain && !used.contains(k)).cloned().collect();
         s.queue.retain(|t| !matches!(t, Task::Sound(k) if gone.contains(k)));
         gone.iter().for_each(|k| drop(s.sounds.remove(k)));
+        // スライスを動かしている間の、途中の形
+        let used = view.slices(true);
+        let gone: Vec<SliceKey> = s.queue.iter().filter_map(|t| if let Task::Slice(k) = t { Some(k) } else { None }).filter(|k| !used.contains(k)).cloned().collect();
+        s.queue.retain(|t| !matches!(t, Task::Slice(k) if gone.contains(k)));
+        gone.iter().for_each(|k| drop(s.slices.remove(k)));
         drop(s);
         self.0.done.notify_all();
     }
@@ -464,13 +509,18 @@ impl Bank {
     /// 使っていない波形を片付ける（`song` のものは残す）
     pub fn tidy(&self, song: &Song) {
         let view = self.view(song);
-        let used: std::collections::HashSet<SoundKey> = song.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| view.key(c).map(|k| k.0)).collect();
+        let slices = view.slices(true);
+        // スライサーの素材は、切り直すときと、画面の波形に使う
+        let used: std::collections::HashSet<SoundKey> = song.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| view.key(c).map(|k| k.0)).chain(slices.iter().map(|k| k.0.clone())).collect();
         let mut s = self.0.state.lock().unwrap();
         s.sounds.values().filter_map(|x| if let Slot::Ready(p) = &x.0 { p.far() } else { None }).for_each(|f| f.rest());
         // メモリーが足りなければ、使っていないものは残さない
         let keep = if s.held() > self.0.room.load(Ordering::Relaxed) { 0 } else { SPARE };
+        // 前の片付けのあとに使ったもの（スライサーの画面で見ている、まだ切り分けていない素材など）も残す
+        let clock = s.clock;
+        let since = std::mem::replace(&mut s.tidied, clock);
         let size = |x: &Slot<Sound>| if let Slot::Ready(p) = x { p.pcm.bytes() } else { 0 };
-        let mut spare: Vec<(u64, SoundKey, usize)> = s.sounds.iter().filter(|(k, x)| !used.contains(k) && matches!(x.0, Slot::Ready(_))).map(|(k, x)| (x.1, k.clone(), size(&x.0))).collect();
+        let mut spare: Vec<(u64, SoundKey, usize)> = s.sounds.iter().filter(|(k, x)| !used.contains(k) && x.1 <= since && matches!(x.0, Slot::Ready(_))).map(|(k, x)| (x.1, k.clone(), size(&x.0))).collect();
         spare.sort_by_key(|x| x.0);
         let mut total: usize = spare.iter().map(|x| x.2).sum();
         for (_, k, n) in spare {
@@ -480,6 +530,17 @@ impl Bank {
             s.sounds.remove(&k);
             total -= n;
         }
+        let mut spare: Vec<(u64, SliceKey, usize)> = s.slices.iter().filter(|(k, x)| !slices.contains(k) && x.1 <= since).filter_map(|(k, x)| if let Slot::Ready(p) = &x.0 { Some((x.1, k.clone(), p.bytes())) } else { None }).collect();
+        spare.sort_by_key(|x| x.0);
+        let mut total: usize = spare.iter().map(|x| x.2).sum();
+        for (_, k, n) in spare {
+            if total <= keep / 4 {
+                break;
+            }
+            s.slices.remove(&k);
+            total -= n;
+        }
+        s.slices.retain(|k, x| slices.contains(k) || !matches!(x.0, Slot::Failed(_)));
         // 音色も、試しただけの大きなものは残さない。失敗したものは、使わなくなったら忘れる
         let now: std::collections::HashSet<InstKey> = song.tracks.iter().filter_map(|t| view.inst_key(&t.source)).collect();
         let idle: usize = s.insts.iter().filter(|(k, _)| !now.contains(k)).map(|(_, x)| if let Slot::Ready(i) = x { i.bytes() } else { 0 }).sum();
@@ -518,6 +579,15 @@ impl Inner {
                     let r = self.make(&k).map(Sound::from);
                     self.put(k, r);
                 }
+                Task::Slice(k) => {
+                    let r = self.source(&k.0).and_then(|s| {
+                        let p = slicer::make(&s.pcm, &k.1, &self.stop)?;
+                        if s.far().is_some_and(|f| f.stale()) { Err(tr!("読んでいる間に、ファイルが書き換えられたか、読めなくなりました").into()) } else { Ok(Arc::new(p)) }
+                    });
+                    let mut s = self.state.lock().unwrap();
+                    let at = s.clock;
+                    s.slices.insert(k, (r.map_or_else(Slot::Failed, Slot::Ready), at));
+                }
                 Task::Wave(k) => {
                     let pcm = match self.state.lock().unwrap().sounds.get(&k) {
                         Some((Slot::Ready(s), _)) if s.wave.is_none() => s.pcm.clone(),
@@ -546,17 +616,19 @@ impl Inner {
         }
     }
 
-    /// 素材そのまま（ほかのスレッドが読んでいるなら、終わるのを待つ）
+    /// 素材そのままを、全部メモリーに
     fn plain(self: &Arc<Self>, k: &SoundKey) -> Result<Arc<Pcm>> {
+        let s = self.source(k)?;
+        self.whole(&SoundKey { make: Make::Plain, ..k.clone() }, &s)
+    }
+
+    /// 素材そのまま（ほかのスレッドが読んでいるなら、終わるのを待つ）
+    fn source(self: &Arc<Self>, k: &SoundKey) -> Result<Sound> {
         let key = SoundKey { make: Make::Plain, ..k.clone() };
         let mut s = self.state.lock().unwrap();
         loop {
             match s.sounds.get(&key) {
-                Some((Slot::Ready(p), _)) if !p.far().is_some_and(|f| f.stale()) => {
-                    let p = p.clone();
-                    drop(s);
-                    return self.whole(&key, &p);
-                }
+                Some((Slot::Ready(p), _)) if !p.far().is_some_and(|f| f.stale()) => return Ok(p.clone()),
                 Some((Slot::Failed(e), _)) => return Err(e.clone()),
                 // 順番を待っているだけのものは、自分で読む
                 Some((Slot::Loading, _)) => match s.queue.iter().position(|t| matches!(t, Task::Sound(k) if *k == key)) {
@@ -579,9 +651,9 @@ impl Inner {
         }
         drop(s);
         let r = self.load(&key).map(Sound::from);
-        self.put(key.clone(), r.clone());
+        self.put(key, r.clone());
         self.done.notify_all();
-        r.and_then(|s| self.whole(&key, &s))
+        r
     }
 
     /// できた音を置く。画面の波形がまだなら、あとで作る
@@ -781,6 +853,13 @@ fn line(p: &[(f64, f64)], t: f64) -> f64 {
     a.1 + (t - a.0) * (b.1 - a.1) / (b.0 - a.0).max(1e-9)
 }
 
+/// 鳴らすのに要るもの
+struct Needs {
+    insts: Vec<InstKey>,
+    sounds: Vec<SoundKey>,
+    slices: Vec<SliceKey>,
+}
+
 /// 曲ごとの窓口
 pub struct View<'a> {
     bank: &'a Bank,
@@ -904,21 +983,68 @@ impl View<'_> {
         self.bank.inst(self.inst_key(s)?)
     }
 
+    fn media_key(m: &Media) -> SoundKey {
+        SoundKey { path: PathBuf::from(&m.path), stream: None, mono: m.channels == 1, make: Make::Plain }
+    }
+
+    /// 素材そのままの音（まだなら頼む）。スライサーの画面で、波形・切る所・高さを調べるのに使う
+    pub fn media(&self, m: &Media) -> Option<Sound> {
+        self.bank.sound(Self::media_key(m))
+    }
+
+    fn slice_key(&self, p: &Slicer, s: &Slice) -> Option<SliceKey> {
+        Some(SliceKey(Self::media_key(self.song.media(&s.media)?), Spec::of(p, s)))
+    }
+
+    /// スライスの音（まだなら頼んで None。素材がなければ、読めなかったのと同じ）
+    pub fn slice(&self, p: &Slicer, s: &Slice) -> Option<Result<Arc<Piece>>> {
+        match self.slice_key(p, s) {
+            Some(k) => self.bank.slice(k),
+            None => Some(Err(tr!("素材がありません").into())),
+        }
+    }
+
+    /// スライサーの音色（スライスの音が 1 つでもまだなら、頼んで None）
+    fn slicer(&self, p: &Slicer) -> Option<Arc<Inst>> {
+        slicer::inst(p, &|s| self.slice(p, s).map(|r| r.ok())).map(Arc::new)
+    }
+
+    /// スライサーの音の番号（素材・切り方・鍵・音量などが同じなら、同じ番号）
+    fn slicer_tag(&self, p: &Slicer) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        let files = &self.bank.0.state.lock().unwrap().files;
+        for s in &p.slices {
+            let k = self.slice_key(p, s);
+            k.as_ref().and_then(|k| files.get(&k.0.path)).hash(&mut h);
+            (k, s.keys, s.root.map(f64::to_bits), s.gain_db.to_bits()).hash(&mut h);
+        }
+        (p.long, p.whole, p.stretch).hash(&mut h);
+        h.finish() | 1
+    }
+
+    /// 曲で使うスライスの全部（`all` でなければ、鳴るトラックのものだけ）
+    fn slices(&self, all: bool) -> std::collections::HashSet<SliceKey> {
+        let on = if all { Default::default() } else { self.song.audible() };
+        self.song.tracks.iter().filter(|t| all || on.contains(&t.id)).filter_map(|t| t.slicer()).flat_map(|p| p.slices.iter().filter_map(|s| self.slice_key(p, s))).collect()
+    }
+
     /// 鳴らすのに要るもの（ミュートしたものなど、鳴らないものは除く）
-    fn needs(&self) -> (Vec<InstKey>, Vec<SoundKey>) {
-        let on = crate::engine::audible(self.song);
+    fn needs(&self) -> Needs {
+        let on = self.song.audible();
         let (mut insts, mut sounds) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for t in self.song.tracks.iter().filter(|t| on.contains(&t.id)) {
             insts.extend(self.inst_key(&t.source));
             sounds.extend(t.clips.iter().filter(|c| !c.mute).filter_map(|c| self.key(c).map(|k| k.0)));
         }
-        (insts.into_iter().collect(), sounds.into_iter().collect())
+        Needs { insts: insts.into_iter().collect(), sounds: sounds.into_iter().collect(), slices: self.slices(false).into_iter().collect() }
     }
 
     /// 要るものを全部頼む
     fn ask(&self) {
         for t in &self.song.tracks {
             self.inst(&t.source);
+            t.slicer().map(|p| self.slicer(p));
             t.clips.iter().for_each(|c| {
                 self.sound(c);
             });
@@ -931,6 +1057,10 @@ impl<S: Float> Parts<S> for View<'_> {
         match &t.source {
             Source::Synth { preset, values } => synth::create(preset, values, rate),
             Source::Plugin { plugin } => self.rack?.unit(&plug::key(&t.id, None), &plugin.id).map(|u| Box::new(plug::PlugInst::new(u)) as Box<dyn Instrument<S>>),
+            Source::Slicer { slicer } => {
+                let tag = self.slicer_tag(slicer);
+                self.slicer(slicer).map(|i| Box::new(Sampler::tagged(i, rate, tag)) as Box<dyn Instrument<S>>)
+            }
             s => self.inst(s).map(|i| Box::new(Sampler::new(i, rate)) as Box<dyn Instrument<S>>),
         }
     }
@@ -939,6 +1069,17 @@ impl<S: Float> Parts<S> for View<'_> {
         match &i.fx {
             Fx::Builtin { kind, values } => fx::create(kind, values, rate),
             Fx::Plugin(p) => self.rack?.unit(&plug::key(owner, Some(i.id)), &p.id).map(|u| Box::new(plug::PlugFx::new(u)) as Box<dyn Effect<S>>),
+        }
+    }
+
+    fn swap(&self, t: &Track, i: &mut dyn Instrument<S>) {
+        if let Some(p) = t.slicer() {
+            let tag = self.slicer_tag(p);
+            if i.tag() != tag
+                && let Some(x) = self.slicer(p)
+            {
+                i.swap(x, tag);
+            }
         }
     }
 
@@ -958,6 +1099,20 @@ impl<S: Float> Parts<S> for View<'_> {
         let (units, clips) = self.rack?.ara(&plug::key(&t.id, Some(i.id)), &p.id)?;
         Some(plug::Ara { insert: i.id, units, clips })
     }
+}
+
+/// ファイルを調べて、曲の素材にする（動画なら、映像の大きさと速さも）
+pub fn media(p: &Path) -> Result<Media> {
+    let i = lemonteavideo_media::probe::probe(p).map_err(|e| tf!("{} を読めません: {e}", p.display()))?;
+    let a = i.audio.first().ok_or_else(|| tf!("{} には、音声が入っていません", p.display()))?;
+    let secs = i.duration.as_f64();
+    if secs <= 0.0 {
+        return Err(tf!("{} の長さが分かりません", p.display()));
+    }
+    // 音声のファイルに入ったジャケットの画像は、映像に数えない。大きさは、映すときの形で
+    let video = i.video.as_ref().filter(|v| !v.still).map(|v| lemonteavideo_core::SourceFx::auto_for(v).apply_info(v)).filter(|v| v.width > 0 && v.height > 0);
+    let video = video.map(|v| Video { width: v.width, height: v.height, rate: v.frame_rate });
+    Ok(Media { path: p.to_string_lossy().into_owned(), secs, rate: a.sample_rate, channels: a.channels, codec: a.codec.clone(), video, ..Default::default() })
 }
 
 /// 同じファイルを指しているか（大文字・小文字の違いは見ない）
@@ -1054,6 +1209,98 @@ pub(crate) mod tests {
         let [a, b, c, d] = &mut v;
         e.process(Out { master: [a, b], cue: [c, d] });
         v[0].clone()
+    }
+
+    /// スライサー: 強さ 100 なら、素材と同じ音が同じ大きさで鳴る。切り方を変えている間も、前の音で鳴り続ける
+    #[test]
+    fn slices_play_the_material_as_it_is() {
+        use lemonteavideo_song::slicer::{FIRST, Long};
+        #[track_caller]
+        fn same(a: &[f64], b: &[f64]) {
+            if let Some(i) = a.iter().zip(b).position(|(a, b)| a != b) {
+                panic!("{i} 番目から違う: {:?} {:?}", &a[i..(i + 4).min(a.len())], &b[i..(i + 4).min(b.len())]);
+            }
+            assert_eq!(a.len(), b.len());
+        }
+        let dir = std::env::temp_dir().join(format!("ltv-slices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("v.wav");
+        let mut s = 5u32;
+        let x: Vec<f64> = (0..96000).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 8) as f64 / (1 << 24) as f64 - 0.5 }).collect();
+        wav(&p, &x);
+        let kept: Vec<f64> = x.iter().map(|v| (v * 32767.0).round() / 32768.0).collect();
+        let mut e = Editor::new(Song { tempo: vec![Tempo { at: 0, bpm: 120.0, ramp: false }], ..Default::default() });
+        let m = e.apply(Op::AddMedia { media: Media { path: p.to_string_lossy().into(), secs: 2.0, channels: 1, ..Default::default() } }).unwrap().created[0].clone();
+        // 0.25 秒から 0.2 秒を、1 拍目（0.5 秒）に。1 秒から 0.5 秒を、0.1 秒だけ
+        let kit = Slicer::spread(&m, &[(0.25, 0.2), (1.0, 0.5)], FIRST);
+        let notes = vec![lemonteavideo_song::Note::new(TICKS, TICKS, FIRST, 100), lemonteavideo_song::Note::new(TICKS * 2, TICKS / 5, FIRST + 1, 100)];
+        let t = e.apply(Op::AddTrack { track: Track { source: kit.clone().into_source(), clips: vec![Arc::new(Clip::notes(0, TICKS * 8, notes))], ..Default::default() }, index: None }).unwrap().created[0].clone();
+        for double in [false, true] {
+            let bank = Bank::new(48000, if double { Processing::Float64 } else { Processing::Float32 }, None);
+            let y = play(&e.song(), &bank, 1.5);
+            assert!(y[..24000].iter().all(|v| *v == 0.0));
+            // 端のごく短い所のほかは、同じ値
+            same(&y[24060..24000 + 9600 - 200], &kept[12060..12000 + 9600 - 200]);
+            assert!(y[24000 + 9600..48000].iter().all(|v| *v == 0.0));
+            same(&y[48060..52800], &kept[48060..52800]);
+            assert!(y[52800 + 1500..].iter().all(|v| *v == 0.0));
+        }
+        // 離しても最後まで・くり返し・逆から・音量
+        let bank = Bank::new(48000, Processing::Float32, None);
+        let set = |e: &mut Editor, p: &Slicer| drop(e.apply(Op::SetTrack { id: t.clone(), name: None, color: None, source: Some(p.clone().into_source()), fixed: None, index: None }).unwrap());
+        set(&mut e, &Slicer { whole: true, ..kit.clone() });
+        same(&play(&e.song(), &bank, 1.5)[52000..71800], &kept[52000..71800]);
+        set(&mut e, &Slicer { long: Long::Repeat, ..kit.clone() });
+        same(&play(&e.song(), &bank, 1.5)[24000 + 9660..24000 + 19000], &kept[12060..12000 + 9400]);
+        let mut back = kit.clone();
+        (back.slices[0].reverse, back.slices[0].gain_db) = (true, 20.0 * 0.5f64.log10());
+        set(&mut e, &back);
+        let y = play(&e.song(), &bank, 1.0);
+        assert!((0..9000).all(|i| (y[24000 + 300 + i] - kept[12000 + 9600 - 301 - i] * 0.5).abs() < 1e-6));
+        // 続けて鳴らすと、前の音は止まる（重なって大きくならない）
+        let twice = vec![lemonteavideo_song::Note::new(0, TICKS, FIRST + 1, 100), lemonteavideo_song::Note::new(TICKS / 5, TICKS, FIRST + 1, 100)];
+        let c = e.song().track(&t).unwrap().clips[0].id.clone();
+        let before = e.song().track(&t).unwrap().clips[0].as_notes().unwrap().list.to_vec();
+        e.apply(Op::SetNotes { clip: c.clone(), list: twice, keep_made: false }).unwrap();
+        set(&mut e, &kit);
+        same(&play(&e.song(), &bank, 0.5)[4800 + 1000..20000], &kept[48000 + 1000..48000 + 15200]);
+        e.apply(Op::SetNotes { clip: c, list: before, keep_made: false }).unwrap();
+        // 鳴らしている途中で切り方を変える: できるまでは前の音のまま、できたら次の音から変わる
+        set(&mut e, &Slicer { long: Long::Repeat, ..kit.clone() });
+        let mut g = Engine::new(48000.0, Processing::Float32);
+        assert_eq!(bank.wait(&e.song(), &AtomicBool::new(false)).unwrap(), vec![]);
+        g.set_song(&e.song(), &bank.view(&e.song()));
+        g.play(true);
+        let run = |g: &mut Engine, n: usize| { let mut v = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]]; let [a, b, c, d] = &mut v; g.process(Out { master: [a, b], cue: [c, d] }); v[0].clone() };
+        run(&mut g, 26000);
+        let mut moved = kit.clone();
+        moved.long = Long::Repeat;
+        (moved.slices[0].from, moved.slices[1].from) = (0.3, 1.25);
+        set(&mut e, &moved);
+        g.set_song(&e.song(), &bank.view(&e.song()));
+        same(&run(&mut g, 4000), &kept[14000..18000]);
+        assert_eq!(bank.wait(&e.song(), &AtomicBool::new(false)).unwrap(), vec![]);
+        g.set_song(&e.song(), &bank.view(&e.song()));
+        same(&run(&mut g, 3000), &kept[18000..21000]);
+        run(&mut g, 15000);
+        // 前の音が消えたあと
+        same(&run(&mut g, 4000)[1200..], &kept[61200..64000]);
+        // 止めたら、くり返しも最後まで鳴らす音も、すぐ消える
+        set(&mut e, &Slicer { whole: true, ..moved.clone() });
+        bank.wait(&e.song(), &AtomicBool::new(false)).unwrap();
+        g.set_song(&e.song(), &bank.view(&e.song()));
+        g.seek(24000);
+        g.play(true);
+        assert!(run(&mut g, 2000).iter().any(|v| v.abs() > 0.1));
+        g.play(false);
+        run(&mut g, 2400);
+        assert!(run(&mut g, 2400).iter().all(|v| *v == 0.0));
+        // 片付けても、使っているものは残る。素材がなければ、鳴らさずに知らせる
+        bank.tidy(&e.song());
+        assert!(bank.complete(&e.song()) && bank.pending() == 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let empty = Bank::new(48000, Processing::Float32, None);
+        assert_eq!(empty.wait(&e.song(), &AtomicBool::new(false)).unwrap().len(), 1);
     }
 
     /// 音単位の編集: 変えた音だけが変わり、逆再生・速さ・全体の高さとも一緒に使える

@@ -288,6 +288,8 @@ pub struct Zone {
     pub poles: u8,
     /// とがらせた分だけ、全体を下げる（SoundFont・DLS の決まり）
     pub level_peak: bool,
+    /// もとの高さで鳴らすときは、補間せずに素材の値をそのまま使い、モノラルも左右とも同じ大きさで出す（スライサー）
+    pub plain: bool,
 }
 
 impl Zone {
@@ -348,6 +350,7 @@ impl Zone {
             off_secs: Some(0.02),
             poles: 1,
             level_peak: true,
+            plain: false,
         }
     }
 }

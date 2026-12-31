@@ -287,6 +287,9 @@ pub struct Doc {
     audio_retry: (u32, Option<Instant>),
     /// 読み込んだ素材（映像の確認画面で調べる。`source_ui`。画面が受け取ったら空にする）
     pub imported: Vec<String>,
+    /// 読み込んだ・入れ替えた作曲プロジェクトの素材（スライサーの映像のグループを作る。`song_ui::SongFilms` が受け取ったら空にする）と、
+    /// 利用者が頼んだものか
+    pub songs: Vec<(String, bool)>,
     /// シーケンス設定の画面を開く要求
     pub show_seq_settings: bool,
     /// アニメーションを作画の画面で開く要求（アニメーション、開いたタイムラインのクリップ）
@@ -379,7 +382,7 @@ pub enum Tool {
 
 /// リンク用の新しい値
 /// （時刻だけでは、続けて作ると同じ値になることがある。まとめて置くときに別々のリンクになるよう、数も足す）
-fn new_link_id() -> String {
+pub fn new_link_id() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let k = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -606,6 +609,7 @@ impl Doc {
             audio_pref_rev: 0,
             audio_retry: (0, None),
             imported: Vec::new(),
+            songs: Vec::new(),
             show_seq_settings: false,
             open_animation: None,
             open_html: None,
@@ -1910,7 +1914,9 @@ impl Doc {
             cmds.push(Command::SetTimelineSettings { timeline_id: self.seq_id.clone(), settings: m.settings.clone(), adjust });
         }
         let outs = self.apply_batch(cmds)?;
-        self.imported.extend(outs.iter().flat_map(|o| o.created.iter().cloned()));
+        let created: Vec<String> = outs.iter().flat_map(|o| o.created.iter().cloned()).collect();
+        self.songs.extend(created.iter().filter(|id| self.editor.project.media(id).is_some_and(|m| lemonteavideo_plugin::song::original(m).is_some())).map(|id| (id.clone(), false)));
+        self.imported.extend(created);
         if let Some(m) = matched {
             let s = m.settings;
             self.last_notice = Some(tf!(

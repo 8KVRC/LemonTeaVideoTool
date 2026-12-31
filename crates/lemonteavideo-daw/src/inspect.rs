@@ -59,17 +59,22 @@ fn track(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: &Arc<Track>) {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
         ui.painter().rect_filled(r, 3.0, col);
         icons::paint_at(ui.painter(), r.center(), 12.0, crate::arrange::kind_icon(t), parts::on_color(col));
-        ui.heading(if t.name.is_empty() { crate::doc::kind_name(t.kind) } else { &t.name });
+        let name = if t.name.is_empty() { crate::doc::kind_name(t.kind) } else { &t.name };
+        ui.add(egui::Label::new(RichText::new(name).heading()).truncate()).on_hover_text(name);
     });
     if t.kind == TrackKind::Notes {
         ui.horizontal(|ui| {
             ui.label(tr!("音色"));
-            let mut plugin = false;
+            let (mut plugin, mut slice) = (false, false);
             let r = ui.menu_button(sounds::source_name(&t.source), |ui| {
                 let s = sounds::source_menu(ui);
                 plugin = sounds::plugin_item(ui);
+                slice = crate::slicer_ui::item(ui);
                 s
             });
+            if slice {
+                cx.view.slicer.ask = Some(Some(t.id.clone()));
+            }
             if plugin {
                 cx.view.plugs.pick = Some(crate::plugs::Pick::Source(Some(t.id.clone())));
             }
@@ -81,6 +86,7 @@ fn track(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: &Arc<Track>) {
         match &t.source {
             Source::Synth { preset, values } if !t.is_drums() => synth_values(ui, cx, t, preset, values, col),
             Source::File { .. } => sounds::file_presets(ui, cx, t),
+            Source::Slicer { slicer } => crate::slicer_ui::inspect(ui, cx, t, slicer),
             Source::Plugin { plugin } => crate::plugs::panel(ui, cx, &lemonteavideo_sound::plug::key(&t.id, None), plugin),
             Source::Gm { .. } if cx.player.bank().gm_file().is_none() => {
                 ui.colored_label(ui.visuals().warn_fg_color, tr!("GM の音色のファイルがありません。環境設定で SoundFont を選んでください"));
@@ -450,8 +456,11 @@ fn notes(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>) {
     egui::Grid::new("note-values").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         if v.len() == 1 {
             ui.label(tr!("音の高さ"));
-            let drums = t.is_drums();
-            number(ui, cx, "note-key", first.key as f64, |d| d.speed(0.1).range(0..=127).custom_formatter(move |v, _| lemonteavideo_song::theory_names::drum(v as u8).filter(|_| drums).map_or_else(|| theory::shown(v as u8, flat), String::from)).custom_parser(|s| theory::read_shown(s).map(|k| k as f64).or_else(|| s.parse().ok())), |k| set(&|_| NoteChange { key: Some(k as u8), ..Default::default() }));
+            let (drums, slicer) = (t.is_drums(), t.slicer().cloned());
+            number(ui, cx, "note-key", first.key as f64, |d| d.speed(0.1).range(0..=127).custom_formatter(move |v, _| match &slicer {
+                Some(p) => crate::slicer_ui::key_name(p, v as u8).filter(|_| drums),
+                None => lemonteavideo_song::theory_names::drum(v as u8).filter(|_| drums).map(String::from),
+            }.unwrap_or_else(|| theory::shown(v as u8, flat))).custom_parser(|s| theory::read_shown(s).map(|k| k as f64).or_else(|| s.parse().ok())), |k| set(&|_| NoteChange { key: Some(k as u8), ..Default::default() }));
             ui.end_row();
         }
         ui.label(tr!("音の強さ"));

@@ -26,6 +26,7 @@ mod export_ui;
 mod files;
 mod gear;
 mod headless;
+mod film_ui;
 mod inspect;
 mod karaoke;
 mod lag_ui;
@@ -37,10 +38,12 @@ mod plugs;
 mod prefs;
 mod rec_ui;
 mod recorder;
+mod reel;
 mod roll;
 mod second;
 mod selftest;
 mod sheet_ui;
+mod slicer_ui;
 mod song_rec;
 mod sounds;
 mod takes;
@@ -119,6 +122,8 @@ fn main() -> eframe::Result<()> {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("音声編集"));
                 let info = rs.adapter.get_info();
                 eprintln!("画面の描画: {} ({:?})", info.name, info.backend);
+                // スライサーの映像の読み方（内蔵の GPU だけなら、CPU で。動画編集と同じ）
+                lemonteavideo_media::hw::set_render_gpu(&info.name, info.vendor, info.device, info.device_type == eframe::wgpu::DeviceType::IntegratedGpu);
                 lemonteavideo_media::crash::set_context(tr!("画面の描画"), tf!("{} ({:?}、ドライバー {})", info.name, info.backend, info.driver_info));
             }
             if record {
@@ -182,6 +187,9 @@ struct App {
     /// 遅れの内訳の窓
     lags: bool,
     karaoke: karaoke::Karaoke,
+    /// スライサーの映像の窓と、そのコマの置き場
+    film: film_ui::Film,
+    reels: reel::Reels,
     sheet: sheet_ui::SheetUi,
     plugs: plugs::Plugs,
     rec: song_rec::SongRec,
@@ -221,6 +229,8 @@ impl App {
             keys_window: false,
             lags: false,
             karaoke: Default::default(),
+            film: Default::default(),
+            reels: reel::Reels::new(ctx),
             sheet: Default::default(),
             plugs: plugs::Plugs::new(test.is_some()),
             rec: song_rec::SongRec::new(test.is_some()),
@@ -306,6 +316,7 @@ impl App {
         // 前の曲の題名・トラック・名前が残らないように
         self.sheet.renew();
         self.karaoke.renew();
+        self.film.renew();
         self.export.close();
         self.cx.player.bank().refresh(self.cx.doc.song());
     }
@@ -473,6 +484,9 @@ impl App {
                     ui.close();
                 }
                 if ui.checkbox(&mut self.lags, tr!("遅れの内訳")).on_hover_text(tr!("弾いてから聞こえるまでの長さと、トラック・エフェクトごとの遅れを出します")).clicked() {
+                    ui.close();
+                }
+                if ui.checkbox(&mut self.cx.view.film, tr!("スライサーの映像")).on_hover_text(tr!("鳴っているスライスの映像を、曲に合わせて別の窓に出します")).clicked() {
                     ui.close();
                 }
                 if ui.checkbox(&mut self.karaoke.open, tr!("カラオケ表示 (歌詞と音程)")).on_hover_text(tr!("選んだトラックの歌詞と音程バーを、曲に合わせて別の窓に出します")).clicked() {
@@ -1038,6 +1052,10 @@ impl App {
         self.rec.pick(ctx, &mut self.cx);
         self.rec.window(ctx, &mut self.cx);
         self.karaoke.show(ctx, &mut self.cx);
+        slicer_ui::show(ctx, &mut self.cx, &self.reels);
+        self.film.open = self.cx.view.film;
+        self.film.show(ctx, &mut self.cx, &self.reels);
+        self.cx.view.film = self.film.open;
         self.sheet.show(ctx, &mut self.cx);
         self.plugs.show(ctx, &mut self.cx);
         lag_ui::show(ctx, &mut self.cx, &mut self.lags);
@@ -1243,7 +1261,8 @@ impl eframe::App for App {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal(|ui| {
                 let sing = self.cx.doc.opened().is_some_and(|(_, c)| c.as_audio().is_some());
-                let first = if sing { (Pane::Roll, Icon::Mic, tr!("音単位の編集")) } else if drums::shown(&self.cx) { (Pane::Roll, Icon::Drum, tr!("ドラム")) } else { (Pane::Roll, Icon::Piano, tr!("ピアノロール")) };
+                let sliced = self.cx.doc.opened().is_some_and(|(t, _)| t.slicer().is_some_and(|p| p.is_kit()));
+                let first = if sing { (Pane::Roll, Icon::Mic, tr!("音単位の編集")) } else if sliced { (Pane::Roll, Icon::Razor, tr!("スライス")) } else if drums::shown(&self.cx) { (Pane::Roll, Icon::Drum, tr!("ドラム")) } else { (Pane::Roll, Icon::Piano, tr!("ピアノロール")) };
                 for (p, i, t) in [first, (Pane::Compose, Icon::Chord, tr!("コードと伴奏")), (Pane::Mixer, Icon::Mixer, tr!("ミキサー"))] {
                     if icons::button_text(ui, i, t, self.cx.view.pane == p, tr!("下の画面を切り替える (X)")).clicked() {
                         self.cx.view.pane = p;

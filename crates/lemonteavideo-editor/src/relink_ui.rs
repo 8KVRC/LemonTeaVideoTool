@@ -265,6 +265,9 @@ impl RelinkUi {
                     // 新しく足した素材と同じように調べる（インターレースの確かめ・プロキシの自動作成）
                     doc.imported.push(id.to_string());
                 }
+                if doc.editor.project.media(id).is_some_and(|m| lemonteavideo_plugin::song::original(m).is_some()) {
+                    doc.songs.push((id.to_string(), false));
+                }
                 if let Some(s) = &mut self.list {
                     s.rows.retain(|r| r.media_id != id);
                 }

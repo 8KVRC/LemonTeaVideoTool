@@ -5,7 +5,7 @@ use crate::sounds;
 use crate::view::Cx;
 use lemonteavideo_i18n::tf;
 use lemonteavideo_media::ffmpeg_exe::{read_setting, write_setting};
-use lemonteavideo_song::model::{Body, Media, TrackKind};
+use lemonteavideo_song::model::TrackKind;
 use lemonteavideo_song::{Clip, Op, Tick, io, midi, place, singers};
 use lemonteavideo_sound::sampler;
 use serde_json::{Value, json};
@@ -34,15 +34,7 @@ fn stem(p: &Path) -> String {
 }
 
 /// 調べた素材
-pub fn media(p: &Path) -> Result<Media, String> {
-    let i = lemonteavideo_media::probe::probe(p).map_err(|e| tf!("{} を読めません: {e}", p.display()))?;
-    let a = i.audio.first().ok_or_else(|| tf!("{} には、音声が入っていません", p.display()))?;
-    let secs = i.duration.as_f64();
-    if secs <= 0.0 {
-        return Err(tf!("{} の長さが分かりません", p.display()));
-    }
-    Ok(Media { path: p.to_string_lossy().into_owned(), secs, rate: a.sample_rate, channels: a.channels, codec: a.codec.clone(), ..Default::default() })
-}
+pub use lemonteavideo_sound::bank::media;
 
 /// 音声のファイルを並べる: 1 本目は `track`（なければ新しいトラック）に、あとは 1 つずつ新しいトラックに。読めなかったわけを返す
 fn audio(doc: &mut Doc, files: &[PathBuf], track: Option<&str>, at: Tick) -> Vec<String> {
@@ -116,6 +108,10 @@ pub fn import(cx: &mut Cx, mut files: Vec<PathBuf>, track: Option<String>, at: T
     let count = files.len();
     // 何本か落としたら、2 本目からは別のトラックに（パラの音声など）
     let (sounds, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| AUDIO.contains(&ext(p).as_str()));
+    // スライサーのトラックに落としたら、切り分ける素材に
+    if let Some(t) = track.clone().filter(|t| !sounds.is_empty() && files.is_empty() && cx.doc.song().track(t).is_some_and(|t| t.slicer().is_some())) {
+        return crate::slicer_ui::add_files(cx, &sounds, Some(t));
+    }
     let mut bad = if sounds.is_empty() { Vec::new() } else { audio(&mut cx.doc, &sounds, track.as_deref(), at) };
     for p in files {
         let e = ext(&p);
@@ -146,8 +142,7 @@ pub fn import(cx: &mut Cx, mut files: Vec<PathBuf>, track: Option<String>, at: T
 /// 見つからない素材のファイル
 pub fn missing(doc: &Doc) -> Vec<String> {
     let s = doc.song();
-    let used: std::collections::HashSet<&str> = s.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| if let Body::Audio(a) = &c.body { Some(a) } else { None }).flat_map(|a| std::iter::once(a.media.as_str()).chain(a.takes.iter().map(|t| t.media.as_str()))).collect();
-    s.media.iter().filter(|m| used.contains(m.id.as_str()) && !Path::new(&m.path).is_file()).map(|m| m.path.clone()).collect()
+    s.media.iter().filter(|m| s.uses_media(&m.id) && !Path::new(&m.path).is_file()).map(|m| m.path.clone()).collect()
 }
 
 const RECENT: &str = "recent_songs";

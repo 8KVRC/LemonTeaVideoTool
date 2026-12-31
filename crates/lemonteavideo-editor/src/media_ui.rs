@@ -528,6 +528,8 @@ pub enum MediaAction {
     MakeMulticam(Vec<String>),
     /// 選んだ素材でグループを作る（前から並べる）
     MakeGroup(Vec<String>),
+    /// 作曲プロジェクトの素材の、スライサーの映像のグループを作る（作り直す）
+    SongFilm(String),
     /// VR の録画 1 本から、向きの違う何台ものカメラのマルチカメラを作る画面を開く
     VrCameras(String),
     /// 素材の VR の種類を決める（None はファイルのメタデータのとおり）
@@ -1253,6 +1255,13 @@ impl MediaUi {
                         ui.separator();
                         if pick_file(ui) {
                             action = MediaAction::PickFile(m.id.clone());
+                            ui.close();
+                        }
+                    }
+                    if !multi && lemonteavideo_plugin::song::original(m).is_some() {
+                        let label = if p.song_film(&m.id).is_some() { tr!("スライサーの映像を作り直す") } else { tr!("スライサーの映像のグループを作る") };
+                        if ui.button(label).on_hover_text(tr!("動画を切り分けて鳴らしたトラックの映像を、音符のとおりに並べたグループにします。グループを開くと、1 音ずつエフェクトなどを付けられます")).clicked() {
+                            action = MediaAction::SongFilm(m.id.clone());
                             ui.close();
                         }
                     }
@@ -2043,7 +2052,10 @@ mod tests {
 
     /// 素材 3 つの一覧で `sel` を選び、`row` を右クリックしてメニューの `label` を押したところ
     fn menu(sel: &[String], row: &str, label: &str) -> Panel {
-        let mut p = Panel::new(3);
+        menu_of(Panel::new(3), sel, row, label)
+    }
+
+    fn menu_of(mut p: Panel, sel: &[String], row: &str, label: &str) -> Panel {
         p.ui.select_many(sel.to_vec());
         p.frames(2);
         let at = p.row(row).center();
@@ -2073,6 +2085,22 @@ mod tests {
             let p = menu(sel, row, label);
             assert!(matches!(&p.action, MediaAction::FindInFolder(v) if v == want), "{label}");
         }
+    }
+
+    /// 作曲プロジェクトから作った素材だけに、スライサーの映像の項目が出る
+    #[test]
+    fn songs_can_make_their_pictures() {
+        let mut p = Panel::new(3);
+        let id = p.ids[1].clone();
+        let extra = serde_json::json!({ "original": "C:/曲.ltvsong", "plugin": lemonteavideo_plugin::song::ID });
+        p.doc.editor.project.media.iter_mut().find(|m| m.id == id).unwrap().extra.insert(lemonteavideo_core::io::IMPORTED_FROM.into(), extra);
+        // 画面は、編集のたびに写しを取り直す
+        p.doc.apply(lemonteavideo_core::command::Command::AddFolder { name: "f".into(), parent: None }).unwrap();
+        p.frames(2);
+        let p = menu_of(p, &[], &id, "スライサーの映像のグループを作る");
+        assert!(matches!(&p.action, MediaAction::SongFilm(x) if *x == id));
+        let p = menu(&[], &id, "フォルダから探す...");
+        assert!(!p.texts.iter().any(|t| t.0.contains("スライサー")));
     }
 
     /// 1 フレーム進め、(100, 100)〜(300, 200) の受け口の領域で `f` を呼ぶ

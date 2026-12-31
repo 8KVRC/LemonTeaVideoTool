@@ -362,6 +362,7 @@ impl Synth {
                     self.v[key as usize] = value.clamp(p.lo, p.hi);
                 }
             }
+            Kind::Hush => {}
         }
     }
 

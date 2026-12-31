@@ -40,6 +40,7 @@ pub fn source_name(s: &Source) -> String {
         Source::File { name, .. } => name.clone(),
         Source::Plugin { plugin } if plugin.name.is_empty() => plugin.id.clone(),
         Source::Plugin { plugin } => plugin.name.clone(),
+        Source::Slicer { .. } => tr!("スライサー").into(),
     }
 }
 
@@ -122,6 +123,9 @@ pub fn add_menu(ui: &mut egui::Ui, cx: &mut Cx) {
     }
     if plugin_item(ui) {
         cx.view.plugs.pick = Some(crate::plugs::Pick::Source(None));
+    }
+    if crate::slicer_ui::item(ui) {
+        cx.view.slicer.ask = Some(None);
     }
     ui.separator();
     if ui.button(tr!("音声のトラック")).on_hover_text(tr!("録音した歌や、音声のファイルを並べるトラックです。ファイルをここへドロップしても作れます")).clicked() {

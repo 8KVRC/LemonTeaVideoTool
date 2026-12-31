@@ -7,9 +7,10 @@ use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, S
 use lemonteavideo_i18n::{nt, tf, tr};
 use lemonteavideo_song::edit::NoteChange;
 use lemonteavideo_song::model::{Clip, NotesClip, Track};
-use lemonteavideo_song::{Note, Op, TICKS, Tick, TimeMap, backing, beat, theory, theory_names};
+use lemonteavideo_song::{Note, Op, Slicer, TICKS, Tick, TimeMap, backing, beat, theory, theory_names};
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::Pal;
+use std::sync::Arc;
 
 /// 1 行の高さの範囲と、ふつうの高さ
 pub const ROW: (f32, f32) = (16.0, 48.0);
@@ -54,14 +55,32 @@ fn level(vel: u8) -> usize {
     if vel >= 108 { 0 } else if vel >= 74 { 1 } else { 2 }
 }
 
-/// 楽器の名前（GM にない鍵は、音名）
-pub fn name(key: u8) -> String {
-    theory_names::drum(key).map_or_else(|| theory::shown(key, false), str::to_string)
+/// 行の名前: 楽器（GM にない鍵は、音名）か、スライサー `kit` のスライス
+pub fn name(kit: Option<&Slicer>, key: u8) -> String {
+    match kit {
+        Some(p) => crate::slicer_ui::key_name(p, key),
+        None => theory_names::drum(key).map(str::to_string),
+    }
+    .unwrap_or_else(|| theory::shown(key, false))
 }
 
-/// 今の行（上から）
+/// 開いているトラックがスライサーなら、その中身
+fn kit(cx: &Cx) -> Option<Arc<Slicer>> {
+    cx.doc.opened().and_then(|(t, _)| t.slicer().cloned())
+}
+
+/// 今の行（上から）。スライサーなら、スライスの順
 pub fn rows(cx: &Cx, n: &NotesClip) -> Vec<u8> {
-    beat::rows(n.list.iter().map(|x| x.key), &cx.view.drums.more)
+    let used = n.list.iter().map(|x| x.key);
+    match kit(cx) {
+        Some(p) => {
+            let mut v: Vec<u8> = p.slices.iter().map(|s| s.keys[0]).chain(used).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+        None => beat::rows(used, &cx.view.drums.more),
+    }
 }
 
 /// マスの幅。「合わせる」が自動なら、16 分音符
@@ -92,7 +111,10 @@ pub fn tools(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, clip: &Clip, n: &Not
         }
     }
     ui.separator();
-    ui.menu_button(tr!("パターン"), |ui| patterns(ui, cx, map, clip, n));
+    // ドラムのパターンは、スライスには合わない
+    if kit(cx).is_none() {
+        ui.menu_button(tr!("パターン"), |ui| patterns(ui, cx, map, clip, n));
+    }
     ui.menu_button(tr!("グルーヴ"), |ui| {
         ui.label(egui::RichText::new(tr!("選んでいる音 (選んでいなければ全部) の時刻と強さを変えます")).small().weak());
         for (eighth, t) in [(true, tr!("スウィング (8 分音符)")), (false, tr!("スウィング (16 分音符)"))] {
@@ -242,7 +264,8 @@ pub fn paint(ui: &egui::Ui, cx: &mut Cx, p: &Place, clip: &Clip, n: &NotesClip, 
     }
     // 1 つもないときの、はじめの一言
     if n.list.is_empty() {
-        q.text(p.grid.center(), Align2::CENTER_CENTER, tr!("マスを押すと音を置けます。横になぞると続けて置けます。上の「パターン」から、よくあるリズムも選べます"), FontId::proportional(13.0), pal.text());
+        let text = if kit(cx).is_some() { tr!("マスを押すと、その行のスライスが鳴る音符を置けます。横になぞると続けて置けます") } else { tr!("マスを押すと音を置けます。横になぞると続けて置けます。上の「パターン」から、よくあるリズムも選べます") };
+        q.text(p.grid.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), pal.text());
     }
 }
 
@@ -256,6 +279,7 @@ pub fn names(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, track: &Track, clip: &Cl
     let ringing = cx.view.touch.as_ref().map(|t| t.1);
     let mute = |row: Rect| Rect::from_center_size(pos2(row.right() - 14.0, row.center().y), vec2(18.0, (p.h - 6.0).min(18.0)));
     let of = |k: u8| n.list.iter().filter(move |x| x.key == k);
+    let kit = track.slicer().map(|p| p.as_ref());
     for k in &p.rows {
         let row = Rect::from_min_size(pos2(p.keys.left(), p.row(*k)), vec2(p.keys.width(), p.h));
         if !row.intersects(p.keys) {
@@ -264,7 +288,7 @@ pub fn names(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, track: &Track, clip: &Cl
         let here = over.is_some_and(|o| row.contains(o));
         q.rect_filled(row.shrink2(vec2(0.0, 0.5)), 0.0, if ringing == Some(*k) { pal.accent_fill(120) } else { pal.gray(if here { 62 } else { 46 }) });
         let used = of(*k).count();
-        text_in(&q, Rect::from_min_max(row.min + vec2(8.0, 0.0), row.max - vec2(26.0, 0.0)), &name(*k), (p.h * 0.48).clamp(9.5, 13.0), if used > 0 { pal.text() } else { pal.text_weak() });
+        text_in(&q, Rect::from_min_max(row.min + vec2(8.0, 0.0), row.max - vec2(26.0, 0.0)), &name(kit, *k), (p.h * 0.48).clamp(9.5, 13.0), if used > 0 { pal.text() } else { pal.text_weak() });
         let off = used > 0 && of(*k).all(|x| x.mute);
         if used > 0 && (off || here) {
             let m = mute(row);
@@ -293,13 +317,13 @@ pub fn names(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, track: &Track, clip: &Cl
     r.context_menu(|ui| row_menu(ui, cx, p, clip, n));
     // いちばん下に、行を足すボタン
     let y = p.row(*p.rows.last().unwrap_or(&36)) + p.h + 4.0;
-    if y + 22.0 < p.keys.bottom() {
+    if y + 22.0 < p.keys.bottom() && kit.is_none() {
         let at = Rect::from_min_size(pos2(p.keys.left() + 6.0, y), vec2(p.keys.width() - 12.0, 22.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             ui.menu_button(tr!("+ 楽器の行"), |ui| {
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for k in beat::others(&p.rows) {
-                        if ui.button(name(k)).clicked() {
+                        if ui.button(name(None, k)).clicked() {
                             cx.view.drums.more.push(k);
                             cx.touch(&track.id, k, 96);
                             ui.close();
@@ -314,7 +338,9 @@ pub fn names(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, track: &Track, clip: &Cl
 fn row_menu(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, clip: &Clip, n: &NotesClip) {
     let k = cx.view.drums.row;
     let v: Vec<u32> = n.list.iter().filter(|x| x.key == k).map(|x| x.id).collect();
-    ui.label(egui::RichText::new(tf!("{} ({} 個)", name(k), v.len())).weak());
+    let kit = kit(cx);
+    let kit = kit.as_deref();
+    ui.label(egui::RichText::new(tf!("{} ({} 個)", name(kit, k), v.len())).weak());
     let mut close = true;
     if ui.add_enabled(!v.is_empty(), egui::Button::new(tr!("この楽器の音を全部選ぶ"))).clicked() {
         cx.doc.notes = v.iter().copied().collect();
@@ -327,8 +353,9 @@ fn row_menu(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, clip: &Clip, n: &NotesCli
         ui.add_enabled_ui(!v.is_empty(), |ui| {
             ui.menu_button(tr!("ほかの楽器に替える"), |ui| {
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for to in p.rows.iter().rev().copied().chain(beat::others(&p.rows)).filter(|x| *x != k) {
-                        if ui.button(name(to)).clicked() {
+                    let more = if kit.is_some() { vec![] } else { beat::others(&p.rows) };
+                    for to in p.rows.iter().rev().copied().chain(more).filter(|x| *x != k) {
+                        if ui.button(name(kit, to)).clicked() {
                             cx.doc.apply(Op::EditNotes { clip: clip.id.clone(), add: vec![], set: v.iter().map(|id| NoteChange { id: *id, key: Some(to), ..Default::default() }).collect(), remove: vec![] });
                             ui.close();
                         }
@@ -395,7 +422,13 @@ pub fn input(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, track: &Track, clip:
         let here: Vec<u32> = of(d.key, c).map(|x| x.id).collect();
         match d.how {
             How::Put if here.is_empty() => {
-                d.add.push(Note { id: d.first + d.add.len() as u32, ..Note::new(c, p.cell.min(TICKS / 8), d.key, d.vel) });
+                // スライスは、終わりまで鳴る長さに（次に同じスライスを鳴らすと、前の音は止まる）
+                let secs = track.slicer().and_then(|p| p.at(d.key).next()).map(|s| s.secs);
+                let len = secs.map_or(p.cell.min(TICKS / 8), |s| {
+                    let at = clip.at + c;
+                    (map.tick(map.secs(at as f64) + s).round() as Tick - at).max(1)
+                });
+                d.add.push(Note { id: d.first + d.add.len() as u32, ..Note::new(c, len, d.key, d.vel) });
                 changed = true;
             }
             How::Erase if !here.is_empty() => {

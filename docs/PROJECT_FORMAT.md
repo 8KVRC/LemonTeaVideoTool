@@ -42,6 +42,8 @@ UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きで�
 
 1.1.0 からは、アニメーション 1 つだけのファイル (`.ltvanim`・`.ltvtrans`・`.ltvtext`) も、同じフォルダに凍結して、同じように確かめます。
 
+作曲プロジェクトのスライサーの映像のグループ (1.1.1 から) は、普通のグループに、どの曲・トラック・音符のものかの情報 (`extra` の `song_film`・`song_track`・`slice`・`slice_look`。`core::song_film`) を付けたもの。この情報を知らない版で開いて保存しても、残る。
+
 作曲プロジェクト (`.ltvsong`。1.1.0 から。形は [DAW.md](DAW.md) の「データの形」) も、同じ約束です。`crates/lemonteavideo-song/tests/compat.rs` が、`tests/fixtures/v<版>/` の曲を、
 同じやり方 (開ける・同じ意味で読める・保存し直しても残る・名前の一覧) で確かめます。曲には、はじめの値と違う値だけが保存されることがあるので、内蔵のエフェクトと音色の値の名前・範囲・はじめの値も、
 `crates/lemonteavideo-sound/tests/compat.rs` が確かめます。

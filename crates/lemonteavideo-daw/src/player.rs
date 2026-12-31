@@ -14,6 +14,7 @@ use lemonteavideo_sound::bank::{Bank, Guard};
 use lemonteavideo_sound::engine::{Engine, Lag, Meter, Out};
 use lemonteavideo_sound::event::Kind;
 use lemonteavideo_sound::sampler::tables::{PHASES, Table};
+use lemonteavideo_sound::pcm::Pcm;
 use lemonteavideo_sound::sing::{Hold, Holding};
 use lemonteavideo_sound::src::Resampler;
 use std::collections::{HashMap, VecDeque};
@@ -306,7 +307,19 @@ enum Cmd {
     Send(String, Kind),
     /// 歌の 1 音を、この高さで鳴らし続ける（None なら離す）
     Hold(Option<(Arc<Hold>, f64)>),
+    /// 素材の範囲（秒）を、そのまま鳴らす（None なら止める）
+    Listen(Option<(Arc<Pcm>, f64, f64)>),
     Ahead(Ahead),
+}
+
+/// そのまま聞いている素材。位置はサンプル
+struct Heard {
+    pcm: Arc<Pcm>,
+    at: i64,
+    to: i64,
+    /// 鳴り始めと終わりを、なめらかにする
+    level: f64,
+    off: bool,
 }
 
 /// 作るスレッドが、画面に見せるもの
@@ -317,6 +330,8 @@ struct Shared {
     /// 作るのに掛かった時間の割合（1000 分の 1）
     load: AtomicU32,
     info: Mutex<Info>,
+    /// そのまま聞いている素材: 始めたフレームと、素材の秒（始まり・終わり）
+    heard: Mutex<Option<(u64, f64, f64)>>,
 }
 
 #[derive(Clone, Default)]
@@ -589,6 +604,19 @@ impl Player {
         self.tx.send(Cmd::Hold(h)).ok();
     }
 
+    /// 素材の範囲（秒）を、そのまま聞く（自分にだけ聞こえる）。None で止める
+    pub fn listen(&self, h: Option<(Arc<Pcm>, f64, f64)>) {
+        *self.shared.heard.lock().unwrap() = None;
+        self.tx.send(Cmd::Listen(h)).ok();
+    }
+
+    /// 今聞こえている、素材の秒
+    pub fn listening(&self) -> Option<f64> {
+        let (from, a, b) = (*self.shared.heard.lock().unwrap())?;
+        let t = a + (self.link.heard() - from as f64).max(0.0) / self.link.rate as f64;
+        (t < b).then_some(t)
+    }
+
     pub fn volume(&self) -> f32 {
         self.volume
     }
@@ -669,6 +697,7 @@ struct Maker {
     buf: [Vec<f64>; LANES],
     /// 鳴らし続けている歌の音（離して、消えていく途中のものも）
     holds: Vec<Holding>,
+    heard: Vec<Heard>,
     /// 録り始めるまでの間
     lead: Option<Lead>,
     /// 音が出ていないまま作った長さ（秒）。止まっていて静かなら、作るのを休む
@@ -679,7 +708,7 @@ struct Maker {
 impl Maker {
     fn new(shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) -> Maker {
         let engine = Engine::new(bank.rate() as f64, bank.processing());
-        let mut m = Maker { shared, bank, link, song, ahead, engine, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), lead: None, quiet: 0.0, told: Instant::now() };
+        let mut m = Maker { shared, bank, link, song, ahead, engine, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), heard: Vec::new(), lead: None, quiet: 0.0, told: Instant::now() };
         m.refresh();
         m.relink();
         m
@@ -799,6 +828,18 @@ impl Maker {
                 }
                 self.quiet = 0.0;
             }
+            Cmd::Listen(h) => {
+                self.heard.iter_mut().for_each(|h| h.off = true);
+                let Some((pcm, a, b)) = h else { return };
+                let at = |s: f64| (s * pcm.rate as f64).round() as i64;
+                let h = Heard { at: at(a), to: at(b), pcm, level: 0.0, off: false };
+                if !self.engine.playing() && self.quiet > 0.2 {
+                    self.flush();
+                }
+                self.quiet = 0.0;
+                *self.shared.heard.lock().unwrap() = Some((self.link.tail.load(Relaxed), a, b));
+                self.heard.push(h);
+            }
             Cmd::Ahead(a) => self.ahead = a,
         }
     }
@@ -820,6 +861,7 @@ impl Maker {
                 b.iter_mut().zip(&x).for_each(|(b, x)| *b += x);
             }
         }
+        self.listen();
         self.count(pos, waiting);
         let loud = self.buf.iter().any(|x| x.iter().any(|v| v.abs() > 1e-7));
         let step = if self.engine.playing() || waiting { self.engine.rate() / self.link.rate as f64 } else { 0.0 };
@@ -855,6 +897,24 @@ impl Maker {
         // 上がるときはすぐ、下がるときはゆっくり
         let old = self.shared.load.load(Relaxed);
         self.shared.load.store(used.max((old * 63 + used) / 64), Relaxed);
+    }
+
+    /// 聞いている素材を、自分だけの音に足す
+    fn listen(&mut self) {
+        let mut x = [[0f64; STEP]; 2];
+        self.heard.retain_mut(|h| {
+            for (c, x) in x.iter_mut().enumerate() {
+                h.pcm.read(c, h.at, x);
+            }
+            for i in 0..STEP {
+                let to = if h.off || h.at + i as i64 >= h.to { 0.0 } else { 1.0 };
+                h.level += (to - h.level) * 0.01;
+                self.buf[2][i] += x[0][i] * h.level;
+                self.buf[3][i] += x[1][i] * h.level;
+            }
+            h.at += STEP as i64;
+            (!h.off && h.at < h.to) || h.level > 1e-4
+        });
     }
 
     /// カウントの音を、自分だけの音に足す（曲と同じだけ遅らせる）
@@ -1007,6 +1067,32 @@ mod tests {
         m.command(Cmd::Hold(None));
         peak(&mut m, 40);
         assert!(m.holds.is_empty() && peak(&mut m, 5) == [0.0; 2]);
+    }
+
+    /// 素材をそのまま聞く: 決めた範囲だけが、自分にだけ聞こえる
+    #[test]
+    fn a_part_of_the_material_can_be_heard_as_it_is() {
+        let x: Vec<f32> = (0..48000).map(|i| if (12000..24000).contains(&i) { 0.5 } else { 0.0 }).collect();
+        let link = Arc::new(Link::new(48000, 1.0));
+        let shared: Arc<Shared> = Arc::default();
+        let mut m = Maker::new(shared.clone(), Bank::new(48000, Processing::Float32, None), link, Arc::default(), Ahead::Normal);
+        let pcm = Arc::new(Pcm::new(48000, vec![x]));
+        m.command(Cmd::Listen(Some((pcm.clone(), 0.2, 0.3))));
+        assert_eq!(*shared.heard.lock().unwrap(), Some((0, 0.2, 0.3)));
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            m.make();
+            assert!(m.buf[0].iter().all(|v| *v == 0.0) && m.buf[2] == m.buf[3]);
+            out.extend_from_slice(&m.buf[2]);
+        }
+        // 0.25 秒から音のある素材を、0.2 秒から 0.3 秒まで
+        assert!(out[..2400].iter().all(|v| *v == 0.0) && out[2600..4700].iter().all(|v| (*v - 0.5).abs() < 0.01), "{:?}", &out[2600..2610]);
+        assert!(out[4800 + 1400..].iter().all(|v| v.abs() < 1e-3) && m.heard.is_empty());
+        m.command(Cmd::Listen(Some((pcm, 0.3, 0.5))));
+        m.make();
+        m.command(Cmd::Listen(None));
+        (0..6).for_each(|_| m.make());
+        assert!(m.heard.is_empty());
     }
 
     /// 録音のための流し方: カウントのあと、決めた所からぴったり始まって、鳴った時刻が分かる

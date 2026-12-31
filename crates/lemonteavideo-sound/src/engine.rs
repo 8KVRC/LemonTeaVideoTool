@@ -36,6 +36,8 @@ pub trait Parts<S: Float>: Sync {
     fn tag(&self, _owner: &str, _insert: Option<u32>) -> u64 {
         0
     }
+    /// スライサーの切り方や音量が変わっていたら、鳴らしたまま音色を差し替える（まだできていなければ、何もしない）
+    fn swap(&self, _track: &Track, _i: &mut dyn Instrument<S>) {}
     /// 音声のクリップの波形（エンジンのサンプリングレート）と、クリップの頭に当たる位置（サンプル。端数も）
     fn audio(&self, clip: &Clip) -> Option<(Arc<Pcm>, f64)>;
     /// クリップをまるごと読んで鳴らすプラグイン（ARA2）。用意ができていなければ None（クリップは、そのまま鳴らす）
@@ -521,6 +523,10 @@ impl<S: Float> Node<S> {
         self.begin.clear();
         let held = std::mem::take(&mut self.held);
         self.now.extend(held.into_iter().map(|(note, key)| Kind::Off { note, key }));
+        // 最後まで鳴らす長いスライスが、止めたあとも鳴り続けないように
+        if self.track.slicer().is_some() {
+            self.now.push(Kind::Hush);
+        }
         if let Some(i) = self.sent.iter().position(|s| s.0 == PEDAL) {
             self.sent.swap_remove(i);
             self.now.push(Kind::Rest(PEDAL));
@@ -826,7 +832,7 @@ impl<S: Float> Core<S> {
         let tune = (1200.0 * (song.settings.tuning / 440.0).log2()) as f32;
         retimed |= tune != self.tune;
         self.tune = tune;
-        let heard = audible(song);
+        let heard = song.audible();
         let mut old: HashMap<String, Node<S>> = self.nodes.drain(..).map(|n| (n.track.id.clone(), n)).collect();
         // 段の順に並べる（送り先は、必ず後の段）
         let order = levels(song);
@@ -852,6 +858,11 @@ impl<S: Float> Core<S> {
             if let (Some(Source::Plugin { plugin: a }), Source::Plugin { plugin: b }) = (&n.made, &t.source) {
                 let same = a.id == b.id && n.inst.as_ref().is_some_and(|i| i.tag() == parts.tag(&t.id, None));
                 n.made = same.then(|| t.source.clone());
+            }
+            // スライサーは、直しても鳴らしたまま（できるまでは、前の音で）
+            if let (Some(Source::Slicer { .. }), Source::Slicer { .. }, Some(i)) = (&n.made, &t.source, &mut n.inst) {
+                parts.swap(t, &mut **i);
+                n.made = Some(t.source.clone());
             }
             if t.kind == TrackKind::Notes && n.made.as_ref() != Some(&t.source) {
                 // 音源が変わった: 新しいものができるまで、前のものは止める
@@ -1238,39 +1249,6 @@ fn levels(song: &Song) -> Vec<(usize, usize)> {
     let mut v: Vec<(usize, usize)> = level.into_iter().enumerate().collect();
     v.sort_by_key(|x| x.1);
     v
-}
-
-/// 鳴らすトラック（ミュート・ソロ）
-pub(crate) fn audible(song: &Song) -> HashSet<String> {
-    let solo: Vec<&str> = song.tracks.iter().filter(|t| t.channel.solo).map(|t| t.id.as_str()).collect();
-    let to = |t: &Track| -> Vec<String> { t.channel.output.iter().cloned().chain(t.channel.sends.iter().filter(|s| s.on).map(|s| s.to.clone())).filter(|_| !t.channel.cue).collect() };
-    let mut on: HashSet<String> = HashSet::new();
-    if solo.is_empty() {
-        on.extend(song.tracks.iter().map(|t| t.id.clone()));
-    } else {
-        // ソロのトラックと、その音が通る先
-        let mut open: Vec<String> = solo.iter().map(|s| s.to_string()).collect();
-        while let Some(id) = open.pop() {
-            if on.insert(id.clone())
-                && let Some(t) = song.track(&id)
-            {
-                open.extend(to(t));
-            }
-        }
-        // ソロのバスに入ってくる音
-        let mut open: Vec<String> = solo.iter().map(|s| s.to_string()).collect();
-        while let Some(id) = open.pop() {
-            for t in song.tracks.iter().filter(|t| to(t).contains(&id)) {
-                if on.insert(t.id.clone()) {
-                    open.push(t.id.clone());
-                }
-            }
-        }
-        // 自分だけの音は、ソロに関係なく聞こえる
-        on.extend(song.tracks.iter().filter(|t| t.channel.cue).map(|t| t.id.clone()));
-    }
-    on.retain(|id| song.track(id).is_some_and(|t| !t.channel.mute));
-    on
 }
 
 /// クリップの音符を、曲の頭からのサンプルの順のイベントに（`tune` は、全部の音に足すセント）

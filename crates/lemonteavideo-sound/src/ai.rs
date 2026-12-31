@@ -7,11 +7,13 @@ use crate::bank::Bank;
 use crate::export;
 use crate::level::{self, Aim};
 use crate::render::{Span, Target, render};
+use crate::slicer::{self, How};
 use crate::{ai_plugs, fx, synth};
 use lemonteavideo_song::edit::ClipChange;
 use lemonteavideo_song::limits::LAST_BAR;
-use lemonteavideo_song::model::{AudioClip, Clip, Fx, Media, Processing, Source, Track, TrackKind, Voice, VoiceNote};
+use lemonteavideo_song::model::{AudioClip, Clip, Fx, Processing, Source, Track, TrackKind, Voice, VoiceNote};
 use lemonteavideo_song::sing::{Part, Tune, harmony_clip, moved, part_of, tuned};
+use lemonteavideo_song::slicer::{FIRST, SECS, Slice, Slicer};
 use lemonteavideo_song::{Editor, Note, Op, Song, TICKS, Tick, TimeMap, backing, harmonize, place, theory, theory_names, transpose};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -42,7 +44,7 @@ pub enum Work {
 }
 
 /// 道具の名前（曲を開くもの・画面だけのものは除く）
-pub const NAMES: [&str; 25] = ["song_guide", "song_summary", "get_song_notes", "edit_song", "write_notes", "import_audio", "write_chords", "make_backing", "transpose_song", "detect_tempo", "normalize_clips", "undo_song", "split_voice", "align_voice", "get_voice_notes", "tune_voice", "edit_voice", "make_harmony", "listen_song", "export_song", "export_score", ai_plugs::NAMES[0], ai_plugs::NAMES[1], ai_plugs::NAMES[2], ai_plugs::NAMES[3]];
+pub const NAMES: [&str; 26] = ["song_guide", "song_summary", "get_song_notes", "edit_song", "write_notes", "import_audio", "slice_media", "write_chords", "make_backing", "transpose_song", "detect_tempo", "normalize_clips", "undo_song", "split_voice", "align_voice", "get_voice_notes", "tune_voice", "edit_voice", "make_harmony", "listen_song", "export_song", "export_score", ai_plugs::NAMES[0], ai_plugs::NAMES[1], ai_plugs::NAMES[2], ai_plugs::NAMES[3]];
 
 /// 道具の一覧（MCP の形）
 pub fn tools() -> Vec<Value> {
@@ -75,6 +77,14 @@ pub fn tools() -> Vec<Value> {
             "音声ファイル (パラの WAV・FLAC・WavPack・MP3 など) を、1 つずつ別のトラックに足す。ミックスを始めるときは、まずこれで素材を全部足してから、listen_song で測る。フォルダを渡すと、中の音声ファイルを名前の順に足す (フォルダの中のフォルダは見ない)。元のファイルは変えない。",
             json!({"paths": {"type": "array", "items": {"type": "string"}, "description": "音声ファイルかフォルダの絶対パス"}, "at": {"type": "integer", "description": "置く時刻 (tick。はじめは 0 = 曲の頭)"}}),
             &["paths"],
+        ),
+        t(
+            "slice_media",
+            "動画・音声のファイルを細かく切り分けて、鍵 (音の高さ) に 1 つずつ割り当てたトラック (スライサー) を作る。write_notes でその鍵を書くと、切り分けた音が鳴る。動画なら、映像も音符に合わせて切り替わり、曲を動画編集に読み込むと、その映像のグループができる。\
+             how は onsets (はじめ: 言い始め・打つ音などで切る。detail 0〜100 で細かさ、はじめは 50)・sounding (音のある所だけ。gap 秒より短い静かな所では分けない、はじめは 0.15)・equal (count 個の同じ長さに)・beats (曲のテンポの beats 拍ごとに、はじめは 1)。from・to で、素材の中の範囲 (秒) を決められる。\
+             track_id にスライサーのトラックを渡すと、そこに足す (同じ範囲を切り直すと、入れ替わる)。melody を true にすると、from〜to を 1 つの音として、鍵盤の高さに合わせて弾けるトラックを作る (もとの高さは調べて合わせる)。返事に、鍵ごとの範囲・大きさ・高さを書く。",
+            json!({"path": {"type": "string", "description": "動画・音声のファイルの絶対パス"}, "media": {"type": "string", "description": "path の代わりに、曲の素材の ID"}, "track_id": {"type": "string"}, "name": {"type": "string", "description": "新しいトラックの名前"}, "from": {"type": "number"}, "to": {"type": "number"}, "how": {"type": "string", "enum": ["onsets", "sounding", "equal", "beats"]}, "detail": {"type": "number"}, "gap": {"type": "number"}, "count": {"type": "integer"}, "beats": {"type": "number"}, "melody": {"type": "boolean"}}),
+            &[],
         ),
         t(
             "write_chords",
@@ -175,6 +185,10 @@ pub fn call(editor: &mut Editor, bank: &Bank, path: Option<&Path>, tool: &str, a
         "edit_song" => edit(editor, a),
         "write_notes" => write(editor, a),
         "import_audio" => import_audio(editor, a),
+        "slice_media" => match slice_media(editor, bank.clone(), a) {
+            Ok(f) => return Work::Later(f),
+            Err(e) => Err(e),
+        },
         "write_chords" if a["from_audio"].as_bool() == Some(true) => {
             let c = if a["clip_id"].is_string() { clip(&song, a).map(Some) } else { Ok(None) };
             match c {
@@ -287,6 +301,13 @@ fn source(s: &Source) -> String {
         Source::Gm { program, .. } => format!("gm:{program} ({})", theory_names::gm(*program)),
         Source::File { path, bank, program, .. } => format!("file:{path} bank {bank} program {program}"),
         Source::Plugin { plugin } => ai_plugs::brief(plugin),
+        // スライスは多いので、鍵の範囲と設定だけ
+        Source::Slicer { slicer: p } => {
+            let keys = |f: fn(u8, u8) -> u8, i: usize| p.slices.iter().map(|s| s.keys[i]).reduce(f).unwrap_or(0);
+            let mut v = json!(p.as_ref());
+            v.as_object_mut().map(|m| m.remove("slices"));
+            format!("slicer: {} スライス (鍵 {}〜{}) {v}", p.slices.len(), keys(u8::min, 0), keys(u8::max, 1))
+        }
         s => json!(s).to_string(),
     }
 }
@@ -335,7 +356,9 @@ pub fn summary(song: &Song, path: Option<&Path>, only: Option<&[&str]>) -> Strin
         let c = &t.channel;
         let _ = write!(s, "- {} 「{}」 {kind}", t.id, t.name);
         if t.kind == TrackKind::Notes {
-            let _ = write!(s, " 音色 {}", source(&t.source));
+            // スライサーは、名指しされたときだけ、スライスも全部
+            let full = t.slicer().is_some() && only.is_some_and(|o| o.contains(&t.id.as_str()));
+            let _ = write!(s, " 音色 {}", if full { json!(t.source).to_string() } else { source(&t.source) });
         }
         let _ = write!(s, " / 音量 {} dB 左右 {}", num(c.gain_db), num(c.pan));
         for (on, w) in [(c.mute, "ミュート"), (c.solo, "ソロ"), (c.cue, "自分だけ")] {
@@ -391,7 +414,11 @@ fn song_notes(song: &Song, a: &Value) -> Result<String> {
         let flat = song.key_at(c.at).flats();
         let _ = writeln!(s, "クリップ {} ({}〜{})", c.id, place(&map, c.at), place(&map, c.end(&map)));
         for x in n.list.iter().filter(|x| r.is_none_or(|(p, q)| (p..q).contains(&(c.at + x.at)))) {
-            let name = if t.is_drums() { theory_names::drum(x.key).map_or(x.key.to_string(), |d| format!("{} ({d})", x.key)) } else { theory::note_name(x.key, flat, 4) };
+            let what = |k: u8| match t.slicer() {
+                Some(p) => p.at(k).next().map(|s| s.label()),
+                None => theory_names::drum(k).map(str::to_string),
+            };
+            let name = if t.is_drums() { what(x.key).map_or(x.key.to_string(), |d| format!("{} ({d})", x.key)) } else { theory::note_name(x.key, flat, 4) };
             let _ = writeln!(s, "{} {} {} {name} {}{}{}", x.id, place(&map, c.at + x.at), beats(x.len), x.vel, x.lyric.as_ref().map_or(String::new(), |l| format!(" \"{l}\"")), if x.mute { " (鳴らさない)" } else { "" });
         }
     }
@@ -612,19 +639,13 @@ fn import_audio(editor: &mut Editor, a: &Value) -> Result<String> {
     let at = a["at"].as_i64().unwrap_or(0).max(0);
     let (mut list, mut bad) = (Vec::new(), Vec::new());
     for f in files {
-        let info = match lemonteavideo_media::probe::probe(&f) {
-            Ok(i) if !i.audio.is_empty() && i.duration.as_f64() > 0.0 => i,
-            Ok(_) => {
-                bad.push(format!("{}: 音声が入っていません", f.display()));
-                continue;
-            }
+        let media = match crate::bank::media(&f) {
+            Ok(m) => m,
             Err(e) => {
-                bad.push(format!("{}: {e}", f.display()));
+                bad.push(e);
                 continue;
             }
         };
-        let s = &info.audio[0];
-        let media = Media { path: f.to_string_lossy().into_owned(), secs: info.duration.as_f64(), rate: s.sample_rate, channels: s.channels, codec: s.codec.clone(), ..Default::default() };
         list.push(place::Sound { name: f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), media });
     }
     let of: Vec<(u32, u32, f64)> = list.iter().map(|s| (s.media.rate, s.media.channels, s.media.secs)).collect();
@@ -911,6 +932,77 @@ fn export_score(song: &Song, a: &Value) -> Result<String> {
     let o = lemonteavideo_song::score::Options { tracks, title: s("title").unwrap_or_else(|| song.name.clone()), author: s("author").unwrap_or_default(), lyrics: a["lyrics"].as_bool().unwrap_or(true), chords: a["chords"].as_bool().unwrap_or(true), ..Default::default() };
     let v = crate::sheet::save_if(song, &o, Path::new(text(a, "path")?), &|p| check_target(song, p, overwrite(a)))?;
     Ok(format!("楽譜を書き出しました ({} 個のファイル)\n{}", v.len(), v.iter().map(|p| format!("- {}", p.display())).collect::<Vec<_>>().join("\n")))
+}
+
+/// 動画・音声のファイルを切り分けて、スライサーのトラックにする
+fn slice_media(editor: &mut Editor, bank: Bank, a: &Value) -> Result<Later> {
+    let id = match (a["media"].as_str(), a["path"].as_str()) {
+        (Some(id), _) => id.to_string(),
+        (None, Some(p)) => {
+            let media = crate::bank::media(Path::new(p))?;
+            editor.apply(Op::AddMedia { media })?.created.pop().unwrap_or_default()
+        }
+        _ => return Err("path か media を指定してください".into()),
+    };
+    let song = editor.song().clone();
+    let m = song.media(&id).cloned().ok_or_else(|| format!("素材 {id} がありません"))?;
+    let old = match a["track_id"].as_str() {
+        None => None,
+        Some(t) => Some(song.track(t).cloned().ok_or_else(|| format!("トラック {t} がありません"))?),
+    };
+    if let Some(t) = old.as_ref().filter(|t| t.slicer().is_none()) {
+        return Err(format!("トラック {} は、スライサーではありません (track_id を省くと、新しいトラックを作ります)", t.id));
+    }
+    let num = |k: &str, usual: f64| a[k].as_f64().unwrap_or(usual);
+    let (from, to) = (num("from", 0.0).max(0.0), num("to", m.secs).min(m.secs));
+    if to - from < SECS.0 {
+        return Err(format!("範囲が正しくありません (この素材は {:.2} 秒)", m.secs));
+    }
+    let how = match a["how"].as_str().unwrap_or("onsets") {
+        "onsets" => How::Onsets(num("detail", 50.0) / 100.0),
+        "sounding" => How::Sounding(num("gap", 0.15).clamp(0.02, 60.0)),
+        "equal" => How::Equal(a["count"].as_u64().ok_or("equal には count が要ります")?.clamp(1, 128) as usize),
+        "beats" => How::Every(60.0 / song.map().bpm(0.0) * num("beats", 1.0).clamp(0.01, 64.0)),
+        k => return Err(format!("how の {k} が分かりません")),
+    };
+    let melody = a["melody"].as_bool() == Some(true);
+    let stem = Path::new(m.name()).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let name = a["name"].as_str().map_or(stem, str::to_string);
+    Ok(Box::new(move |stop| {
+        let pcm = bank.load(&m, stop)?;
+        let high = |k: f64| { let n = k.round(); let c = ((k - n) * 100.0).round(); format!("{}{}", theory::note_name(n as u8, false, 4), if c == 0.0 { String::new() } else { format!("{c:+} セント") }) };
+        // 聞けない代わりに、大きさと高さを
+        let about = |s: &Slice, root: Option<f64>| format!("{:.3}〜{:.3} 秒 ({:.3} 秒)、大きさ {:.0} dB、高さ {}", s.from, s.end(), s.secs, slicer::loud(&pcm, s.from, s.secs), root.map_or("分からない".into(), high));
+        let part = |s: &Slice| slicer::pitch(&pcm, s.from, s.secs.min(2.0));
+        let (n, made) = if melody {
+            let s = Slice::new(1, &m.id, from, (to - from).min(SECS.1), FIRST);
+            (Slicer::melody(&s, part(&s), Default::default()), vec![1])
+        } else {
+            let list = slicer::cut(&pcm, how, from, to);
+            if list.is_empty() {
+                return Err("切る所が見つかりませんでした (detail を上げるか、ほかの how を試す)".into());
+            }
+            let base = old.as_ref().and_then(|t| t.slicer()).map(|p| p.as_ref().clone()).unwrap_or_default();
+            let (n, made) = base.replaced(&m.id, (from, to), &list);
+            if made.len() < list.len() {
+                return Err(format!("{} 個に分かれて、鍵が足りません (128 まで)。from・to で範囲を分けるか、detail を下げてください", list.len()));
+            }
+            (n, made)
+        };
+        let mut s = String::new();
+        for x in n.slices.iter().filter(|x| made.contains(&x.id)) {
+            let key = |k: u8| format!("{} ({k})", theory::note_name(k, false, 4));
+            let _ = match x.root {
+                Some(r) => write!(s, "\n{}〜{}: {}", key(x.keys[0]), key(x.keys[1]), about(x, Some(r))),
+                None => write!(s, "\n{}: {}", key(x.keys[0]), about(x, part(x))),
+            };
+        }
+        let count = made.len();
+        Ok(match old.filter(|_| !melody) {
+            Some(t) => (vec![Op::SetTrack { id: t.id.clone(), name: None, color: None, source: Some(n.into_source()), fixed: None, index: None }], format!("トラック {} に、{count} 個のスライスを入れました。鍵ごとの中身:{s}", t.id)),
+            None => (vec![Op::AddTrack { track: Track { name: place::fresh(&song, &name), source: n.into_source(), ..Default::default() }, index: None }], format!("トラック {CREATED} に、{count} 個のスライスを入れました。鍵ごとの中身:{s}")),
+        })
+    }))
 }
 
 fn normalize(song: Arc<Song>, bank: Bank, a: &Value) -> Result<Later> {
@@ -1258,6 +1350,15 @@ write_notes なら、小節と拍で書ける。作曲の順の例: テンポ・
 - edit_notes {clip, add: [[0, 始まり, 長さ, 高さ, 強さ, {"lyric": "ら"}]], set: [{id, at?, len?, key?, vel?, lyric?, mute?}], remove: [番号]}  始まりは、クリップの頭から
 - set_control {clip, control ("bend" (-1〜1 で、上下 2 半音。もっと曲げるなら 1 を超える値)、"cc1"・"cc11"・"cc64" (ペダル。64 以上で踏む) など (0〜127)), points: [[at, 値], ...]}
 
+## スライサー (動画・音声を切り分けて鳴らす)
+
+slice_media で切り分けて、返ってきた鍵を write_notes で並べる (強さ 100 で、もとの音量)。声などでメロディーを弾くなら、1 音だけの範囲を from・to で渡して、melody を true に。
+細かい設定は、set_track の source を {"type": "slicer", "slicer": {...}} にして入れ替える (今の中身は、song_summary に track_ids を渡すと出る):
+- slices: [{media, from, secs (素材の中の秒), keys: [下の鍵, 上の鍵], root? (もとの高さ。小数も), gain_db?, name?, reverse?}]  鍵が 1 つなら、もとの高さのまま鳴る
+- long: 音符がスライスより長いとき。"stop" (はじめ)・"hold" (声や楽器の伸びている所を続ける)・"repeat" (頭からくり返す)。whole: true なら、音符が短くても最後まで鳴らす
+- stretch: 高さの変え方。"voice" (はじめ)・"music"・"drums"・"tape" (長さも変わる)
+- film: {on?, flip? (1 音ごとに左右を入れ替える), after? ("keep" = 次の音まで最後のコマを残す・"clear")}。いくつものトラックの映像は、set_screen {screen: "newest" (新しい音を画面いっぱいに)・"split" (トラックごとに分ける)}
+
 ## 外部のプラグイン (VST3・CLAP)
 
 find_song_plugins で探し、add_song_plugin で足し、get_song_plugin で値を読んで、set_song_plugin で決める。利用者が持っているものが使われる (ない PC では鳴らない)。内蔵のもので足りるなら、内蔵のものを使う。
@@ -1280,6 +1381,44 @@ mod tests {
             Work::Now(r) => r,
             Work::Later(f) => finish(e, f(&AtomicBool::new(false))?),
         }
+    }
+
+    /// ファイルを切り分けて、鍵に並べて、write_notes で鳴らす
+    #[test]
+    fn a_file_is_sliced_and_played() {
+        let d = std::env::temp_dir().join(format!("ltv-ai-slice-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("声.wav");
+        // 0.2・0.8・1.4 秒から、0.3 秒ずつ（A3・C4・E4）
+        let at = [(0.2, 57.0), (0.8, 60.0), (1.4, 64.0)];
+        let note = |t: f64| at.iter().find(|a| (a.0..a.0 + 0.3).contains(&t)).map(|a| a.1);
+        let x = crate::sing::pitch::tests::sing(48000, 2.0, note, |t| note(t).map_or(0.0, |_| 1.0));
+        let mut w = lemonteavideo_media::wav_file::WavFile::create(&f, 48000, 1, 16, false).unwrap();
+        w.write(&x.iter().flat_map(|v| ((v * 30000.0) as i16).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        w.finish().unwrap();
+        let (mut e, b) = (Editor::new(Song::default()), Bank::new(48000, Processing::Float32, None));
+        let r = now(&mut e, &b, "slice_media", json!({"path": f, "how": "sounding"})).unwrap();
+        assert!(r.contains("3 個のスライス") && r.contains("C2 (36): 0.1") && r.contains("高さ A3"), "{r}");
+        let t = e.song().tracks[0].clone();
+        assert!(r.contains(&format!("トラック {}", t.id)) && t.name == "声" && t.slicer().unwrap().slices.len() == 3);
+        now(&mut e, &b, "write_notes", json!({"track_id": t.id, "bar": 1, "notes": "C2:1 D2:1 C#2:1"})).unwrap();
+        let l = now(&mut e, &b, "listen_song", json!({})).unwrap();
+        assert!(l.contains("LUFS"), "{l}");
+        assert!(now(&mut e, &b, "get_song_notes", json!({"track_id": t.id})).unwrap().contains("37 (スライス 2)"));
+        let s = now(&mut e, &b, "song_summary", json!({})).unwrap();
+        assert!(s.contains("slicer: 3 スライス (鍵 36〜38)") && !s.contains("\"slices\""), "{s}");
+        assert!(now(&mut e, &b, "song_summary", json!({"track_ids": [t.id]})).unwrap().contains("\"slices\":[{"));
+        // 同じトラックの、後ろの半分だけを切り直す
+        let r = now(&mut e, &b, "slice_media", json!({"media": t.slicer().unwrap().slices[0].media, "track_id": t.id, "from": 1.2, "how": "equal", "count": 2})).unwrap();
+        assert!(r.contains("2 個のスライス") && e.song().tracks.len() == 1 && e.song().tracks[0].slicer().unwrap().slices.len() == 4, "{r}");
+        // 1 つの音で、メロディーを弾く
+        let r = now(&mut e, &b, "slice_media", json!({"path": f, "from": 0.8, "to": 1.1, "melody": true, "name": "メロディー"})).unwrap();
+        let p = e.song().tracks[1].slicer().unwrap().clone();
+        assert!(r.contains("高さ C4") && (p.slices[0].root.unwrap() - 60.0).abs() < 0.2 && p.slices[0].keys == [36, 84], "{r} {p:?}");
+        for bad in [json!({}), json!({"path": d.join("ない.wav")}), json!({"path": f, "from": 5.0}), json!({"path": f, "how": "equal"}), json!({"path": f, "track_id": "t99"})] {
+            assert!(now(&mut e, &b, "slice_media", bad.clone()).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
