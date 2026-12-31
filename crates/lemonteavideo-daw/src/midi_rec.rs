@@ -2,24 +2,25 @@
 //!
 //! 曲を流しながら（カウントのあとから）弾くと、弾いた時に聞こえていた所に音符を置く。位置は、機器に届いた時刻（`midi_in::Played::at`）から求めるので、
 //! 画面の描き直しの間隔には左右されない。前からある音符には重ねる。くり返しがオンなら、その範囲で何度でも重ねられる。
-//! ペダル・ピッチベンド・つまみの動きも、クリップの値の動きとして残す。1 回の録りは、取り消しの 1 段（途中でほかの編集をしたら、そこで分ける）。
+//! ペダル・ピッチベンド・つまみの動きも、クリップの値の動きとして残す（`moves`）。1 回の録りは、取り消しの 1 段（途中でほかの編集をしたら、そこで分ける）。
 //!
 //! くり返しの間は、時刻を戻さずに数え続けて（`Run::lin`）、何回目のどこかに直す（`Run::place`）。窓をしまっていて何周も描かれなかったあとでも、弾いた所に入る。
 //!
 //! 曲を止めたまま、弾いた音符を 1 つずつ並べていくこともできる（`Steps`。ピアノロールの「ステップ入力」）。
 
-use crate::midi_in::{Played, setup};
+use crate::midi_in::{Played, kind, setup};
 use crate::song_rec::{Lead, Live, count, roll};
 use crate::view::Cx;
 use lemonteavideo_i18n::{tf, tr};
 use lemonteavideo_media::clock::ticks;
 use lemonteavideo_media::midi::What;
 use lemonteavideo_song::edit::ClipChange;
-use lemonteavideo_song::model::{Point, Shape};
 use lemonteavideo_song::{Clip, Note, Op, Outcome, TICKS, Tempo, Tick, TimeMap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
+
+mod moves;
 
 /// いちばん短い音符
 const LEAST: Tick = TICKS / 32;
@@ -45,8 +46,9 @@ struct Run {
     start: f64,
     cycle: Option<(f64, f64)>,
     beat: f64,
-    /// 流し始める所（秒。カウントの分だけ `start` より前）
+    /// 流し始める所（秒。カウントの分だけ `start` より前）と、曲の音が鳴り始める所
     from: f64,
+    flow: f64,
     /// 流れ始めたのを見た（それまでは、前の位置のまま答えが返る）。待つ間に届いたものは `early` に
     going: bool,
     since: Instant,
@@ -55,14 +57,15 @@ struct Run {
     lin: f64,
     seen: i64,
     held: Vec<Tone>,
-    /// 値の動き（数え続けた秒, 値。届いた順）と、録り始める前からの値
+    /// 値の動き（数え続けた秒, 値。届いた順。録り始める前のものも）
     moves: BTreeMap<String, Vec<(f64, f64)>>,
-    first: BTreeMap<String, f64>,
-    /// 音符を入れたクリップの頭の、はじめの音符を弾いた回での秒（数え続けた秒）
-    heads: BTreeMap<String, f64>,
     /// 音符を入れたクリップ（入れた順）と、入れた音符
     clips: Vec<String>,
     notes: BTreeSet<(String, u32)>,
+    /// クリップごとの、音符を入れた回と、その回のはじめの音符の時刻（クリップの中）・最後に離した所（数え続けた秒）
+    passes: BTreeMap<String, BTreeMap<u32, (Tick, f64)>>,
+    /// ペダルで伸びた音が続いている、弾いていないクリップと、続きの始まり・足を離した所（曲の時刻。`Run::ring` で決める）
+    rests: BTreeMap<String, (Tick, Tick)>,
     /// 自分で足した、取り消しの段
     step: Option<u64>,
 }
@@ -120,7 +123,6 @@ impl Steps {
     }
 
     fn next(&self, cx: &mut Cx, map: &TimeMap) {
-        // （止まっているので、位置だけを動かす。`seek` では、離しても最後まで鳴るスライスが切れる）
         let len = Steps::len(cx, map, self.at);
         cx.nudge((self.at + len) as f64);
     }
@@ -140,7 +142,8 @@ impl Steps {
 fn control(w: &What) -> Option<(String, f64)> {
     Some(match *w {
         What::Cc { cc, value } if !setup(cc) => (format!("cc{cc}"), value as f64),
-        What::Bend(v) => ("bend".into(), v as f64),
+        // （真ん中に戻りきらない機器がある）
+        What::Bend(v) => ("bend".into(), if v.abs() < 0.01 { 0.0 } else { v as f64 }),
         What::Pressure(v) => ("pressure".into(), v as f64),
         _ => return None,
     })
@@ -163,6 +166,14 @@ impl MidiRec {
         let rate = song.settings.sample_rate as f64;
         let r = roll(&map, song.tempo.first().map_or(120.0, |t| t.bpm), rate, at, lead);
         let secs = |t: Tick| map.secs(t as f64);
+        // 録り始める前から踏んでいた・動かしていたものも、残す（取り消したときなどに、音源のはじめの値に戻っていることがあるので、もう一度送る）
+        let held = &cx.view.midi.moved;
+        let held: Vec<What> = held.1.iter().filter(|_| held.0.as_deref() == Some(track)).copied().collect();
+        held.iter().filter_map(kind).for_each(|k| cx.player.send(track, k));
+        let mut moves: BTreeMap<String, Vec<(f64, f64)>> = held.iter().filter_map(control).map(|(name, v)| (name, vec![(f64::NEG_INFINITY, v)])).collect();
+        if cx.view.midi.pedal {
+            moves.insert("cc64".into(), vec![(f64::NEG_INFINITY, 127.0)]);
+        }
         self.run = Some(Run {
             track: track.into(),
             at,
@@ -172,18 +183,18 @@ impl MidiRec {
             cycle: cycle.map(|(a, b)| (secs(a), secs(b))),
             beat: secs(at + map.meter(at).beat_len()) - secs(at),
             from: r.from as f64 / rate,
+            flow: (if r.song { r.from.max(0) } else { r.at }) as f64 / rate,
             going: false,
             since: Instant::now(),
             early: Vec::new(),
             lin: 0.0,
             seen: 0,
             held: Vec::new(),
-            moves: BTreeMap::new(),
-            // 踏んだまま録り始めたペダルも残す
-            first: cx.view.midi.pedal.then(|| ("cc64".to_string(), 127.0)).into_iter().collect(),
-            heads: BTreeMap::new(),
+            moves,
             clips: Vec::new(),
             notes: BTreeSet::new(),
+            passes: BTreeMap::new(),
+            rests: BTreeMap::new(),
             step: None,
         });
         cx.view.rec.live = Some(Live { track: track.into(), from: at, mask: false, notes: true, cycle, count: None, pass: 0, wave: Vec::new() });
@@ -252,6 +263,7 @@ impl MidiRec {
         let end = run.lin.max(run.start);
         let rest: Vec<(Tone, f64)> = std::mem::take(&mut run.held).into_iter().filter(|t| t.from < end).map(|t| (t, end)).collect();
         run.put(cx, &map, rest);
+        run.ring(cx, &map);
         run.keep_moves(cx, &map);
         cx.seek(run.at as f64);
         let Some(clip) = run.clips.first().cloned() else {
@@ -317,11 +329,9 @@ impl Run {
                 }
                 (w, _) => {
                     let Some((name, v)) = control(w) else { continue };
-                    if x < self.start {
-                        self.first.insert(name, v);
-                    } else {
-                        self.moves.entry(name).or_default().push((x, v));
-                    }
+                    // （位置の揺れで、前のものより前になっても、届いた順のまま）
+                    let list = self.moves.entry(name).or_default();
+                    list.push((list.last().map_or(x, |l| l.0.max(x)), v));
                 }
             }
         }
@@ -361,32 +371,39 @@ impl Run {
     fn put(&mut self, cx: &mut Cx, map: &TimeMap, tones: Vec<(Tone, f64)>) {
         for (t, to) in tones {
             let from = self.place(t.from).1;
-            let a = map.tick(from).round().max(0.0) as Tick;
-            let b = (map.tick(from + (to - t.from).max(0.0)).round() as Tick).max(a + LEAST);
+            let mut a = map.tick(from).round().max(0.0) as Tick;
+            let mut b = (map.tick(from + (to - t.from).max(0.0)).round() as Tick).max(a + LEAST);
             let song = cx.doc.song().clone();
             let Some(track) = song.track(&self.track) else { return };
-            // くり返しのクリップには、重ねられない（1 回分に入れると、ほかの回でも鳴る）
-            let open = |c: &&Arc<Clip>| c.at <= a && c.as_notes().is_some_and(|n| n.cycle.is_none());
+            // くり返しのクリップには、重ねられない（1 回分に入れると、ほかの回でも鳴る）。鳴らさないクリップにも、入れない
+            let free = |c: &&Arc<Clip>| !c.mute && c.as_notes().is_some_and(|n| n.cycle.is_none());
+            // 次のクリップの頭の少し手前で押して、頭でも押している音は、その頭に置く（前のクリップが、次のクリップに重なって伸びないように）
+            let near = map.tick(from + EARLY.min(self.beat / 8.0)).ceil() as Tick;
+            if let Some(n) = track.clips.iter().filter(free).find(|c| (a + 1..near.min(b)).contains(&c.at)) {
+                (a, b) = (n.at, b.max(n.at + LEAST));
+            }
+            let open = |c: &&Arc<Clip>| c.at <= a && free(c);
             let home = track.clips.iter().filter(open).filter(|c| a < c.end(map)).max_by_key(|c| c.at);
             // 途切れずに続くように、この録りで置いたものは伸ばす（ほかのクリップをまたがない所まで）
             let mine = || track.clips.iter().filter(open).filter(|c| self.clips.contains(&c.id)).max_by_key(|c| c.at).filter(|m| !track.clips.iter().any(|c| c.at > m.at && c.at <= a));
-            let bar = |t: Tick| {
-                let (x, y) = map.bar_of(t);
-                if x == t { x } else { y }
-            };
+            // 伸ばすのは、小節の終わりまで。後ろにクリップがあれば、その前まで（それより長い音なら、音の終わりまで）
+            let (x, y) = map.bar_of(b);
+            let next = track.clips.iter().map(|c| c.at).filter(|t| *t > a).min().unwrap_or(Tick::MAX);
+            let edge = if x == b { x } else { y }.min(next.max(b));
             let (ops, id) = match home.or_else(mine) {
                 Some(c) => {
                     let id = c.as_notes().map_or(0, |n| n.last_id()) + 1;
                     let mut ops = Vec::new();
                     if b > c.end(map) {
-                        ops.push(Op::SetClips { clips: vec![ClipChange { id: c.id.clone(), len: Some(bar(b) - c.at), ..Default::default() }] });
+                        ops.push(Op::SetClips { clips: vec![ClipChange { id: c.id.clone(), len: Some(edge - c.at), ..Default::default() }] });
                     }
                     ops.push(Op::EditNotes { clip: c.id.clone(), add: vec![Note { id, ..Note::new(a - c.at, b - a, t.key, t.vel) }], set: vec![], remove: vec![] });
                     (ops, (Some(c.id.clone()), id))
                 }
                 None => {
-                    let at = map.bar_of(a).0;
-                    (vec![Op::AddClips { track: self.track.clone(), clips: vec![Clip::notes(at, bar(b) - at, vec![Note { id: 1, ..Note::new(a - at, b - a, t.key, t.vel) }])] }], (None, 1))
+                    // 小節の頭から。前にクリップがあれば、そのあとから
+                    let at = track.clips.iter().map(|c| c.end(map)).filter(|t| *t <= a).fold(map.bar_of(a).0, Tick::max);
+                    (vec![Op::AddClips { track: self.track.clone(), clips: vec![Clip::notes(at, edge - at, vec![Note { id: 1, ..Note::new(a - at, b - a, t.key, t.vel) }])] }], (None, 1))
                 }
             };
             let Some(o) = self.edit(cx, ops) else { return };
@@ -398,68 +415,12 @@ impl Run {
                 }
                 self.clips.push(clip.clone());
             }
-            let head = cx.doc.song().clip(&clip).map_or(t.from, |c| t.from - (from - map.secs(c.at as f64)));
-            self.heads.entry(clip.clone()).or_insert(head);
+            let (k, at) = (self.place(t.from).0, a - cx.doc.song().clip(&clip).map_or(a, |c| c.at));
+            let pass = self.passes.entry(clip.clone()).or_default().entry(k).or_insert((at, to));
+            *pass = (at.min(pass.0), to.max(pass.1));
             self.notes.insert((clip, id.1));
         }
     }
-
-    /// ペダルなどの動きを、音符を入れたクリップに残す（録った所の前からある動きは、入れ替える）
-    fn keep_moves(&mut self, cx: &mut Cx, map: &TimeMap) {
-        // 録り始める前から、踏んでいた・曲げていたもの
-        for (name, v) in std::mem::take(&mut self.first) {
-            if v != 0.0 {
-                self.moves.entry(name).or_default().insert(0, (self.start, v));
-            }
-        }
-        let song = cx.doc.song().clone();
-        let mut ops = Vec::new();
-        for id in &self.clips {
-            let Some(c) = song.clip(id) else { continue };
-            let (from, to) = (c.at, c.end(map));
-            for (name, list) in &self.moves {
-                let old = c.as_notes().and_then(|n| n.controls.get(name)).map(|p| p.to_vec()).unwrap_or_default();
-                // クリップの頭より前から踏んでいた・動かしていたものは、頭に（前からその動きのあるクリップなら、聞こえていたのは、そちらの方）
-                let head = self.heads.get(id).filter(|_| old.is_empty()).and_then(|h| list.iter().take_while(|x| x.0 < *h).last()).filter(|x| x.1 != 0.0).map(|x| (0, x.1));
-                let inside = list.iter().map(|(s, v)| (map.tick(self.place(*s).1).round() as Tick, *v)).filter(|(t, _)| (from..to).contains(t)).map(|(t, v)| (t - from, v));
-                let new: Vec<Point> = steps(head.into_iter().chain(inside));
-                let (Some(a), Some(b)) = (new.first().map(|p| p.at), new.last().map(|p| p.at)) else { continue };
-                let mut points: Vec<Point> = old.into_iter().filter(|p| p.at < a || p.at > b).chain(new).collect();
-                points.sort_by_key(|p| p.at);
-                points.dedup_by(|b, a| (a.value, a.shape, b.shape) == (b.value, Shape::Hold, Shape::Hold));
-                // 踏んだまま・曲げたままで終わったら、クリップの終わりで戻す（あとの音まで、伸びたりずれたりしないように）
-                let end = to - from - 1;
-                let left = match name.as_str() {
-                    "cc64" => points.last().is_some_and(|p| p.value >= 64.0),
-                    "bend" | "pressure" => points.last().is_some_and(|p| p.value != 0.0),
-                    _ => false,
-                };
-                if left && points.last().is_some_and(|p| p.at < end) {
-                    points.push(Point { at: end, value: 0.0, shape: Shape::Hold });
-                }
-                ops.push(Op::SetControl { clip: id.clone(), control: name.clone(), points });
-            }
-        }
-        if !ops.is_empty() {
-            self.edit(cx, ops);
-        }
-    }
-}
-
-/// 値の動きの点にする（次の点まで変わらない形。同じ値の続きと、同じ時刻の古いものは除く）
-fn steps(list: impl Iterator<Item = (Tick, f64)>) -> Vec<Point> {
-    let mut list: Vec<(Tick, f64)> = list.collect();
-    // くり返しながら録ったときは、あとの回のものが前に来ることがある
-    list.sort_by_key(|p| p.0);
-    let mut v: Vec<Point> = Vec::new();
-    for (at, value) in list {
-        match v.last_mut() {
-            Some(p) if p.at == at => p.value = value,
-            Some(p) if p.value == value => {}
-            _ => v.push(Point { at, value, shape: Shape::Hold }),
-        }
-    }
-    v
 }
 
 #[cfg(test)]
@@ -471,9 +432,10 @@ mod tests {
     use lemonteavideo_song::model::{Song, Source, Track};
     use std::time::Duration;
 
-    fn run(cycle: Option<(f64, f64)>) -> Run {
+    /// 2 秒から録っている（`cycle` 秒の範囲をくり返す）
+    pub(super) fn run(cycle: Option<(f64, f64)>) -> Run {
         let song = Song::default();
-        Run { track: "t".into(), at: 0, tempo: song.tempo.clone(), map: Arc::new(TimeMap::new(&song.tempo, &song.meter)), start: 2.0, cycle, beat: 0.5, from: 2.0, going: true, since: Instant::now(), early: vec![], lin: 2.0, seen: 0, held: vec![], moves: BTreeMap::new(), first: BTreeMap::new(), heads: BTreeMap::new(), clips: vec![], notes: BTreeSet::new(), step: None }
+        Run { track: "t".into(), at: 0, tempo: song.tempo.clone(), map: Arc::new(TimeMap::new(&song.tempo, &song.meter)), start: 2.0, cycle, beat: 0.5, from: 2.0, flow: 2.0, going: true, since: Instant::now(), early: vec![], lin: 2.0, seen: 0, held: vec![], moves: BTreeMap::new(), clips: vec![], notes: BTreeSet::new(), passes: BTreeMap::new(), rests: BTreeMap::new(), step: None }
     }
 
     /// 時刻 `at`（秒）に届いたもの
@@ -522,7 +484,14 @@ mod tests {
         let mut r = run(None);
         (r.lin, r.seen) = (0.0, 0);
         frame(&mut r, 1.0, 1.0, &[played(0.5, What::Cc { cc: 64, value: 127 }, 0), played(0.6, What::Bend(0.3), 0), played(0.7, What::Bend(0.0), 0)]);
-        assert!(r.first["cc64"] == 127.0 && r.first["bend"] == 0.0 && r.moves.is_empty());
+        assert_eq!(r.moves["cc64"], [(0.5, 127.0)]);
+        assert_eq!(r.moves["bend"].iter().map(|m| m.1 as f32).collect::<Vec<_>>(), [0.3, 0.0]);
+        // 位置が揺れて前に戻っても、離して踏み直した順は、そのまま
+        frame(&mut r, 1.1, 1.1, &[played(1.1, What::Cc { cc: 64, value: 0 }, 0)]);
+        r.seen += 50_000;
+        r.hear(&[played(1.102, What::Cc { cc: 64, value: 127 }, 0)]);
+        let v = &r.moves["cc64"];
+        assert!(v[1].1 == 0.0 && v[2].1 == 127.0 && v[1].0 <= v[2].0, "{v:?}");
     }
 
     /// くり返しの終わりをまたいだ音は、終わりまで。終わりの直前に押して、押し続けた音は、次の回の頭から
@@ -602,89 +571,61 @@ mod tests {
         }
     }
 
-    /// クリップの頭より前に踏んだペダルは、頭から効く
+    /// 並んだクリップの上で弾いても、クリップは重ならない: 次のクリップの頭の少し手前で押した音は、その頭に。境目をまたぐ音は、その音の終わりまでだけ伸ばす
     #[test]
-    fn a_pedal_before_the_clip_counts() {
+    fn clips_in_a_row_do_not_overlap() {
+        let mut doc = Doc::new(Song::default(), None);
+        let t = doc.add_track(Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }).unwrap();
+        let bar = |i: i64| Clip::notes(i * 4 * TICKS, 4 * TICKS, vec![]);
+        doc.apply(Op::AddClips { track: t.clone(), clips: vec![bar(0), bar(1), Clip::notes(8 * TICKS, 2 * TICKS, vec![])] });
+        let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
+        let mut cx = Cx::new(doc, player);
+        let map = cx.doc.map();
+        let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, flow: 0.0, lin: 0.0, ..run(None) };
+        r.follow(8.0, 80_000_000);
+        // 1.97 秒 = 2 小節目の頭の 0.03 秒前。3.8 秒の音は、3 小節目の頭（4 秒）を越える。5.5 秒は、2 拍のクリップのあと
+        let v = r.hear(&[on(1.97, 60, 1), off(2.3, 60, 1), on(1.9, 61, 2), off(1.99, 61, 2), on(3.8, 62, 3), off(4.25, 62, 3), on(5.5, 63, 4), off(5.7, 63, 4)].map(|p| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p }));
+        r.put(&mut cx, &map, v);
+        let song = cx.doc.song().clone();
+        let beat = |t: Tick| t as f64 / TICKS as f64;
+        let got: Vec<_> = song.track(&t).unwrap().clips.iter().map(|c| (beat(c.at), beat(c.as_notes().unwrap().len), c.as_notes().unwrap().list.iter().map(|n| (n.key, beat(n.at))).collect::<Vec<_>>())).collect();
+        assert_eq!(got, [(0.0, 4.0, vec![(61, 3.8)]), (4.0, 4.5, vec![(60, 0.0), (62, 3.6)]), (8.0, 2.0, vec![]), (10.0, 2.0, vec![(63, 1.0)])]);
+    }
+
+    /// 録り始める前から動かしていたつまみも、ペダルと同じように残る
+    #[test]
+    fn knobs_moved_before_count_too() {
         let mut doc = Doc::new(Song::default(), None);
         let t = doc.add_track(Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }).unwrap();
         let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
         let mut cx = Cx::new(doc, player);
+        let moved = vec![What::Cc { cc: 11, value: 90 }, What::Bend(0.0), What::Cc { cc: 0, value: 3 }];
+        for (to, want) in [(Some(t.clone()), vec!["bend", "cc11", "cc64"]), (Some("other".into()), vec!["cc64"])] {
+            (cx.view.midi.moved, cx.view.midi.pedal) = ((to, moved.clone()), true);
+            let mut rec = MidiRec::default();
+            rec.start(&mut cx, &t, Lead { bars: 0, song: false });
+            assert_eq!(rec.run.as_ref().unwrap().moves.keys().map(String::as_str).collect::<Vec<_>>(), want);
+            assert!(rec.run.as_ref().unwrap().moves.values().all(|m| m.len() == 1 && m[0].0 == f64::NEG_INFINITY));
+            rec.stop(&mut cx);
+        }
+        // 音色などに割り当てたつまみは、録っている間に動かしたときだけ（動かし始めるまでの値も）
         let map = cx.doc.map();
-        // 2 小節目（2 秒）の 0.05 秒前に踏んで、頭で弾く
-        let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, lin: 0.0, ..run(None) };
-        let mine = |p: Played| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p };
-        r.follow(4.0, 40_000_000);
-        let v = r.hear(&[played(0.5, What::Cc { cc: 1, value: 0 }, 0), played(1.95, What::Cc { cc: 64, value: 127 }, 0), on(2.0, 60, 1), off(2.4, 60, 1), played(2.5, What::Cc { cc: 64, value: 0 }, 0)].map(mine));
-        r.put(&mut cx, &map, v);
-        r.keep_moves(&mut cx, &map);
-        let song = cx.doc.song().clone();
-        let c = &song.track(&t).unwrap().clips[0];
-        let n = c.as_notes().unwrap();
-        assert_eq!((c.at, n.controls["cc64"].iter().map(|p| (p.at, p.value)).collect::<Vec<_>>()), (TICKS * 4, vec![(0, 127.0), (TICKS, 0.0)]));
-        assert!(!n.controls.contains_key("cc1"));
+        for turned in [false, true] {
+            let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, flow: 0.0, lin: 0.0, moves: [("cc21".to_string(), vec![(f64::NEG_INFINITY, 90.0)])].into(), ..run(None) };
+            r.follow(2.0, 20_000_000);
+            let turn = turned.then(|| played(1.0, What::Cc { cc: 21, value: 60 }, 0));
+            let v = r.hear(&[on(0.0, 60, 1), off(1.5, 60, 1)].into_iter().chain(turn).map(|p| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p }).collect::<Vec<_>>());
+            r.put(&mut cx, &map, v);
+            r.keep_moves(&mut cx, &map);
+            let song = cx.doc.song().clone();
+            let got = song.track(&t).unwrap().clips[0].as_notes().unwrap().controls.get("cc21").map_or(vec![], |p| p.iter().map(|p| (p.at / TICKS, p.value)).collect());
+            assert_eq!(got, if turned { vec![(0, 90.0), (2, 60.0)] } else { vec![] });
+        }
     }
 
-    /// 前からあるクリップの曲線は、その中で動かさなければ変わらない。くり返しながら録ったときのペダルは、音符を弾いた回のもの
+    /// 音色の番号（バンク）などは、動きとして残さない
     #[test]
-    fn heads_come_from_what_was_heard() {
-        let mut doc = Doc::new(Song::default(), None);
-        let t = doc.add_track(Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }).unwrap();
-        doc.new_clip(&t, TICKS * 8, TICKS * 4);
-        let clip = doc.open.clone().unwrap();
-        let line = vec![Point { at: 0, value: 10.0, shape: Shape::Line }, Point { at: TICKS * 4 - 1, value: 120.0, shape: Shape::Line }];
-        doc.apply(Op::SetControl { clip: clip.clone(), control: "cc1".into(), points: line.clone() });
-        let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
-        let mut cx = Cx::new(doc, player);
-        let map = cx.doc.map();
-        let mine = |p: Played| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p };
-        // 1 小節目でホイールを動かして、3 小節目（4 秒）のクリップに弾く
-        let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, lin: 0.0, ..run(None) };
-        r.follow(6.0, 60_000_000);
-        let v = r.hear(&[played(0.5, What::Cc { cc: 1, value: 40 }, 0), on(4.5, 60, 1), off(5.0, 60, 1)].map(mine));
-        r.put(&mut cx, &map, v);
-        r.keep_moves(&mut cx, &map);
-        assert_eq!(cx.doc.song().clip(&clip).unwrap().as_notes().unwrap().controls["cc1"].to_vec(), line);
-        // 0〜8 拍（0〜4 秒）のくり返し。1 回目は、2 小節目の頭（2 秒）の前から踏んで弾き、2 回目は、その前で踏んで離す
-        let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, lin: 0.0, ..run(Some((0.0, 4.0))) };
-        r.follow(3.5, 75_000_000);
-        let pedal = |at: f64, value: u8| played(at, What::Cc { cc: 64, value }, 0);
-        let v = r.hear(&[pedal(1.9, 127), on(2.0, 62, 2), off(2.5, 62, 2), pedal(3.0, 0), pedal(5.0, 127), pedal(5.5, 0)].map(mine));
-        r.put(&mut cx, &map, v);
-        r.keep_moves(&mut cx, &map);
-        let song = cx.doc.song().clone();
-        let c = song.track(&t).unwrap().clips.iter().find(|c| c.at == TICKS * 4).unwrap();
-        let got: Vec<(Tick, f64)> = c.as_notes().unwrap().controls["cc64"].iter().map(|p| (p.at, p.value)).collect();
-        assert_eq!(got, [(0, 127.0), (TICKS * 2, 0.0)]);
-    }
-
-    /// 踏んだままのペダルは、クリップの終わりで離す
-    #[test]
-    fn a_held_pedal_is_let_go() {
-        let mut doc = Doc::new(Song::default(), None);
-        let t = doc.add_track(Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }).unwrap();
-        let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
-        let mut cx = Cx::new(doc, player);
-        let map = cx.doc.map();
-        let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, lin: 0.0, first: [("cc64".to_string(), 127.0), ("cc1".to_string(), 0.0)].into(), ..run(None) };
-        let mine = |p: Played| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p };
-        r.follow(1.0, 10_000_000);
-        let v = r.hear(&[on(0.5, 60, 1), played(0.6, What::Bend(-0.5), 0), off(0.9, 60, 1), played(0.7, What::Cc { cc: 11, value: 30 }, 0)].map(mine));
-        r.put(&mut cx, &map, v);
-        r.keep_moves(&mut cx, &map);
-        let song = cx.doc.song().clone();
-        let n = song.track(&t).unwrap().clips[0].as_notes().unwrap();
-        let got = |k: &str| n.controls.get(k).map(|p| p.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>()).unwrap_or_default();
-        let end = n.len - 1;
-        assert_eq!((got("cc64"), got("cc1")), (vec![(0, 127.0), (end, 0.0)], vec![]));
-        assert!(got("bend").last() == Some(&(end, 0.0)) && got("cc11").len() == 1);
-        assert_eq!(cx.doc.editor.depth(), 2, "音符と一緒の 1 段");
-    }
-
-    #[test]
-    fn moves_become_steps() {
-        let v = steps([(10, 0.0), (0, 1.0), (4, 1.0), (10, 5.0), (20, 5.0), (30, 0.0)].into_iter());
-        assert_eq!(v.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(), [(0, 1.0), (10, 5.0), (30, 0.0)]);
-        assert!(v.iter().all(|p| p.shape == Shape::Hold));
+    fn only_moves_are_kept() {
         assert_eq!(control(&What::Cc { cc: 0, value: 1 }), None);
         assert_eq!(control(&What::Bend(-0.5)), Some(("bend".into(), -0.5)));
     }
@@ -768,7 +709,9 @@ mod tests {
             let at = |s: f64| s / 24000.0 * TICKS as f64 - (TICKS * 4) as f64;
             let off = TICKS as f64 * 0.03;
             assert!((x.at as f64 - at(heard[0])).abs() < off && (x.end() as f64 - at(heard[1])).abs() < off, "{} {} / {} {}", x.at, x.end(), at(heard[0]), at(heard[1]));
-            assert_eq!(n.controls["cc1"].iter().map(|p| p.value).collect::<Vec<_>>(), [40.0, 80.0]);
+            let mut moves: Vec<f64> = n.controls["cc1"].iter().map(|p| p.value).collect();
+            moves.dedup();
+            assert_eq!(moves, [40.0, 80.0, 0.0]);
             assert_eq!(cx.view.cursor, (TICKS * 4) as f64);
         }
         cx.doc.undo(false);

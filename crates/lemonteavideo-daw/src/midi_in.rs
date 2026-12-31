@@ -16,7 +16,7 @@ use lemonteavideo_song::Song;
 use lemonteavideo_song::model::TrackKind;
 use lemonteavideo_sound::event::{HAND, Kind};
 use lemonteavideo_ui::midi::{Front, Sign, front};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -57,6 +57,8 @@ pub struct Look {
     pub ready: bool,
     /// ペダルを踏んでいる
     pub pedal: bool,
+    /// 弾く先のトラックと、そこに手で送って、今も効いている値（ペダル・ベンド・つまみ）
+    pub moved: (Option<String>, Vec<What>),
     /// ステップ入力（止めたまま、弾いた音符を 1 つずつ並べる。`midi_rec::Steps`）
     pub step: bool,
 }
@@ -86,8 +88,8 @@ struct Way {
     to: Option<String>,
     /// 押している鍵の、鳴らしているトラックと番号（弾く先を替えても、押したときのトラックで離す）
     held: HashMap<(String, u8, u8), (String, u32)>,
-    /// 弾く先に送った、効き続ける値（`Kind::control` の番号）。弾く先を替えるとき・譲るときに、戻す
-    moved: BTreeSet<u8>,
+    /// 弾く先に送った、効き続ける値（`Kind::control` の番号と、最後のもの）。弾く先を替えるとき・譲るときに、戻す
+    moved: BTreeMap<u8, What>,
     pedal: bool,
     count: u32,
     seen: Vec<Played>,
@@ -107,7 +109,7 @@ impl Way {
     fn leave(&mut self, hands: &Hands) {
         let moved = std::mem::take(&mut self.moved);
         if let Some(t) = &self.to {
-            moved.into_iter().for_each(|id| hands.play(t, Kind::Rest(id)));
+            moved.into_keys().for_each(|id| hands.play(t, Kind::Rest(id)));
         }
     }
 
@@ -120,7 +122,7 @@ impl Way {
         self.to = to;
         if let Some(t) = self.to.as_ref().filter(|_| self.pedal) {
             hands.play(t, Kind::Cc { cc: PEDAL, value: 1.0 });
-            self.moved.insert(PEDAL);
+            self.moved.insert(PEDAL, What::Cc { cc: PEDAL, value: 127 });
         }
     }
 }
@@ -151,7 +153,6 @@ impl Route {
         if theirs && !matches!(m.what, What::Off { .. }) {
             return w.leave(&hands);
         }
-        let part = |v: u8| v as f32 / 127.0;
         let mut to = None;
         match m.what {
             What::On { key, vel } => {
@@ -179,16 +180,11 @@ impl Route {
                 }
             }
             What::Cc { .. } | What::Bend(_) | What::Pressure(_) => {
-                let k = match m.what {
-                    What::Cc { cc, value } => Kind::Cc { cc, value: part(value) },
-                    What::Bend(v) => Kind::Bend(v),
-                    What::Pressure(v) => Kind::Pressure(part(v)),
-                    _ => return,
-                };
+                let Some(k) = kind(&m.what) else { return };
                 if let Some(t) = w.to.clone() {
                     hands.play(&t, k);
                     // （バンク・音源の決まりを変える番号は、戻すと、かえって変わってしまう）
-                    w.moved.extend(k.control().filter(|id| !setup(*id)));
+                    w.moved.extend(k.control().filter(|id| !setup(*id)).map(|id| (id, m.what)));
                     to = Some((t, 0));
                 }
             }
@@ -269,12 +265,12 @@ impl MidiIn {
         let hands = cx.player.hands();
         *self.route.hands.lock().unwrap() = hands.clone();
         let to = goal(ctx, cx);
-        let (fresh, last, known, pedal) = {
+        let (fresh, last, known, pedal, moved) = {
             let mut w = self.route.state.lock().unwrap();
             w.turn(&hands, to);
             w.keep = keep;
             let grown = std::mem::take(&mut w.grown);
-            (std::mem::take(&mut w.seen), w.last.take(), grown.then(|| w.known.clone()), w.pedal)
+            (std::mem::take(&mut w.seen), w.last.take(), grown.then(|| w.known.clone()), w.pedal, (w.to.clone(), w.moved.values().copied().collect()))
         };
         if let Some(k) = known.filter(|_| !self.test) {
             write_setting(KNOWN, k.into_iter().collect());
@@ -284,7 +280,7 @@ impl MidiIn {
         }
         let ready = self.ready();
         let look = &mut cx.view.midi;
-        (look.ready, look.pedal) = (ready, pedal);
+        (look.ready, look.pedal, look.moved) = (ready, pedal, moved);
         for p in &fresh {
             match (&p.what, &p.to) {
                 (What::On { key, vel }, Some((t, note))) => look.down.push(Down { track: t.clone(), note: *note, key: *key, vel: *vel, at: p.at }),
@@ -320,6 +316,20 @@ fn goal(ctx: &egui::Context, cx: &Cx) -> Option<String> {
     let picked = cx.doc.track.clone().filter(|t| plays(song, t));
     let opened = cx.doc.opened().map(|o| o.0.id.clone()).filter(|t| plays(song, t));
     if cx.view.midi.stepping(cx.view.pane) { opened.or(picked) } else { picked.or(opened) }
+}
+
+fn part(v: u8) -> f32 {
+    v as f32 / 127.0
+}
+
+/// 音源に送る形（音符のほか）
+pub fn kind(w: &What) -> Option<Kind> {
+    Some(match *w {
+        What::Cc { cc, value } => Kind::Cc { cc, value: part(value) },
+        What::Bend(v) => Kind::Bend(v),
+        What::Pressure(v) => Kind::Pressure(part(v)),
+        _ => return None,
+    })
 }
 
 /// 音色のバンクや、ベンドの幅などの決まりを変えるコントロールチェンジか（鍵盤が、つないだときなどに送る。動きではないので、戻しも録りもしない）
