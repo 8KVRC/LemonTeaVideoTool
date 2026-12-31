@@ -24,6 +24,8 @@ $changes = ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
 if (-not $changes) { throw "CHANGELOG.md の版 $Version の節が空です" }
 # リリースの画面では相対パスのリンクが切れるので、その版のファイルへのリンクにする
 $changes = [regex]::Replace($changes, '\]\((?!https?://|#)([^)]+)\)', "](https://github.com/8KVRC/LemonTeaVideoTool/blob/v$Version/`$1)")
+# 絵 (<img src="...">) も
+$changes = [regex]::Replace($changes, '(<img [^>]*src=")(?!https?://)([^"]+)"', "`$1https://raw.githubusercontent.com/8KVRC/LemonTeaVideoTool/v$Version/`$2`"")
 
 $name = "LemonTeaVideoTool-v$Version-win64"
 $text = @"

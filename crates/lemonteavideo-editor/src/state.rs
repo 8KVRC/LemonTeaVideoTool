@@ -1700,7 +1700,8 @@ impl Doc {
             self.wall = self.playing.then(|| (Instant::now(), pos));
         }
         self.last_notice = Some(match &self.audio {
-            Some(a) => tf!("音声の出力先が使えなくなったので、開き直しました: {}", a.device_name),
+            // (ほかの方式に替わったときは、そのわけも)
+            Some(a) => std::iter::once(tf!("音声の出力先が使えなくなったので、開き直しました: {}", a.device_name)).chain(a.warning.as_ref().map(|w| w.replace('\n', " / "))).collect::<Vec<_>>().join(" / "),
             None => tr!("音声の出力先が使えなくなりました (音なしで再生します。機器をつないで再生し直すと、また鳴ります)").into(),
         });
     }
@@ -1722,6 +1723,10 @@ impl Doc {
         }
         if self.playing {
             self.wall = Some((Instant::now(), pos));
+        }
+        // 開けなければ、少しして・再生を始めるときに、もう一度試す
+        if self.audio.is_none() && self.audio_retry.0 == 0 {
+            self.audio_retry = (1, Some(Instant::now()));
         }
     }
 
@@ -3111,10 +3116,16 @@ impl Doc {
     /// - 再生中（または環境設定でカットを入れる設定のとき）: 再生位置でカットを入れ、そこから先（次のカットまで）を切り替える
     /// - 再生していないとき: カットを入れず、再生位置にあるクリップ（カットで分かれた区間）全体を切り替える
     pub fn switch_angle(&mut self, idx: usize) -> Result<String, String> {
+        self.switch_angle_ago(idx, 0.0)
+    }
+
+    /// `ago` 秒前の再生位置で切り替える（再生中だけ。MIDI キーボードのように、押した時刻が分かるもの）
+    pub fn switch_angle_ago(&mut self, idx: usize, ago: f64) -> Result<String, String> {
         let cut = self.playing || self.angle_cut_when_stopped;
-        let at = self.snap(self.position());
+        let pos = if self.playing { (self.position() - ago * self.speed).max(0.0) } else { self.position() };
+        let at = self.snap(pos);
         // タイルに出しているマルチカメラと同じクリップを切り替える (マルチカメラとして使っていないグループは対象にしない)
-        if let Some((track_id, clip)) = self.multicam_clip_at(self.position()) {
+        if let Some((track_id, clip)) = self.multicam_clip_at(pos) {
             if let ClipSource::Sequence { timeline_id, .. } = &clip.source {
                 let mc = self.editor.project.sequence(timeline_id).ok_or(tr!("マルチカメラがありません"))?;
                 let a = mc.angles().into_iter().nth(idx).ok_or(tf!("アングル {} はありません", idx + 1))?;

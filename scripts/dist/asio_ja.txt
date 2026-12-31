@@ -1,0 +1,15 @@
+asio フォルダについて
+
+lemonteavideo-for-asio.exe は、ASIO(R) のドライバーで音を鳴らす、小さな別のプログラムです。
+LemonTea Video Tool の「音声の出力」で ASIO を選ぶと、アプリがこれを起動して、音を渡します。単独で使うものではありません。
+このフォルダを消すと、ASIO だけが選べなくなります。ほかの機能は、そのまま動きます。
+
+■ ライセンス
+- このプログラムは GNU General Public License version 3 です (全文は LICENSE.txt)。LemonTea Video Tool の本体 (Unlicense) とは、別のプログラムです
+- Steinberg Media Technologies GmbH の ASIO SDK を、選べる 2 つのライセンスのうち、GPL version 3 の方で使っています (ASIO-SDK-LICENSE.txt)
+- 対応するソースコードは、一緒に入っている source.zip です (これだけで組み立てられます)。新しい版は {SOURCE} にあります
+- このプログラムは無保証です (くわしくは LICENSE.txt の 15 と 16)
+
+■ 商標
+ASIO is a registered trademark of Steinberg Media Technologies GmbH.
+ロゴ (ASIO-compatible-logo-Steinberg-TM-BW.png) は、Steinberg Media Technologies GmbH の商標で、上のライセンスの対象ではありません。

@@ -139,7 +139,7 @@ fn keys(ui: &mut egui::Ui, cx: &mut Cx, t: &Track) {
     let ring = cx.view.touch.as_ref().map(|t| t.1);
     let p = ui.painter();
     for k in white.iter().chain(&black) {
-        let lit = ring == Some(*k);
+        let lit = ring == Some(*k) || cx.view.midi.holds(&t.id, *k);
         let c = if lit { Color32::from_rgb(120, 180, 255) } else if black.contains(k) { Color32::from_gray(if over == Some(*k) { 80 } else { 36 }) } else { Color32::from_gray(if over == Some(*k) { 200 } else { 234 }) };
         p.rect_filled(place(*k), 1.5, c);
     }

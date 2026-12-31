@@ -534,16 +534,15 @@ pub fn param_rows(ui: &mut egui::Ui, owner: &str, idx: usize, e: &PluginEffect, 
 // 音声の出力の設定
 // ---------------------------------------------------------------------------
 
-/// 出力の方式を変えたとき、デバイスの設定を方式に合わせる（プラグインの出力なら最初の出力先、WASAPI ならプラグインの値を消す）
-pub fn normalize_output_device(plugin: bool, device: &mut String) {
-    let is_plugin = lemonteavideo_playback::output::parse_plugin_device(device).is_some();
-    if plugin && !is_plugin {
-        *device = lemonteavideo_playback::output::plugin_outputs()
-            .into_iter()
-            .find_map(|(p, d)| d.ok().and_then(|d| d.first().map(|x| lemonteavideo_playback::output::plugin_device(&p.id, &x.id))))
-            .unwrap_or_default();
-    } else if !plugin && is_plugin {
-        device.clear();
+/// 出力の方式を変えたとき、デバイスの設定を方式に合わせる（プラグインの出力と ASIO なら最初のもの、WASAPI ならそれらの値を消す）
+pub fn normalize_output_device(mode: lemonteavideo_playback::output::OutputMode, device: &mut String) {
+    use lemonteavideo_playback::output::{self as out, OutputMode};
+    let kind = OutputMode::of_device(device);
+    match mode {
+        OutputMode::Plugin if kind != mode => *device = out::plugin_outputs().into_iter().find_map(|(p, d)| d.ok().and_then(|d| d.first().map(|x| out::plugin_device(&p.id, &x.id)))).unwrap_or_default(),
+        OutputMode::Asio if kind != mode => *device = lemonteavideo_ui::asio::first(),
+        OutputMode::Shared | OutputMode::Exclusive if kind != OutputMode::Shared => device.clear(),
+        _ => {}
     }
 }
 

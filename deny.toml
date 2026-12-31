@@ -34,6 +34,8 @@ allow = [
     "WTFPL",
     "Zlib",
 ]
+# ASIO SDK (GPLv3) を使う、別のプログラム (asio/)。ほかのクレートからは使わない
+exceptions = [{ allow = ["GPL-3.0-only"], crate = "lemonteavideo-for-asio" }]
 confidence-threshold = 0.8
 
 [bans]

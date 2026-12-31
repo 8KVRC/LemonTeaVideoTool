@@ -2436,6 +2436,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemonteavideo-for-asio"
+version = "1.1.1"
+dependencies = [
+ "cc",
+ "embed-resource",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lemonteavideo-i18n"
 version = "1.1.1"
 dependencies = [
@@ -2486,6 +2495,7 @@ dependencies = [
 name = "lemonteavideo-media"
 version = "1.1.1"
 dependencies = [
+ "alsa",
  "ffmpeg-next",
  "lemonteavideo-core",
  "lemonteavideo-i18n",

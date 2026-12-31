@@ -76,6 +76,8 @@ pub struct Live {
     pub from: Tick,
     /// ここから先の、このトラックの前の歌は鳴らさない
     pub mask: bool,
+    /// 音ではなく、弾いた音符を録っている（`midi_rec`）
+    pub notes: bool,
     /// くり返しながら録っているときの、範囲
     pub cycle: Option<(Tick, Tick)>,
     /// 録り始めるまでの拍（カウントの間だけ）
@@ -234,7 +236,7 @@ impl SongRec {
         // 手動で選んだ形式を、今のマイクで使えるか、まだ調べていない
         let check = self.gear.support.is_none();
         let path = recorder::new_path(&self.dir(cx), &lemonteavideo_media::folders::stamp(), kind);
-        cx.view.rec.live = Some(Live { track: job.track.clone(), from: at, mask: true, cycle, count: None, pass: 0, wave: Vec::new() });
+        cx.view.rec.live = Some(Live { track: job.track.clone(), from: at, mask: true, notes: false, cycle, count: None, pass: 0, wave: Vec::new() });
         cx.resend();
         self.state = State::Opening(
             behind(ctx, move || {
@@ -338,10 +340,9 @@ impl SongRec {
                 let now = map.tick(pos.max(0.0) / rate);
                 let Some(l) = &mut cx.view.rec.live else { return };
                 if pos < job.sample {
-                    let beat = map.secs((job.at + map.meter(job.at).beat_len()) as f64) - map.secs(job.at as f64);
-                    let left = (job.sample - pos.max(job.roll.from as f64 - rate)) / rate / beat.max(0.05);
+                    let left = (job.sample - pos.max(job.roll.from as f64 - rate)) / rate;
                     // くり返しの 2 回目からは、頭に戻った直後
-                    l.count = (l.wave.is_empty() && pos > f64::MIN).then(|| (left - 0.02).ceil().max(1.0) as u32);
+                    l.count = count(&map, job.at, left).filter(|_| l.wave.is_empty() && pos > f64::MIN);
                 } else {
                     l.count = None;
                     if l.wave.last().is_some_and(|w| w.0 > now + TICKS as f64 / 8.0) {
@@ -411,24 +412,41 @@ impl SongRec {
         if warn { cx.complain(text) } else { cx.say(text) }
     }
 
-    /// 上の行の、録音のボタン
-    pub fn button(&mut self, ui: &mut egui::Ui, cx: &mut Cx) {
-        let on = self.recording();
-        let tip = if on { tr!("録音を止める (R)") } else { tr!("録音 (R): 再生位置から、曲を流しながら録ります。くり返しがオンなら、その範囲をくり返しながら録ります。右クリックで設定") };
-        let ctx = ui.ctx().clone();
-        let r = ui.add_enabled_ui(!matches!(self.state, State::Stopping(..)), |ui| icons::button(ui, if on { Icon::Stop } else { Icon::Record }, false, tip)).inner;
+    /// 上の行の、録音のボタン。`midi` は、選んでいるトラックに弾いて録れるときの名前、`playing` は、弾いて録っている間
+    pub fn button(&mut self, ui: &mut egui::Ui, midi: Option<&str>, playing: bool) -> egui::Response {
+        let on = self.recording() || playing;
+        let tip = match midi {
+            _ if on => tr!("録音を止める (R)").to_string(),
+            Some(t) => tf!("録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方"),
+            None => tr!("録音 (R): 再生位置から、曲を流しながら録ります。くり返しがオンなら、その範囲をくり返しながら録ります。右クリックで設定").to_string(),
+        };
+        let r = ui.add_enabled_ui(!matches!(self.state, State::Stopping(..)), |ui| icons::button(ui, if on { Icon::Stop } else { Icon::Record }, false, &tip)).inner;
         // 赤い丸（録っている間は、赤い地に白の四角）
         if on {
             ui.painter().rect_filled(r.rect, 4.0, RED);
         }
         icons::paint_at(ui.painter(), r.rect.center(), 16.0, if on { Icon::Stop } else { Icon::Record }, if on { Color32::WHITE } else { RED });
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if on { tr!("録音を止める (R)") } else { tr!("録音") }));
-        if r.clicked() {
-            self.press(&ctx, cx);
+        r
+    }
+
+    /// 弾いて録るときの、始める前の数え方（録音の設定の「始める前」と同じもの）
+    pub fn lead_menu(&mut self, ui: &mut egui::Ui) {
+        let old = self.lead;
+        ui.label(RichText::new(tr!("始める前")).strong());
+        self.lead_row(ui);
+        if old != self.lead {
+            self.save();
         }
-        if r.secondary_clicked() && !self.busy() {
-            self.show_window(&ctx, cx);
-        }
+    }
+
+    fn lead_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (n, t) in [(0u8, tr!("すぐに録る")), (1, tr!("1 小節")), (2, tr!("2 小節")), (4, tr!("4 小節"))] {
+                ui.radio_value(&mut self.lead.bars, n, t);
+            }
+            ui.add_enabled(self.lead.bars > 0, egui::Checkbox::new(&mut self.lead.song, tr!("曲も流す")));
+        });
     }
 
     /// 録音の設定の窓
@@ -465,12 +483,7 @@ impl SongRec {
                 changed = self.gear.rows(ui, &mut set);
                 ui.label(tr!("始める前"));
                 ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (n, t) in [(0u8, tr!("すぐに録る")), (1, tr!("1 小節")), (2, tr!("2 小節")), (4, tr!("4 小節"))] {
-                            ui.radio_value(&mut self.lead.bars, n, t);
-                        }
-                        ui.add_enabled(self.lead.bars > 0, egui::Checkbox::new(&mut self.lead.song, tr!("曲も流す")));
-                    });
+                    self.lead_row(ui);
                     let t = if self.lead.bars == 0 { tr!("押すとすぐに、再生位置から録り始めます") } else if self.lead.song { tr!("その分だけ手前から曲を流して、カウントを鳴らします (曲の頭では、カウントだけ)。録るのは、再生位置からです") } else { tr!("カウントだけを鳴らしてから、再生位置で曲と録音を始めます") };
                     ui.add(egui::Label::new(RichText::new(t).small().weak()).wrap());
                 });
@@ -621,7 +634,7 @@ impl SongRec {
         let Some(t) = cx.doc.song().tracks.iter().find(|t| t.kind == TrackKind::Audio).map(|t| t.id.clone()) else { return };
         let wave = (0..240).map(|i| (TICKS as f64 * (4.0 + i as f64 / 20.0), (0.3 + 0.5 * (i as f32 * 0.21).sin().abs()) * (0.4 + 0.6 * (i as f32 * 0.043).cos().abs()))).collect();
         cx.view.rec.target = Some(t.clone());
-        cx.view.rec.live = Some(Live { track: t, from: TICKS * 4, mask: false, cycle: None, count: None, pass: 1, wave });
+        cx.view.rec.live = Some(Live { track: t, from: TICKS * 4, mask: false, notes: false, cycle: None, count: None, pass: 1, wave });
     }
 }
 
@@ -722,8 +735,14 @@ fn beats(map: &TimeMap, from: Tick, to: Tick) -> Vec<(Tick, bool)> {
     v
 }
 
+/// 録り始める所 `at` まであと `left` 秒のときの、残りの拍（着いていれば None）
+pub fn count(map: &TimeMap, at: Tick, left: f64) -> Option<u32> {
+    let beat = map.secs((at + map.meter(at).beat_len()) as f64) - map.secs(at as f64);
+    (left > 0.0).then(|| (left / beat.max(0.05) - 0.02).ceil().max(1.0) as u32)
+}
+
 /// 流し方を決める
-fn roll(map: &TimeMap, bpm: f64, rate: f64, at: Tick, lead: Lead) -> Roll {
+pub fn roll(map: &TimeMap, bpm: f64, rate: f64, at: Tick, lead: Lead) -> Roll {
     let from = at - map.meter(at).bar_len() * lead.bars as Tick;
     // 頭より前は、頭のテンポで
     let sample = |t: Tick| ((if t >= 0 { map.secs(t as f64) } else { t as f64 / TICKS as f64 * 60.0 / bpm.max(1.0) }) * rate).round() as i64;
@@ -736,8 +755,13 @@ pub fn paint(ui: &egui::Ui, l: &Live, now: f64, body: Rect, row: Option<(f32, f3
     if let (Some((y, h)), None) = (row, l.count) {
         let to = l.wave.last().map_or(now, |w| w.0.max(now));
         let r = Rect::from_min_max(pos2(x(l.from as f64), y + 1.0), pos2(x(to).max(x(l.from as f64) + 2.0), y + h - 2.0));
-        // 下にある前の歌は、録っている所だけ隠す
-        p.rect_filled(r, 4.0, crate::parts::mix(Pal::of(ui).gray(26), RED, 0.34));
+        // 下にある前の歌は、録っている所だけ隠す（音符は、重ねていくので見えるまま）
+        if l.notes {
+            p.rect_filled(r, 4.0, RED.gamma_multiply(0.16));
+            p.rect_stroke(r, 4.0, Stroke::new(1.5, RED), egui::StrokeKind::Inside);
+        } else {
+            p.rect_filled(r, 4.0, crate::parts::mix(Pal::of(ui).gray(26), RED, 0.34));
+        }
         let mid = r.center().y + 6.0;
         let long = (r.height() * 0.5 - 8.0).max(2.0);
         for w in l.wave.windows(2) {
@@ -938,7 +962,7 @@ mod tests {
         let m = e.apply(Op::AddMedia { media: Media { path: "a.wav".into(), secs: 60.0, ..Default::default() } }).unwrap().created[0].clone();
         let clip = |at: Tick, secs: f64| Arc::new(Clip::audio(at, AudioClip::new(&m, 0.0, secs)));
         let t = e.apply(Op::AddTrack { track: Track { kind: TrackKind::Audio, clips: vec![clip(0, 6.0), clip(TICKS * 20, 5.0)], ..Default::default() }, index: None }).unwrap().created[0].clone();
-        let l = Live { track: t, from: TICKS * 8, mask: true, cycle: None, count: None, pass: 0, wave: vec![] };
+        let l = Live { track: t, from: TICKS * 8, mask: true, notes: false, cycle: None, count: None, pass: 0, wave: vec![] };
         let s = without_old(e.song(), &l);
         assert_eq!(s.tracks[0].clips.iter().map(|c| c.as_audio().unwrap().secs).collect::<Vec<_>>(), [4.0]);
         assert_eq!(e.song().tracks[0].clips.len(), 2);

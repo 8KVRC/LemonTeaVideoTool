@@ -3,10 +3,11 @@
 //!
 //! 入力と出力は、別々に溜めながら動くので、「始めた時刻」を比べるだけでは数十ミリ秒ずれる。出力の機器には「今鳴っているのは何フレーム目か」を
 //! 時刻と一緒に聞けて、入力の音には「このフレームを受け取った時刻」が付いてくる。2 つを突き合わせれば、伴奏の頭が録音の何フレーム目かが決まる。
-//! 出力のプラグイン（LTV）には、時刻を聞けない。代わりに、音を頼まれた時刻と、プラグインの言う遅れから求める（`open_plugin`）。
+//! 出力のプラグイン（LTV）と ASIO のドライバーには、時刻を聞けない。代わりに、音を頼まれた時刻と、向こうの言う遅れから求める（`open_told`）。
 //! OS に頼る所は、このファイルの `wasapi` にまとめる。
 
 use crate::output::{self, Callback, DeviceInfo};
+use lemonteavideo_media::asio;
 use lemonteavideo_plugin::ltv::AudioOutputStream;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -49,9 +50,9 @@ struct State {
     /// 途切れて、伴奏が遅れた回数と、遅れの合計（100 ナノ秒）
     breaks: AtomicU64,
     jumped: AtomicI64,
-    /// 渡した音が聞こえるまで（100 ナノ秒）。`zero`・`late` に入っていない分（出力のプラグインの、自分で言う遅れ）
+    /// 渡した音が聞こえるまで（100 ナノ秒）。`zero`・`late` に入っていない分（出力のプラグイン・ASIO のドライバーの、自分で言う遅れ）
     wait: AtomicI64,
-    /// 最後に音を頼まれた時刻（出力のプラグイン）
+    /// 最後に音を頼まれた時刻（出力のプラグイン・ASIO のドライバー）
     beat: AtomicI64,
 }
 
@@ -92,38 +93,81 @@ pub struct Speaker {
     pub rate: u32,
     state: Arc<State>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// 出力のプラグインで流しているとき
-    stream: Option<AudioOutputStream>,
+    /// 出力のプラグイン・ASIO のドライバーで流しているとき
+    stream: Option<Told>,
 }
 
-/// 流せる機器: WASAPI のものと、出力のプラグイン（LTV）のもの
+/// 鳴った時刻は聞けないが、遅れを自分で言う出力
+enum Told {
+    Plugin(AudioOutputStream),
+    Asio(asio::Stream),
+}
+
+impl Told {
+    fn open(device: &str, rate: u32, make: &dyn Fn(u32, usize) -> Callback) -> Result<Told, String> {
+        match asio::parse(device) {
+            Some(key) => asio::Stream::open(key, &[rate], true, make).map(Told::Asio),
+            None => output::plugin_stream(device, rate, make).map(Told::Plugin),
+        }
+    }
+
+    fn rate(&self) -> u32 {
+        match self {
+            Told::Plugin(s) => s.sample_rate,
+            Told::Asio(s) => s.opened.rate,
+        }
+    }
+
+    fn latency(&self) -> u32 {
+        match self {
+            Told::Plugin(s) => s.latency_frames(),
+            Told::Asio(s) => s.latency(),
+        }
+    }
+
+    /// 使えなくなった。`quiet` は、最後に音を頼まれてからの長さ（100 ナノ秒）
+    fn lost(&self, quiet: i64) -> bool {
+        match self {
+            Told::Plugin(_) => quiet > 20_000_000,
+            // 頼まれなくなったら、向こうが、作り直してみてから知らせる
+            Told::Asio(s) => s.lost(),
+        }
+    }
+}
+
+/// 流せる機器: WASAPI のものと、出力のプラグイン（LTV）のもの、ASIO のドライバー
 pub fn devices() -> Vec<DeviceInfo> {
     let mut v = output::list_devices();
     for (p, name) in output::plugin_output_methods() {
         let list = lemonteavideo_plugin::ltv::list_devices(&p.path, p.id.trim_start_matches("ltv:")).unwrap_or_default();
         v.extend(list.into_iter().map(|d| DeviceInfo { id: output::plugin_device(&p.id, &d.id), name: format!("{name} / {}", d.name) }));
     }
+    v.extend(asio::drivers().into_iter().map(|(key, name)| DeviceInfo { id: asio::device(&key), name: format!("ASIO® / {name}") }));
     v
 }
 
-fn is_plugin(device: &str) -> bool {
-    output::parse_plugin_device(device).is_some()
+/// 遅れを自分で言う出力（`Told`）で流すものか
+fn tells(device: &str) -> bool {
+    asio::parse(device).is_some() || output::parse_plugin_device(device).is_some()
 }
 
-/// 出力の機器（空なら Windows の既定）の、共有モードのサンプリングレート。プラグインのものは、少しだけ開いて調べる
+/// 出力の機器（空なら Windows の既定）の、共有モードのサンプリングレート。プラグインと ASIO のドライバーは、少しだけ開いて調べる
+/// （ASIO のドライバーは、開くのに時間がかかることがあるので、前に開いたときのものでよい。違っていれば、流すときに分かる）
 pub fn rate(device: &str) -> Result<u32, String> {
-    if is_plugin(device) {
-        return output::plugin_stream(device, 48000, &|_, _| Box::new(|b: &mut [f32]| b.fill(0.0))).map(|s| s.sample_rate);
+    if tells(device) {
+        if let Some(rate) = asio::parse(device).and_then(asio::known_rate) {
+            return Ok(rate);
+        }
+        return Told::open(device, 48000, &|_, _| Box::new(|b: &mut [f32]| b.fill(0.0))).map(|s| s.rate());
     }
+    asio::release(None);
     let id = device.to_string();
     // COM の初期化を、呼んだスレッドに残さない
     std::thread::spawn(move || wasapi::rate(&id)).join().unwrap_or_else(|_| Err(tr!("音声のスレッドが止まりました").into()))
 }
 
-/// 今の時刻（`zero`・`input::Packet::at` と同じ、100 ナノ秒の単位）
-pub fn now() -> i64 {
-    wasapi::now()
-}
+/// 今の時刻（`zero`・`input::Packet::at`・`lemonteavideo_media::midi::Message::at` と同じ、100 ナノ秒の単位）
+pub use lemonteavideo_media::clock::ticks as now;
 
 impl Speaker {
     /// `from` フレーム目から流し始める（負なら、その分だけ無音にしてから頭へ）
@@ -145,9 +189,11 @@ impl Speaker {
 
     fn open(device: &str, source: Source, rate: u32, volume: f32) -> Result<Speaker, String> {
         let state = Arc::new(State::new(volume));
-        if is_plugin(device) {
-            return open_plugin(device, source, rate, state);
+        if tells(device) {
+            return open_told(device, source, rate, state);
         }
+        // 閉じたばかりの ASIO のドライバーが、同じ機器を占有していることがある
+        asio::release(None);
         let (tx, rx) = std::sync::mpsc::channel();
         let (id, s) = (device.to_string(), state.clone());
         let thread = std::thread::Builder::new().name("backing".into()).spawn(move || wasapi::run(&id, source, &s, &tx)).map_err(|e| e.to_string())?;
@@ -160,6 +206,11 @@ impl Speaker {
 
     pub fn clock(&self) -> Clock {
         Clock(self.state.clone())
+    }
+
+    /// 渡した音が聞こえるまで（フレーム）。出力のプラグイン・ASIO のドライバーの、自分で言う遅れ
+    pub fn latency_frames(&self) -> u32 {
+        self.stream.as_ref().map_or(0, Told::latency)
     }
 
     /// 今鳴っている所（秒。流し始めは負のこともある）
@@ -178,7 +229,7 @@ impl Speaker {
 
     /// 機器が使えなくなった
     pub fn lost(&self) -> bool {
-        self.state.dead.load(Relaxed) || self.stream.is_some() && now() - self.state.beat.load(Relaxed) > 20_000_000
+        self.state.dead.load(Relaxed) || self.stream.as_ref().is_some_and(|s| s.lost(now() - self.state.beat.load(Relaxed)))
     }
 
     pub fn breaks(&self) -> u64 {
@@ -195,8 +246,8 @@ impl Drop for Speaker {
     }
 }
 
-/// 出力のプラグインで流す。機器の時計は聞けないので、「音を頼まれた時刻 + プラグインの言う遅れ」から、鳴った時刻を求める
-fn open_plugin(device: &str, source: Source, rate: u32, state: Arc<State>) -> Result<Speaker, String> {
+/// 出力のプラグイン・ASIO のドライバーで流す。機器の時計は聞けないので、「音を頼まれた時刻 + 向こうの言う遅れ」から、鳴った時刻を求める
+fn open_told(device: &str, source: Source, rate: u32, state: Arc<State>) -> Result<Speaker, String> {
     let once = Mutex::new(Some(source));
     let bad: Arc<Mutex<Option<String>>> = Arc::default();
     let (s, b) = (state.clone(), bad.clone());
@@ -228,13 +279,14 @@ fn open_plugin(device: &str, source: Source, rate: u32, state: Arc<State>) -> Re
             state.beat.store(at, Relaxed);
         })
     };
+    let stream = Told::open(device, rate, &make)?;
+    // （開くのに何秒もかかるものもあるので、開いたあとから数える）
     state.beat.store(now(), Relaxed);
-    let stream = output::plugin_stream(device, rate, &make)?;
     if let Some(e) = bad.lock().unwrap().take() {
         return Err(e);
     }
-    let rate = stream.sample_rate;
-    state.wait.store((stream.latency_frames() as f64 / rate.max(1) as f64 * 1e7).round() as i64, Relaxed);
+    let rate = stream.rate();
+    state.wait.store((stream.latency() as f64 / rate.max(1) as f64 * 1e7).round() as i64, Relaxed);
     Ok(Speaker { rate, state, thread: None, stream: Some(stream) })
 }
 
@@ -343,23 +395,6 @@ mod wasapi {
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
     use windows::core::{HSTRING, PCWSTR};
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryPerformanceCounter(v: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(v: *mut i64) -> i32;
-    }
-
-    pub fn now() -> i64 {
-        let (mut c, mut f) = (0i64, 0i64);
-        // SAFETY: 書き込む先は、どちらも自分の変数
-        unsafe {
-            QueryPerformanceCounter(&mut c);
-            QueryPerformanceFrequency(&mut f);
-        }
-        let f = f.max(1);
-        c / f * 10_000_000 + c % f * 10_000_000 / f
-    }
 
     /// 開いた機器: 形式（レート・チャンネル数）と、そのまま渡す形式の構造体
     struct Mix {
@@ -486,11 +521,6 @@ mod wasapi {
 #[cfg(not(windows))]
 mod wasapi {
     use super::*;
-
-    pub fn now() -> i64 {
-        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-        START.elapsed().as_nanos() as i64 / 100
-    }
 
     pub fn rate(_: &str) -> Result<u32, String> {
         Err(tr!("この OS では、まだ使えません").into())

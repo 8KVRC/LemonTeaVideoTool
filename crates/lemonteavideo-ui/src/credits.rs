@@ -51,6 +51,8 @@ pub const OTHERS: &[Component] = &[
     Component { name: "wgpu", role: nt!("画面の描画 (eframe 経由)、プレビューの GPU での合成"), license: "MIT / Apache-2.0", url: "https://wgpu.rs/" },
     Component { name: "pollster", role: nt!("GPU の準備・確認の完了を待つ"), license: "MIT / Apache-2.0", url: "https://github.com/zesterer/pollster" },
     Component { name: "cpal", role: nt!("音声の再生 (WASAPI 共有モード)"), license: "Apache-2.0", url: "https://github.com/RustAudio/cpal" },
+    #[cfg(windows)]
+    Component { name: "ASIO® SDK (Steinberg)", role: nt!("ASIO のドライバーでの出力 (asio フォルダの、別のプログラムだけで使う)"), license: "GPL 3.0", url: "https://github.com/audiosdk/asio" },
     Component { name: "rustfft", role: nt!("音声での自動同期 (相互相関)、手ブレ補正の動きの解析"), license: "MIT / Apache-2.0", url: "https://github.com/ejmahler/RustFFT" },
     Component { name: "windows-sys", role: nt!("CPU の構成 (コアの種類・キャッシュの共有範囲) の読み取り・ビデオフォルダの場所の読み取り"), license: "MIT / Apache-2.0", url: "https://github.com/microsoft/windows-rs" },
     Component { name: "windows", role: nt!("音声の WASAPI 排他モードでの再生・GPU のメモリ (VRAM) の空きの読み取り (DXGI)・デコードした映像を GPU の上で合成に渡す (DirectX 12 の共有テクスチャ)"), license: "MIT / Apache-2.0", url: "https://github.com/microsoft/windows-rs" },
@@ -127,6 +129,15 @@ pub fn full_list(ui: &mut egui::Ui) {
             .small()
             .color(Pal::of(ui).text_weak()),
     );
+    asio(ui);
+}
+
+/// ASIO のロゴと商標の文（使えるときだけ）
+fn asio(ui: &mut egui::Ui) {
+    if crate::asio::available() {
+        ui.add_space(8.0);
+        crate::asio::mark(ui);
+    }
 }
 
 /// 「ライセンスと謝辞」のウィンドウ

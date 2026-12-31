@@ -11,6 +11,7 @@ use crate::view::Cx;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lemonteavideo_i18n::{nt, tf, tr};
 use lemonteavideo_song::model::{Stretch, Track, TrackKind};
+use lemonteavideo_media::midi::What;
 use lemonteavideo_song::slicer::{After, FIRST, FULL, LOUD, Long, SECS, Slice, Slicer};
 use lemonteavideo_song::{Media, Op, Song, theory};
 use lemonteavideo_sound::pcm::Pcm;
@@ -397,6 +398,7 @@ impl Look {
             self.span = Span::default();
         }
         self.pick.retain(|i| p.slice(*i).is_some());
+        self.played(cx, &p);
         self.body(ui, cx, reels);
         // ボタンを離したら、ドラッグ中の編集を 1 段にまとめて終える
         if ui.ctx().input(|i| i.pointer.any_released()) {
@@ -487,6 +489,26 @@ impl Look {
         let secs = s.secs.min(20.0);
         cx.touch_for(&t.id, key, FULL, secs);
         self.ring = Some(Ring { id: s.id, track: t.id.clone(), key, at: Instant::now(), secs });
+    }
+
+    /// MIDI キーボードで弾いたスライスも、パッドを押したときと同じように見せる
+    fn played(&mut self, cx: &Cx, p: &Slicer) {
+        for e in &cx.view.midi.fresh {
+            let Some((track, _)) = e.to.as_ref().filter(|t| Some(&t.0) == self.track.as_ref()) else { continue };
+            let age = Duration::from_secs_f64(crate::midi_in::since(e.at).clamp(0.0, 1.0));
+            match e.what {
+                What::On { key, .. } => {
+                    let Some(s) = p.at(key).next() else { continue };
+                    self.ring = Some(Ring { id: s.id, track: track.clone(), key, at: Instant::now() - age, secs: p.runs(s, key, 3600.0) });
+                }
+                What::Off { key } if !p.whole => {
+                    if let Some(r) = self.ring.as_mut().filter(|r| r.key == key) {
+                        r.secs = r.secs.min((r.at.elapsed().saturating_sub(age)).as_secs_f64());
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 素材の `[a, b)` 秒を、そのまま聞く
@@ -1522,7 +1544,7 @@ mod tests {
         s.key(Key::Space, Modifiers::NONE);
         assert!(s.cx.player.listening().is_none());
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// 選んだ音でメロディーを弾くトラックができ、もとの順に鳴る音符も置ける
@@ -1547,7 +1569,7 @@ mod tests {
         }
         s.frame(vec![]);
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// ファイルを足してトラックを作るのは、取り消しの 1 段。もうあるファイルなら、素材の段は増えない
@@ -1563,7 +1585,7 @@ mod tests {
         assert!(s.cx.doc.undo(false).is_some() && s.cx.doc.undo(false).is_some());
         assert!(s.cx.doc.song().media.is_empty() && s.cx.doc.song().tracks.is_empty());
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// 選んだだけ・押さえただけでは、何も変わらない。取り消しは、押した数だけ戻る
@@ -1603,7 +1625,16 @@ mod tests {
         s.drag(p, p);
         assert_eq!(s.cx.view.slicer.pick.len(), 1);
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
+    }
+
+    /// 試験のファイルを消す（裏で読んでいるスレッドが離すまで、少し待つ）
+    fn remove(file: &std::path::Path) {
+        let t = Instant::now();
+        while let Err(e) = std::fs::remove_file(file) {
+            assert!(t.elapsed().as_secs() < 10, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// とても短い素材も開いて、拡大できる
@@ -1620,7 +1651,7 @@ mod tests {
         p.zoom(10.0, 3.0, 2560.0, 0.001);
         assert!(p.px.is_finite() && p.left == 0.0);
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// パッドの音は、別のトラックを開いたあとでも止められる。「聞く」は、窓を替えると止まる
@@ -1663,7 +1694,7 @@ mod tests {
         s.cx.swap(Doc::new(Song::default(), None));
         assert!(s.cx.player.listening().is_none());
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// 同じ名前のスライスがあっても、欄に触れただけでは、鍵は変わらない

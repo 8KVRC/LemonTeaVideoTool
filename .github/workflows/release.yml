@@ -88,7 +88,7 @@ jobs:
         shell: pwsh
         run: ./scripts/setup_dev.ps1
       - name: リリースビルド (CUDA なし・Vulkan あり)
-        run: cargo build --release --locked -p lemonteavideo-editor -p lemonteavideo-cli -p lemonteavideo-fast -p lemonteavideo-convert -p lemonteavideo-daw -p lemonteavideo-mcp --no-default-features --features lemonteavideo-editor/vulkan,lemonteavideo-cli/vulkan,lemonteavideo-mcp/vulkan
+        run: cargo build --release --locked -p lemonteavideo-editor -p lemonteavideo-cli -p lemonteavideo-fast -p lemonteavideo-convert -p lemonteavideo-daw -p lemonteavideo-mcp -p lemonteavideo-for-asio --no-default-features --features lemonteavideo-editor/vulkan,lemonteavideo-cli/vulkan,lemonteavideo-mcp/vulkan
       - name: 包む (7z・SHA-256・licenses)
         shell: pwsh
         run: ./scripts/package.ps1 -Kind release -Version '${{ steps.ver.outputs.version }}' -NoCuda -OutDir dist

@@ -1,4 +1,4 @@
-//! この PC の時計の、今の日時（現地の時刻）と、世界標準時との差。
+//! この PC の時計の、今の日時（現地の時刻）と、世界標準時との差。それと、音の位置を突き合わせるための、細かい時刻（`ticks`）。
 
 /// 現地の日時
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,6 +23,27 @@ impl std::fmt::Display for Local {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
     }
+}
+
+/// 今の時刻（100 ナノ秒の単位。始まりは決まっていない）。鳴っている音・録っている音・弾いた鍵の時刻を、どれもこれで答える。
+/// Windows では、WASAPI の答える時刻と同じもの
+#[cfg(windows)]
+pub fn ticks() -> i64 {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut c, mut f) = (0i64, 0i64);
+    // SAFETY: 書き込む先は、どちらも自分の変数
+    unsafe {
+        QueryPerformanceCounter(&mut c);
+        QueryPerformanceFrequency(&mut f);
+    }
+    let f = f.max(1);
+    c / f * 10_000_000 + c % f * 10_000_000 / f
+}
+
+#[cfg(not(windows))]
+pub fn ticks() -> i64 {
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_nanos() as i64 / 100
 }
 
 /// 今の日時

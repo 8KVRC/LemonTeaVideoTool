@@ -1,5 +1,6 @@
 //! 環境設定と、操作の一覧。
 
+use crate::midi_in::MidiIn;
 use crate::player::{Ahead, Player};
 use eframe::egui::{self, RichText, vec2};
 use lemonteavideo_i18n::{nt, tf, tr};
@@ -8,7 +9,7 @@ use lemonteavideo_playback::output::{self, DeviceInfo, OutputMode, OutputSetting
 use lemonteavideo_plugin::gm;
 use lemonteavideo_song::theory;
 use lemonteavideo_sound::sampler;
-use lemonteavideo_ui::outputs;
+use lemonteavideo_ui::{asio, outputs};
 use std::path::{Path, PathBuf};
 
 pub struct Prefs {
@@ -53,7 +54,7 @@ impl Prefs {
     }
 
     /// 窓。機器を開き直すなら true
-    pub fn show(&mut self, ctx: &egui::Context, player: &mut Player, ai: &mut bool) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, player: &mut Player, midi: &mut MidiIn, ai: &mut bool) -> bool {
         if !self.open {
             self.devices = None;
             return false;
@@ -76,11 +77,15 @@ impl Prefs {
                 ui.label(tr!("音声の出力"));
                 egui::ComboBox::from_id_salt("out-mode").width(300.0).selected_text(used.map_or(now.mode.label(), |m| m.1.as_str())).show_ui(ui, |ui| {
                     // WASAPI の機器は、共有モードと排他モードで同じ
-                    let keep = if now.mode == OutputMode::Plugin { "" } else { now.device.as_str() };
+                    let keep = if OutputMode::ALL.contains(&now.mode) { now.device.as_str() } else { "" };
                     for m in OutputMode::ALL {
                         if ui.selectable_label(now.mode == m, m.label()).clicked() && now.mode != m {
                             put(m, keep);
                         }
+                    }
+                    let m = OutputMode::Asio;
+                    if asio::available() && ui.selectable_label(now.mode == m, m.label()).on_hover_text(output::asio_note()).clicked() && now.mode != m {
+                        put(m, &asio::first());
                     }
                     for m in &methods {
                         let on = used.is_some_and(|u| u.0.id == m.0.id);
@@ -90,7 +95,8 @@ impl Prefs {
                     }
                 });
                 ui.end_row();
-                ui.label(tr!("出力先"));
+                // (値の欄が何行にもなるときも、見出しは上に)
+                ui.vertical(|ui| ui.label(tr!("出力先")));
                 if now.mode == OutputMode::Plugin {
                     match used {
                         Some((p, _)) => {
@@ -104,6 +110,12 @@ impl Prefs {
                             }
                         }
                         None => _ = ui.colored_label(ui.visuals().warn_fg_color, tr!("選んでいた出力のプラグインが見つからないため、共有モードで鳴らします。ほかの方式を選んでください")),
+                    }
+                } else if now.mode == OutputMode::Asio {
+                    match ui.vertical(|ui| asio::settings(ui, &now.device, 260.0)).inner {
+                        Some(asio::Change::Driver(d)) => put(OutputMode::Asio, &d),
+                        Some(asio::Change::Values) => again = true,
+                        None => {}
                     }
                 } else {
                     let name = |id: &str| if id.is_empty() { tf!("既定のデバイス ({})", output::default_device_name().unwrap_or_default()) } else { devices.iter().find(|d| d.id == id).map_or_else(|| tr!("(見つかりません)").to_string(), |d| d.name.clone()) };
@@ -136,6 +148,13 @@ impl Prefs {
                             player.set_ahead(a);
                             write_setting(AHEAD, a.id().into());
                         }
+                    }
+                });
+                ui.end_row();
+                ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。録音のボタンで、弾いたとおりに音符にできます")));
+                ui.vertical(|ui| {
+                    if let Some(s) = lemonteavideo_ui::midi::settings(ui, &midi.devices(), &midi.set, true) {
+                        midi.change(s);
                     }
                 });
                 ui.end_row();
@@ -200,7 +219,7 @@ impl Prefs {
                 // AI が、確かめていないプラグインを信頼に足すことも、一緒に（動画編集の環境設定と同じ）
                 lemonteavideo_ui::plugins::save_mcp_trust(on, None);
             }
-            ui.label(RichText::new(tr!("音声の出力・テーマ・言語・MCP の設定は、動画編集と共通です")).small().weak());
+            ui.label(RichText::new(tr!("音声の出力・MIDI キーボード・テーマ・言語・MCP の設定は、動画編集と共通です")).small().weak());
         });
         self.open = open;
         again

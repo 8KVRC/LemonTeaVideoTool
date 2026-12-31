@@ -286,7 +286,7 @@ pub fn names(ui: &mut egui::Ui, cx: &mut Cx, p: &Place, track: &Track, clip: &Cl
             continue;
         }
         let here = over.is_some_and(|o| row.contains(o));
-        q.rect_filled(row.shrink2(vec2(0.0, 0.5)), 0.0, if ringing == Some(*k) { pal.accent_fill(120) } else { pal.gray(if here { 62 } else { 46 }) });
+        q.rect_filled(row.shrink2(vec2(0.0, 0.5)), 0.0, if ringing == Some(*k) || cx.view.midi.holds(&track.id, *k) { pal.accent_fill(120) } else { pal.gray(if here { 62 } else { 46 }) });
         let used = of(*k).count();
         text_in(&q, Rect::from_min_max(row.min + vec2(8.0, 0.0), row.max - vec2(26.0, 0.0)), &name(kit, *k), (p.h * 0.48).clamp(9.5, 13.0), if used > 0 { pal.text() } else { pal.text_weak() });
         let off = used > 0 && of(*k).all(|x| x.mute);

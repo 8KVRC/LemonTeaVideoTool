@@ -42,6 +42,11 @@ LemonTea Video Tool ({TITLE})
 - 形式は自動で決まります (機器の上限や、手動でも選べます)。録ったファイルは、選んだフォルダに保存されます
 - 「ITA コーパスの収録」では、声の学習用の文章を 1 文ずつ順に録れます。前後の無音と音量をまとめてそろえるのは、音声編集の「ファイル」の「録音をまとめて直す...」です
 
+■ 音声の出力
+- 音を出す方法と機器は、動画編集か音声編集の環境設定の「音声の出力」で選びます (動画編集と音声編集で共通です。高速編集は、いつも Windows の既定の機器で鳴ります)
+- サウンドカードやオーディオインターフェースの ASIO(R) のドライバー (64-bit) も選べます。ドライバーを動かすプログラムは asio フォルダにあります
+  ASIO is a registered trademark of Steinberg Media Technologies GmbH.
+
 ■ 外部プラグイン
 - OpenFX・VST3・CLAP のプラグインは、それぞれの標準のフォルダ (C:\Program Files\Common Files\OFX\Plugins・VST3・CLAP) から読み込みます
 - このソフト専用のプラグイン (LTV、拡張子 .ltvplugin) は、exe と同じフォルダの plugins フォルダか、%LOCALAPPDATA%\lemonteavideo\plugins に置きます
@@ -60,6 +65,6 @@ LemonTea Video Tool ({TITLE})
 - 4K Video Recorder Community: https://x.com/4KVRC/status/2136057240704749633
 
 ■ ライセンス
-- 本ソフト: Unlicense (パブリックドメイン)
+- 本ソフト: Unlicense (パブリックドメイン)。asio フォルダのプログラムだけは GNU GPL v3 です (くわしくは asio\README.txt)
 - 同梱の部品 (FFmpeg、Rust のライブラリ、{CUDA_PART}Microsoft Visual C++ の再頒布可能なファイル) と、GM の音色 (MuseScore_General)、プラグインのインターフェース (OpenFX・VST3・CLAP・ARA) のライセンスと説明は licenses フォルダにあります (一覧は licenses\README.txt)
 - ソフトの「ライセンスと謝辞」からも見られます

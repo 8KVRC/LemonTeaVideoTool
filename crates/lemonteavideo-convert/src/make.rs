@@ -568,7 +568,7 @@ pub struct Make {
     /// 入力の前に置く引数 (`Picture::input_args`)
     input: Vec<String>,
     /// 元の映像に、立体のメタデータがある
-    stereo: bool,
+    pub stereo: bool,
     /// できたファイルのコンテナに、VR の種類を書く (`exec::finish_vr`)
     marks_vr: bool,
     /// 音声の大きさの見込み (1 秒あたりのバイト)

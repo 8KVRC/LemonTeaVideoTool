@@ -49,6 +49,7 @@ mod launcher;
 mod length_ui;
 mod layout;
 mod media_ui;
+mod midi_ui;
 mod multicam_adjust;
 mod multicam_ui;
 mod html_ui;
@@ -228,6 +229,9 @@ struct AutoTest {
     /// 2 秒ずつ無音で再生し、時計が進むか・途切れを数え、環境設定の「音声出力」を撮る (`_exclusive.png` と、最後の共有モードは出力のファイル)。
     /// `--audio-device 名前の一部`: この実行だけ、そのデバイスに出す (排他モードを許可しているデバイスで試す用)
     audio_output: bool,
+    /// 偽の MIDI のパッドで、再生しながらアングルを切り替える確認 (`--autotest-midi`。カットの入った所と、押した時の再生位置を比べる。開発用のビルドだけ)
+    #[cfg(debug_assertions)]
+    midi: bool,
     audio_device: Option<String>,
     /// 「プロキシOFFの時マルチカメラのタイルのプロキシ強制を緩和」を ON にする (`--mc-full`。環境設定は保存しない)
     mc_full: bool,
@@ -485,6 +489,8 @@ struct App {
     /// タイムラインの右の音量のゲージと再生の音量
     meter: meter_ui::MeterUi,
     multicam: multicam_ui::MulticamUi,
+    /// MIDI キーボードやパッドでの操作
+    midi: midi_ui::MidiUi,
     mc_adjust: multicam_adjust::AdjustUi,
     waves: waves::Waves,
     transcript: transcript_ui::TranscriptUi,
@@ -685,7 +691,7 @@ struct App {
 use lemonteavideo_ui::os_pointer::os_pointer_pos;
 
 /// 環境設定の左の項目（`App::prefs_window` の番号の順）
-const PREFS_PAGES: [&str; 12] = [nt!("表示"), nt!("保存"), nt!("マウスホイール"), nt!("タイムライン"), nt!("マーカー"), nt!("マルチカメラ"), nt!("MCP からの操作"), nt!("素材の読み込み"), nt!("プロキシ"), nt!("書き出し"), nt!("音声出力"), nt!("キャッシュ")];
+const PREFS_PAGES: [&str; 13] = [nt!("表示"), nt!("保存"), nt!("マウスホイール"), nt!("タイムライン"), nt!("マーカー"), nt!("マルチカメラ"), nt!("MCP からの操作"), nt!("素材の読み込み"), nt!("プロキシ"), nt!("書き出し"), nt!("音声出力"), nt!("キャッシュ"), nt!("MIDI キーボード")];
 
 /// 自己テストで落とすファイル（egui の RawInput::dropped_files に入れる）
 #[derive(Debug)]
@@ -1077,6 +1083,8 @@ fn main() -> eframe::Result<()> {
         sample_zoom: args.iter().any(|a| a == "--autotest-sample-zoom"),
         thumbs: args.iter().any(|a| a == "--autotest-thumbs"),
         audio_output: args.iter().any(|a| a == "--autotest-audio-output"),
+        #[cfg(debug_assertions)]
+        midi: args.iter().any(|a| a == "--autotest-midi"),
         audio_device: args.iter().position(|a| a == "--audio-device").and_then(|i| args.get(i + 1)).cloned(),
         link_click: args.iter().any(|a| a == "--autotest-link-click"),
         paste: args.iter().any(|a| a == "--autotest-paste"),
@@ -1167,7 +1175,7 @@ fn main() -> eframe::Result<()> {
             if let Some(at) = &autotest {
                 dialog_win::set_autotest_out(at.out.clone());
             }
-            let mut app = App { autotest, layout, draw: Default::default(), prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, prefs_bottom, ..Default::default() };
+            let mut app = App { midi: midi_ui::MidiUi::new(autotest.is_some()), autotest, layout, draw: Default::default(), prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, prefs_bottom, ..Default::default() };
             // プレビューの合成に画面と同じ GPU の装置を使う（出来た画像をそのまま貼る）
             if let Some(rs) = cc.wgpu_render_state.clone() {
                 // 受け取り先のない GPU のエラーで落とさない (記録して続ける)。プレビューの合成は別のスレッドで同じ装置を使うので、
@@ -2379,10 +2387,33 @@ impl App {
         }
     }
 
+    /// 確認の画面 (終了・新規・開く・自動保存) や、後ろを隠す画面 (「ようこそ」など) が出ている。その間は、後ろの編集をしない
+    fn asking(&self, ctx: &egui::Context) -> bool {
+        self.confirm_close || self.closing.is_some() || self.confirm_replace.is_some() || self.restore_ask.is_some() || self.discard_ask.is_some() || ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.pending_import.is_some() || self.pending_match.is_some() || self.converting.is_some() || self.restoring.is_some() || self.import_ask.is_some()
+    }
+
+    /// MIDI キーボードやパッドで押されたもの
+    fn midi_keys(&mut self, ctx: &egui::Context) {
+        // （起動画面では、機器を開かない。このあと開く音声編集などのもの）
+        if self.launcher {
+            return;
+        }
+        if !self.show_prefs {
+            self.midi.close();
+        }
+        let free = !self.show_prefs && !self.draw.is_open() && !self.asking(ctx);
+        for (t, at) in self.midi.tick(ctx, free) {
+            let Some(doc) = self.doc.as_mut() else { continue };
+            if let Some(m) = self.midi.play(doc, t, at) {
+                self.message = m;
+            }
+        }
+        self.multicam.keys = self.midi.names(self.multicam.angle_count());
+    }
+
     fn keyboard(&mut self, ctx: &egui::Context) {
-        // 確認の画面 (終了・新規・開く・自動保存) と、後ろを隠す画面 (「ようこそ」など) が出ている間は、後ろの編集をしない
-        let asking = self.confirm_close || self.closing.is_some() || self.confirm_replace.is_some() || self.restore_ask.is_some() || self.discard_ask.is_some() || ctx.memory(|m| m.top_modal_layer().is_some());
-        if asking || ctx.egui_wants_keyboard_input() || self.pending_import.is_some() || self.pending_match.is_some() || self.converting.is_some() || self.restoring.is_some() || self.import_ask.is_some() {
+        if self.asking(ctx) || ctx.egui_wants_keyboard_input() {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
@@ -8435,6 +8466,59 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
+        #[cfg(debug_assertions)]
+        if at.midi {
+            use lemonteavideo_media::midi::{plug, send};
+            const PADS: &str = "USB MIDI Pads";
+            match at.stage {
+                0 => {
+                    plug(PADS);
+                    self.midi.open(ctx);
+                    self.multicam.open = true;
+                    doc.seek(1.0);
+                    at.stage = 1;
+                }
+                1 if el > 1.5 => {
+                    doc.set_playing(true);
+                    at.stage = 2;
+                }
+                // パッドの 1 番目 (アングル 1 になる)・3 番目・2 番目。押した時の再生位置を覚えておく
+                k @ 2..=4 if el > 0.7 => {
+                    at.memo.push(doc.position());
+                    println!("autotest: [MIDI] パッドを押す {}", send(PADS, [0x99, [36, 38, 37][k as usize - 2], 100]));
+                    at.stage += 1;
+                }
+                5 if el > 0.7 => {
+                    doc.set_playing(false);
+                    let clip = |t: f64| doc.multicam_clip_at(t).map(|(_, c)| (c.start.as_f64(), match &c.source { lemonteavideo_core::ClipSource::Sequence { angle_id, .. } => angle_id.clone().unwrap_or_default(), _ => String::new() }));
+                    for t in &at.memo {
+                        println!("autotest: [MIDI] 押した時 {t:.3} → カット {:?}", clip(t + 0.3));
+                    }
+                    println!("autotest: [MIDI] 鍵 {:?} / {}", self.midi.map, self.message);
+                    let out = at.out.clone();
+                    ctx.request_screenshot(move |img| save_png(&out, &img));
+                    at.stage = 6;
+                }
+                6 if el > 0.6 => {
+                    self.show_prefs = true;
+                    self.prefs_page = 12;
+                    at.stage = 7;
+                }
+                7 if el > 1.5 => {
+                    at.done.store(true, std::sync::atomic::Ordering::Release);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 8;
+                }
+                _ => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+            }
+            at.start = Some(Instant::now());
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
         if at.audio_output {
             use lemonteavideo_playback::output::{OutputMode, OutputSettings};
             let shot = |ctx: &egui::Context, at: &AutoTest, tag: &str| {
@@ -8443,12 +8527,13 @@ impl App {
             };
             let device = match &at.audio_device {
                 Some(n) => lemonteavideo_playback::output::list_devices().into_iter().find(|d| d.name.contains(n.as_str())).map(|d| d.id).unwrap_or_default(),
-                None => self.prefs.audio_output_device.clone(),
+                // (途中では、画面の選択を試す方式のものに替えてある)
+                None => at.names.get(1).unwrap_or(&self.prefs.audio_output_device).clone(),
             };
             // 開き直して無音で再生を始める
-            let start = |doc: &mut Doc, at: &mut AutoTest, mode: OutputMode| {
+            let start = |doc: &mut Doc, at: &mut AutoTest, mode: OutputMode, device: &str| {
                 doc.set_playing(false);
-                doc.reopen_audio(&OutputSettings { mode, device: device.clone() });
+                doc.reopen_audio(&OutputSettings { mode, device: device.into() });
                 match &doc.audio {
                     Some(a) => {
                         a.set_sample_volume(0.0);
@@ -8471,33 +8556,38 @@ impl App {
                 println!("autotest: [音声出力] {label}: {el:.2} 秒で {adv:.3} 秒進んだ / 無音で埋めた {:.3} 秒 → {}", starved / sr, if ok { "OK" } else { "NG" });
             };
             // 段階 2k で k 番目の方式を開いて再生を始め、2k+1 で 2 秒後に結果を出して撮る
-            const MODES: [(OutputMode, &str); 2] = [(OutputMode::Exclusive, "exclusive"), (OutputMode::Shared, "")];
+            let mut modes = vec![(OutputMode::Exclusive, "exclusive", device.clone()), (OutputMode::Shared, "", device.clone())];
+            // ASIO の、試験用の偽のドライバー (`asio/src/fake.cpp`) が渡されていれば、それも
+            if let Some((key, _)) = lemonteavideo_media::asio::drivers().iter().find(|d| d.0.starts_with("fake:")) {
+                modes.insert(0, (OutputMode::Asio, "asio", lemonteavideo_media::asio::device(key)));
+            }
+            let end = modes.len() as u32 * 2;
             match at.stage {
-                k if k < 4 && k % 2 == 0 && (k == 0 || el > 0.5) => {
+                k if k < end && k % 2 == 0 && (k == 0 || el > 0.5) => {
                     self.show_prefs = true;
                     self.prefs_page = 10;
-                    let (mode, _) = MODES[k as usize / 2];
+                    let (mode, _, device) = &modes[k as usize / 2];
                     // 画面の選択もこの方式に (この実行だけ。最後に元に戻す)
                     if k == 0 {
-                        at.names = vec![self.prefs.audio_output_mode.clone()];
+                        at.names = vec![self.prefs.audio_output_mode.clone(), self.prefs.audio_output_device.clone()];
                     }
-                    self.prefs.audio_output_mode = mode.as_str().to_string();
-                    if let Some((_, d, _, _)) = self.prefs_draft.as_mut() {
-                        d.audio_output_mode = mode.as_str().to_string();
+                    for p in [Some(&mut self.prefs), self.prefs_draft.as_mut().map(|d| &mut d.1)].into_iter().flatten() {
+                        (p.audio_output_mode, p.audio_output_device) = (mode.as_str().to_string(), device.clone());
                     }
-                    start(doc, at, mode);
+                    start(doc, at, *mode, device);
                     at.stage += 1;
                 }
-                k if k < 4 && k % 2 == 1 && el > 2.0 => {
-                    let (mode, tag) = MODES[k as usize / 2];
+                k if k < end && k % 2 == 1 && el > 2.0 => {
+                    let (mode, tag, _) = modes[k as usize / 2].clone();
                     report(doc, at, mode.label(), el);
                     shot(ctx, at, tag);
                     at.stage += 1;
                     at.start = Some(Instant::now());
                 }
-                4 if el > 0.5 => {
+                k if k == end && el > 0.5 => {
                     // 環境設定の方式に戻す
                     self.prefs.audio_output_mode = at.names.first().cloned().unwrap_or_default();
+                    self.prefs.audio_output_device = at.names.get(1).cloned().unwrap_or_default();
                     // 途中でほかの設定と一緒に保存されていたら、元の方式で書き直す
                     if prefs::Prefs::load().audio_output_mode != self.prefs.audio_output_mode {
                         self.prefs.save();
@@ -10761,11 +10851,31 @@ impl App {
 サンプリングレートはタイムラインのものに合わせます (デバイスが対応していなければ Windows の設定のレートなど)。形式は 32-bit float・32-bit・24-bit・16-bit のうち、デバイスが受け付けるものにします。
 開けないとき (ほかのアプリが占有している・デバイスが排他モードを許可していないなど) は、共有モードで鳴らして理由を出します"),
         );
+        // ASIO: 選んだら、下にドライバーと値
+        if lemonteavideo_ui::asio::available() || m == OutputMode::Asio {
+            ui.radio_value(&mut m, OutputMode::Asio, OutputMode::Asio.label());
+            note(ui, output::asio_note());
+            if m == OutputMode::Asio {
+                plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
+                let changed = ui.indent("output-asio", |ui| lemonteavideo_ui::asio::settings(ui, &self.prefs.audio_output_device, 360.0)).inner;
+                if let Some(c) = changed {
+                    if let lemonteavideo_ui::asio::Change::Driver(d) = c {
+                        self.prefs.audio_output_device = d;
+                    }
+                    // 今使っているドライバーの値を変えた (もう保存してある)・同じドライバーを選び直した (開けなかったものを、もう一度試す):
+                    // 「適用」を待たずに、開き直す
+                    let saved = output::OutputSettings::load();
+                    if let Some(d) = self.doc.as_mut().filter(|_| saved.mode == OutputMode::Asio && saved.device == self.prefs.audio_output_device) {
+                        d.reopen_audio(&saved);
+                    }
+                }
+            }
+        }
         // 出力のプラグイン: プラグインが決めた方式の名前を並べる。選んだものの下に出力先と値
         plugin_ui::output_methods(ui, &mut m, &mut self.prefs.audio_output_device);
-        plugin_ui::normalize_output_device(m == OutputMode::Plugin, &mut self.prefs.audio_output_device);
+        plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
         self.prefs.audio_output_mode = m.as_str().to_string();
-        if m != OutputMode::Plugin {
+        if OutputMode::ALL.contains(&m) {
         ui.add_space(12.0);
         ui.label(RichText::new(tr!("出力デバイス")).strong());
         if self.audio_devices.is_none() {
@@ -11237,6 +11347,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                         // ---- キャッシュ ----
                         self.cache_prefs(ui);
                     }
+                    12 => self.midi.prefs(ui),
                     _ => {
                         // ---- 書き出し ----
                         ui.label(RichText::new(tr!("書き出しの画面を開いたとき")).strong());
@@ -11339,6 +11450,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                             // レイアウトも既定に戻す (別窓もしまい、ロックする。スコープ・カラーはベテランを選んだときだけ出す)
                             self.layout.reset(layout::default_dock());
                             self.layout.locked = true;
+                            self.midi.reset();
                             self.prefs_reset_ask = false;
                             apply = true;
                         }
@@ -12400,6 +12512,7 @@ impl eframe::App for App {
             }
             self.draw.tick(ctx, doc);
         }
+        self.midi_keys(ctx);
         self.keyboard(ctx);
         if let Some(m) = self.draw.take_message() {
             self.message = m;

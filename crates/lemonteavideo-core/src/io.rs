@@ -778,8 +778,12 @@ pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 /// `relative_path` の逆: `dir` から数えた相対パス `rel` の、絶対パス。途中の `..` は、どの OS でもまとめる
-/// （Linux と macOS の `std::path::absolute` は残すので、同じファイルが別の名前になってしまう）
+/// （Linux と macOS の `std::path::absolute` は残すので、同じファイルが別の名前になってしまう）。
+/// 相対にできなかった場所（別のドライブ・NAS）は、絶対パスのまま書いてある。Linux・macOS では、それも書いてあるとおりに持つ
 pub fn joined(dir: &Path, rel: &str) -> PathBuf {
+    if cfg!(not(windows)) && to_windows_path(rel).is_some() {
+        return rel.into();
+    }
     let p = absolute(&dir.join(rel));
     if cfg!(windows) {
         return p;

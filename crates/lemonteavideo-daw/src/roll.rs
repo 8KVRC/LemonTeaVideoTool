@@ -187,6 +187,18 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
     cx.view.roll_top = cx.view.roll_top.clamp(shown.min(128.0), 128.0);
     // 再生位置を追いかける
     let now = cx.now();
+    // 弾いて録っている間は、クリップの終わりを越えても追いかけて、弾いた鍵が見えるようにする
+    let taking = cx.view.rec.live.as_ref().is_some_and(|l| l.notes && l.track == track.id);
+    if taking {
+        let x = cx.view.roll.x(now);
+        if !(0.0..grid_r.width() * 0.96).contains(&x) {
+            cx.view.roll.left = now - grid_r.width() as f64 * 0.04 * cx.view.roll.per();
+        }
+        if let Some(d) = cx.view.midi.down.iter().rfind(|d| d.track == track.id).filter(|_| !cells && shown > 6.0) {
+            let k = d.key as f32;
+            cx.view.roll_top = cx.view.roll_top.clamp((k + 3.0).min(128.0), (k + shown - 2.0).max(shown.min(128.0)));
+        }
+    }
     if cx.view.follow && cx.player.playing() && matches!(cx.view.roll_drag, RollDrag::None) && cx.view.grab.is_none() {
         let x = cx.view.roll.x(now);
         if !(0.0..grid_r.width() * 0.96).contains(&x) && (clip.at as f64..clip.end(&map) as f64).contains(&now) {
@@ -205,6 +217,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
         ghosts(ui, &song, &p, &clip, &map, drums);
         notes(ui, cx, &p, &clip, n, col);
     }
+    playing_now(ui, cx, &map, &track, &p, now);
     top(ui, cx, &map, ruler, &p, &clip, &lines);
     if cells {
         crate::drums::names(ui, cx, &p, &track, &clip, n);
@@ -235,6 +248,17 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
     if grid_r.x_range().contains(x) {
         let c = Color32::from_rgb(255, 90, 80);
         ui.painter_at(full).line_segment([pos2(x, ruler.top()), pos2(x, full.bottom())], Stroke::new(1.5, c));
+    }
+}
+
+/// 弾いて録っている間の、押したままの鍵（離すと、音符になる）
+fn playing_now(ui: &egui::Ui, cx: &Cx, map: &TimeMap, track: &Track, p: &Place, now: f64) {
+    let Some(l) = cx.view.rec.live.as_ref().filter(|l| l.notes && l.track == track.id && l.count.is_none()) else { return };
+    let q = ui.painter_at(p.grid);
+    for d in cx.view.midi.down.iter().filter(|d| d.track == track.id) {
+        let from = map.tick((map.secs(now) - crate::midi_in::since(d.at)).max(map.secs(l.from as f64)));
+        let r = Rect::from_min_max(pos2(p.x(from.min(now)), p.row(d.key) + 0.5), pos2(p.x(now).max(p.x(from.min(now)) + 3.0), p.row(d.key) + p.h - 0.5));
+        q.rect_filled(r, 2.0, crate::gear::RED);
     }
 }
 
@@ -275,6 +299,12 @@ fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Cl
         ] {
             if icons::button(ui, i, cx.view.tool == t, &format!("{tip}\n{lane}")).clicked() {
                 cx.view.tool = t;
+            }
+        }
+        if cx.view.midi.ready {
+            let tip = tr!("ステップ入力: 曲を止めたまま、MIDI キーボードで弾いた音符を、再生位置から 1 つずつ並べます。長さは、右の「合わせる」の間隔です (自動のときは、最後に描いた音符の長さ)。\n同時に押した音は和音になり、離すと次へ進みます。ペダルを踏むと、休符の分だけ進みます");
+            if icons::button(ui, Icon::Piano, cx.view.midi.step, tip).clicked() {
+                cx.view.midi.step = !cx.view.midi.step;
             }
         }
         ui.separator();
@@ -545,7 +575,7 @@ pub fn key_side(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, p: &Place, track: &
     let kit = track.slicer().map(|p| p.as_ref());
     for k in lo..=hi {
         let row = Rect::from_min_size(pos2(p.keys.left(), p.row(k)), vec2(p.keys.width(), p.h));
-        let lit = ringing == Some(k) || (over == Some(k) && r.hovered());
+        let lit = ringing == Some(k) || cx.view.midi.holds(&track.id, k) || (over == Some(k) && r.hovered());
         if drums {
             q.rect_filled(row.shrink2(vec2(0.0, 0.5)), 0.0, if lit { pal.accent_fill(120) } else { pal.gray(if k % 2 == 0 { 50 } else { 46 }) });
             if p.h >= 10.0 {

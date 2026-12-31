@@ -337,6 +337,8 @@ pub struct View {
     /// スライサーの切り分ける窓と、映像の窓を出すか
     pub slicer: crate::slicer_ui::Look,
     pub film: bool,
+    /// MIDI の機器で弾いているもの
+    pub midi: crate::midi_in::Look,
     /// 試しに鳴らしている和音
     strum: Option<Strum>,
 }
@@ -422,6 +424,7 @@ impl Default for View {
             rec: Default::default(),
             slicer: Default::default(),
             film: false,
+            midi: Default::default(),
             strum: None,
         }
     }

@@ -97,6 +97,8 @@ struct TileView {
 #[derive(Default)]
 pub struct MulticamUi {
     pub open: bool,
+    /// アングルごとの、MIDI キーボードの鍵の名前（つながっていなければ空）
+    pub keys: Vec<String>,
     /// 表示中のマルチカメラ
     multicam_id: Option<String>,
     angles: Vec<AngleView>,
@@ -703,9 +705,14 @@ impl MulticamUi {
             let label_px = if img.height() < 70.0 { 10.0 } else { 13.0 };
             let room = img.width() - 16.0 - if active { 15.0 } else { 0.0 } - if sounding { 17.0 } else { 0.0 };
             let lay = |s: String, col: Color32| painter.layout_no_wrap(s, FontId::proportional(label_px), col);
-            let full_g = lay(format!("{} {}", i + 1, v.name), text_col);
+            // MIDI キーボードの鍵で切り替えられるときは、番号の横に鍵の名前も
+            let number = match self.keys.get(i).filter(|k| !k.is_empty()) {
+                Some(k) => format!("{} [{k}]", i + 1),
+                None => format!("{}", i + 1),
+            };
+            let full_g = lay(format!("{number} {}", v.name), text_col);
             let named = full_g.size().x <= room;
-            let name_g = if named { full_g } else { lay(format!("{}", i + 1), text_col) };
+            let name_g = if named { full_g } else { lay(number, text_col) };
             // メインのプレビューの「プロキシ」の印と同じ青系 (白い地の使用中のアングルでは濃く)
             let proxy_col = if active { Color32::from_rgb(20, 80, 170) } else { Color32::from_rgb(130, 185, 255) };
             let proxy_g = v.using_proxy.then(|| lay(tr!(" (プロキシ)").into(), proxy_col)).filter(|g| named && name_g.size().x + g.size().x <= room);

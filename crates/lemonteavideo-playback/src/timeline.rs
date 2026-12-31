@@ -1550,6 +1550,43 @@ mod bit_perfect_tests {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
+    /// ASIO（試験用の偽のドライバー。`asio/src/fake.cpp`）: 24-bit の素材の値が、1 ビットも変わらずにドライバーに届く
+    #[cfg(windows)]
+    #[test]
+    fn asio_gets_the_same_bits() {
+        use crate::output::{OutputMode, OutputSettings};
+        let (p, want) = wav("asio");
+        let (pr, seq) = project(AudioProcessing::BitPerfect, &p);
+        let pr = Arc::new(pr);
+        // （ほかの処理で混んでいて途切れたら、やり直す）
+        let mut tries = [(17, 3), (18, 4)].into_iter().flat_map(|k| [k; 4]);
+        let mut done = 0;
+        while let Some((kind, bytes)) = tries.next() {
+            if kind == done {
+                continue;
+            }
+            let out = p.with_file_name(format!("heard-{kind}-{}.raw", tries.clone().count()));
+            let device = lemonteavideo_media::asio::device(&format!("fake:type={kind};file={}", out.display()));
+            let a = TimelineAudio::with_output(pr.clone(), &seq, &OutputSettings { mode: OutputMode::Asio, device }).unwrap();
+            assert_eq!((a.mode, a.sample_rate(), a.warning.as_deref()), (OutputMode::Asio, 44100, None));
+            assert!(a.latency_secs() > 0.01);
+            a.set_playing(true);
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            drop(a);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let raw = std::fs::read(&out).unwrap();
+            // 24-bit の値を、32-bit の上の方にそろえる
+            let got: Vec<i32> = raw.chunks_exact(bytes).map(|b| i32::from_le_bytes(if bytes == 3 { [0, b[0], b[1], b[2]] } else { [b[0], b[1], b[2], b[3]] })).collect();
+            let at = got.iter().position(|x| *x != 0).unwrap() / 2 * 2;
+            let same = got[at..].iter().zip(&want).take_while(|(g, w)| **g == **w << 8).count();
+            if same > 22050 {
+                done = kind;
+            }
+            assert!(done == kind || tries.clone().any(|k| k.0 == kind), "形式 {kind}: 同じなのは {same} 個 ({:?} / {:?})", &got[at..at + 4], &want[..4]);
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
     /// 実機の確かめ用（`cargo test -p lemonteavideo-playback -- --ignored --nocapture bit_perfect_device`）:
     /// 44.1 kHz・24-bit の素材のビットパーフェクトのタイムラインを、各デバイスに排他モードで開いて形式を出す（無音・すぐ閉じる）
     #[test]

@@ -148,6 +148,8 @@ pub struct AudioEngine {
     _output: crate::output::Output,
     workers: Vec<std::thread::JoinHandle<()>>,
     pub device_name: String,
+    /// 選んだとおりに開けなかったわけ（代わりに、共有モードなどで鳴らしている）
+    pub warning: Option<String>,
 }
 
 impl AudioEngine {
@@ -252,7 +254,7 @@ impl AudioEngine {
                 std::thread::spawn(move || producer(inner, i, src))
             })
             .collect();
-        Some(AudioEngine { inner, device_name: output.device_name.clone(), _output: output, workers })
+        Some(AudioEngine { inner, device_name: output.device_name.clone(), warning: output.warning.clone(), _output: output, workers })
     }
 
     pub fn sample_rate(&self) -> u32 {

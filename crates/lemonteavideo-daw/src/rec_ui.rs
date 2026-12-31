@@ -14,6 +14,7 @@ use lemonteavideo_media::awake::Awake;
 use lemonteavideo_media::sound_file::Kind;
 use lemonteavideo_playback::audio::{AngleAudioSrc, AudioEngine};
 use lemonteavideo_playback::input::Format;
+use lemonteavideo_playback::output::{OutputMode, OutputSettings};
 use lemonteavideo_playback::speaker::Speaker;
 use lemonteavideo_ui::fmt_hms_ms;
 use lemonteavideo_ui::icons::{self, Icon};
@@ -364,7 +365,7 @@ impl RecApp {
                 return;
             }
         }
-        ui.add_enabled_ui(self.back.is_some(), |ui| ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(self.back.is_some() && !self.gear.leaving(), |ui| ui.horizontal_wrapped(|ui| {
             let on = self.trial.is_some();
             let (icon, text) = if on { (Icon::Stop, tr!("止める")) } else { (Icon::Play, tr!("試しに流す")) };
             if icons::button_text(ui, icon, text, on, tr!("録るときと同じ機器・音量・始まりで、伴奏だけを流します (録音はしません)")).clicked() {
@@ -393,6 +394,9 @@ impl RecApp {
                 }
             }
         });
+        if OutputMode::of_device(&set.output) == OutputMode::Asio {
+            lemonteavideo_ui::asio::mark(ui);
+        }
         self.gear.delay_row(ui);
         set.delays = self.gear.set.delays.clone();
         hint(ui, tr!("伴奏がマイクに入らないように、ヘッドホンで聞いてください"));
@@ -471,7 +475,7 @@ impl RecApp {
         ui.vertical_centered(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new(fmt_hms_ms(seconds)).monospace().size(34.0).color(if on && left.is_none() { RED } else { Pal::of(ui).text() }));
-            let ready = matches!(self.run, Run::Idle | Run::On(..) | Run::Sample(..));
+            let ready = matches!(self.run, Run::Idle | Run::On(..) | Run::Sample(..)) && !self.gear.leaving();
             let tip = if left.is_some() { tr!("やめる (スペース)") } else if on { tr!("止めて保存する (スペース)") } else { tr!("録音を始める (スペース)") };
             let resp = record_button(ui, left.map(|s| (s, self.gear.set.count)), on, ready, tip);
             let key = self.rename.is_none() && !self.ask && pressed(&ctx, egui::Key::Space);
@@ -481,6 +485,7 @@ impl RecApp {
             ui.add_space(4.0);
             let state = match &self.run {
                 Run::Starting(_) => tr!("準備しています...").to_string(),
+                _ if self.gear.leaving() => tr!("準備しています...").to_string(),
                 Run::Stopping(_) => tr!("保存しています...").to_string(),
                 _ if let Some(s) = left => tf!("あと {} 秒で始めます。もう一度押すと、やめます", s.ceil()),
                 // 数字は出さない（`Gear::formats` と同じわけで）。録ったファイルの形式は、下の一覧に出る
@@ -546,7 +551,12 @@ impl RecApp {
                     if icons::button(ui, icon, playing, tip).clicked() {
                         self.trial = None;
                         let back = r.back.as_ref().filter(|_| self.together).map(|b| b.0.as_path());
-                        self.play = if playing { None } else { listen_to(&d.path, back, loudness(self.gear.set.volume), r.back.as_ref().map_or(0.0, |b| b.1), &self.gear.set.output) };
+                        // 先に閉じる（同じ機器を、2 つ同時には開けないことがある）
+                        self.play = None;
+                        if !playing {
+                            self.play = listen_to(&d.path, back, loudness(self.gear.set.volume), r.back.as_ref().map_or(0.0, |b| b.1), &self.gear.set.output);
+                            self.message = self.play.as_ref().and_then(|p| p.1.warning.clone());
+                        }
                     }
                 });
                 ui.vertical(|ui| {
@@ -696,6 +706,11 @@ impl RecApp {
                     let sound = lemonteavideo_playback::speaker::Sound { rate: 48000, data: Arc::new([x.clone(), x]) };
                     (self.back, self.from, self.run) = (Some(Backing::of("C:/Users/user/Music/Instrumental.wav".into(), String::new(), sound)), 47.5, Run::Idle);
                     self.gear.default_output = "Headphones".into();
+                    // ASIO の、試験用の偽のドライバー（`asio/src/fake.cpp`）が渡されていれば、それで流すところを
+                    if let Some(d) = lemonteavideo_playback::speaker::devices().into_iter().find(|d| d.id.starts_with("asio:fake:")) {
+                        self.gear.set.output = d.id.clone();
+                        self.gear.outputs = vec![d];
+                    }
                     for r in &mut self.rows {
                         (r.back, r.done.fit) = (self.back.as_ref().map(|b| (b.path.clone(), 0.0)), Some(recorder::Fit { drift: 0.008, ..Default::default() }));
                     }
@@ -799,9 +814,7 @@ fn fit(ui: &mut egui::Ui, f: recorder::Fit) {
 /// 録ったもの `path` を、出力の機器 `to`（空なら既定）で、`from` 秒から鳴らす。`back` があれば、伴奏も一緒に（`volume` は、伴奏の音量）
 pub fn listen_to(path: &Path, back: Option<&Path>, volume: f32, from: f64, to: &str) -> Option<(PathBuf, AudioEngine)> {
     let src = |p: &Path| AngleAudioSrc { path: p.to_path_buf(), stream: None, offset: 0.0 };
-    use lemonteavideo_playback::output::{OutputMode, OutputSettings};
-    let mode = if lemonteavideo_plugin::outputs::parse(to).is_some() { OutputMode::Plugin } else { OutputMode::default() };
-    let out = OutputSettings { device: to.into(), mode };
+    let out = OutputSettings { device: to.into(), mode: OutputMode::of_device(to) };
     let e = AudioEngine::new_on(std::iter::once(src(path)).chain(back.map(src)).collect(), &out)?;
     if back.is_some() {
         e.set_gain(1, volume);

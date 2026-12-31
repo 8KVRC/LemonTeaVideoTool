@@ -12,7 +12,7 @@
 #
 # 7z は LZMA2 の圧縮レベル 9 (7-Zip か NanaZip の 7z.exe が要る)。ソースの ZIP はいつも zip。
 #
-# 入れるもの: 4 つの exe と MCP サーバー (lemonteavideo-mcp.exe。cargo build --release -p lemonteavideo-mcp)・FFmpeg の DLL と ffmpeg.exe / ffprobe.exe (deps/ffmpeg)・CUDA の DLL (環境変数 CUDA_PATH の bin\x64)・
+# 入れるもの: 5 つの exe と MCP サーバー (lemonteavideo-mcp.exe。cargo build --release -p lemonteavideo-mcp)・ASIO のドライバーを動かすプログラム (asio フォルダ。GPLv3)・FFmpeg の DLL と ffmpeg.exe / ffprobe.exe (deps/ffmpeg)・CUDA の DLL (環境変数 CUDA_PATH の bin\x64)・
 #   VC++ の DLL (System32)・画面のフォント (assets/fonts)・音声編集の GM の音色 (deps/gm。scripts/fetch_gm.ps1)・licenses (scripts/make_licenses.py)・はじめにお読みください.txt (scripts/dist/readme_ja.txt)
 # 一緒に <ファイル>.sha256 (SHA-256) を作る。既にあるファイルは上書きしない。
 param(
@@ -99,6 +99,37 @@ $cudaExe = 0
 foreach ($e in 'lemonteavideo.exe', 'lemonteavideo-cli.exe', 'lemonteavideo-fast.exe', 'lemonteavideo-convert.exe', 'lemonteavideo-daw.exe', 'lemonteavideo-mcp.exe') {
     $p = Join-Path $TargetDir $e; Need $p; Test-Exe $p; Copy-Item $p $stage
 }
+# ---- ASIO のドライバーを動かす、GPLv3 の別のプログラム (asio フォルダにまとめる。ASIO is a registered trademark of Steinberg Media Technologies GmbH.)
+$asio = Join-Path $stage 'asio'
+New-Item -ItemType Directory -Force $asio | Out-Null
+$p = Join-Path $TargetDir 'lemonteavideo-for-asio.exe'; Need $p; Test-Exe $p; Copy-Item $p $asio
+foreach ($f in @('LICENSE', 'LICENSE.txt'), @('sdk\LICENSE.txt', 'ASIO-SDK-LICENSE.txt'), @('logo\ASIO-compatible-logo-Steinberg-TM-BW.png', '')) {
+    $p = Join-Path $repo "asio\$($f[0])"; Need $p; Copy-Item $p (Join-Path $asio $f[1])
+}
+# 対応するソース (GPLv3)。動作テスト版でも、どの版を渡しても、その版のものが一緒にあるように。これだけで組み立てられる形にする
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zip = [IO.Compression.ZipFile]::Open((Join-Path $asio 'source.zip'), [IO.Compression.ZipArchiveMode]::Create)
+try {
+    $list = @(& git -C $repo ls-files asio) + 'Cargo.lock' + 'rust-toolchain.toml' + 'assets/icon/lemontea.ico'
+    if ($LASTEXITCODE -ne 0 -or $list.Count -lt 10) { throw 'asio フォルダのファイルの一覧を取れません' }
+    foreach ($f in $list) {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $repo $f), "source/$f", [IO.Compression.CompressionLevel]::Optimal)
+    }
+    $w = New-Object IO.StreamWriter($zip.CreateEntry('source/Cargo.toml').Open(), (New-Object Text.UTF8Encoding($false)))
+    $w.Write(@"
+# lemonteavideo-for-asio.exe のソース (GPL-3.0-only。asio/README.md)。このフォルダで ``cargo build --release`` とすると作れます
+[workspace]
+resolver = "3"
+members = ["asio"]
+
+[workspace.package]
+version = "$(Get-WorkspaceVersion)"
+edition = "2024"
+authors = ["LemonKaju"]
+publish = false
+"@.Replace("`r`n", "`n") + "`n")
+    $w.Dispose()
+} finally { $zip.Dispose() }
 # ---- FFmpeg (DLL と ffmpeg.exe・ffprobe.exe。ffplay は入れない)
 $ff = Join-Path $repo 'deps\ffmpeg\bin'
 Need $ff
@@ -147,6 +178,11 @@ $readme = $readme.Replace('{TITLE}', $title).Replace('{PROJECT_NOTE}', $projectN
 if ($readme -match '\{[A-Z_]+\}') { throw "説明書のひな形に埋めていない所があります: $($Matches[0])" }
 $readme = $readme.Replace("`r`n", "`n").Replace("`n", "`r`n")
 [IO.File]::WriteAllText((Join-Path $stage 'はじめにお読みください.txt'), $readme, (New-Object Text.UTF8Encoding($true)))
+
+# asio フォルダの説明
+$source = 'https://github.com/8KVRC/LemonTeaVideoTool' + $(if ($Kind -eq 'release') { "/tree/v$Version/asio" } else { ' の asio フォルダ' })
+$note = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dist\asio_ja.txt'), [Text.Encoding]::UTF8).Replace('{SOURCE}', $source)
+[IO.File]::WriteAllText((Join-Path $asio 'README.txt'), $note.Replace("`r`n", "`n").Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding($true)))
 
 $files = @(Get-ChildItem -Recurse -File $stage)
 $size = ($files | Measure-Object Length -Sum).Sum

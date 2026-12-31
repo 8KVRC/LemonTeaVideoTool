@@ -31,6 +31,8 @@ PR の前に、変えたクレートの試験を流してください。共通�
 このソフトは [Unlicense](LICENSE) (パブリックドメイン) で配っています。PR を出すと、その変更を Unlicense で
 パブリックドメインに捧げることに同意したことになります (PR のひな形のチェック欄で確かめます)。
 
+- `asio` フォルダ (ASIO® のドライバーを動かす、別のプログラム) への変更だけは、[GNU GPL v3](asio/LICENSE) で出すことに同意したことになります。ほかのクレートから `asio` のコードを使わないでください。
+  <br><img src="asio/logo/ASIO-compatible-logo-Steinberg-TM-BW.png" alt="ASIO Compatible" width="100"> ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 - 自分で書いたもの (または AI に書かせたもの) で、Unlicense で出してよいものだけを入れてください
 - ほかのソフトのコードを写さないでください。ライブラリを足すときは、ライセンスが `deny.toml` の許可の一覧に入っているか確かめ、
   `crates/lemonteavideo-ui/src/credits.rs` (アプリの「ライセンスと謝辞」) にも足してください
