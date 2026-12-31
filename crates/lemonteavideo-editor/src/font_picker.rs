@@ -14,8 +14,8 @@ use lemonteavideo_ui::theme::Pal;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
-/// 既定のフォント（`TextStyle::font` が空）の名前
-pub const DEFAULT_LABEL: &str = nt!("既定 (游ゴシック Bold)");
+/// 既定のフォント（`TextStyle::font` が空）の名前。ほかの OS では、別のもの（`lemonteavideo_render::fonts`）
+pub const DEFAULT_LABEL: &str = if cfg!(windows) { nt!("既定 (游ゴシック Bold)") } else { nt!("既定のフォント") };
 /// 既定のフォントの太さ（游ゴシック Bold）。既定から別のファミリーにしたときの太さ
 const DEFAULT_WEIGHT: u16 = 700;
 /// 一覧の 1 行の高さ
