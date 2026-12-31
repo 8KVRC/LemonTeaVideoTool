@@ -441,7 +441,10 @@ mod tests {
 
     /// 4 秒の文字のクリップ 2 つをつないだもの
     fn doc() -> (Doc, Vec<String>) {
+        // 画面に出す名前の表は、並んで動くほかの試験と共通: アニメーションの ID が重ならないように、番号を離す
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut d = Doc::new_empty();
+        d.editor.project.next_id += 100_000 * NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for i in 0..2 {
             d.place_at(ClipSource::Text { text: format!("{i}"), style: TextStyle::default() }, Rational::integer(i * 5), None).unwrap();
         }
