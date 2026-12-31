@@ -337,6 +337,8 @@ pub struct View {
     /// スライサーの切り分ける窓と、映像の窓を出すか
     pub slicer: crate::slicer_ui::Look,
     pub film: bool,
+    /// MIDI の機器で弾いているもの
+    pub midi: crate::midi_in::Look,
     /// 試しに鳴らしている和音
     strum: Option<Strum>,
 }
@@ -422,6 +424,7 @@ impl Default for View {
             rec: Default::default(),
             slicer: Default::default(),
             film: false,
+            midi: Default::default(),
             strum: None,
         }
     }
@@ -474,6 +477,7 @@ impl Cx {
             r.asks();
         }
         // 試しに鳴らしている音を止める
+        self.still();
         crate::voice::hush(self);
         self.player.hold(None);
         self.player.listen(None);
@@ -516,7 +520,7 @@ impl Cx {
             self.sent.1 = None;
         }
         // 録っている間は、くり返しの範囲も、入れるかも、始めたときのまま
-        if let Some(c) = self.view.rec.live.as_ref().filter(|l| l.mask).map(|l| l.cycle) {
+        if let Some(c) = self.view.rec.live.as_ref().map(|l| l.cycle) {
             self.view.cycle_on = c.is_some();
             self.view.cycle = c.or(self.view.cycle);
         }
@@ -585,15 +589,16 @@ impl Cx {
         self.view.cursor
     }
 
-    /// 録っている間か（曲を動かすと、録った歌の位置が分からなくなる）
+    /// 録っている間か（曲を動かすと、録った歌・弾いた音の位置が分からなくなる）
     pub fn taping(&self) -> bool {
-        self.view.rec.live.as_ref().is_some_and(|l| l.mask)
+        self.view.rec.live.is_some()
     }
 
     pub fn play(&mut self, on: bool) {
         if on && self.taping() {
             return;
         }
+        self.still();
         if on {
             let map = self.doc.map();
             self.player.play(true, Some(self.sample(&map, self.view.cursor)));
@@ -607,9 +612,20 @@ impl Cx {
         if self.taping() {
             return;
         }
+        self.still();
         self.view.cursor = t.max(0.0);
         let map = self.doc.map();
         self.player.seek(self.sample(&map, self.view.cursor));
+    }
+
+    /// 試しに鳴らしている音（画面の鍵盤・スライス・和音）を全部止める
+    fn still(&mut self) {
+        if let Some((t, key, _)) = self.view.touch.take() {
+            self.quiet(&t, key);
+        }
+        if let Some(s) = self.view.strum.take() {
+            self.hush(&s);
+        }
     }
 
     /// 試しに鳴らした音を止める（離しても最後まで鳴らすスライスも。曲の音は、そのまま）

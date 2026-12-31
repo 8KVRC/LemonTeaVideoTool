@@ -1,5 +1,6 @@
 //! 環境設定と、操作の一覧。
 
+use crate::midi_in::MidiIn;
 use crate::player::{Ahead, Player};
 use eframe::egui::{self, RichText, vec2};
 use lemonteavideo_i18n::{nt, tf, tr};
@@ -53,7 +54,7 @@ impl Prefs {
     }
 
     /// 窓。機器を開き直すなら true
-    pub fn show(&mut self, ctx: &egui::Context, player: &mut Player, ai: &mut bool) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, player: &mut Player, midi: &mut MidiIn, ai: &mut bool) -> bool {
         if !self.open {
             self.devices = None;
             return false;
@@ -139,7 +140,7 @@ impl Prefs {
                     None => _ = ui.label(RichText::new(player.sounding().unwrap_or_else(|| tr!("音の出る機器がありません").into())).small().weak()),
                 });
                 ui.end_row();
-                ui.label(tr!("先に作って溜める長さ")).on_hover_text(tr!("長いほど途切れにくく、短いほど、弾いてから聞こえるまでが早くなります"));
+                ui.label(tr!("先に作って溜める長さ")).on_hover_text(tr!("長いほど途切れにくく、短いほど、弾いてから聞こえるまでが早くなります。MIDI キーボードで弾いている間は、自動で短くします"));
                 ui.horizontal(|ui| {
                     for a in Ahead::ALL {
                         if ui.radio(self.ahead == a, format!("{} ({} ms)", a.label(), a.ms())).clicked() {
@@ -147,6 +148,13 @@ impl Prefs {
                             player.set_ahead(a);
                             write_setting(AHEAD, a.id().into());
                         }
+                    }
+                });
+                ui.end_row();
+                ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。録音のボタンで、弾いたとおりに音符にできます")));
+                ui.vertical(|ui| {
+                    if let Some(s) = lemonteavideo_ui::midi::settings(ui, &midi.devices(), &midi.settings(), true) {
+                        midi.change(s);
                     }
                 });
                 ui.end_row();
@@ -211,7 +219,7 @@ impl Prefs {
                 // AI が、確かめていないプラグインを信頼に足すことも、一緒に（動画編集の環境設定と同じ）
                 lemonteavideo_ui::plugins::save_mcp_trust(on, None);
             }
-            ui.label(RichText::new(tr!("音声の出力・テーマ・言語・MCP の設定は、動画編集と共通です")).small().weak());
+            ui.label(RichText::new(tr!("音声の出力・MIDI キーボード・テーマ・言語・MCP の設定は、動画編集と共通です")).small().weak());
         });
         self.open = open;
         again
@@ -245,6 +253,11 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
         ("↑ / ↓", nt!("選んだ音符を半音動かす (Shift で 1 オクターブ)")),
         ("Q", nt!("始まりをそろえる")),
         (nt!("Shift+クリック"), nt!("選ぶ音符を足す・外す")),
+    ]),
+    (nt!("MIDI キーボード"), &[
+        (nt!("鍵盤・パッド"), nt!("選んでいる楽器のトラックを弾く")),
+        ("R", nt!("弾いたとおりに、音符を録る (楽器のトラックを選んでいるとき)")),
+        (nt!("ペダル"), nt!("ステップ入力の間は、休符の分だけ進む")),
     ]),
     (nt!("スライサーの窓"), &[
         (nt!("スペース"), nt!("なぞった範囲か、選んだスライスを聞く・止める")),

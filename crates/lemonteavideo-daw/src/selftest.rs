@@ -660,12 +660,85 @@ impl Test {
                 app.cx.play(false);
                 self.shot(ctx, "slices");
             }
+            // 偽の MIDI キーボードでスライスを弾いて、映像の窓を（曲の音符のない所で。配るビルドには、偽のものは入っていない）
+            #[cfg(debug_assertions)]
             97 if ready => {
+                lemonteavideo_media::midi::plug("USB MIDI Keyboard");
+                app.midi.open();
+                app.cx.doc.track = app.cx.doc.song().tracks.iter().find(|t| t.slicer().is_some_and(|p| p.slices.len() > 3)).map(|t| t.id.clone());
+                app.cx.doc.apply(Op::SetScreen { screen: lemonteavideo_song::slicer::Screen::Newest });
+                app.cx.seek(TICKS as f64 * 60.0);
+                (self.stage, self.since) = (120, Instant::now());
+            }
+            #[cfg(debug_assertions)]
+            120 if t > 1.5 && app.midi.ready() => {
+                let key = app.cx.doc.selected().and_then(|t| t.slicer()).and_then(|p| p.slices.get(2)).map_or(38, |s| s.keys[0]);
+                println!("autotest: スライスを弾く (鍵 {key}) {}", lemonteavideo_media::midi::send("USB MIDI Keyboard", [0x90, key, 100]));
+                self.next();
+            }
+            #[cfg(debug_assertions)]
+            121 if t > 0.25 => {
+                app.film.snap = Some(self.shot_of("film_live"));
+            }
+            #[cfg(debug_assertions)]
+            122 if ready => {
+                app.cx.view.slicer.snap = Some(self.shot_of("slicer_live"));
+            }
+            #[cfg(not(debug_assertions))]
+            97 if ready => (self.stage, self.since) = (123, Instant::now()),
+            123 if ready => {
                 app.cx.view.film = false;
                 app.cx.view.slicer = Default::default();
                 if let Some(p) = self.vocal.take() {
                     let _ = std::fs::remove_file(p);
                 }
+                (self.stage, self.since) = (100, Instant::now());
+            }
+            // 偽の MIDI キーボードをつないで、弾いて録る（配るビルドには、偽のものは入っていない）
+            #[cfg(debug_assertions)]
+            100 => {
+                lemonteavideo_media::midi::plug("USB MIDI Keyboard");
+                app.midi.open();
+                app.cx.doc.track = app.cx.doc.song().tracks.iter().find(|t| matches!(t.source, lemonteavideo_song::model::Source::Synth { .. })).map(|t| t.id.clone());
+                app.cx.seek(TICKS as f64 * 32.0);
+                // （録る先のトラックの見出しと、録っている所が見えるように）
+                app.cx.view.top = 0.0;
+                app.rec.lead.bars = 0;
+                self.next();
+            }
+            #[cfg(debug_assertions)]
+            101 if t > 0.3 && app.midi.ready() => {
+                app.record(ctx);
+                self.next();
+            }
+            // 1 音ずつ押して離し、最後の和音は押したまま
+            #[cfg(debug_assertions)]
+            102 | 104 | 106 | 108 | 110 if t > 0.25 => {
+                let i = (self.stage - 102) / 2;
+                let key = [60, 64, 67, 72, 60][i as usize];
+                let keys = if i == 4 { vec![key, 64, 67] } else { vec![key] };
+                keys.iter().for_each(|k| _ = lemonteavideo_media::midi::send("USB MIDI Keyboard", [0x90, *k, 60 + i as u8 * 12]));
+                self.next();
+            }
+            #[cfg(debug_assertions)]
+            103 | 105 | 107 | 109 if t > 0.2 => {
+                let key = [60, 64, 67, 72][(self.stage as usize - 103) / 2];
+                lemonteavideo_media::midi::send("USB MIDI Keyboard", [0x80, key, 0]);
+                self.next();
+            }
+            #[cfg(debug_assertions)]
+            111 if t > 0.4 => self.shot(ctx, "midi"),
+            #[cfg(debug_assertions)]
+            112 if ready => {
+                app.record(ctx);
+                println!("autotest: 弾いて録った音符 {} / {}", app.cx.doc.notes.len(), app.cx.message.as_ref().map_or("", |m| m.0.as_str()));
+                self.next();
+            }
+            #[cfg(debug_assertions)]
+            113 if t > 0.4 => self.shot(ctx, "midi_done"),
+            #[cfg(not(debug_assertions))]
+            100 => (self.stage, self.since) = (114, Instant::now()),
+            114 if ready || cfg!(not(debug_assertions)) => {
                 app.prefs.open = true;
                 self.stage = 34;
                 self.since = Instant::now();

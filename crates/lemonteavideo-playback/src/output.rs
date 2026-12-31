@@ -179,6 +179,8 @@ pub(crate) struct Health {
     dead: std::sync::atomic::AtomicBool,
     /// 音を頼まれた回数
     beat: std::sync::atomic::AtomicU64,
+    /// 渡した音が耳に届くまでの、見積もり（フレーム。共有モードと排他モード）
+    wait: std::sync::atomic::AtomicU32,
 }
 
 /// 開いた出力。落とすと止まる
@@ -268,6 +270,17 @@ impl Output {
             Stream::Plugin(s) => s.latency_frames(),
             Stream::Asio(s) => s.latency(),
             _ => 0,
+        }
+    }
+}
+
+impl Output {
+    /// 渡した音が耳に届くまでの、だいたいの長さ（フレーム）。`latency_frames` と違って、共有モードと排他モードでも答える
+    /// （音声編集の再生位置と、弾いた音符の位置に使う。Bluetooth などの、OS に分からない遅れは入らない）
+    pub fn delay_frames(&self) -> u32 {
+        match &self._stream {
+            Stream::Plugin(_) | Stream::Asio(_) => self.latency_frames(),
+            _ => self.health.wait.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 }
@@ -507,12 +520,14 @@ fn bit_perfect_note(pref: &Preference, exclusive: bool) -> String {
 fn build_cpal<T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static>(device: &cpal::Device, config: &cpal::StreamConfig, mut cb: Callback, health: std::sync::Arc<Health>) -> Option<cpal::Stream> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut buf: Vec<f32> = Vec::new();
-    let h = health.clone();
+    let (h, rate) = (health.clone(), config.sample_rate as f64);
     device
         .build_output_stream(
             config.clone(),
-            move |data: &mut [T], _| {
+            move |data: &mut [T], info| {
                 h.beat.fetch_add(1, Relaxed);
+                let t = info.timestamp();
+                h.wait.store((t.playback.saturating_duration_since(t.callback).as_secs_f64().min(1.0) * rate) as u32, Relaxed);
                 buf.clear();
                 buf.resize(data.len(), 0.0);
                 cb(&mut buf);
@@ -981,6 +996,8 @@ pub(crate) mod exclusive {
             let (container, _) = o.fmt.bits();
             let bytes = n * o.channels * container as usize / 8;
             let mut buf = vec![0.0f32; n * o.channels];
+            // 合図のたびに、今鳴っている 1 つ分の次を書く
+            health.wait.store(o.frames, Ordering::Relaxed);
             let mut ok = (|| -> windows::core::Result<()> {
                 // 始める前に無音で満たす
                 let _ = o.render.GetBuffer(o.frames)?;

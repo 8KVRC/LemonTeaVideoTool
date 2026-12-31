@@ -11,8 +11,10 @@ use crate::view::Cx;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lemonteavideo_i18n::{nt, tf, tr};
 use lemonteavideo_song::model::{Stretch, Track, TrackKind};
+use lemonteavideo_media::midi::What;
 use lemonteavideo_song::slicer::{After, FIRST, FULL, LOUD, Long, SECS, Slice, Slicer};
 use lemonteavideo_song::{Media, Op, Song, theory};
+use lemonteavideo_sound::event::Kind;
 use lemonteavideo_sound::pcm::Pcm;
 use lemonteavideo_sound::slicer;
 use lemonteavideo_ui::icons::{self, Icon};
@@ -164,6 +166,8 @@ pub struct Look {
     heard: Option<Heard>,
     cutting: Option<Cutting>,
     ring: Option<Ring>,
+    /// MIDI キーボードで弾いた音（トラックと番号。新しい順。「止める」で止める）
+    struck: Vec<(String, u32)>,
     /// 聞いている素材
     hearing: Option<String>,
     screen: Screen,
@@ -397,6 +401,7 @@ impl Look {
             self.span = Span::default();
         }
         self.pick.retain(|i| p.slice(*i).is_some());
+        self.played(cx, &p);
         self.body(ui, cx, reels);
         // ボタンを離したら、ドラッグ中の編集を 1 段にまとめて終える
         if ui.ctx().input(|i| i.pointer.any_released()) {
@@ -473,6 +478,10 @@ impl Look {
     fn hush(&mut self, cx: &mut Cx) {
         cx.player.listen(None);
         self.hearing = None;
+        // MIDI キーボードで弾いた、最後まで鳴る長いスライスも
+        for (t, note) in self.struck.drain(..) {
+            cx.player.send(&t, Kind::Hush(Some(note)));
+        }
         if let Some(r) = self.ring.take() {
             cx.quiet(&r.track, r.key);
             cx.view.touch.take_if(|t| t.0 == r.track && t.1 == r.key);
@@ -487,6 +496,28 @@ impl Look {
         let secs = s.secs.min(20.0);
         cx.touch_for(&t.id, key, FULL, secs);
         self.ring = Some(Ring { id: s.id, track: t.id.clone(), key, at: Instant::now(), secs });
+    }
+
+    /// MIDI キーボードで弾いたスライスも、パッドを押したときと同じように見せる
+    fn played(&mut self, cx: &Cx, p: &Slicer) {
+        for e in &cx.view.midi.fresh {
+            let Some((track, note)) = e.to.as_ref().filter(|t| Some(&t.0) == self.track.as_ref()) else { continue };
+            let age = Duration::from_secs_f64(crate::midi_in::since(e.at).clamp(0.0, 1.0));
+            match e.what {
+                What::On { key, .. } => {
+                    let Some(s) = p.at(key).next() else { continue };
+                    self.struck.truncate(31);
+                    self.struck.insert(0, (track.clone(), *note));
+                    self.ring = Some(Ring { id: s.id, track: track.clone(), key, at: Instant::now() - age, secs: p.runs(s, key, 3600.0) });
+                }
+                What::Off { key } if !p.whole => {
+                    if let Some(r) = self.ring.as_mut().filter(|r| r.key == key) {
+                        r.secs = r.secs.min((r.at.elapsed().saturating_sub(age)).as_secs_f64());
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 素材の `[a, b)` 秒を、そのまま聞く
@@ -547,7 +578,7 @@ impl Look {
         if delete {
             self.remove(cx, t, p);
         }
-        if undo || redo {
+        if (undo || redo) && !cx.taping() {
             cx.doc.undo(redo);
         }
         if all {

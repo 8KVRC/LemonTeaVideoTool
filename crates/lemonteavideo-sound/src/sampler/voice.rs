@@ -3,7 +3,7 @@
 use super::tables::{PHASES, Table, pick};
 use super::{Curve, Env, FilterKind, From, Inst, Lfo, LoopMode, Mod, PAD, STEP, Sample, To, Trigger, secs};
 use crate::Float;
-use crate::event::{Event, Instrument, Kind};
+use crate::event::{Event, HAND, Instrument, Kind};
 use lemonteavideo_song::slicer::SLACK;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -720,7 +720,7 @@ impl Sampler {
             Kind::Pressure(v) => self.hands.pressure = v,
             Kind::Rest(id) => self.event(Kind::of(id, Hands::of(&self.inst).cc.get(id as usize).copied().unwrap_or(0.0))),
             Kind::Param { .. } => {}
-            Kind::Hush(n) => self.voices.iter_mut().filter(|v| n.is_none_or(|n| v.note == n)).for_each(|v| v.amp.choke(HUSH)),
+            Kind::Hush(n) => self.voices.iter_mut().filter(|v| n.map_or(v.note < HAND, |n| v.note == n)).for_each(|v| v.amp.choke(HUSH)),
         }
     }
 }

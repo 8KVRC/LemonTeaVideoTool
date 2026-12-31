@@ -31,6 +31,8 @@ mod inspect;
 mod karaoke;
 mod lag_ui;
 mod level_ui;
+mod midi_in;
+mod midi_rec;
 mod mixer;
 mod parts;
 mod player;
@@ -57,6 +59,7 @@ use crate::files::AutoSave;
 use crate::player::{Ahead, Player};
 use crate::view::{Cx, Hand, Pane, Tool};
 use eframe::egui::{self, Key, RichText, vec2};
+use lemonteavideo_media::midi::State;
 use lemonteavideo_song::model::{Click, KeyAt};
 use lemonteavideo_song::{Meter, Op, Scale, Song, Tempo, Tick, Tonality, io, theory};
 use lemonteavideo_ui::icons::{self, Icon};
@@ -198,6 +201,9 @@ struct App {
     sheet: sheet_ui::SheetUi,
     plugs: plugs::Plugs,
     rec: song_rec::SongRec,
+    /// MIDI キーボードなど
+    midi: midi_in::MidiIn,
+    midi_rec: midi_rec::MidiRec,
     /// トラックの並びの範囲（落としたファイルの置き場所を決める）
     body: egui::Rect,
     title: String,
@@ -217,6 +223,7 @@ impl App {
         let prefs = prefs::Prefs::load();
         let doc = Doc::new(Song::default(), None);
         let player = Player::new(doc.song(), prefs.gm(), prefs.volume, prefs.ahead, test.is_some());
+        let midi = midi_in::MidiIn::new(ctx, player.hands(), test.is_some());
         let mut a = App {
             cx: Cx::new(doc, player),
             prefs,
@@ -239,6 +246,8 @@ impl App {
             sheet: Default::default(),
             plugs: plugs::Plugs::new(test.is_some()),
             rec: song_rec::SongRec::new(test.is_some()),
+            midi,
+            midi_rec: Default::default(),
             body: egui::Rect::NOTHING,
             title: String::new(),
             ai: ai_host::AiHost::new(ctx, test.is_none()),
@@ -269,8 +278,25 @@ impl App {
         files::import(&mut self.cx, list, track, tick);
     }
 
+    /// 弾いて録れるときの、先のトラック: 弾いたことのある MIDI の機器がつながっていて、楽器のトラックを選んでいる（歌などのトラックなら、マイクで録る）
+    fn midi_track(&self) -> Option<String> {
+        self.cx.doc.track.clone().filter(|t| self.midi.known() && midi_in::plays(self.cx.doc.song(), t))
+    }
+
+    /// 録音のボタンと R
+    fn record(&mut self, ctx: &egui::Context) {
+        if self.midi_rec.on() {
+            self.midi_rec.stop(&mut self.cx);
+        } else if let Some(t) = self.midi_track().filter(|_| !self.rec.busy()) {
+            self.midi_rec.start(&mut self.cx, &t, self.rec.lead);
+        } else {
+            self.rec.press(ctx, &mut self.cx);
+        }
+    }
+
     /// 保存していなければ、確かめてから
     fn request(&mut self, n: Next) {
+        self.midi_rec.stop(&mut self.cx);
         plugs::settle(&mut self.cx);
         if self.rec.busy() {
             // 録っているものを、今の曲に置いてから
@@ -479,7 +505,7 @@ impl App {
             ui.menu_button(tr!("トラック"), |ui| {
                 sounds::add_menu(ui, &mut self.cx);
                 ui.separator();
-                if ui.add_enabled(!self.rec.busy(), egui::Button::new(tr!("録音の設定..."))).clicked() {
+                if ui.add_enabled(!self.rec.busy() && !self.midi_rec.on(), egui::Button::new(tr!("録音の設定..."))).clicked() {
                     self.rec.show_window(ui.ctx(), &self.cx);
                     ui.close();
                 }
@@ -522,6 +548,10 @@ impl App {
     }
 
     fn undo(&mut self, redo: bool) {
+        // 弾いて録っていれば、止めてから（取り消すのは、録ったもの。まだ何も弾いていなければ、止めるだけ）
+        if self.midi_rec.on() && !self.midi_rec.stop(&mut self.cx) {
+            return;
+        }
         match self.cx.doc.undo(redo) {
             Some(w) => self.cx.say(if redo { tf!("やり直しました: {w}") } else { tf!("取り消しました: {w}") }),
             None => self.cx.say(if redo { tr!("やり直すものがありません") } else { tr!("取り消すものがありません") }),
@@ -630,12 +660,13 @@ impl App {
                     let to = if k == Key::ArrowRight { map.bar_start(bar + 1) } else if beat > 0 || rest > 0 { map.bar_start(bar) } else { map.bar_start((bar - 1).max(0)) };
                     self.cx.seek(to as f64);
                 }
+                (Key::Space, false, _) if self.midi_rec.on() => _ = self.midi_rec.stop(&mut self.cx),
                 (Key::Space, false, _) if self.rec.busy() => {
                     if self.rec.recording() {
                         self.rec.stop(ctx, &mut self.cx);
                     }
                 }
-                (Key::R, false, _) => self.rec.press(ctx, &mut self.cx),
+                (Key::R, false, _) => self.record(ctx),
                 (Key::Space, false, _) => {
                     let on = !self.cx.player.playing();
                     self.cx.play(on);
@@ -700,13 +731,32 @@ impl App {
             }
             let on = self.cx.player.playing();
             if icons::button_text(ui, if on { Icon::Stop } else { Icon::Play }, if on { tr!("停止") } else { tr!("再生") }, on, tr!("再生・停止 (スペース)")).clicked() {
-                if self.rec.recording() {
+                if self.midi_rec.on() {
+                    self.midi_rec.stop(&mut self.cx);
+                } else if self.rec.recording() {
                     self.rec.stop(ui.ctx(), &mut self.cx);
                 } else if !self.rec.busy() {
                     self.cx.play(!on);
                 }
             }
-            self.rec.button(ui, &mut self.cx);
+            let to = self.midi_track();
+            let name = to.as_ref().and_then(|t| song.track(t)).map(|t| doc::track_name(t).to_string());
+            let r = self.rec.button(ui, name.as_deref(), self.midi_rec.on());
+            if r.clicked() {
+                self.record(ui.ctx());
+            }
+            if to.is_some() {
+                r.context_menu(|ui| {
+                    self.rec.lead_menu(ui);
+                    ui.separator();
+                    if ui.add_enabled(!self.midi_rec.on() && !self.rec.busy(), egui::Button::new(tr!("マイクで録る..."))).clicked() {
+                        self.rec.show_window(ui.ctx(), &self.cx);
+                        ui.close();
+                    }
+                });
+            } else if r.secondary_clicked() && !self.rec.busy() {
+                self.rec.show_window(ui.ctx(), &self.cx);
+            }
             if icons::button(ui, Icon::Repeat, self.cx.view.cycle_on, tr!("くり返し (L)。範囲は、トラックの上の細い帯のドラッグで決めます")).clicked() {
                 self.cx.view.cycle_on = !self.cx.view.cycle_on;
                 if self.cx.view.cycle.is_none() {
@@ -755,6 +805,27 @@ impl App {
                 }
             });
         });
+    }
+
+    /// 下の行の、つながっている MIDI の機器。届くと光り、押すと環境設定が開く
+    fn midi_label(&mut self, ui: &mut egui::Ui) {
+        let list: Vec<_> = self.midi.devices().into_iter().filter(|d| d.1 != State::Off).collect();
+        let Some((name, _)) = list.first() else { return };
+        let last = self.midi.last.as_ref().filter(|l| l.1.elapsed().as_secs_f32() < 0.2).map(|l| l.0.as_str());
+        let bad = list.iter().find_map(|d| if let State::Failed(e) = &d.1 { Some(format!("{}: {e}", d.0)) } else { None });
+        let pal = Pal::of(ui);
+        let col = if last.is_some() { pal.ok() } else if bad.is_some() { pal.warn() } else { pal.text_weak() };
+        let text = if list.len() > 1 { tf!("{} ほか {} 台", last.unwrap_or(name), list.len() - 1) } else { name.clone() };
+        let r = ui.add(egui::Label::new(RichText::new(text).color(col)).sense(egui::Sense::click()));
+        let (dot, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+        icons::paint_at(ui.painter(), dot.center(), 14.0, Icon::Piano, col);
+        let tip = bad.unwrap_or_else(|| tr!("MIDI キーボード: 選んでいる楽器のトラックを弾けます。クリックで設定").to_string());
+        if r.on_hover_text(tip).clicked() {
+            self.prefs.open = true;
+        }
+        if last.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(210));
+        }
     }
 
     fn click_menu(&mut self, ui: &mut egui::Ui, song: &Song) {
@@ -914,6 +985,7 @@ impl App {
                 if r.on_hover_text(tf!("弾いてから聞こえるまでの目安: エフェクトなど {lag:.1} ms + 先に作って溜める分と機器 {:.1} ms (クリックで内訳)", self.cx.player.output_ms())).clicked() {
                     self.lags = !self.lags;
                 }
+                self.midi_label(ui);
                 if let Some(s) = self.cx.player.sounding() {
                     let r = ui.label(RichText::new(s).weak());
                     if let Some(w) = self.cx.player.output().and_then(|o| o.warning.as_ref()) {
@@ -1072,7 +1144,7 @@ impl App {
             self.export.open_clips(&self.cx, t);
         }
         let mut on = self.ai.enabled();
-        if self.prefs.show(ctx, &mut self.cx.player, &mut on) {
+        if self.prefs.show(ctx, &mut self.cx.player, &mut self.midi, &mut on) {
             self.cx.player.open();
         }
         self.ai.set_enabled(on);
@@ -1214,10 +1286,12 @@ impl eframe::App for App {
             self.reels.refresh();
         }
         self.focused = focused;
+        self.midi.hide(ctx.input(|i| i.viewport().minimized) == Some(true) && !self.cx.player.playing());
         if self.test.is_none() {
             self.close.logic(ctx, self.export.busy());
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.leave && self.test.is_none() && !self.export.busy() {
+            self.midi_rec.stop(&mut self.cx);
             plugs::settle(&mut self.cx);
             if ctx.input(|i| i.viewport().minimized) == Some(true) && (self.rec.busy() || self.cx.doc.dirty()) {
                 // 確認の窓が見えるように
@@ -1253,6 +1327,9 @@ impl eframe::App for App {
             self.receive(dropped, at);
         }
         self.cx.tick();
+        self.midi.tick(ctx, &mut self.cx, self.midi_rec.on());
+        self.cx.view.rec.hand = self.midi_track();
+        self.midi_rec.tick(&mut self.cx);
         self.rec.tick(ctx, &mut self.cx);
         if self.checked.elapsed().as_secs_f32() > 1.0 {
             self.checked = Instant::now();

@@ -1210,6 +1210,15 @@ const DEPTH: usize = 500;
 struct Step {
     song: Arc<Song>,
     label: String,
+    /// 通し番号
+    id: u64,
+}
+
+impl Step {
+    fn new(song: Arc<Song>, label: String) -> Step {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Step { song, label, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
 }
 
 /// 編集中の曲と、取り消し・やり直し
@@ -1289,7 +1298,7 @@ impl Editor {
             return Err(tf!("位置・長さ・くり返しなどの値が、範囲の外です (曲の長さは {} 小節まで)", crate::limits::LAST_BAR));
         }
         if push {
-            self.undo.push(Step { song: base, label });
+            self.undo.push(Step::new(base, label));
             if self.undo.len() > DEPTH {
                 self.undo.remove(0);
             }
@@ -1311,7 +1320,7 @@ impl Editor {
     pub fn undo(&mut self) -> Option<String> {
         self.live = None;
         let s = self.undo.pop()?;
-        self.redo.push(Step { song: std::mem::replace(&mut self.song, s.song), label: s.label.clone() });
+        self.redo.push(Step::new(std::mem::replace(&mut self.song, s.song), s.label.clone()));
         self.revision += 1;
         Some(s.label)
     }
@@ -1319,7 +1328,7 @@ impl Editor {
     pub fn redo(&mut self) -> Option<String> {
         self.live = None;
         let s = self.redo.pop()?;
-        self.undo.push(Step { song: std::mem::replace(&mut self.song, s.song), label: s.label.clone() });
+        self.undo.push(Step::new(std::mem::replace(&mut self.song, s.song), s.label.clone()));
         self.revision += 1;
         Some(s.label)
     }
@@ -1327,6 +1336,11 @@ impl Editor {
     /// 取り消せる段の数
     pub fn depth(&self) -> usize {
         self.undo.len()
+    }
+
+    /// いちばん新しい、取り消しの段の番号（ほかの操作や取り消しで段が変われば、変わる。段がなければ 0）
+    pub fn step(&self) -> u64 {
+        self.undo.last().map_or(0, |s| s.id)
     }
 
     pub fn can_undo(&self) -> Option<&str> {

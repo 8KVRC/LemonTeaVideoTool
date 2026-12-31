@@ -200,7 +200,7 @@ impl Follower {
         {
             (self.link, self.table, self.fresh) = (s.link.clone(), s.table.clone(), true);
         }
-        let heard = self.link.heard();
+        let heard = self.link.follow();
         self.fill_at(buf, channels, heard);
     }
 
