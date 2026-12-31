@@ -6688,5 +6688,7 @@
   "見つからない動画: {}": "Videos not found: {}",
   "先頭の「{}」は ARA2 専用なので、入れ替えられません。先に、それを消してください": "“{}” at the top works only with ARA2, so it cannot be swapped. Remove it first",
   "スライサーの映像を、今の曲に合わせる": "Update the slicer video to the current song",
-  "ほかのタイムラインでも使っているアニメーションは、そちらの見た目が変わらないように、写しに分けました": "Animations also used in other timelines were split into copies, so that those timelines keep their look"
+  "ほかのタイムラインでも使っているアニメーションは、そちらの見た目が変わらないように、写しに分けました": "Animations also used in other timelines were split into copies, so that those timelines keep their look",
+  "幅と高さは、8 の倍数に切り詰めます": "width and height are trimmed to multiples of 8",
+  "この PC の {} は、{w}x{h} の動画を {rw}x{rh} にしてしまいます。大きさを変えるか、ほかのエンコーダーを選んでください": "{} on this PC turns {w}x{h} video into {rw}x{rh}. Change the size, or choose another encoder"
 }
