@@ -214,6 +214,9 @@ pub struct Slicer {
     /// 音程を付けて鳴らすときの、高さの変え方（はじめは、長さを変えない「歌・1 つの楽器」）
     #[serde(default = "voice", skip_serializing_if = "is_voice")]
     pub stretch: Stretch,
+    /// 声の高さの揺れをなくして、鍵の高さにぴったり合わせる（高さの変え方が「歌・1 つの楽器」のとき）
+    #[serde(default, skip_serializing_if = "no")]
+    pub flat: bool,
     #[serde(default, skip_serializing_if = "Long::is_default")]
     pub long: Long,
     /// 音符が先に終わっても、スライスの最後まで鳴らす
@@ -227,7 +230,7 @@ pub struct Slicer {
 
 impl Default for Slicer {
     fn default() -> Self {
-        Slicer { slices: Vec::new(), stretch: Stretch::Voice, long: Long::Stop, whole: false, film: Film::default(), extra: Default::default() }
+        Slicer { slices: Vec::new(), stretch: Stretch::Voice, flat: false, long: Long::Stop, whole: false, film: Film::default(), extra: Default::default() }
     }
 }
 
@@ -310,8 +313,9 @@ impl Slicer {
         let root = root.unwrap_or(60.0);
         let key = |d: f64| (root.round() + d).clamp(0.0, 127.0) as u8;
         let one = Slice { id: 1, keys: [key(-24.0), key(24.0)], root: Some(root), ..s.clone() };
+        // 話し声は 1 音の中でも高さが動くので、平らにしないと、弾いた高さに聞こえない。
         // 音符ごとに同じ映像になるので、左右を入れ替えて、弾いているのが分かるように
-        Slicer { slices: vec![one], long: Long::Hold, film: Film { flip: true, ..film }, ..Default::default() }
+        Slicer { slices: vec![one], flat: true, long: Long::Hold, film: Film { flip: true, ..film }, ..Default::default() }
     }
 
     /// スライスを、素材と同じ間隔で鳴らす音符のクリップ（`at` から）。`media` のものがあれば、それだけ

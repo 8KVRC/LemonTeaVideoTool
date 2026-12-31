@@ -100,7 +100,7 @@ Song {format: "lemonteavideo.song", schema_version, app_version, min_app_version
   media[] {id, path, relative_path?, home_path?, fingerprint?, secs, rate, channels, codec?, video? {width, height, rate} (動画のファイルなら)}
   tracks[] {id, name, color?, kind: "notes"|"audio"|"bus", source? (音源), clips[], channel, lanes[] (オートメーション), fixed? (拍でなく秒に固定), part? (伴奏のパート), mic? {id, name, only?} (録るマイク)}
   source {type: "gm"|"file"|"synth"|"plugin"|"slicer", …}
-    slicer {slices[] {id, media, from・secs (素材の中の秒), keys [下, 上], root? (もとの高さ), gain_db?, name?, reverse?}, stretch?, long? ("hold"・"repeat"), whole?, film? {on, flip, after}}   1.1.1 から
+    slicer {slices[] {id, media, from・secs (素材の中の秒), keys [下, 上], root? (もとの高さ), gain_db?, name?, reverse?}, stretch?, flat? (高さの揺れをなくす), long? ("hold"・"repeat"), whole?, film? {on, flip, after}}   1.1.1 から
   channel {gain_db, pan (-100〜100), width, mute, solo, invert, inserts[], sends[] {to, gain_db}, output?, cue}
   clips[] {id, at, name?, color?, mute?, made? (自動作成の伴奏。edited = 手で直した)} と、notes か audio のどちらか
     notes: len, cycle? (くり返す長さ), list[] = [ID, 始まり, 長さ, 高さ, 強さ, {そのほか}]   始まりはクリップの頭から。そのほか = lyric・mute・cents
@@ -183,6 +183,7 @@ Song {format: "lemonteavideo.song", schema_version, app_version, min_app_version
 - データ (`song::slicer`): 音源の 1 種類 (`Source::Slicer`)。スライスは、素材の範囲と鍵の範囲を持つ。どのスライスも鍵が 1 つなら、ドラムと同じ扱い (マス目で見せる・調やコードで音を変えない・移調しない)。使っている素材は消せない
 - 音 (`sound::slicer`): 切り出したものを、サンプラーの区間 (`Zone`) にする。もとの高さの鍵は、素材の値をそのまま写す (端の 1 ms と 4 ms だけをなめらかに)。強さ 100 で、もとの音量
   - 高さを変える鍵は、鍵ごとに先に作っておく (声は、音単位の編集と同じやり方。高さの分からない音は「曲・和音」のやり方に替える)。長いスライスでメモリーを使いすぎるときは、いくつかの鍵で 1 つの波形を使う。テープのやり方だけは、鳴らしながら速さを変える
+  - 高さの揺れをなくす (`flat`): 声の高さの線を平らにして、鍵の高さにぴったり合わせる。話し声は 1 音の中でも高さが動くので、そのままだと、もとの高さ (真ん中の値) で合わせても、伸ばした所などが 20 セントほどずれて聞こえる。「この音でメロディーを弾く」で作ると、はじめからオン
   - 音を伸ばす: 高さと大きさのいちばん動かない所を探して、声なら 1 周期ごとの波を行ったり来たりさせて (くり返しの長さは整数のサンプル)、ほかの音は重ねながらくり返す。高さを変えたあとは、継ぎ目のいちばん似ている所を探して合わせ直す。
     伸ばすのは、音符がスライスより長いときだけ。そのために、音符の長さを音源に渡し (`Kind::On` の `long`)、そのままの波形と、伸ばせる形の波形の 2 つを持って、押したときに選ぶ。端のフェードと、スライスの外は、くり返す範囲に入れない
   - くり返す: 音符がちょうど終わる所では、頭に戻らない (`slicer::SLACK`。拍を秒にするときの丸めで、頭の音がもう 1 度鳴らないように。映像も同じ数え方)

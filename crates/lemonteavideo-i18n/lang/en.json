@@ -6681,5 +6681,7 @@
   "クリップが変わったので、窓を閉じました。音量は、そろえた大きさのままです": "The clips changed, so the window was closed. The volume stays at the matched level",
   "ARA2 のプラグインで編集したクリップ {} 個は、編集する前の音で測っています": "{} clips edited with an ARA2 plugin are measured by their sound before editing",
   "スライスが長すぎて、メモリに入りません。短くするか、弾く鍵の範囲を狭くしてください": "The slice is too long to fit in memory. Shorten it, or narrow the range of keys",
-  "長いスライスは、メモリを使いすぎないように、となりの鍵と同じ波形で鳴らします。鍵によって、長さが少し変わります": "Long slices share a waveform between neighboring keys to save memory, so their length changes slightly from key to key"
+  "長いスライスは、メモリを使いすぎないように、となりの鍵と同じ波形で鳴らします。鍵によって、長さが少し変わります": "Long slices share a waveform between neighboring keys to save memory, so their length changes slightly from key to key",
+  "高さの揺れをなくす": "Flatten the pitch",
+  "話し声のように 1 音の中で高さが動く音も、弾いた鍵の高さにぴったり合わせます": "Even sounds whose pitch moves within a note, such as speech, match the played key exactly"
 }

@@ -1357,6 +1357,7 @@ slice_media で切り分けて、返ってきた鍵を write_notes で並べる 
 - slices: [{media, from, secs (素材の中の秒), keys: [下の鍵, 上の鍵], root? (もとの高さ。小数も), gain_db?, name?, reverse?}]  鍵が 1 つなら、もとの高さのまま鳴る
 - long: 音符がスライスより長いとき。"stop" (はじめ)・"hold" (声や楽器の伸びている所を続ける)・"repeat" (頭からくり返す)。whole: true なら、音符が短くても最後まで鳴らす
 - stretch: 高さの変え方。"voice" (はじめ)・"music"・"drums"・"tape" (長さも変わる)
+- flat: true なら、1 音の中の高さの揺れをなくして、鍵の高さにぴったり合わせる (stretch が voice のとき。melody で作ると true)
 - film: {on?, flip? (1 音ごとに左右を入れ替える), after? ("keep" = 次の音まで最後のコマを残す・"clear")}。いくつものトラックの映像は、set_screen {screen: "newest" (新しい音を画面いっぱいに)・"split" (トラックごとに分ける)}
 
 ## 外部のプラグイン (VST3・CLAP)

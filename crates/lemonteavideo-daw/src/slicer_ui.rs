@@ -1207,6 +1207,9 @@ impl Look {
                 });
             });
             ui.label(RichText::new(if n.stretch == Stretch::Tape { tr!("高い音ほど短く、低い音ほど長くなります。映像の速さも一緒に変わります") } else { tr!("高さを変えても、長さは変わりません") }).small().weak());
+            if n.stretch == Stretch::Voice {
+                ui.checkbox(&mut n.flat, tr!("高さの揺れをなくす")).on_hover_text(tr!("話し声のように 1 音の中で高さが動く音も、弾いた鍵の高さにぴったり合わせます"));
+            }
             let song = cx.doc.song();
             if p.slices.iter().any(|s| slicer::Spec::of(p, s).shares(song.settings.sample_rate, song.media(&s.media).map_or(2, |m| m.channels as usize))) {
                 ui.label(RichText::new(tr!("長いスライスは、メモリを使いすぎないように、となりの鍵と同じ波形で鳴らします。鍵によって、長さが少し変わります")).small().color(Pal::of(ui).warn()));

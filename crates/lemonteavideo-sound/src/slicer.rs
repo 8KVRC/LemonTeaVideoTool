@@ -12,7 +12,7 @@ use crate::sampler::tables::{pick, read};
 use crate::sampler::{Inst, LoopMode, Sample, Zone};
 use crate::sing::{self, STEP, Study};
 use crate::{Result, stretch};
-use lemonteavideo_song::model::Stretch;
+use lemonteavideo_song::model::{Stretch, Voice, VoiceNote};
 use lemonteavideo_song::slicer::{FULL, Long, SECS, SLACK, Slice, Slicer};
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -36,6 +36,8 @@ pub struct Spec {
     low: u64,
     count: u8,
     mode: Option<u8>,
+    /// 高さの揺れをなくすときの、いちばん下の鍵
+    flat: Option<u8>,
     hold: bool,
 }
 
@@ -49,6 +51,7 @@ impl Spec {
             low: if own { s.semis(s.keys[0]).to_bits() } else { 0 },
             count: if own { s.keys[1] - s.keys[0] + 1 } else { 1 },
             mode: own.then_some(p.stretch as u8),
+            flat: (own && p.flat && p.stretch == Stretch::Voice).then_some(s.keys[0]),
             hold: p.long == Long::Hold,
         }
     }
@@ -140,12 +143,16 @@ pub fn make(pcm: &Pcm, k: &Spec, stop: &AtomicBool) -> Result<Piece> {
             let last = (first as usize + step - 1).min(k.count as usize - 1) as u8;
             let center = (first + last) / 2;
             let semis = low + center as f64;
-            let turn = |x: &[Vec<f32>], study: &Study, on: &[usize]| shift(x, study, semis, mode, on, rate, stop);
+            let flat = k.flat.filter(|_| mode == Stretch::Voice as u8).map(|k| k as f64 + center as f64);
+            let turn = |x: &[Vec<f32>], study: &Study, on: &[usize]| match flat {
+                Some(key) => level(x, study, key, stop),
+                None => shift(x, study, semis, mode, on, rate, stop),
+            };
             let held = match &longer {
                 Some((study, on, y, l)) => {
                     let mut y = turn(y, study, on)?;
                     // 高さを変えると、くり返しの継ぎ目がずれるので、合わせ直す
-                    let l = if semis == 0.0 { *l } else { seam(&mut y, *l, rate) };
+                    let l = if flat.is_none() && semis == 0.0 { *l } else { seam(&mut y, *l, rate) };
                     Some((sample(y), l))
                 }
                 None => None,
@@ -207,6 +214,13 @@ fn shift(x: &[Vec<f32>], study: &Study, semis: f64, mode: u8, on: &[usize], rate
         return sing::make::<f32, f32>(study, x, len, &|t| t, semis, None, stop);
     }
     stretch::stretch(x, len, &|t| t, semis, window(mode, rate, len).0, on, stop)
+}
+
+/// 声の高さの揺れをなくして、全体を鍵 `key` の高さにする
+fn level(x: &[Vec<f32>], study: &Study, key: f64, stop: &AtomicBool) -> Result<Vec<Vec<f32>>> {
+    let to = x[0].len() as f64 / study.rate as f64 + 1.0;
+    let one = VoiceNote { id: 1, from: 0.0, to, found: key, pitch: key, shift: 0.0, scale: 1.0, drift: 0.0, vibrato: 0.0, formant: 0.0, gain_db: 0.0, mute: false };
+    sing::make::<f32, f32>(study, x, x[0].len(), &|t| t, 0.0, Some(&Voice { notes: vec![one], ..Default::default() }), stop)
 }
 
 /// 声や 1 つの楽器として、高さの分かる所が十分にあるか（音の大きさで見て）
@@ -688,6 +702,35 @@ mod tests {
         let (a, mut b) = (slicer([55, 62], Some(57.0), 0.6), slicer([57, 64], Some(59.0), 0.6));
         b.slices[0].gain_db = -3.0;
         assert_eq!(Spec::of(&a, &a.slices[0]), Spec::of(&b, &b.slices[0]));
+    }
+
+    /// 話し声のように 1 音の中で高さが動くものも、弾いた鍵の高さにぴったり合う（もとの高さの鍵も）
+    #[test]
+    fn a_wandering_voice_is_made_level() {
+        // 上がって下がる声。真ん中の高さは、鍵の間
+        let x = pcm(sing(RATE, 0.8, |t| Some(57.4 + (t * 7.0).sin() * 2.5), |t| (t * 15.0).min(1.0) * ((0.8 - t) * 12.0).min(1.0)));
+        let root = pitch(&x, 0.0, 0.8);
+        let cents = |p: &Slicer| -> Vec<(f64, f64)> {
+            made(&x, p)
+                .parts
+                .iter()
+                .map(|q| {
+                    let v: Vec<f64> = high(inner(q), 0.08, 0.7).iter().map(|v| (v - p.slices[0].keys[0] as f64 - q.first as f64) * 100.0).collect();
+                    (v.iter().sum::<f64>() / v.len() as f64, v.iter().fold(0.0, |m: f64, v| m.max(v.abs())))
+                })
+                .collect()
+        };
+        for long in [Long::Stop, Long::Hold] {
+            for (mean, most) in cents(&Slicer { flat: true, long, ..slicer([55, 60], root, 0.8) }) {
+                assert!(mean.abs() < 4.0 && most < 15.0, "{long:?} {mean} {most}");
+            }
+        }
+        // 揺れを残すものは、動いたまま
+        assert!(cents(&slicer([55, 60], root, 0.8)).iter().all(|c| c.1 > 150.0));
+        // 声でないもの・ほかの変え方では、何も変わらない
+        let k = |p: Slicer| Spec::of(&p, &p.slices[0]);
+        let p = Slicer { stretch: Stretch::Music, ..slicer([55, 60], root, 0.8) };
+        assert_eq!(k(Slicer { flat: true, ..p.clone() }), k(p));
     }
 
     /// 打楽器のように高さの分からない音も、鍵で高さが変わる

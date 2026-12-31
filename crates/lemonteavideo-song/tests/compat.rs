@@ -237,7 +237,7 @@ fn every_struct() -> Value {
                     { "id": 1, "media": "m1", "from": 1.25, "secs": 0.5, "keys": [36, 36], "gain_db": -3.0, "name": "あ", "reverse": true },
                     { "id": 2, "media": "m1", "from": 2.0, "secs": 0.75, "keys": [48, 72], "root": 57.25 }
                 ],
-                "stretch": "tape", "long": "hold", "whole": true, "film": { "on": false, "flip": true, "after": "clear" }
+                "stretch": "tape", "flat": true, "long": "hold", "whole": true, "film": { "on": false, "flip": true, "after": "clear" }
             } } },
             {
                 "id": "t5", "name": "歌", "kind": "audio", "fixed": true, "mic": { "id": "{0.0.1.00000000}.{abc}", "name": "マイク", "only": 1 },
