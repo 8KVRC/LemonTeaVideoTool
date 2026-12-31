@@ -524,7 +524,7 @@ impl RecApp {
             ui.label(RichText::new(tr!("録音したもの")).strong());
             if ui.small_button(tr!("フォルダを開く")).clicked() {
                 let _ = std::fs::create_dir_all(&self.gear.set.dir);
-                let _ = std::process::Command::new("explorer").arg(&self.gear.set.dir).spawn();
+                lemonteavideo_ui::os_shell::open_folder(&self.gear.set.dir);
             }
             let same = |r: &Row| self.back.as_ref().is_some_and(|b| r.back.as_ref().is_some_and(|k| k.0 == b.path));
             if self.rows.iter().any(same) {
@@ -564,7 +564,7 @@ impl RecApp {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button(tr!("場所を開く")).clicked() {
-                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", d.path.display())).spawn();
+                        lemonteavideo_ui::os_shell::show_file(&d.path);
                     }
                     if ui.small_button(tr!("名前を変える")).clicked() {
                         self.rename = Some((d.path.clone(), d.path.file_stem().unwrap_or_default().to_string_lossy().into()));
@@ -589,7 +589,7 @@ impl RecApp {
         let Some(to) = rfd::FileDialog::new().set_title(tr!("作曲プロジェクトとして保存")).add_filter(tr!("作曲プロジェクト"), &[ext]).set_directory(first_existing(&self.gear.set.dir)).set_file_name(format!("{name}.{ext}")).save_file() else { return };
         self.message = takes::song(&name, &b.path, &takes).and_then(|s| lemonteavideo_song::io::save(&s, &to)).err().map(|e| tf!("保存できません: {e}"));
         if self.message.is_none() {
-            let _ = std::process::Command::new("explorer").arg(format!("/select,{}", to.display())).spawn();
+            lemonteavideo_ui::os_shell::show_file(&to);
         }
     }
 

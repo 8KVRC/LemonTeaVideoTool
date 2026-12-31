@@ -23,6 +23,7 @@ pub mod labels;
 pub mod lang;
 pub mod look;
 pub mod os_pointer;
+pub mod os_shell;
 pub mod outputs;
 pub mod plugin_trust;
 pub mod plugins;

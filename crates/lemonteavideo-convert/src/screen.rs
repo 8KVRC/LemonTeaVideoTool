@@ -352,7 +352,7 @@ impl App {
                     ui.label(RichText::new(tf!("済み: {} ({})", names.join(", "), sites::bytes_label(size_of(outs)))).color(pal.ok()));
                     if let Some(f) = outs.first() {
                         if ui.small_button(tr!("フォルダを開く")).clicked() {
-                            show_in_folder(f);
+                            lemonteavideo_ui::os_shell::show_file(f);
                         }
                     }
                 });
@@ -1266,17 +1266,6 @@ fn fps_combo(ui: &mut egui::Ui, now: &mut Option<Rational>, most: Option<Rationa
         })
         .response
         .on_hover_text(tr!("これより多い映像だけを、ここまで減らします (コマを間引きます。元より多くはしません)"));
-}
-
-/// エクスプローラーで、そのファイルを選んだ形で開く
-fn show_in_folder(f: &std::path::Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", f.display())).spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = f;
 }
 
 /// 形式を選ぶプルダウンの名前
