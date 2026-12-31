@@ -239,6 +239,8 @@ pub struct Doc {
     /// 再生中に最後に出したコマの番号（`playing_frame`）
     shown_frame: Option<i64>,
     wall: Option<(Instant, f64)>,
+    /// `back_by` の間だけ: 再生位置を、この秒数だけ前の時刻で答える
+    ago: f64,
     /// タイムライン表示: 左端の時刻と 1 秒あたりのピクセル数
     pub view_start: f64,
     pub px_per_sec: f64,
@@ -582,6 +584,7 @@ impl Doc {
             paused_pos: 0.0,
             shown_frame: None,
             wall: None,
+            ago: 0.0,
             view_start: 0.0,
             px_per_sec: 20.0,
             selected,
@@ -1644,10 +1647,18 @@ impl Doc {
             return self.paused_pos;
         }
         match (&self.audio, &self.wall) {
-            (Some(a), _) => a.position(),
-            (None, Some((t0, p0))) => (p0 + t0.elapsed().as_secs_f64() * self.speed).max(0.0),
+            (Some(a), _) => a.position_ago(self.ago),
+            (None, Some((t0, p0))) => (p0 + (t0.elapsed().as_secs_f64() - self.ago).max(0.0) * self.speed).max(0.0),
             _ => self.paused_pos,
         }
+    }
+
+    /// `ago` 秒前にしたこととして、`f` をする（再生中の再生位置が、そのときのものになる。MIDI キーボードのように、押した時刻が分かるものに）
+    pub fn back_by<R>(&mut self, ago: f64, f: impl FnOnce(&mut Doc) -> R) -> R {
+        self.ago = ago;
+        let r = f(self);
+        self.ago = 0.0;
+        r
     }
 
     pub fn seek(&mut self, t: f64) {
@@ -3117,9 +3128,10 @@ impl Doc {
     /// - 再生していないとき: カットを入れず、再生位置にあるクリップ（カットで分かれた区間）全体を切り替える
     pub fn switch_angle(&mut self, idx: usize) -> Result<String, String> {
         let cut = self.playing || self.angle_cut_when_stopped;
-        let at = self.snap(self.position());
+        let pos = self.position();
+        let at = self.snap(pos);
         // タイルに出しているマルチカメラと同じクリップを切り替える (マルチカメラとして使っていないグループは対象にしない)
-        if let Some((track_id, clip)) = self.multicam_clip_at(self.position()) {
+        if let Some((track_id, clip)) = self.multicam_clip_at(pos) {
             if let ClipSource::Sequence { timeline_id, .. } = &clip.source {
                 let mc = self.editor.project.sequence(timeline_id).ok_or(tr!("マルチカメラがありません"))?;
                 let a = mc.angles().into_iter().nth(idx).ok_or(tf!("アングル {} はありません", idx + 1))?;
@@ -5715,6 +5727,34 @@ mod edit_fix_tests {
         assert!(d.expand_multicam_audio(&mc).unwrap() >= 1);
         let modes: Vec<_> = d.seq().tracks.iter().flat_map(|t| t.clips.iter()).filter_map(|c| match &c.source { ClipSource::Sequence { audio_mode, .. } => Some(audio_mode.clone()), _ => None }).collect();
         assert!(modes.len() == 2 && modes.iter().all(|m| *m == MulticamAudioMode::None), "{modes:?}");
+    }
+
+    /// 押した時刻の所で切り替わる。再生を始めた所より前には、カットを入れない
+    #[test]
+    fn angles_switch_where_the_key_was_pressed() {
+        let mut d = Doc::new_empty();
+        let mc = multicam(&mut d);
+        let sid = add(&mut d, Command::CreateMulticamTimeline { name: "e".into(), multicam_id: mc, audio_mode: MulticamAudioMode::Mixed })[0].clone();
+        d.switch_seq(&sid);
+        let cuts = |d: &Doc| d.seq().tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap().clips.iter().map(|c| c.start.as_f64()).collect::<Vec<_>>();
+        let play = |d: &mut Doc, from: f64, secs: f64| {
+            (d.audio, d.playing) = (None, true);
+            d.wall = Some((Instant::now() - std::time::Duration::from_secs_f64(secs), from));
+        };
+        play(&mut d, 1.0, 4.0);
+        d.back_by(0.5, |d| d.switch_angle(1)).unwrap();
+        let c = cuts(&d);
+        assert!(c.len() == 2 && (c[1] - 4.5).abs() < 0.1, "{c:?}");
+        assert!((d.position() - 5.0).abs() < 0.2);
+        // 始めてすぐに押した
+        play(&mut d, 7.0, 0.01);
+        d.back_by(0.03, |d| d.switch_angle(0)).unwrap();
+        assert_eq!(cuts(&d)[2], 7.0);
+        // 止まっていれば、時刻は関係ない
+        d.playing = false;
+        d.seek(9.0);
+        d.back_by(0.5, |d| d.add_marker()).unwrap();
+        assert_eq!(d.seq().markers[0].time.as_f64(), 9.0);
     }
 
     #[test]
