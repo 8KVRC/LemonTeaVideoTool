@@ -226,9 +226,17 @@ impl SongRec {
         let sample = map.secs(at as f64) * rate;
         let roll = roll(&map, song.tempo.first().map_or(120.0, |t| t.bpm), rate, at, self.lead);
         let mut job = Job { track, made, at, sample, cycle: cycle.map(|(a, b)| map.secs(b as f64) - map.secs(a as f64)), breaks: 0, roll, early: false };
-        if let Err(e) = cx.player.open_timed() {
-            self.undo(cx, &job);
-            return cx.complain(tf!("録音のための出力を開けません: {e}"));
+        match cx.player.open_timed() {
+            Ok(None) => {}
+            // 既定の機器で流すので、機器の遅れも、その機器で測ったものを使う
+            Ok(Some(w)) => {
+                self.gear.output = Some(String::new());
+                cx.complain(w);
+            }
+            Err(e) => {
+                self.undo(cx, &job);
+                return cx.complain(tf!("録音のための出力を開けません: {e}"));
+            }
         }
         let Some(clock) = cx.player.clock(sample.round() as i64) else { return };
         job.breaks = cx.player.breaks();

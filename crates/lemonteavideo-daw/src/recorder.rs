@@ -247,8 +247,10 @@ impl Recorder {
             begin = from.max(0.0);
             let len = (w.sound.len() as f64 / w.sound.rate as f64 * format.rate as f64).round() as u64;
             let frame = |t: f64| (t * w.sound.rate as f64).round() as i64;
+            let t = Instant::now();
             let s = Speaker::start_after(&w.output, w.sound.clone(), frame(from - count), frame(from), w.volume)?;
-            let g = Guide { quiet: (begin * format.rate as f64).round() as u64, ..Guide::new(Box::new(s.clock()), w.delay, len) };
+            // 入力は、出力を開いている間も届いている（ASIO のドライバーには、開くのに何秒もかかるものがある）
+            let g = Guide { patience: 3.0 + t.elapsed().as_secs_f64() + s.settles(), quiet: (begin * format.rate as f64).round() as u64, ..Guide::new(Box::new(s.clock()), w.delay, len) };
             Ok((Some(s), Some(g)))
         })?;
         (r.count, r.begin) = (count, begin);

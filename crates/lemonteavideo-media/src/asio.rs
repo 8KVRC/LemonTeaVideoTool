@@ -640,6 +640,11 @@ impl Stream {
         self.shared.latency.load(Relaxed)
     }
 
+    /// バッファの大きさ（フレーム）
+    pub fn buffer(&self) -> u32 {
+        self.shared.buffer.load(Relaxed)
+    }
+
     /// 鳴らせなくなった（ドライバーが落ちた・機器を外した・レートが変わった）。開き直すまで鳴らない
     pub fn lost(&self) -> bool {
         self.shared.dead.load(Relaxed)

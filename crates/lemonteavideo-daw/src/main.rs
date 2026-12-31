@@ -1153,7 +1153,7 @@ impl App {
         }
         let mut on = self.ai.enabled();
         if self.prefs.show(ctx, &mut self.cx.player, &mut self.midi, &mut on) {
-            self.cx.player.open();
+            self.cx.player.reopen();
         }
         self.ai.set_enabled(on);
         lemonteavideo_ui::credits::window(ctx, &mut self.credits);

@@ -7,7 +7,7 @@
 use crate::recorder::Timer;
 use crate::second::{self, Second};
 use lemonteavideo_media::clock::Fine;
-use lemonteavideo_playback::output::{self, Output, OutputSettings, Preference};
+use lemonteavideo_playback::output::{self, Output, OutputMode, OutputSettings, Preference};
 use lemonteavideo_playback::speaker::{Clock, Speaker};
 use lemonteavideo_song::Song;
 use lemonteavideo_song::model::Processing;
@@ -501,8 +501,16 @@ impl Player {
         self.tx.send(Cmd::Link(link)).ok();
     }
 
-    /// 録音の間の出力に替える: 同じ機器を、鳴った時刻の分かる形（共有モードか、出力のプラグイン）で開き直す
-    pub fn open_timed(&mut self) -> Result<(), String> {
+    /// 設定を変えたので開き直す（録音の間なら、終わってから。`close_timed` が、そのときの設定で開く）
+    pub fn reopen(&mut self) {
+        if self.timed.is_none() {
+            self.open();
+        }
+    }
+
+    /// 録音の間の出力に替える: 同じ機器を、鳴った時刻の分かる形（共有モードか、出力のプラグイン・ASIO）で開き直す。
+    /// プラグインや ASIO で開けなければ、いつもの再生（`output::open`）と同じように、既定の機器の共有モードで流す（戻りは、その知らせ）
+    pub fn open_timed(&mut self) -> Result<Option<String>, String> {
         if self.mute {
             return Err(tr!("音の出る機器がありません").into());
         }
@@ -510,24 +518,41 @@ impl Player {
         if let Some(s) = self.silent.take() {
             s.store(true, Relaxed);
         }
-        let slot: Arc<Mutex<Option<Arc<Link>>>> = Arc::default();
-        let (put, volume) = (slot.clone(), self.volume);
-        let r = Speaker::live(&self.device(), self.song.settings.sample_rate, move |rate, channels| {
-            let l = Arc::new(Link::new(rate, volume));
-            *put.lock().unwrap() = Some(l.clone());
-            let mut r = Reader::new(l);
-            Box::new(move |buf: &mut [f32]| r.fill(buf, channels))
+        let (rate, volume) = (self.song.settings.sample_rate, self.volume);
+        let start = |device: &str| {
+            let slot: Arc<Mutex<Option<Arc<Link>>>> = Arc::default();
+            let put = slot.clone();
+            let r = Speaker::live(device, rate, move |rate, channels| {
+                let l = Arc::new(Link::new(rate, volume));
+                *put.lock().unwrap() = Some(l.clone());
+                let mut r = Reader::new(l);
+                Box::new(move |buf: &mut [f32]| r.fill(buf, channels))
+            });
+            match (r, slot.lock().unwrap().take()) {
+                (Ok(s), Some(l)) => Ok((s, l)),
+                (r, _) => Err(r.err().unwrap_or_else(|| tr!("音声のスレッドが止まりました").into())),
+            }
+        };
+        let mut note = None;
+        let r = start(&self.device()).or_else(|e| {
+            note = Some(match self.settings.mode {
+                OutputMode::Asio => tf!("ASIO で開けなかったため、共有モードで鳴らしています: {e}"),
+                OutputMode::Plugin => tf!("プラグインの出力で開けなかったため、共有モードで鳴らしています: {e}"),
+                _ => return Err(e),
+            });
+            self.timed_name = output::default_device_name().unwrap_or_default();
+            start("")
         });
-        match (r, slot.lock().unwrap().take()) {
-            (Ok(s), Some(l)) => {
+        match r {
+            Ok((s, l)) => {
                 (self.timed, self.link) = (Some(s), l.clone());
                 self.second.follow(l.clone());
                 self.tx.send(Cmd::Link(l)).ok();
-                Ok(())
+                Ok(note)
             }
-            (r, _) => {
+            Err(e) => {
                 self.open();
-                Err(r.err().unwrap_or_else(|| tr!("音声のスレッドが止まりました").into()))
+                Err(e)
             }
         }
     }
@@ -1317,6 +1342,19 @@ mod tests {
                 while m.turn().is_none() {}
                 assert!(!l.hold.load(Relaxed), "{ask} {n}");
             }
+        }
+    }
+
+    /// ASIO で開けなければ、録音の間も、既定の機器で流して、わけを知らせる
+    #[cfg(windows)]
+    #[test]
+    fn recording_does_not_need_the_driver() {
+        let mut p = Player::new(&Arc::default(), None, 0.5, Ahead::Normal, true);
+        (p.mute, p.settings) = (false, OutputSettings { mode: OutputMode::Asio, device: "asio:fake:init=0".into() });
+        match p.open_timed() {
+            Ok(w) => assert!(w.is_some_and(|w| w.contains("ASIO")) && p.timed.is_some()),
+            // 音の出る機器が 1 つもない PC
+            Err(_) => assert!(output::list_devices().is_empty()),
         }
     }
 
