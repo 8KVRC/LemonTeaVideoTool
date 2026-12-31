@@ -302,7 +302,7 @@ fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Cl
             }
         }
         if cx.view.midi.ready {
-            let tip = tr!("ステップ入力: 曲を止めたまま、MIDI キーボードで弾いた音符を、再生位置から 1 つずつ並べます。長さは、右の「合わせる」の間隔です (自動のときは、最後に描いた音符の長さ)。\n同時に押した音は和音になり、離すと次へ進みます。ペダルを踏むと、休符の分だけ進みます");
+            let tip = tr!("ステップ入力: 曲を止めたまま、MIDI キーボードで弾いた音符を、再生位置から 1 つずつ並べます。長さは、右の「合わせる」の間隔です (「自動」と「合わせない」のときは、最後に描いた音符の長さ)。\n同時に押した音は和音になり、離すと次へ進みます。ペダルを踏むと、休符の分だけ進みます");
             if icons::button(ui, Icon::Piano, cx.view.midi.step, tip).clicked() {
                 cx.view.midi.step = !cx.view.midi.step;
             }

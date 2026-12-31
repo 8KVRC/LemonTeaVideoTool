@@ -151,7 +151,7 @@ impl Prefs {
                     }
                 });
                 ui.end_row();
-                ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。録音のボタンで、弾いたとおりに音符にできます")));
+                ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。一度弾いてみてから録音のボタンを押すと、そのあと弾いたとおりに音符になります")));
                 ui.vertical(|ui| {
                     if let Some(s) = lemonteavideo_ui::midi::settings(ui, &midi.devices(), &midi.settings(), true) {
                         midi.change(s);

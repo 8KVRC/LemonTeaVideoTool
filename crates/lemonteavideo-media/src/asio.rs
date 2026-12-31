@@ -358,7 +358,7 @@ fn explain(why: &str) -> String {
             "not-present" => tr!("機器が見つかりません"),
             "malfunction" => tr!("機器の異常です"),
             "mode" => tr!("今の状態ではできません"),
-            "clock" => tr!("クロックがありません"),
+            "clock" => tr!("機器のクロック (同期の信号) が来ていません。同期の設定を確かめてください"),
             "memory" => tr!("メモリが足りません"),
             c => c,
         };

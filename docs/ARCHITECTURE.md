@@ -57,6 +57,7 @@ crates/
   lemonteavideo-plugin  外部プラグインの読み込みと実行 (OpenFX・CLAP・VST3・LTV)。調べる (scan)・利用者の設定 (registry)。
                  render・playback・editor・mcp が使う共通のクレート (docs/PLUGINS.md)
   lemonteavideo-plugin-testkit 試験用のプラグイン (plugin の試験だけが使う)
+asio/                    ASIO の出力の、別のプログラム (lemonteavideo-for-asio.exe)。ここだけ GPLv3 で、ほかのクレートとは互いに使わない
 plugins/
   ltv-samples           LTV の見本のプラグイン (ワークスペースの中)
 ```

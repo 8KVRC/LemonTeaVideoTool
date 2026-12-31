@@ -10879,6 +10879,7 @@ impl App {
             if m == OutputMode::Asio {
                 plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
                 let changed = ui.indent("output-asio", |ui| lemonteavideo_ui::asio::settings(ui, &self.prefs.audio_output_device, 360.0)).inner;
+                note(ui, tr!("使う出力・バッファの大きさなどの値は、すぐに保存して使います (「適用」は要りません)"));
                 if let Some(c) = changed {
                     if let lemonteavideo_ui::asio::Change::Driver(d) = c {
                         self.prefs.audio_output_device = d;

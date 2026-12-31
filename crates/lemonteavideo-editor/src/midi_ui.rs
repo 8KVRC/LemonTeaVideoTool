@@ -282,7 +282,6 @@ impl MidiUi {
         if list.is_empty() {
             return Vec::new();
         }
-        let now = ticks();
         let old = OLD[!playing as usize];
         let list: Vec<(Trigger, i64)> = list.into_iter().filter(|l| ago(l.1) < old).collect();
         self.last = list.last().map(|l| l.0).or(self.last);
@@ -398,7 +397,7 @@ impl MidiUi {
         if ui.checkbox(&mut on, tr!("鍵やパッドで、アングルを切り替える")).changed() {
             self.change(|m| m.angles = on);
         }
-        note(ui, tr!("1〜9 のキーと同じ切り替え方です。10 台目からも切り替えられます。再生しながら押すと、押したその所にカットが入ります"));
+        note(ui, tr!("1〜9 のキーと同じ切り替え方です。10 台目からも切り替えられます。再生しながら押すと、押した瞬間の所にカットが入ります"));
         ui.add_enabled_ui(on, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr!("アングル 1 の鍵"));
@@ -419,7 +418,7 @@ impl MidiUi {
         });
         ui.add_space(10.0);
         ui.label(RichText::new(tr!("ほかの操作")).strong());
-        note(ui, tr!("使わない鍵や、ボタンに割り当てられます。ボタンは、押している間だけオンになる設定にしておきます"));
+        note(ui, tr!("使わない鍵や、ボタンに割り当てられます。ボタンは、機器の側で、押している間だけオンになる設定にしておいてください"));
         egui::Grid::new("midi-acts").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
             for a in Act::ALL {
                 ui.label(a.label());

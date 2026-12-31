@@ -15,6 +15,8 @@ body:
       label: 機能
       options:
         - 動画編集
+        - 音声編集
+        - 録音
         - 高速編集
         - 変換
         - コマンドライン版
@@ -26,7 +28,7 @@ body:
     id: env
     attributes:
       label: 環境
-      description: Windows の版、GPU とドライバーの版
+      description: OS の版、GPU とドライバーの版 (音や MIDI のことなら、機器の名前も)
       placeholder: Windows 11 24H2 / GeForce RTX 4070 (ドライバー 581.xx)
     validations:
       required: true
