@@ -1251,6 +1251,7 @@ impl eframe::App for App {
     #[cfg(not(windows))]
     fn on_exit(&mut self) {
         if self.test.is_none() && !self.leave {
+            self.midi_rec.stop(&mut self.cx);
             self.autosave.last(&self.cx.doc);
         }
     }
@@ -1291,6 +1292,11 @@ impl eframe::App for App {
             self.close.logic(ctx, self.export.busy());
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.leave && self.test.is_none() && !self.export.busy() {
+            if self.midi_rec.on() {
+                // 窓をしまっている間は描かれないので、その間に弾いたものを受け取ってから
+                self.midi.tick(ctx, &mut self.cx, true);
+                self.midi_rec.tick(&mut self.cx);
+            }
             self.midi_rec.stop(&mut self.cx);
             plugs::settle(&mut self.cx);
             if ctx.input(|i| i.viewport().minimized) == Some(true) && (self.rec.busy() || self.cx.doc.dirty()) {
