@@ -8443,12 +8443,13 @@ impl App {
             };
             let device = match &at.audio_device {
                 Some(n) => lemonteavideo_playback::output::list_devices().into_iter().find(|d| d.name.contains(n.as_str())).map(|d| d.id).unwrap_or_default(),
-                None => self.prefs.audio_output_device.clone(),
+                // (途中では、画面の選択を試す方式のものに替えてある)
+                None => at.names.get(1).unwrap_or(&self.prefs.audio_output_device).clone(),
             };
             // 開き直して無音で再生を始める
-            let start = |doc: &mut Doc, at: &mut AutoTest, mode: OutputMode| {
+            let start = |doc: &mut Doc, at: &mut AutoTest, mode: OutputMode, device: &str| {
                 doc.set_playing(false);
-                doc.reopen_audio(&OutputSettings { mode, device: device.clone() });
+                doc.reopen_audio(&OutputSettings { mode, device: device.into() });
                 match &doc.audio {
                     Some(a) => {
                         a.set_sample_volume(0.0);
@@ -8471,33 +8472,38 @@ impl App {
                 println!("autotest: [音声出力] {label}: {el:.2} 秒で {adv:.3} 秒進んだ / 無音で埋めた {:.3} 秒 → {}", starved / sr, if ok { "OK" } else { "NG" });
             };
             // 段階 2k で k 番目の方式を開いて再生を始め、2k+1 で 2 秒後に結果を出して撮る
-            const MODES: [(OutputMode, &str); 2] = [(OutputMode::Exclusive, "exclusive"), (OutputMode::Shared, "")];
+            let mut modes = vec![(OutputMode::Exclusive, "exclusive", device.clone()), (OutputMode::Shared, "", device.clone())];
+            // ASIO の、試験用の偽のドライバー (`asio/src/fake.cpp`) が渡されていれば、それも
+            if let Some((key, _)) = lemonteavideo_media::asio::drivers().iter().find(|d| d.0.starts_with("fake:")) {
+                modes.insert(0, (OutputMode::Asio, "asio", lemonteavideo_media::asio::device(key)));
+            }
+            let end = modes.len() as u32 * 2;
             match at.stage {
-                k if k < 4 && k % 2 == 0 && (k == 0 || el > 0.5) => {
+                k if k < end && k % 2 == 0 && (k == 0 || el > 0.5) => {
                     self.show_prefs = true;
                     self.prefs_page = 10;
-                    let (mode, _) = MODES[k as usize / 2];
+                    let (mode, _, device) = &modes[k as usize / 2];
                     // 画面の選択もこの方式に (この実行だけ。最後に元に戻す)
                     if k == 0 {
-                        at.names = vec![self.prefs.audio_output_mode.clone()];
+                        at.names = vec![self.prefs.audio_output_mode.clone(), self.prefs.audio_output_device.clone()];
                     }
-                    self.prefs.audio_output_mode = mode.as_str().to_string();
-                    if let Some((_, d, _, _)) = self.prefs_draft.as_mut() {
-                        d.audio_output_mode = mode.as_str().to_string();
+                    for p in [Some(&mut self.prefs), self.prefs_draft.as_mut().map(|d| &mut d.1)].into_iter().flatten() {
+                        (p.audio_output_mode, p.audio_output_device) = (mode.as_str().to_string(), device.clone());
                     }
-                    start(doc, at, mode);
+                    start(doc, at, *mode, device);
                     at.stage += 1;
                 }
-                k if k < 4 && k % 2 == 1 && el > 2.0 => {
-                    let (mode, tag) = MODES[k as usize / 2];
+                k if k < end && k % 2 == 1 && el > 2.0 => {
+                    let (mode, tag, _) = modes[k as usize / 2].clone();
                     report(doc, at, mode.label(), el);
                     shot(ctx, at, tag);
                     at.stage += 1;
                     at.start = Some(Instant::now());
                 }
-                4 if el > 0.5 => {
+                k if k == end && el > 0.5 => {
                     // 環境設定の方式に戻す
                     self.prefs.audio_output_mode = at.names.first().cloned().unwrap_or_default();
+                    self.prefs.audio_output_device = at.names.get(1).cloned().unwrap_or_default();
                     // 途中でほかの設定と一緒に保存されていたら、元の方式で書き直す
                     if prefs::Prefs::load().audio_output_mode != self.prefs.audio_output_mode {
                         self.prefs.save();
@@ -10761,11 +10767,31 @@ impl App {
 サンプリングレートはタイムラインのものに合わせます (デバイスが対応していなければ Windows の設定のレートなど)。形式は 32-bit float・32-bit・24-bit・16-bit のうち、デバイスが受け付けるものにします。
 開けないとき (ほかのアプリが占有している・デバイスが排他モードを許可していないなど) は、共有モードで鳴らして理由を出します"),
         );
+        // ASIO: 選んだら、下にドライバーと値
+        if lemonteavideo_ui::asio::available() || m == OutputMode::Asio {
+            ui.radio_value(&mut m, OutputMode::Asio, OutputMode::Asio.label());
+            note(ui, output::asio_note());
+            if m == OutputMode::Asio {
+                plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
+                let changed = ui.indent("output-asio", |ui| lemonteavideo_ui::asio::settings(ui, &self.prefs.audio_output_device, 360.0)).inner;
+                if let Some(c) = changed {
+                    if let lemonteavideo_ui::asio::Change::Driver(d) = c {
+                        self.prefs.audio_output_device = d;
+                    }
+                    // 今使っているドライバーの値を変えた (もう保存してある)・同じドライバーを選び直した (開けなかったものを、もう一度試す):
+                    // 「適用」を待たずに、開き直す
+                    let saved = output::OutputSettings::load();
+                    if let Some(d) = self.doc.as_mut().filter(|_| saved.mode == OutputMode::Asio && saved.device == self.prefs.audio_output_device) {
+                        d.reopen_audio(&saved);
+                    }
+                }
+            }
+        }
         // 出力のプラグイン: プラグインが決めた方式の名前を並べる。選んだものの下に出力先と値
         plugin_ui::output_methods(ui, &mut m, &mut self.prefs.audio_output_device);
-        plugin_ui::normalize_output_device(m == OutputMode::Plugin, &mut self.prefs.audio_output_device);
+        plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
         self.prefs.audio_output_mode = m.as_str().to_string();
-        if m != OutputMode::Plugin {
+        if OutputMode::ALL.contains(&m) {
         ui.add_space(12.0);
         ui.label(RichText::new(tr!("出力デバイス")).strong());
         if self.audio_devices.is_none() {

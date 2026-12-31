@@ -23,6 +23,8 @@ members = [
     "crates/lemonteavideo-daw",
     "crates/lemonteavideo-link",
     "plugins/ltv-samples",
+    # ASIO SDK (GPLv3) を使う、別のプログラム。本体のクレートとは、互いに使わない
+    "asio",
 ]
 exclude = ["vendor"]
 

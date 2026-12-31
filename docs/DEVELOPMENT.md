@@ -118,6 +118,16 @@ VCVARS_USER_VERSION = "14.44"
 - `scripts/radeon_test/make_fx_package.ps1`: DirectX 12 で読んだ絵がたまに帯の形に壊れる件 (RX 7900 XTX) を調べる小さなキット。
   同じ書き出しを読み方を変えながら交互に繰り返し、読んだ絵の中身を 1 枚ずつ比べて、違う絵を残す
 
+### ASIO® の試験
+
+<img src="../asio/logo/ASIO-compatible-logo-Steinberg-TM-BW.png" alt="ASIO Compatible" width="100">
+
+ASIO is a registered trademark of Steinberg Media Technologies GmbH.
+
+`asio/` のプログラムは、開発用のビルドにだけ、試験用の偽のドライバー (`asio/src/fake.cpp`) が入る。鳴らすはずのものをそのままファイルに書くので、機器もドライバーもなしで、1 サンプルずつ確かめられる
+(`asio/tests/fake.rs`・`lemonteavideo-playback` の `tests/asio.rs`)。`cargo test --workspace` なら一緒に作られる。`-p lemonteavideo-playback` だけを試すときは、先に `cargo build -p lemonteavideo-for-asio`。
+画面で試すときは、開発用のビルドのアプリに、環境変数 `LEMONTEAVIDEO_FAKE_ASIO` で偽のドライバーを渡す (例: `fake:outs=8;pref2=512`)。`LEMONTEAVIDEO_AUDIO_DEVICE` を決めた試験では、本物のドライバーを開かない。
+
 ## 配布物を作る
 
 ```powershell
@@ -127,10 +137,11 @@ pwsh scripts/package.ps1                  # 動作テスト版: dist/LemonTeaVid
 pwsh scripts/package.ps1 -Kind release    # リリース: dist/LemonTeaVideoTool-v<版>-win64.7z
 ```
 
-- 入るもの: 4 つの exe と MCP サーバー (`lemonteavideo-mcp.exe`)・FFmpeg の DLL と ffmpeg.exe / ffprobe.exe・CUDA の DLL (環境変数 `CUDA_PATH` から)・VC++ の DLL・
+- 入るもの: 5 つの exe と MCP サーバー (`lemonteavideo-mcp.exe`)・ASIO® のドライバーを動かすプログラム (`asio` フォルダにまとめる。GPLv3)・FFmpeg の DLL と ffmpeg.exe / ffprobe.exe・CUDA の DLL (環境変数 `CUDA_PATH` から)・VC++ の DLL・
   画面のフォント (`assets/fonts`)・音声編集の GM の音色 (`deps/gm` → `soundfonts`)・`licenses` (`scripts/make_licenses.py`)・「はじめにお読みください.txt」(`scripts/dist/readme_ja.txt`)
 - 形式は 7z (`-Format zip` / `-Format both` で zip も作れる)。7z は LZMA2 の圧縮レベル 9 で、7-Zip か NanaZip の `7z.exe` が要る
 - 一緒に `.sha256` を作る。`-SourceRepo <公開用のリポジトリ>` でソースの ZIP も作る
+- `asio` フォルダ: `lemonteavideo-for-asio.exe`・GPLv3 の全文・ASIO SDK のライセンス・ロゴ・説明 (`scripts/dist/asio_ja.txt`)。GPLv3 の対応するソースは、`source.zip` にして一緒に入れる (これだけで組み立てられる)。
 - `licenses` の中身: 本ソフトの Unlicense、exe に組み込まれた Rust のライブラリのライセンス全文 (cargo metadata から)、Rust の標準ライブラリ、
   FFmpeg の LGPL v3・GPL v3 の全文とソースの入手先・組み込まれたライブラリの一覧、CUDA・VC ランタイムの DLL についての説明。
   deps/ffmpeg が GPL / nonfree のビルドだと止まる

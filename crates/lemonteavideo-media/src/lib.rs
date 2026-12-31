@@ -6,6 +6,7 @@
 #[macro_use]
 extern crate lemonteavideo_i18n;
 
+pub mod asio;
 pub mod audio;
 pub mod audio_reader;
 pub mod audio_speed;

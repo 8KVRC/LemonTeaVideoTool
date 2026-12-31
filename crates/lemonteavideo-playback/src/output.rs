@@ -15,14 +15,19 @@
 //!     デバイスの設定は `ltv:<プラグインの ID>|<出力先の ID>`（`plugin_device`）。
 //!     プラグインの値（書き出す場所など）はプラグインの設定（`lemonteavideo_plugin::registry::Config::settings`）。
 //!     開けなかったときは共有モードで鳴らし、理由を `warning` に入れる
+//!   - ASIO（`lemonteavideo_media::asio`）: 別のプログラム（`asio/`）を通して、ASIO のドライバーで鳴らす。デバイスの設定は `asio:<ドライバーの名前>`、
+//!     バッファの大きさなどはドライバーごとの設定（`asio::Choice`）。サンプリングレートはタイムラインのもの（できなければドライバーの今のもの）。
+//!     開けなかったときは共有モードで鳴らし、理由を `warning` に入れる
+//!     （ASIO is a registered trademark of Steinberg Media Technologies GmbH.）
 //!
 //! どの方式でも、呼ぶ側のコールバックは f32 のインターリーブ（デバイスのチャンネル数）で書く。機器の形式への変換はここで行う。
 //!
 //! 再生の音量（`Output::set_volume`）: WASAPI 共有モードは、Windows の音量ミキサーのこのアプリの音量（既定のオーディオセッションの
 //! `ISimpleAudioVolume`）を変える（再生中は少しずつ。`volume` を参照。変え終わればサンプルはそのまま）。プラグインの出力は、対応するもの（LTV 1.7 の `set_volume`）だけ出力の側で変える。
-//! 排他モード（ミキサーを通らない）・対応しないプラグインは false を返し、呼ぶ側がサンプルに掛ける
+//! 排他モード（ミキサーを通らない）・ASIO・対応しないプラグインは false を返し、呼ぶ側がサンプルに掛ける
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use lemonteavideo_media::asio;
 
 /// 出力の方式
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -34,9 +39,12 @@ pub enum OutputMode {
     Exclusive,
     /// プラグインの出力（LTV）
     Plugin,
+    /// ASIO のドライバー
+    Asio,
 }
 
 impl OutputMode {
+    /// WASAPI のもの（いつも選べる）
     pub const ALL: [OutputMode; 2] = [OutputMode::Shared, OutputMode::Exclusive];
     pub const KEY: &'static str = "audio_output_mode";
 
@@ -45,11 +53,12 @@ impl OutputMode {
             OutputMode::Shared => "wasapi_shared",
             OutputMode::Exclusive => "wasapi_exclusive",
             OutputMode::Plugin => "ltv_plugin",
+            OutputMode::Asio => "asio",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
-        Self::ALL.into_iter().chain([OutputMode::Plugin]).find(|v| v.as_str() == s).unwrap_or_default()
+        Self::ALL.into_iter().chain([OutputMode::Plugin, OutputMode::Asio]).find(|v| v.as_str() == s).unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
@@ -58,15 +67,39 @@ impl OutputMode {
             OutputMode::Exclusive => tr!("WASAPI 排他モード"),
             // 環境設定では、代わりにプラグインが決めた方式の名前を並べる（`plugin_output_methods`）
             OutputMode::Plugin => tr!("プラグインの出力 (LTV)"),
+            OutputMode::Asio => "ASIO®",
         }
     }
+
+    /// 機器の欄の値 `device`（`speaker::devices` のもの）に合う方式
+    pub fn of_device(device: &str) -> Self {
+        if asio::parse(device).is_some() {
+            OutputMode::Asio
+        } else if parse_plugin_device(device).is_some() {
+            OutputMode::Plugin
+        } else {
+            OutputMode::Shared
+        }
+    }
+
+    /// 占有などのために、開くときのサンプリングレートをタイムラインに合わせる方式か（曲やタイムラインのレートが変わったら、開き直す）
+    pub fn follows_rate(self) -> bool {
+        matches!(self, OutputMode::Exclusive | OutputMode::Asio)
+    }
+}
+
+/// ASIO の説明（環境設定の「出力の方式」）
+pub fn asio_note() -> &'static str {
+    tr!("ASIO のドライバーで、Windows のミキサーを通さずに鳴らします。使っている間は、ほかのアプリの音が鳴らないことがあります (ドライバーによります)。
+サンプリングレートは、編集しているもの (タイムラインや曲) に合わせます (ドライバーが受け付けなければ、ドライバーのもの)。ドライバーは別のプログラムで動かすので、ドライバーが落ちても、このアプリは落ちません。
+開けないときは、共有モードで鳴らして理由を出します")
 }
 
 /// 出力の設定（方式とデバイス）
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutputSettings {
     pub mode: OutputMode,
-    /// WASAPI のエンドポイントの ID。空なら既定のデバイス
+    /// WASAPI のエンドポイントの ID。空なら既定のデバイス（プラグインの出力は `plugin_device`、ASIO は `asio::device` の形）
     pub device: String,
 }
 
@@ -76,7 +109,12 @@ impl OutputSettings {
     /// 設定ファイルから読む（無ければ既定: 共有モード・既定のデバイス）
     pub fn load() -> Self {
         let get = |k: &str| lemonteavideo_media::ffmpeg_exe::read_setting(k).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-        OutputSettings { mode: OutputMode::from_str(&get(OutputMode::KEY)), device: get(Self::DEVICE_KEY) }
+        let s = OutputSettings { mode: OutputMode::from_str(&get(OutputMode::KEY)), device: get(Self::DEVICE_KEY) };
+        // 自動の試験では、使っている人の選んだ機器を開かない（`usual`）。試験の機器・偽のドライバー・わざわざ渡したプラグイン（LTV_TEST_OUTPUT）はよい
+        if std::env::var_os("LEMONTEAVIDEO_AUDIO_DEVICE").is_none() || s.device.is_empty() || s.device == usual("", false) || s.device.starts_with("asio:fake:") || std::env::var_os("LTV_TEST_OUTPUT").is_some() {
+            return s;
+        }
+        Default::default()
     }
 }
 
@@ -166,6 +204,7 @@ pub struct Output {
 enum Stream {
     Cpal(cpal::Stream),
     Plugin(lemonteavideo_plugin::ltv::AudioOutputStream),
+    Asio(asio::Stream),
     #[cfg(windows)]
     Exclusive(exclusive::ExclusiveStream),
 }
@@ -183,7 +222,7 @@ impl Output {
     /// 共有モードでは、知らせがなくても音を頼まれなくなって 1.5 秒たてばそうみなす（ときどき呼ぶ）
     pub fn lost(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.health.dead.load(Relaxed) {
+        if self.health.dead.load(Relaxed) || matches!(&self._stream, Stream::Asio(s) if s.lost()) {
             return true;
         }
         if !matches!(self._stream, Stream::Cpal(_)) {
@@ -205,7 +244,6 @@ impl Output {
         match &self._stream {
             Stream::Plugin(s) => s.set_volume(gain),
             Stream::Cpal(_) => self.session.as_ref().is_some_and(|v| v.set(gain)),
-            #[cfg(windows)]
             _ => false,
         }
     }
@@ -215,7 +253,6 @@ impl Output {
         match &self._stream {
             Stream::Plugin(s) => s.volume(),
             Stream::Cpal(_) => self.session.as_ref().and_then(|v| v.get()),
-            #[cfg(windows)]
             _ => None,
         }
     }
@@ -225,10 +262,11 @@ impl Output {
         self.session.clone()
     }
 
-    /// 出力の遅れ（渡した音が耳に届くまでのフレーム数。`sample_rate` で）。今はプラグインの出力だけが答え、ほかは 0
+    /// 出力の遅れ（渡した音が耳に届くまでのフレーム数。`sample_rate` で）。今はプラグインの出力と ASIO だけが答え、ほかは 0
     pub fn latency_frames(&self) -> u32 {
         match &self._stream {
             Stream::Plugin(s) => s.latency_frames(),
+            Stream::Asio(s) => s.latency(),
             _ => 0,
         }
     }
@@ -240,7 +278,7 @@ impl SourceSample {
     }
 }
 
-/// 出力に望む形式（排他モードでだけ効く。共有モードは Windows の設定の形式のまま）
+/// 出力に望む形式（排他モードと ASIO でだけ効く。共有モードは Windows の設定の形式のまま）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Preference {
     /// 使いたいサンプリングレート（タイムラインのレート）
@@ -265,14 +303,25 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
         })
     };
     let make_cb: &dyn Fn(u32, usize) -> Callback = &placed;
-    // （プラグインの出力の `device` は WASAPI の番号ではない。開けなければ既定のデバイスへ）
-    let id = usual(if settings.mode == OutputMode::Plugin { "" } else { &settings.device }, false);
+    // （プラグインの出力と ASIO の `device` は WASAPI の番号ではない。開けなければ既定のデバイスへ）
+    let id = usual(if matches!(settings.mode, OutputMode::Plugin | OutputMode::Asio) { "" } else { &settings.device }, false);
     let health = std::sync::Arc::new(Health::default());
     let mut warning = None;
+    // 閉じたばかりの ASIO のドライバーが、同じ機器を占有していることがある（同じドライバーを開くなら、続けて使うので残す）
+    asio::release((settings.mode == OutputMode::Asio).then(|| asio::parse(&settings.device)).flatten());
     if settings.mode == OutputMode::Plugin {
         match open_plugin(&settings.device, pref, make_cb) {
             Ok(o) => return Some(o),
             Err(e) => warning = Some(tf!("プラグインの出力で開けなかったため、共有モードで鳴らしています: {e}")),
+        }
+    }
+    if settings.mode == OutputMode::Asio {
+        match open_asio(&settings.device, pref, make_cb) {
+            Ok(o) => return Some(o),
+            Err(e) => {
+                warning = Some(tf!("ASIO で開けなかったため、共有モードで鳴らしています: {e}"));
+                asio::release(None);
+            }
         }
     }
     #[cfg(windows)]
@@ -280,17 +329,18 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
         match exclusive::ExclusiveStream::open(id, *pref, make_cb, health.clone()) {
             Ok((s, info)) => {
                 let name = list_devices().into_iter().find(|d| d.id == info.device_id).map(|d| d.name).unwrap_or_default();
-                let exact = info.rate == pref.rate.unwrap_or(info.rate) && pref.sample.is_some_and(|x| info.pcm.matches(x));
-                let warning = (pref.bit_perfect && !exact).then(|| bit_perfect_note(pref, true));
+                let same = info.rate == pref.rate.unwrap_or(info.rate) && pref.sample.is_some_and(|x| info.pcm.matches(x));
+                let warning = not_exact(pref, same);
                 return Some(Output { _stream: Stream::Exclusive(s), health, seen: new_seen(), session: None, sample_rate: info.rate, channels: info.channels, device_name: name, mode: OutputMode::Exclusive, format: info.format, warning });
             }
             Err(e) => warning = Some(tf!("排他モードで開けなかったため、共有モードで鳴らしています: {e}")),
         }
     }
     let host = cpal::default_host();
+    let find = |id: &str| host.output_devices().ok().and_then(|mut it| it.find(|d| d.id().is_ok_and(|i| i.id() == id)));
     let mut device = None;
     if !id.is_empty() {
-        device = host.output_devices().ok().and_then(|mut it| it.find(|d| d.id().is_ok_and(|i| i.id() == id)));
+        device = find(id);
         if id == NO_DEVICE {
             return None;
         }
@@ -302,7 +352,12 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
             });
         }
     }
-    let device = device.or_else(|| host.default_output_device())?;
+    // （試験では、既定のデバイスの代わりに、試験の機器を。`usual`）
+    let device = match (device, usual("", false)) {
+        (Some(d), _) => d,
+        (None, "") => host.default_output_device()?,
+        (None, id) => find(id)?,
+    };
     let config = device.default_output_config().ok()?;
     let sr = config.sample_rate();
     let channels = config.channels() as usize;
@@ -380,6 +435,35 @@ fn open_plugin(device: &str, pref: &Preference, make_cb: &dyn Fn(u32, usize) -> 
         sample_rate: sr, channels: ch, device_name: format!("{method} / {name}"), mode: OutputMode::Plugin, format: format!("{} / 32-bit float / {ch}ch", rate_label(sr)), warning })
 }
 
+fn open_asio(device: &str, pref: &Preference, make_cb: &dyn Fn(u32, usize) -> Callback) -> Result<Output, String> {
+    let key = asio::parse(device).ok_or(tr!("ASIO のドライバーを選んでいません"))?;
+    let rates = if pref.bit_perfect { rate_candidates(pref, 0) } else { pref.rate.into_iter().collect() };
+    let s = asio::Stream::open(key, &rates, false, make_cb)?;
+    let asio::Opened { rate, channels, bits, float } = s.opened;
+    // 素材の値がそのまま入る形式か（整数は、同じかそれより多いビット。32-bit float には 24-bit まで）
+    let whole = |x: SourceSample| if x.float { float && bits >= x.bits } else { bits >= x.bits + if float { 8 } else { 0 } };
+    let same = rate == pref.rate.unwrap_or(rate) && pref.sample.is_some_and(whole);
+    let kind = match (bits, float) {
+        (b, true) => format!("{b}-bit float"),
+        (16, _) => PcmFormat::I16.label().into(),
+        (24, _) => PcmFormat::I24.label().into(),
+        (32, _) => PcmFormat::I32.label().into(),
+        (b, _) => tf!("{b}-bit 整数"),
+    };
+    Ok(Output {
+        _stream: Stream::Asio(s),
+        health: Default::default(),
+        seen: new_seen(),
+        session: None,
+        sample_rate: rate,
+        channels,
+        device_name: asio::name(key),
+        mode: OutputMode::Asio,
+        format: format!("{} / {kind} / {channels}ch", rate_label(rate)),
+        warning: not_exact(pref, same),
+    })
+}
+
 fn new_seen() -> std::sync::Mutex<(u64, std::time::Instant)> {
     std::sync::Mutex::new((0, std::time::Instant::now()))
 }
@@ -387,6 +471,19 @@ fn new_seen() -> std::sync::Mutex<(u64, std::time::Instant)> {
 /// 機器に渡す値に収める（プラグインなどの異常値 (NaN・無限大) は無音に: Windows のミキサーに渡すと、PC 全体の音が乱れることがある）
 pub(crate) fn safe(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// ビットパーフェクトのタイムラインで、素材の値がそのまま鳴らないときの注意（排他モードと ASIO）。`same` は、素材の値がそのまま入る形式で開けたか
+fn not_exact(pref: &Preference, same: bool) -> Option<String> {
+    if !pref.bit_perfect {
+        return None;
+    }
+    // 再生は f32 で渡すので、32-bit 整数と 64-bit float の下の桁は丸まる
+    match pref.sample.filter(|_| same) {
+        None => Some(bit_perfect_note(pref, true)),
+        Some(x) if x.bits > if x.float { 32 } else { 24 } => Some(tf!("ビットパーフェクトのタイムライン: 再生は 32-bit float で行うため、素材 ({}) の細かい桁を丸めて鳴らしています (書き出しは、素材のまま)", x.label())),
+        Some(_) => None,
+    }
 }
 
 /// ビットパーフェクトのタイムラインで、出力が素材の形式と違うときの注意
@@ -948,11 +1045,14 @@ mod tests {
 
     #[test]
     fn mode_setting() {
-        for m in OutputMode::ALL {
+        for m in OutputMode::ALL.into_iter().chain([OutputMode::Plugin, OutputMode::Asio]) {
             assert_eq!(OutputMode::from_str(m.as_str()), m);
         }
         assert_eq!(OutputMode::from_str(""), OutputMode::Shared);
         assert_eq!(OutputMode::from_str("unknown"), OutputMode::Shared);
+        for (device, m) in [("", OutputMode::Shared), ("{0.0.0.00000000}.{x}", OutputMode::Shared), ("ltv:jp.x|one", OutputMode::Plugin), ("asio:Some Driver", OutputMode::Asio)] {
+            assert_eq!(OutputMode::of_device(device), m);
+        }
     }
 
     /// 実機の確かめ用（`cargo test -p lemonteavideo-playback -- --ignored --nocapture shared_session_volume`）:
@@ -967,6 +1067,18 @@ mod tests {
         println!("{}: このアプリの音量 {v}", o.device_name);
         assert!(o.set_volume(v));
         assert!((o.volume().unwrap() - v).abs() < 1e-4);
+    }
+
+    /// 試験では、選んだ機器が見つからなくても、使っている人の既定の機器を開かない（試験の機器で鳴らすか、鳴らさない）
+    #[test]
+    fn tests_never_fall_back_to_the_real_device() {
+        let Ok(name) = std::env::var("LEMONTEAVIDEO_AUDIO_DEVICE") else { return };
+        let make = |_: u32, _: usize| -> Callback { Box::new(|b: &mut [f32]| b.fill(0.0)) };
+        for (mode, device) in [(OutputMode::Shared, "{none}"), (OutputMode::Exclusive, "{none}"), (OutputMode::Asio, "asio:fake:init=0"), (OutputMode::Asio, "asio:Real Driver"), (OutputMode::Plugin, "ltv:none|x"), (OutputMode::Shared, "asio:x")] {
+            if let Some(o) = open(&OutputSettings { mode, device: device.into() }, &Preference::default(), &make) {
+                assert!(o.device_name.contains(&name) && o.warning.is_some(), "{mode:?} {device}: {}", o.device_name);
+            }
+        }
     }
 
     /// 実機の確かめ用（`cargo test -p lemonteavideo-playback -- --ignored --nocapture exclusive_each_device`）:

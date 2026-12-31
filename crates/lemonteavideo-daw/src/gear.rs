@@ -143,6 +143,8 @@ pub struct Measure {
     pub job: Option<Receiver<Result<Measured, String>>>,
     pub stop: Arc<AtomicBool>,
     pub result: Option<Result<Measured, String>>,
+    /// 途中でやめて、機器を離すのを待っている（窓は、もう出さない）
+    pub leave: bool,
 }
 
 /// 裏で実行して、終わったら描き直す
@@ -234,11 +236,15 @@ impl Gear {
             }
         }
         if let Some(r) = self.measure.as_ref().and_then(|m| m.job.as_ref()?.try_recv().ok()) {
-            if let Ok(m) = &r {
+            if let Ok(m) = r.as_ref().map_err(drop)
+                && self.measure.as_ref().is_some_and(|m| !m.leave)
+            {
                 self.set_delay(m.secs * 1000.0);
             }
-            if let Some(m) = &mut self.measure {
-                (m.job, m.result) = (None, Some(r));
+            match &mut self.measure {
+                Some(m) if !m.leave => (m.job, m.result) = (None, Some(r)),
+                // 途中でやめた: 機器を離し終わった
+                _ => self.measure = None,
             }
             self.listen(ctx);
         }
@@ -445,7 +451,8 @@ impl Gear {
                 self.set_delay(ms);
             }
             r.on_hover_text(tr!("歌がファイルに入るまでの、機器の遅れです。この分だけ前にずらして保存します。歌が伴奏より遅れて入るなら、大きくします"));
-            if ui.button(tr!("測る...")).clicked() {
+            // （前に測っていたものが、機器を離すまでは押せない）
+            if ui.add_enabled(self.measure.is_none(), egui::Button::new(tr!("測る..."))).clicked() {
                 self.measure = Some(Measure::default());
             }
             if now.is_none() {
@@ -569,6 +576,11 @@ impl Gear {
         }
     }
 
+    /// 遅れを測るのを途中でやめて、機器を離すのを待っているか
+    pub fn leaving(&self) -> bool {
+        self.measure.as_ref().is_some_and(|m| m.leave)
+    }
+
     /// 機器の遅れを測り始める
     pub fn start_measure(&mut self, ctx: &egui::Context, volume: f32) {
         let (want, quiet) = (self.want(), self.quiet());
@@ -688,7 +700,7 @@ impl Gear {
 
     /// 機器の遅れを測る窓。`before` は、測り始める直前に呼ぶ（同じ機器を使っているものを閉じる）
     pub fn measuring(&mut self, ctx: &egui::Context, volume: f32, before: &mut dyn FnMut()) {
-        let Some(m) = &self.measure else { return };
+        let Some(m) = self.measure.as_ref().filter(|m| !m.leave) else { return };
         let (going, result) = (m.job.is_some(), m.result.clone());
         let (mut go, mut close) = (false, false);
         let r = egui::Modal::new(egui::Id::unique("measure")).show(ctx, |ui| {
@@ -725,19 +737,16 @@ impl Gear {
             before();
             self.start_measure(ctx, volume);
         } else if close || r.should_close() {
-            let job = self.measure.take().and_then(|m| {
+            // 測っている途中なら、測っているスレッドが機器を離すまで待ってから、いつもの出力と、音の大きさを見る方に戻る（`tick`）
+            if let Some(m) = self.measure.as_mut().filter(|m| m.job.is_some()) {
                 m.stop.store(true, Ordering::Relaxed);
-                m.job
-            });
+                m.leave = true;
+                return;
+            }
+            self.measure = None;
             if self.watch.is_none() && self.opening.is_none() {
-                // 測っていたスレッドが機器を離してから、音の大きさを見る方に戻る
                 let d = self.device().to_string();
-                self.opening = Some(behind(ctx, move || {
-                    if let Some(j) = job {
-                        let _ = j.recv();
-                    }
-                    Watch::open(&d)
-                }));
+                self.opening = Some(behind(ctx, move || Watch::open(&d)));
             }
         }
     }

@@ -1700,7 +1700,8 @@ impl Doc {
             self.wall = self.playing.then(|| (Instant::now(), pos));
         }
         self.last_notice = Some(match &self.audio {
-            Some(a) => tf!("音声の出力先が使えなくなったので、開き直しました: {}", a.device_name),
+            // (ほかの方式に替わったときは、そのわけも)
+            Some(a) => std::iter::once(tf!("音声の出力先が使えなくなったので、開き直しました: {}", a.device_name)).chain(a.warning.as_ref().map(|w| w.replace('\n', " / "))).collect::<Vec<_>>().join(" / "),
             None => tr!("音声の出力先が使えなくなりました (音なしで再生します。機器をつないで再生し直すと、また鳴ります)").into(),
         });
     }
@@ -1722,6 +1723,10 @@ impl Doc {
         }
         if self.playing {
             self.wall = Some((Instant::now(), pos));
+        }
+        // 開けなければ、少しして・再生を始めるときに、もう一度試す
+        if self.audio.is_none() && self.audio_retry.0 == 0 {
+            self.audio_retry = (1, Some(Instant::now()));
         }
     }
 

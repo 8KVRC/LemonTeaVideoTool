@@ -1,5 +1,6 @@
 //! 動画編集と高速編集で共通の画面部品。
 //!
+//! - `asio`: ASIO のドライバーを選ぶ欄
 //! - `icons`: ツールボックスのアイコン（ベクターで描く）
 //! - `close_guard`: 作業中に閉じるときの確認
 //! - `credits`: 使わせてもらっているコンポーネントの一覧と謝辞
@@ -12,6 +13,7 @@
 #[macro_use]
 extern crate lemonteavideo_i18n;
 
+pub mod asio;
 pub mod close_guard;
 pub mod codec_list;
 pub mod credits;

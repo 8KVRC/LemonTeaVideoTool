@@ -161,6 +161,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | CoreAudio の AAC | ― | × | macOS では FFmpeg の `aac_at` を使う。Windows の `media/src/coreaudio_aac.rs` は、DLL を直に呼ぶもの。上の「決まっていること」の 5 |
 | WMV・VC-1 の書き出し | ― | ― | `media/src/wmv_encoder/`。OS のエンコーダーを使うので Windows だけ。画面には出ない |
 | 排他モード (ビットパーフェクト) | × | × | `playback/src/output.rs` の `mod exclusive`。Linux は ALSA の `hw:`、macOS は CoreAudio の hog mode |
+| ASIO® での出力 | ― | ― | `asio/` と `media/src/asio.rs`。Windows だけのもので、ほかの OS では選択肢に出ない (`asio::program` がいつも None)。<br><img src="../asio/logo/ASIO-compatible-logo-Steinberg-TM-BW.png" alt="ASIO Compatible" width="100"><br>ASIO is a registered trademark of Steinberg Media Technologies GmbH. |
 | VapourSynth のスクリプト | × | × | `media/src/vapoursynth.rs` の `find_vspipe` (PATH からは探す) |
 | ベンチマーク | × | × | 組み立てられるだけで、開くかは確かめていない。PC の情報の読み取りは `bench/src/pc.rs`。点の付け方は変えない |
 

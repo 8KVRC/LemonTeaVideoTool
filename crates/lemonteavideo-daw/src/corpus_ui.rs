@@ -624,7 +624,12 @@ impl Corpus {
         let Some(path) = path else { return };
         let known = self.have.get(&self.at).and_then(|h| h.secs).filter(|_| !other);
         let Some(secs) = known.or_else(|| Some(lemonteavideo_media::probe::probe(path).ok()?.duration.as_f64())) else { return };
+        // 先に閉じる（同じ機器を、2 つ同時には開けないことがある）
+        self.play = None;
         self.play = listen_to(path, None, 0.0, 0.0, &gear.set.output).map(|p| Play { line: self.at, other, secs, engine: p.1 });
+        if let Some(w) = self.play.as_ref().and_then(|p| p.engine.warning.clone()) {
+            self.message = Some(w);
+        }
     }
 
     /// 収録の画面

@@ -8,7 +8,7 @@ use lemonteavideo_playback::output::{self, DeviceInfo, OutputMode, OutputSetting
 use lemonteavideo_plugin::gm;
 use lemonteavideo_song::theory;
 use lemonteavideo_sound::sampler;
-use lemonteavideo_ui::outputs;
+use lemonteavideo_ui::{asio, outputs};
 use std::path::{Path, PathBuf};
 
 pub struct Prefs {
@@ -76,11 +76,15 @@ impl Prefs {
                 ui.label(tr!("音声の出力"));
                 egui::ComboBox::from_id_salt("out-mode").width(300.0).selected_text(used.map_or(now.mode.label(), |m| m.1.as_str())).show_ui(ui, |ui| {
                     // WASAPI の機器は、共有モードと排他モードで同じ
-                    let keep = if now.mode == OutputMode::Plugin { "" } else { now.device.as_str() };
+                    let keep = if OutputMode::ALL.contains(&now.mode) { now.device.as_str() } else { "" };
                     for m in OutputMode::ALL {
                         if ui.selectable_label(now.mode == m, m.label()).clicked() && now.mode != m {
                             put(m, keep);
                         }
+                    }
+                    let m = OutputMode::Asio;
+                    if asio::available() && ui.selectable_label(now.mode == m, m.label()).on_hover_text(output::asio_note()).clicked() && now.mode != m {
+                        put(m, &asio::first());
                     }
                     for m in &methods {
                         let on = used.is_some_and(|u| u.0.id == m.0.id);
@@ -90,7 +94,8 @@ impl Prefs {
                     }
                 });
                 ui.end_row();
-                ui.label(tr!("出力先"));
+                // (値の欄が何行にもなるときも、見出しは上に)
+                ui.vertical(|ui| ui.label(tr!("出力先")));
                 if now.mode == OutputMode::Plugin {
                     match used {
                         Some((p, _)) => {
@@ -104,6 +109,12 @@ impl Prefs {
                             }
                         }
                         None => _ = ui.colored_label(ui.visuals().warn_fg_color, tr!("選んでいた出力のプラグインが見つからないため、共有モードで鳴らします。ほかの方式を選んでください")),
+                    }
+                } else if now.mode == OutputMode::Asio {
+                    match ui.vertical(|ui| asio::settings(ui, &now.device, 260.0)).inner {
+                        Some(asio::Change::Driver(d)) => put(OutputMode::Asio, &d),
+                        Some(asio::Change::Values) => again = true,
+                        None => {}
                     }
                 } else {
                     let name = |id: &str| if id.is_empty() { tf!("既定のデバイス ({})", output::default_device_name().unwrap_or_default()) } else { devices.iter().find(|d| d.id == id).map_or_else(|| tr!("(見つかりません)").to_string(), |d| d.name.clone()) };

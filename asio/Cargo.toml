@@ -1,0 +1,19 @@
+# ASIO のドライバーで音を鳴らす、小さな別のプログラム。
+#
+# ASIO SDK を GPLv3 で使うので、このフォルダの中だけは GPLv3 (ほかは Unlicense)。くわしくは README.md。
+# 本体 (crates/) とは、コマンドラインの引数と標準入出力だけでやり取りする。本体のクレートを使わず、本体からもリンクしない
+[package]
+name = "lemonteavideo-for-asio"
+description = "ASIO のドライバーで音を鳴らす、LemonTea Video Tool の補助のプログラム"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-only"
+authors.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+cc = "1"
+embed-resource = "3"

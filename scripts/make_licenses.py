@@ -392,7 +392,7 @@ Copyright Microsoft Corporation. All rights reserved.
         w.write(f"""ライセンスについて
 
 ■ 本ソフト (LemonTea Video Tool)
-ソースコードは Unlicense (パブリックドメイン) です … LemonTeaVideoTool.txt
+ソースコードは Unlicense (パブリックドメイン) です … LemonTeaVideoTool.txt (asio フォルダのプログラムだけは GNU GPL v3)
 配布物に同梱した下の部品は本ソフトのものではなく、それぞれのライセンスに従います。
 
 ■ exe に組み込まれた部品
@@ -405,6 +405,9 @@ Copyright Microsoft Corporation. All rights reserved.
 - FFmpeg (ffmpeg.exe、ffprobe.exe、av*.dll、sw*.dll): LGPL v3 … FFmpeg フォルダ
   ソースの入手先は FFmpeg/SOURCE.txt、FFmpeg に組み込まれたライブラリは FFmpeg/THIRD-PARTY.txt
 {cuda_line}- msvcp140.dll、vcruntime140*.dll: Microsoft のライセンス条項 … Microsoft-VC-runtime.txt
+- asio フォルダ (ASIO(R) のドライバーを動かす、別のプログラム lemonteavideo-for-asio.exe): GNU GPL v3 … asio/LICENSE.txt
+  Steinberg の ASIO SDK を使っています … asio/ASIO-SDK-LICENSE.txt。ソースは asio/source.zip
+  ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 - fonts/NotoSansCJK-Regular.ttc (画面のフォント Noto Sans CJK): SIL Open Font License 1.1 … NotoSansCJK-OFL.txt
 - soundfonts/MuseScore_General.sf3 (音声編集の GM の音色): MIT … MuseScore_General.md
 

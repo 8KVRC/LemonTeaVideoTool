@@ -20,7 +20,7 @@
 | ハードウェアデコード | `cuda`・`d3d12va`・`vulkan` (設定で選ぶ。自動はこの順) | どれも GPU の中で縮小して取り出す。d3d11va は使わない (GPU で縮小できない) |
 | 描画 | wgpu (D3D12 / Vulkan) | ベンダー非依存 |
 | UI | egui (eframe) | タイムラインなど自前描画 UI に向く。即時モードで実装量が少ない |
-| 音声出力 | cpal (WASAPI) | |
+| 音声出力 | cpal (WASAPI 共有)・windows (WASAPI 排他)・別のプログラム (ASIO®) | ASIO SDK は GPLv3 で使うので、本体とは別のプログラムにする (`asio/`)。<br><img src="../asio/logo/ASIO-compatible-logo-Steinberg-TM-BW.png" alt="ASIO Compatible" width="100"><br>ASIO is a registered trademark of Steinberg Media Technologies GmbH. |
 | 音声同期 | rustfft による相互相関 | |
 | 文字起こし | whisper.cpp (`whisper-rs` 0.16, CUDA) + Silero VAD | 既定モデル large-v3-turbo。`vulkan` 機能で他 GPU 用にもビルド可能 |
 | シリアライズ | serde + JSON | AI が読みやすく、diff が取りやすい |
@@ -293,6 +293,8 @@ scale_cuda は、その PC で初めて使うとき、ドライバーの翻訳�
 - `lemonteavideo-fast` (高速編集): core・media・playback・ui (GPU 合成なし)
 - `lemonteavideo-convert` (変換): core・media・ui
 - `lemonteavideo-daw` (音声編集): song・sound・playback (音声の出力)・media・ui
+- `lemonteavideo-for-asio` (`asio/`。ASIO のドライバーで鳴らす、GPLv3 の別のプログラム): ワークスペースのほかのクレートを使わず、ほかからも使わない。
+  起動して、標準入出力でやり取りするのは `lemonteavideo_media::asio` (決まりは `asio/README.md`)。再生 (`playback::output`・`speaker`) と、選ぶ画面 (`ui::asio`) がそれを使う
 - `lemonteavideo-bench` (ベンチマーク): core・media・render・ui (文字起こしを使わないので CUDA の DLL は要らない)
 - `lemonteavideo-editor` (動画編集本体)・`lemonteavideo-mcp` (MCP サーバー。core のコマンドをそのまま公開): render・playback・plugin ほか
 

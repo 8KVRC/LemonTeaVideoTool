@@ -596,6 +596,13 @@ impl Test {
                     }
                     lemonteavideo_plugin::registry::register(l);
                 }
+                // ASIO の、試験用の偽のドライバー（`asio/src/fake.cpp`）が渡されていれば、それを
+                if let Some((key, _)) = lemonteavideo_media::asio::drivers().iter().find(|d| d.0.starts_with("fake:")) {
+                    use lemonteavideo_media::ffmpeg_exe::write_setting;
+                    use lemonteavideo_playback::output::{OutputMode, OutputSettings};
+                    write_setting(OutputMode::KEY, OutputMode::Asio.as_str().into());
+                    write_setting(OutputSettings::DEVICE_KEY, lemonteavideo_media::asio::device(key).into());
+                }
                 // 映像の付いた歌を作って、スライサーで切り分ける
                 match film() {
                     Ok(p) => {
