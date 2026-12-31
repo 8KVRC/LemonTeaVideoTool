@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(*lock(&got), [(name.clone(), 2, on(60)), (name.clone(), 2, on(64)), (name.clone(), 2, What::Off { key: 60 }), (name.clone(), 2, What::Cc { cc: 64, value: 127 })]);
         lock(&got).clear();
         unplug("test-keys");
-        wait("抜けたと分かる", &|| state("test-keys").is_none());
+        wait("抜けたと分かる", &|| state("test-keys").is_none() && lock(&got).len() >= 5);
         let v = lock(&got).clone();
         assert_eq!(v[0], (name.clone(), 2, What::Off { key: 64 }));
         assert!(v.contains(&(name.clone(), 2, What::Cc { cc: 64, value: 0 })) && v.contains(&(name, 2, What::Bend(0.0))));
@@ -513,7 +513,8 @@ mod tests {
         send("test-keys", [0x90, 5, 1]);
         away.store(true, Relaxed);
         wait("離す", &|| !send("test-keys", [0x80, 1, 1]));
-        assert!(state("test-keys") == Some(State::On) && lock(&got).iter().any(|g| g.2 == What::Off { key: 5 }));
+        wait("押したままの鍵を離す", &|| lock(&got).iter().any(|g| g.2 == What::Off { key: 5 }));
+        assert_eq!(state("test-keys"), Some(State::On));
         away.store(false, Relaxed);
         wait("戻る", &|| send("test-keys", [0x80, 1, 1]));
         unplug("test-keys");

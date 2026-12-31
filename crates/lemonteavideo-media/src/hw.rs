@@ -634,6 +634,21 @@ pub fn with_device<T>(index: Option<u32>, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Vulkan で、GPU とメモリの間を写すとき、メモリを GPU から直に見えるようにする（host import）のをやめるか。None なら FFmpeg の決めたとおり
+/// （NVIDIA はやめる。ほかの GPU は使う）。測って比べるための切り替えで、環境変数 LEMONTEAVIDEO_VULKAN_IMPORT（1 = 使う、0 = やめる）だけ。
+///
+/// Windows の Radeon では、これがとても遅いという報告がある（FFmpeg の PR 24816。1920x1080 を送る測定で、108 → 525 fps。もう 1 つの原因の
+/// VK_KHR_maintenance11 は、FFmpeg の側でないと止められない）。RX 7900 XTX で、Vulkan で 8K を 4 本読む速さが DirectX 12 の半分だったことと
+/// 関係があるかは分からない（小さく縮めてから取り出すので、写す量は少ない）。同じ PR には、大きな絵では逆に遅くなるという測定（Mesa）もあるので、
+/// 本物の Radeon で測るまでは変えない（scripts/radeon_test）
+fn vulkan_avoid_import() -> Option<bool> {
+    match std::env::var("LEMONTEAVIDEO_VULKAN_IMPORT").ok()?.trim() {
+        "0" => Some(true),
+        "1" => Some(false),
+        _ => None,
+    }
+}
+
 /// 装置を作る（`with_device` の番号か、`LEMONTEAVIDEO_DECODE_DEVICE` があればその番号の GPU）。作れたら装置と GPU の名前。
 /// `alone` なら、CUDA の context をデコーダーと共用しない
 unsafe fn create_device(kind: HwKind, alone: bool) -> Option<(*mut ffi::AVBufferRef, Option<String>)> {
@@ -659,6 +674,9 @@ unsafe fn create_device(kind: HwKind, alone: bool) -> Option<(*mut ffi::AVBuffer
         let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
         if *primary {
             unsafe { ffi::av_dict_set(&mut opts, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0) };
+        }
+        if let Some(avoid) = (kind == HwKind::Vulkan).then(vulkan_avoid_import).flatten() {
+            unsafe { ffi::av_dict_set(&mut opts, c"avoid_host_import".as_ptr(), if avoid { c"1" } else { c"0" }.as_ptr(), 0) };
         }
         let r = unsafe { ffi::av_hwdevice_ctx_create(&mut dev, kind.device_type(), device.as_ref().map_or(ptr::null(), |d| d.as_ptr()), opts, 0) };
         unsafe { ffi::av_dict_free(&mut opts) };

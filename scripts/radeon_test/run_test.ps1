@@ -54,7 +54,7 @@ $env:PATH = "$bin;$env:PATH"
 $env:LTV_TEST_ROOT = $root  # gpu_check.exe が testmedia を探す所
 # インターネットから落とした ZIP を展開すると exe に「ブロック」の印が付くことがあるので外す（このフォルダの中だけ）
 Get-ChildItem -Recurse -File $root -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_D3D12_READ', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT', 'LTV_TEST_FILM')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_VULKAN_IMPORT', 'LEMONTEAVIDEO_D3D12_READ', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT', 'LTV_TEST_FILM')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
 if ($Gpu) { $env:LEMONTEAVIDEO_COMPOSE_GPU = $Gpu; $env:LEMONTEAVIDEO_SCREEN_GPU = $Gpu }
 
 # Windows の表示の倍率 (100% = 96 dpi)。動画編集の画面のプレビューの大きさが変わるので、結果に書き、100% 相当でも見比べる
@@ -350,6 +350,18 @@ foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         elseif ("$t$e" -match 'でのデコードに失敗したので、CPU で開き直します') { Mark $name 'GPU のデコーダーが途中で失敗して、CPU で開き直しました' }
     }
     Log ("-- 8K を 4 本同時に 960x540 / 設定 {0}: {1:N1} 秒 / 1 本ずつ {2}" -f $path, $sw.Elapsed.TotalSeconds, ($fps -join '、'))
+}
+# Vulkan で、GPU からメモリへ写すやり方を変えて比べる (FFmpeg の PR 24816: Radeon では、FFmpeg のはじめのやり方が遅いという報告。大きな絵では逆だという測定もある)。
+# 交互に 2 回ずつ。Vulkan で読めない PC では、CPU で読んだ速さになる (「最後の経路」に出る)
+foreach ($size in @(@(960, 540), @(3840, 2160), @(7680, 4320))) {
+    $got = @{ '1' = @(); '0' = @() }
+    foreach ($way in @('1', '0', '1', '0')) {
+        $r = Run $decode @((Join-Path $media 'cam1.mov'), "$($size[0])", "$($size[1])", 'yuv', '150') @{ LEMONTEAVIDEO_DECODE_PATH = 'vulkan'; LEMONTEAVIDEO_VULKAN_IMPORT = $way; LEMONTEAVIDEO_BENCH_NOHASH = '1' }
+        $m = [regex]::Match($r.Out, '([\d.]+) fps')
+        $k = [regex]::Match($r.Out, '最後の経路 (.+?) / GPU')
+        $got[$way] += ("{0} fps ({1})" -f $m.Groups[1].Value, $k.Groups[1].Value)
+    }
+    Log ("-- Vulkan の写し方 / 8K → {0}x{1}: はじめのやり方 (host import) {2} / 写しを挟む {3}" -f $size[0], $size[1], ($got['1'] -join '、'), ($got['0'] -join '、'))
 }
 
 # ---------------------------------------------------------------------------

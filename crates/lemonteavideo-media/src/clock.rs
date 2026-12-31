@@ -46,6 +46,32 @@ pub fn ticks() -> i64 {
     START.elapsed().as_nanos() as i64 / 100
 }
 
+/// 持っている間、短い待ち（`recv_timeout` など）が、頼んだとおりの長さで終わるようにする。Windows では、頼まないと 15.6 ミリ秒の刻みでしか
+/// 起きられない PC がある（音を少しだけ先に作っているときに、間に合わなくなる）
+pub struct Fine(());
+
+impl Fine {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Fine {
+        #[cfg(windows)]
+        // SAFETY: 落とすときに、同じ値で戻す
+        unsafe {
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+        Fine(())
+    }
+}
+
+impl Drop for Fine {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: `new` と対
+        unsafe {
+            windows_sys::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
 /// 今の日時
 #[cfg(windows)]
 pub fn now() -> Local {

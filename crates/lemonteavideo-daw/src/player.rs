@@ -6,6 +6,7 @@
 
 use crate::recorder::Timer;
 use crate::second::{self, Second};
+use lemonteavideo_media::clock::Fine;
 use lemonteavideo_playback::output::{self, Output, OutputSettings, Preference};
 use lemonteavideo_playback::speaker::{Clock, Speaker};
 use lemonteavideo_song::Song;
@@ -773,6 +774,8 @@ struct Maker {
     played: Option<Instant>,
     more: f64,
     shorts: u64,
+    /// 音を作っている間は、短い待ちを細かく
+    fine: Option<Fine>,
 }
 
 /// 弾くのをやめてから、溜める長さを戻すまで（秒）
@@ -781,7 +784,7 @@ const LIVE: f32 = 10.0;
 impl Maker {
     fn new(shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) -> Maker {
         let engine = Engine::new(bank.rate() as f64, bank.processing());
-        let mut m = Maker { shared, bank, link, song, ahead, engine, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), heard: Vec::new(), lead: None, quiet: 0.0, told: Instant::now(), played: None, more: 0.0, shorts: 0 };
+        let mut m = Maker { shared, bank, link, song, ahead, engine, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), heard: Vec::new(), lead: None, quiet: 0.0, told: Instant::now(), played: None, more: 0.0, shorts: 0, fine: None };
         m.refresh();
         m.relink();
         m
@@ -1056,6 +1059,9 @@ impl Maker {
         let (want, have) = (self.link.want(), self.link.waiting());
         // 止まっていて、しばらく静かなら作らない（プラグインの画面が開いていれば、画面の鍵盤や試しの音が鳴るように、続ける）
         let rest = self.quiet > 3.0 && self.heard.is_empty() && !self.bank.rack().is_some_and(|r| r.any_open());
+        if rest != self.fine.is_none() {
+            self.fine = (!rest).then(Fine::new);
+        }
         self.link.live.store(!rest && self.played.is_some_and(|t| t.elapsed().as_secs_f32() < LIVE), Relaxed);
         if have < want.max(STEP as u64) && !rest {
             self.make();
