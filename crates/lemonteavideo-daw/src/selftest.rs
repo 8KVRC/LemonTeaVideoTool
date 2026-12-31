@@ -701,6 +701,8 @@ impl Test {
                 app.midi.open();
                 app.cx.doc.track = app.cx.doc.song().tracks.iter().find(|t| matches!(t.source, lemonteavideo_song::model::Source::Synth { .. })).map(|t| t.id.clone());
                 app.cx.seek(TICKS as f64 * 32.0);
+                // （録る先のトラックの見出しと、録っている所が見えるように）
+                app.cx.view.top = 0.0;
                 app.rec.lead.bars = 0;
                 self.next();
             }

@@ -14,6 +14,7 @@ use lemonteavideo_song::model::{Stretch, Track, TrackKind};
 use lemonteavideo_media::midi::What;
 use lemonteavideo_song::slicer::{After, FIRST, FULL, LOUD, Long, SECS, Slice, Slicer};
 use lemonteavideo_song::{Media, Op, Song, theory};
+use lemonteavideo_sound::event::Kind;
 use lemonteavideo_sound::pcm::Pcm;
 use lemonteavideo_sound::slicer;
 use lemonteavideo_ui::icons::{self, Icon};
@@ -165,6 +166,8 @@ pub struct Look {
     heard: Option<Heard>,
     cutting: Option<Cutting>,
     ring: Option<Ring>,
+    /// MIDI キーボードで弾いた音（トラックと番号。新しい順。「止める」で止める）
+    struck: Vec<(String, u32)>,
     /// 聞いている素材
     hearing: Option<String>,
     screen: Screen,
@@ -475,6 +478,10 @@ impl Look {
     fn hush(&mut self, cx: &mut Cx) {
         cx.player.listen(None);
         self.hearing = None;
+        // MIDI キーボードで弾いた、最後まで鳴る長いスライスも
+        for (t, note) in self.struck.drain(..) {
+            cx.player.send(&t, Kind::Hush(Some(note)));
+        }
         if let Some(r) = self.ring.take() {
             cx.quiet(&r.track, r.key);
             cx.view.touch.take_if(|t| t.0 == r.track && t.1 == r.key);
@@ -494,11 +501,13 @@ impl Look {
     /// MIDI キーボードで弾いたスライスも、パッドを押したときと同じように見せる
     fn played(&mut self, cx: &Cx, p: &Slicer) {
         for e in &cx.view.midi.fresh {
-            let Some((track, _)) = e.to.as_ref().filter(|t| Some(&t.0) == self.track.as_ref()) else { continue };
+            let Some((track, note)) = e.to.as_ref().filter(|t| Some(&t.0) == self.track.as_ref()) else { continue };
             let age = Duration::from_secs_f64(crate::midi_in::since(e.at).clamp(0.0, 1.0));
             match e.what {
                 What::On { key, .. } => {
                     let Some(s) = p.at(key).next() else { continue };
+                    self.struck.truncate(31);
+                    self.struck.insert(0, (track.clone(), *note));
                     self.ring = Some(Ring { id: s.id, track: track.clone(), key, at: Instant::now() - age, secs: p.runs(s, key, 3600.0) });
                 }
                 What::Off { key } if !p.whole => {

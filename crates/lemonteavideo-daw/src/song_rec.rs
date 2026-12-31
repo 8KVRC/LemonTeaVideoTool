@@ -42,6 +42,8 @@ pub struct Lead {
 pub struct RecView {
     /// 録音する先のトラック
     pub target: Option<String>,
+    /// ● で、MIDI キーボードで弾いて録る先（弾いて録れるときだけ。このときは `target` より、こちら）
+    pub hand: Option<String>,
     pub live: Option<Live>,
     /// つながっているマイク（調べ終わるまで None）
     pub mics: Option<Mics>,
@@ -515,7 +517,7 @@ impl SongRec {
             self.gear.meters(ui);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                go = ui.add(primary_button(ui, tr!("録音を始める"))).clicked();
+                go = ui.add_enabled(cx.view.rec.live.is_none(), primary_button(ui, tr!("録音を始める"))).clicked();
                 let t = match &to {
                     Some(t) => tf!("「{}」に録ります", t.name),
                     None => tr!("新しいトラックに録ります").to_string(),
@@ -786,14 +788,18 @@ pub fn paint(ui: &egui::Ui, l: &Live, now: f64, body: Rect, row: Option<(f32, f3
 
 /// トラックの見出しの、録音する先のしるし
 pub fn target(ui: &mut egui::Ui, cx: &mut Cx, t: &Track) {
-    if t.kind != TrackKind::Audio {
+    let hand = cx.view.rec.hand.as_deref() == Some(&t.id);
+    if t.kind != TrackKind::Audio && !hand {
         return;
     }
-    let on = cx.view.rec.target.as_deref() == Some(&t.id);
+    // 赤い ● は、今 ● を押すと録る先（1 つだけ）
+    let on = hand || cx.view.rec.hand.is_none() && cx.view.rec.target.as_deref() == Some(&t.id);
     let (rect, r) = ui.allocate_exact_size(vec2(20.0, 18.0), egui::Sense::click());
     crate::parts::paint_toggle(ui, rect, "", on, RED, &r);
     icons::paint_at(ui.painter(), rect.center(), 11.0, Icon::Record, if on { Color32::WHITE } else { Pal::of(ui).gray(190) });
-    if r.on_hover_text(tr!("録音する先にする")).clicked() && cx.view.rec.live.is_none() {
+    if hand {
+        r.on_hover_text(tr!("MIDI キーボードで弾いたものを、ここに録ります"));
+    } else if r.on_hover_text(tr!("録音する先にする")).clicked() && cx.view.rec.live.is_none() {
         if on { cx.view.rec.target = None } else { arm(cx, &t.id) }
     }
 }

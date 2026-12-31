@@ -140,7 +140,7 @@ impl Prefs {
                     None => _ = ui.label(RichText::new(player.sounding().unwrap_or_else(|| tr!("音の出る機器がありません").into())).small().weak()),
                 });
                 ui.end_row();
-                ui.label(tr!("先に作って溜める長さ")).on_hover_text(tr!("長いほど途切れにくく、短いほど、弾いてから聞こえるまでが早くなります"));
+                ui.label(tr!("先に作って溜める長さ")).on_hover_text(tr!("長いほど途切れにくく、短いほど、弾いてから聞こえるまでが早くなります。MIDI キーボードで弾いている間は、自動で短くします"));
                 ui.horizontal(|ui| {
                     for a in Ahead::ALL {
                         if ui.radio(self.ahead == a, format!("{} ({} ms)", a.label(), a.ms())).clicked() {
@@ -153,7 +153,7 @@ impl Prefs {
                 ui.end_row();
                 ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。録音のボタンで、弾いたとおりに音符にできます")));
                 ui.vertical(|ui| {
-                    if let Some(s) = lemonteavideo_ui::midi::settings(ui, &midi.devices(), &midi.set, true) {
+                    if let Some(s) = lemonteavideo_ui::midi::settings(ui, &midi.devices(), &midi.settings(), true) {
                         midi.change(s);
                     }
                 });

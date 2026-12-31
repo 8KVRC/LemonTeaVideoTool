@@ -519,7 +519,7 @@ impl Cx {
             self.sent.1 = None;
         }
         // 録っている間は、くり返しの範囲も、入れるかも、始めたときのまま
-        if let Some(c) = self.view.rec.live.as_ref().filter(|l| l.mask).map(|l| l.cycle) {
+        if let Some(c) = self.view.rec.live.as_ref().map(|l| l.cycle) {
             self.view.cycle_on = c.is_some();
             self.view.cycle = c.or(self.view.cycle);
         }
@@ -588,9 +588,9 @@ impl Cx {
         self.view.cursor
     }
 
-    /// 録っている間か（曲を動かすと、録った歌の位置が分からなくなる）
+    /// 録っている間か（曲を動かすと、録った歌・弾いた音の位置が分からなくなる）
     pub fn taping(&self) -> bool {
-        self.view.rec.live.as_ref().is_some_and(|l| l.mask)
+        self.view.rec.live.is_some()
     }
 
     pub fn play(&mut self, on: bool) {

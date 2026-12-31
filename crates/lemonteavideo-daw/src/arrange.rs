@@ -1253,7 +1253,7 @@ fn track_head(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, i: usize, r: Rec
     // 名前
     let y = r.top() + 12.0;
     icons::paint_at(&p, pos2(r.left() + 18.0, y), 14.0, kind_icon(&t), pal.gray(200));
-    let wide = if t.kind == TrackKind::Audio { 93.0 } else { 70.0 };
+    let wide = if t.kind == TrackKind::Audio || cx.view.rec.hand.as_deref() == Some(&t.id) { 93.0 } else { 70.0 };
     let name = Rect::from_min_max(pos2(r.left() + 30.0, y - 9.0), pos2(r.right() - wide - 10.0, y + 9.0));
     text_in(&p, name, if t.name.is_empty() { crate::doc::kind_name(t.kind) } else { &t.name }, 12.5, pal.text());
     let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(r.right() - wide - 4.0, y - 9.0), vec2(wide, 18.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));

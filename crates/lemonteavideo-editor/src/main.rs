@@ -2402,12 +2402,16 @@ impl App {
         if !self.show_prefs {
             self.midi.close();
         }
-        let free = !self.show_prefs && !self.draw.is_open() && !self.asking(ctx);
-        for (t, at) in self.midi.tick(ctx, free) {
+        let free = !dialog_win::in_use(ctx) && !self.draw.is_open() && !self.asking(ctx);
+        let playing = self.doc.as_ref().is_some_and(|d| d.playing);
+        for (t, ago) in self.midi.tick(ctx, free, playing) {
             let Some(doc) = self.doc.as_mut() else { continue };
-            if let Some(m) = self.midi.play(doc, t, at) {
+            if let Some(m) = self.midi.play(doc, t, ago) {
                 self.message = m;
             }
+        }
+        if let Some(m) = self.midi.window(ctx) {
+            self.message = m;
         }
         self.multicam.keys = self.midi.names(self.multicam.angle_count());
     }
@@ -8478,11 +8482,22 @@ impl App {
                     doc.seek(1.0);
                     at.stage = 1;
                 }
+                // 初めて押すと、使うかを聞く
                 1 if el > 1.5 => {
+                    send(PADS, [0x99, 36, 100]);
+                    at.stage = 10;
+                }
+                10 if el > 0.5 => {
+                    let out = at.out.with_file_name(format!("{}_ask.png", at.out.file_stem().unwrap_or_default().to_string_lossy()));
+                    ctx.request_screenshot(move |img| save_png(&out, &img));
+                    at.stage = 11;
+                }
+                11 if el > 0.5 => {
+                    println!("autotest: [MIDI] 使うと答える: {:?}", self.midi.answer(true));
                     doc.set_playing(true);
                     at.stage = 2;
                 }
-                // パッドの 1 番目 (アングル 1 になる)・3 番目・2 番目。押した時の再生位置を覚えておく
+                // パッドの 1 番目 (アングル 1)・3 番目・2 番目。押した時の再生位置を覚えておく
                 k @ 2..=4 if el > 0.7 => {
                     at.memo.push(doc.position());
                     println!("autotest: [MIDI] パッドを押す {}", send(PADS, [0x99, [36, 38, 37][k as usize - 2], 100]));

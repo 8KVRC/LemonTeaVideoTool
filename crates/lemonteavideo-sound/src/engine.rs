@@ -8,7 +8,7 @@
 //! - ファイルを読む・プラグインを作るなど、時間のかかることは `Parts` の側で済ませておく（まだなら、その音は出ないまま進む）
 
 use crate::Float;
-use crate::event::{Event, Instrument, Kind};
+use crate::event::{Event, HAND, Instrument, Kind};
 use crate::ftz::Flush;
 use crate::fx::{Ctx, Effect, Param, Smooth, db, pole};
 use crate::pcm::Pcm;
@@ -486,7 +486,10 @@ struct Node<S> {
     events: Vec<(i64, Kind)>,
     spans: Vec<Span>,
     next: usize,
+    /// 鳴らしている音（番号と鍵。離していないもの）
     held: Vec<(u32, u8)>,
+    /// 手で鳴らした、離しても最後まで鳴るかもしれない音（スライサーだけ）
+    rang: Vec<u32>,
     /// 次のブロックの頭で送るもの
     now: Vec<Kind>,
     /// 途中から鳴らす、曲の音符（`now` のあとに送る）
@@ -507,7 +510,7 @@ struct Node<S> {
 
 impl<S: Float> Node<S> {
     fn new(t: &Arc<Track>) -> Node<S> {
-        Node { track: t.clone(), inst: None, made: None, events: Vec::new(), spans: Vec::new(), next: 0, held: Vec::new(), now: Vec::new(), begin: Vec::new(), sent: Vec::new(), list: Vec::new(), parts: Vec::new(), ara: None, strip: Strip::new(&t.id), edges: Vec::new(), lag_in: 0, lag_out: 0, level: 0 }
+        Node { track: t.clone(), inst: None, made: None, events: Vec::new(), spans: Vec::new(), next: 0, held: Vec::new(), rang: Vec::new(), now: Vec::new(), begin: Vec::new(), sent: Vec::new(), list: Vec::new(), parts: Vec::new(), ara: None, strip: Strip::new(&t.id), edges: Vec::new(), lag_in: 0, lag_out: 0, level: 0 }
     }
 
     /// 音源とその前の遅れ
@@ -520,11 +523,11 @@ impl<S: Float> Node<S> {
         self.inst.as_ref().map_or(0, |i| i.latency()) + self.ara.as_ref().map_or(0, |a| a.lag().1)
     }
 
-    /// 鳴っている音を止める（ペダルで残る音も）
+    /// 曲の音を止める（ペダルで残る音も）。手で鳴らしている音は、そのまま
     fn release(&mut self) {
         self.begin.clear();
-        let held = std::mem::take(&mut self.held);
-        self.now.extend(held.into_iter().map(|(note, key)| Kind::Off { note, key }));
+        let now = &mut self.now;
+        self.held.retain(|&(note, key)| note >= HAND || { now.push(Kind::Off { note, key }); false });
         // 最後まで鳴らす長いスライスが、止めたあとも鳴り続けないように
         if self.track.slicer().is_some() {
             self.now.push(Kind::Hush(None));
@@ -533,6 +536,12 @@ impl<S: Float> Node<S> {
             self.sent.swap_remove(i);
             self.now.push(Kind::Rest(PEDAL));
         }
+    }
+
+    /// 手で鳴らして、もう離した音を止める（最後まで鳴る長いスライス）
+    fn hush_hand(&mut self) {
+        let (held, now) = (&self.held, &mut self.now);
+        self.rang.retain(|n| held.iter().any(|h| h.0 == *n) || { now.push(Kind::Hush(Some(*n))); false });
     }
 
     /// 効き続ける値を、`next` の手前のものにそろえる。そこまでに送る所のないものは、はじめの値に戻す
@@ -599,7 +608,13 @@ impl<S: Float> Node<S> {
         }
         for e in &self.list {
             match e.kind {
-                Kind::On { note, key, .. } => self.held.push((note, key)),
+                Kind::On { note, key, .. } => {
+                    self.held.push((note, key));
+                    if note >= HAND && self.track.slicer().is_some() {
+                        self.rang.truncate(63);
+                        self.rang.insert(0, note);
+                    }
+                }
                 Kind::Off { note, key } => self.held.retain(|h| *h != (note, key)),
                 _ => {}
             }
@@ -876,6 +891,7 @@ impl<S: Float> Core<S> {
                 // 音源が変わった: 新しいものができるまで、前のものは止める
                 (n.inst, n.made) = (None, None);
                 n.held.clear();
+                n.rang.clear();
                 n.sent.clear();
                 if let Some(i) = parts.instrument(t, self.rate) {
                     (n.inst, n.made) = (Some(i), Some(t.source.clone()));
@@ -894,7 +910,7 @@ impl<S: Float> Core<S> {
                         // なくなった・短くなった・高さの変わった音を止める
                         let alive = |end: fn(&Span) -> i64| -> HashSet<(u32, u8)> { n.spans.iter().filter(|s| s.from < self.pos && self.pos <= end(s)).map(|s| (s.note, s.key)).collect() };
                         let (held, heard) = (alive(|s| s.off), alive(|s| s.to));
-                        n.now.extend(n.held.iter().filter(|h| !held.contains(h)).map(|(note, key)| Kind::Off { note: *note, key: *key }));
+                        n.now.extend(n.held.iter().filter(|h| h.0 < HAND && !held.contains(h)).map(|(note, key)| Kind::Off { note: *note, key: *key }));
                         n.begin.retain(|k| matches!(k, Kind::On { note, key, .. } | Kind::Off { note, key } if heard.contains(&(*note, *key))));
                         n.settle();
                     }
@@ -1003,7 +1019,7 @@ impl<S: Float> Core<S> {
         self.cycle = c.filter(|c| c.1 > c.0);
     }
 
-    /// 移る。鳴っている音は止める
+    /// 移る。鳴っている曲の音は止める
     pub fn seek(&mut self, pos: i64) {
         self.pos = pos;
         for n in &mut self.nodes {
@@ -1020,7 +1036,12 @@ impl<S: Float> Core<S> {
         }
         self.playing = on;
         for n in &mut self.nodes {
-            if on { n.start(self.pos, self.rate) } else { n.release() }
+            if on {
+                n.start(self.pos, self.rate);
+            } else {
+                n.release();
+                n.hush_hand();
+            }
         }
     }
 
@@ -1028,6 +1049,7 @@ impl<S: Float> Core<S> {
     pub fn reset(&mut self) {
         for n in &mut self.nodes {
             n.held.clear();
+            n.rang.clear();
             n.now.clear();
             n.begin.clear();
             n.sent.clear();
@@ -1061,7 +1083,15 @@ impl<S: Float> Core<S> {
                 }
                 Kind::On { note, key, vel, cents: cents + if n.track.is_drums() { 0.0 } else { self.tune }, long, past }
             }
-            k => k,
+            // 手で動かした値をやめる: 曲で決まっている値があれば、それに
+            Kind::Rest(id) => n.sent.iter().find(|s| s.0 == id).map_or(k, |s| s.1),
+            k => {
+                // 止まっている間に動かした値は、上の片付けで戻さない
+                if let Some(id) = k.control().filter(|_| !self.playing) {
+                    n.sent.retain(|s| s.0 != id);
+                }
+                k
+            }
         };
         n.now.push(k);
     }
@@ -1273,7 +1303,7 @@ fn events(t: &Track, map: &TimeMap, rate: f64, tune: f32) -> (Vec<(i64, Kind)>, 
         for (a, len, x) in n.played() {
             let (from, to) = (at(c.at + a), at(c.at + a + len));
             // 編集しても、同じ音符は同じ番号（鳴っている音を止められるように）
-            let note = head ^ x.id.wrapping_mul(0x9e37_79b1) ^ (a.div_euclid(n.cycle.unwrap_or(i64::MAX).max(1)) as u32).wrapping_mul(0x85eb_ca77);
+            let note = (head ^ x.id.wrapping_mul(0x9e37_79b1) ^ (a.div_euclid(n.cycle.unwrap_or(i64::MAX).max(1)) as u32).wrapping_mul(0x85eb_ca77)) & (HAND - 1);
             let to = to.max(from + 1);
             let (vel, cents) = (x.vel as f32 / 127.0, x.cents + tune);
             let long = (to - from) as f64 / rate;
@@ -1633,8 +1663,34 @@ pub(crate) mod tests {
         play(&mut x, 0.1);
         assert_eq!(x.pos(), p, "止まっている間は進まない");
         // 鍵盤から
-        x.send(&id[0], Kind::press(1, 77, 1.0));
+        x.send(&id[0], Kind::press(HAND + 1, 77, 1.0));
         assert_eq!(at(&play(&mut x, 0.1)[0], 0.05), 0.77);
+    }
+
+    /// 弾いて録るときのように、流しながら手で鳴らしている音は、曲を直しても、くり返しで戻っても、移っても切れない
+    #[test]
+    fn played_keys_outlive_edits_and_loops() {
+        let (mut e, id) = song(vec![track("0", &[(0.0, 0.2, 10)])]);
+        let clip = e.song().tracks[0].clips[0].id.clone();
+        let mut x = engine(&e);
+        x.set_cycle(Some((0, 24000)));
+        let (a, b) = (HAND + 5, HAND + 6);
+        x.send(&id[0], Kind::press(a, 40, 1.0));
+        x.send(&id[0], Kind::press(b, 20, 1.0));
+        assert!((at(&play(&mut x, 0.3)[0], 0.25) - 0.6).abs() < 1e-9);
+        // 1 つ離して、それが音符になる
+        x.send(&id[0], Kind::Off { note: b, key: 20 });
+        e.apply(Op::EditNotes { clip, add: vec![Note { id: 9, ..Note::new(0, TICKS / 4, 20, 127) }], set: vec![], remove: vec![] }).unwrap();
+        x.set_song(e.song(), &Test);
+        assert!((at(&play(&mut x, 0.1)[0], 0.05) - 0.4).abs() < 1e-9);
+        // 頭に戻っても（0.05 秒は、曲の音も一緒に）
+        let v = play(&mut x, 0.4);
+        assert!((at(&v[0], 0.15) - 0.7).abs() < 1e-9 && (at(&v[0], 0.38) - 0.4).abs() < 1e-9, "{} {}", at(&v[0], 0.15), at(&v[0], 0.38));
+        x.seek(12000);
+        x.play(false);
+        assert!((at(&play(&mut x, 0.1)[0], 0.05) - 0.4).abs() < 1e-9);
+        x.send(&id[0], Kind::Off { note: a, key: 40 });
+        assert_eq!(at(&play(&mut x, 0.1)[0], 0.05), 0.0);
     }
 
     /// 途中から鳴らしても、音は 1 つずつ。鳴っている間に高さを変えた音も、止まる

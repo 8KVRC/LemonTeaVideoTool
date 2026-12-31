@@ -89,6 +89,16 @@ impl Play {
     }
 }
 
+/// 曲の場面と弾いた場面（始まった時刻は 3 つ目）の、新しい方。始まりがほとんど同じなら、弾いた音がそのまま音符になったものなので、弾いた方を出し続ける
+/// （毎フレーム入れ替わると、左右の向きや時刻がちらつく）
+fn newer(song: Option<(Shot, f64, i64)>, live: Option<(Shot, f64, i64)>) -> Option<(Shot, f64, i64)> {
+    const SAME: i64 = 500_000;
+    match (song, live) {
+        (Some(s), Some(l)) => Some(if s.2 > l.2 + SAME { s } else { l }),
+        (s, l) => s.or(l),
+    }
+}
+
 /// 場面 `s` の、曲の `t` 秒での、素材の時刻
 fn source(s: &Shot, t: f64) -> f64 {
     let once = s.secs / s.speed;
@@ -290,7 +300,7 @@ impl Film {
                 }
                 let song = reel.and_then(|r| now(r, t)).map(|s| (s.clone(), t, if playing { ticks() - ((t - s.start) * 1e7) as i64 } else { self.moved }));
                 let live = play.and_then(|p| p.now(late).map(|(s, t)| (s, t, p.at)));
-                Some((x.id.as_str(), [song, live].into_iter().flatten().max_by_key(|s| s.2)))
+                Some((x.id.as_str(), newer(song, live)))
             })
             .collect();
         // 画面の形は、はじめの素材に合わせる
@@ -402,6 +412,18 @@ mod tests {
         assert!(f.plays[0].now(0.0).is_some());
         f.hear(&song, &[played(1.1, What::On { key: 37, vel: 90 }, 5), played(1.0, What::Off { key: 37 }, 5)]);
         assert!(f.plays[0].now(0.0).is_none());
+    }
+
+    /// 弾いた音が音符になっても、同じ場面のまま。新しい音が始まったら、そちらへ
+    #[test]
+    fn a_recorded_note_keeps_its_picture() {
+        let shot = |note: u32| Shot { clip: "c".into(), note, round: 0, slice: 1, media: "m".into(), start: 0.0, stop: 1.0, end: 2.0, from: 3.0, secs: 1.0, speed: 1.0, reverse: false, repeat: false, flip: note == 2 };
+        let of = |song: Option<i64>, live: Option<i64>| newer(song.map(|a| (shot(1), 0.0, a)), live.map(|a| (shot(2), 0.0, a))).map(|s| s.0.note);
+        for d in [-9_000, 0, 9_000] {
+            assert_eq!(of(Some(10_000_000 + d), Some(10_000_000)), Some(2));
+        }
+        assert_eq!((of(Some(20_000_000), Some(10_000_000)), of(Some(10_000_000), Some(20_000_000))), (Some(1), Some(2)));
+        assert_eq!((of(Some(1), None), of(None, Some(1)), of(None, None)), (Some(1), Some(2), None));
     }
 
     #[test]

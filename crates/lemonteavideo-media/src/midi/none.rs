@@ -12,4 +12,8 @@ impl Port {
     pub fn open(_: &str, _: Sink) -> Result<Port, String> {
         Err(tr!("この OS では、まだ使えません").into())
     }
+
+    pub fn alive(&self) -> bool {
+        false
+    }
 }

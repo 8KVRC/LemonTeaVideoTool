@@ -1,6 +1,6 @@
 //! 試験用の、偽の機器。つなぐ・抜く・送るを、試験や自己テストから決める
 
-use super::{Sink, lock};
+use super::{Open, Sink, lock};
 use crate::clock::ticks as now;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -31,10 +31,18 @@ pub fn list() -> Vec<String> {
     lock(&ALL).iter().map(|a| a.0.clone()).collect()
 }
 
-pub fn open(id: &str, to: &Sink) -> Option<Arc<Sink>> {
+pub struct Port(String, Arc<Sink>);
+
+impl Open for Port {
+    fn alive(&self) -> bool {
+        lock(&ALL).iter().any(|a| a.0 == self.0 && a.1.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.1))))
+    }
+}
+
+pub fn open(id: &str, to: &Sink) -> Option<Port> {
     let mut all = lock(&ALL);
     let a = all.iter_mut().find(|a| a.0 == id)?;
     let s = Arc::new(to.clone());
     a.1.push(Arc::downgrade(&s));
-    Some(s)
+    Some(Port(id.into(), s))
 }

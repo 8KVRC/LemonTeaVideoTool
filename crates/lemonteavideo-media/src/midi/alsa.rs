@@ -5,7 +5,7 @@
 use super::{Sink, number};
 use crate::clock::ticks as now;
 use alsa::Direction;
-use alsa::seq::{Addr, ClientIter, EvCtrl, EvNote, EventType, PortCap, PortIter, PortSubscribe, PortType, Seq};
+use alsa::seq::{Addr, ClientIter, EvCtrl, EvNote, EventType, PortCap, PortIter, PortSubscribe, PortSubscribeIter, PortType, QuerySubsType, Seq};
 use std::cell::OnceCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -56,6 +56,8 @@ pub fn list() -> Vec<String> {
 
 pub struct Port {
     quit: Arc<AtomicBool>,
+    /// 相手の口と、まだつながっているか（抜くと、カーネルがつなぎを消す）
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -69,19 +71,30 @@ impl Port {
         let port = seq.create_simple_port(c"in", PortCap::WRITE | PortCap::NO_EXPORT, PortType::MIDI_GENERIC | PortType::APPLICATION).map_err(why)?;
         let s = PortSubscribe::empty().map_err(why)?;
         s.set_sender(ports[at].0);
-        s.set_dest(Addr { client: seq.client_id().map_err(why)?, port });
+        let me = Addr { client: seq.client_id().map_err(why)?, port };
+        s.set_dest(me);
         seq.subscribe_port(&s).map_err(why)?;
-        let quit = Arc::new(AtomicBool::new(false));
-        let q = quit.clone();
-        let thread = std::thread::Builder::new().name("midi".into()).spawn(move || run(&seq, &q, &to)).map_err(|e| e.to_string())?;
-        Ok(Port { quit, thread: Some(thread) })
+        let (quit, alive) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (q, a) = (quit.clone(), alive.clone());
+        let thread = std::thread::Builder::new().name("midi".into()).spawn(move || run(&seq, me, &q, &a, &to)).map_err(|e| e.to_string())?;
+        Ok(Port { quit, alive, thread: Some(thread) })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.alive.load(Relaxed)
     }
 }
 
-fn run(seq: &Seq, quit: &AtomicBool, to: &Sink) {
+fn run(seq: &Seq, me: Addr, quit: &AtomicBool, alive: &AtomicBool, to: &Sink) {
+    let mut seen = std::time::Instant::now();
     while !quit.load(Relaxed) {
+        // （シグナルで途切れることもあるので、だめでも続ける）
         if alsa::poll::poll_all(&[&(seq, Some(Direction::Capture))], 200).is_err() {
-            return;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if seen.elapsed().as_millis() > 500 {
+            seen = std::time::Instant::now();
+            alive.store(PortSubscribeIter::new(seq, me, QuerySubsType::WRITE).next().is_some(), Relaxed);
         }
         let mut from = seq.input();
         while let Ok(e) = from.event_input() {

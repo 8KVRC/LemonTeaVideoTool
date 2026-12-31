@@ -6,7 +6,7 @@
 use super::{Sink, number, split};
 use crate::clock::ticks as now;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 type Ref = u32;
 type Status = i32;
@@ -111,20 +111,21 @@ pub fn list() -> Vec<String> {
     number(sources().into_iter().map(|s| s.1).collect())
 }
 
+/// 届け先。口を片付けたときに、`read` が動いている途中のことがあるので、入れ物（数十バイト）は放さずに、中身だけを空にする
+type Slot = Mutex<Option<Sink>>;
+
 pub struct Port {
     port: Ref,
     source: Ref,
-    to: *mut Sink,
+    to: &'static Slot,
 }
-
-// SAFETY: CoreMIDI の関数は、どのスレッドから呼んでもよい
-unsafe impl Send for Port {}
 
 extern "C" fn read(list: *const PacketList, to: *mut c_void, _: *mut c_void) {
     let at = now();
-    // SAFETY: list は、呼ばれている間だけ生きている。to は、口を片付けるまで `Port` が持っている
+    // SAFETY: list は、呼ばれている間だけ生きている。to の入れ物は、放さない
     unsafe {
-        let to = &*(to as *const Sink);
+        let to = (*(to as *const Slot)).lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(to) = &*to else { return };
         let mut p = &raw const (*list).first;
         for _ in 0..(&raw const (*list).count).read_unaligned() {
             let n = (&raw const (*p).length).read_unaligned() as usize;
@@ -141,11 +142,12 @@ impl Port {
     pub fn open(id: &str, to: Sink) -> Result<Port, String> {
         let all = sources();
         let at = number(all.iter().map(|s| s.1.clone()).collect()).iter().position(|n| n == id).ok_or(tr!("つながっていません"))?;
-        let mut p = Port { port: 0, source: all[at].0, to: Box::into_raw(Box::new(to)) };
+        let mut p = Port { port: 0, source: all[at].0, to: Box::leak(Box::new(Mutex::new(Some(to)))) };
         let fail = |r: Status| tf!("開けませんでした (番号 {r})");
-        // SAFETY: `to` は、口を片付けるまで生きている
+        // SAFETY: `to` の入れ物は、放さない
         unsafe {
-            let r = named(c"in", |n| MIDIInputPortCreate(client().unwrap_or(0), n, read, p.to.cast(), &mut p.port));
+            let me = p.to as *const Slot as *mut c_void;
+            let r = named(c"in", |n| MIDIInputPortCreate(client().unwrap_or(0), n, read, me, &mut p.port));
             if r != 0 {
                 p.port = 0;
                 return Err(fail(r));
@@ -156,18 +158,23 @@ impl Port {
             }
         }
     }
+
+    pub fn alive(&self) -> bool {
+        // SAFETY: 番号は数の中
+        unsafe { (0..MIDIGetNumberOfSources()).any(|i| MIDIGetSource(i) == self.source) }
+    }
 }
 
 impl Drop for Port {
     fn drop(&mut self) {
-        // SAFETY: 口を片付けたあとは、`read` は呼ばれない
-        unsafe {
-            if self.port != 0 {
+        if self.port != 0 {
+            // SAFETY: 自分で作った口
+            unsafe {
                 MIDIPortDisconnectSource(self.port, self.source);
                 MIDIPortDispose(self.port);
             }
-            drop(Box::from_raw(self.to));
         }
+        *self.to.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 

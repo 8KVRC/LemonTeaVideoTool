@@ -75,6 +75,12 @@ pub fn focus(ctx: &egui::Context, key: &'static str) {
     ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of(("ltv-dialog", key)), egui::ViewportCommand::Focus);
 }
 
+/// ダイアログの窓（環境設定・書き出しなど）を使っているか。キーボードのキーと同じように、MIDI の鍵も、後ろのタイムラインには効かせない
+pub fn in_use(ctx: &egui::Context) -> bool {
+    let keys: Vec<&str> = LIVE.lock().unwrap().iter().flat_map(|l| l.keys().copied()).collect();
+    ctx.input(|i| keys.iter().any(|k| i.raw.viewports.get(&egui::ViewportId::from_hash_of(("ltv-dialog", *k))).is_some_and(|v| v.focused == Some(true))))
+}
+
 /// 大きさ `size` の窓をメインの窓の中央に出すときの左上
 pub fn main_center(ctx: &egui::Context, size: [f32; 2]) -> Option<[f32; 2]> {
     let main = ctx.input_for(egui::ViewportId::ROOT, |i| i.viewport().outer_rect)?;

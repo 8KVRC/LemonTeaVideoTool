@@ -5,7 +5,8 @@
 //! 使うのは、音声編集（弾いて鳴らす・録る）と、動画編集（アングルの切り替えなど）。どの機器を使うかは、どちらでも共通の設定（`Settings`）。
 //!
 //! OS に頼る所は、`midi/` の下のファイルに 1 つずつ: Windows は WinMM（`winmm.rs`）、Linux は ALSA のシーケンサー（`alsa.rs`）、macOS は CoreMIDI（`coremidi.rs`）。
-//! どれも `list`（つながっている機器）と `Port::open`（開く。落とすと閉じる）だけを持ち、見回りのスレッド（`watch`）から呼ばれる。
+//! どれも `list`（つながっている機器）・`Port::open`（開く。落とすと閉じる）・`Port::alive`（開いたあとに、一度も外れていないか）だけを持ち、
+//! 見回りのスレッド（`watch`）から呼ばれる。
 
 use crate::clock::ticks as now;
 use crate::ffmpeg_exe::{read_setting, write_setting};
@@ -124,8 +125,21 @@ impl Settings {
         json!({"off": self.off, "touch": self.touch.id()})
     }
 
-    pub fn save(&self) {
-        write_setting(Self::KEY, self.to_json());
+    /// `old` から変えた所だけを、設定ファイルに重ねて書く（もう片方のアプリで変えたものを、上書きしない）。書いたものを返す
+    fn save(self, old: &Settings) -> Settings {
+        let now = Settings::load().with(old, &self);
+        write_setting(Self::KEY, now.to_json());
+        now
+    }
+
+    /// `old` を `new` にしたのと同じ変え方をする
+    fn with(mut self, old: &Settings, new: &Settings) -> Settings {
+        old.off.difference(&new.off).for_each(|n| _ = self.off.remove(n));
+        self.off.extend(new.off.difference(&old.off).cloned());
+        if old.touch != new.touch {
+            self.touch = new.touch;
+        }
+        self
     }
 }
 
@@ -206,6 +220,8 @@ pub enum State {
 struct Shared {
     quit: AtomicBool,
     set: Mutex<Settings>,
+    /// 設定ファイルを読み書きしない（試験）
+    fixed: bool,
     list: Mutex<Vec<(String, State)>>,
     /// 見回りのスレッドを起こす
     wake: (Mutex<bool>, Condvar),
@@ -222,8 +238,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 開いている口（落とすと閉じる）
+trait Open: Send {
+    /// 開いてから、一度も外れていないか。見回りの間に抜いて差し直すと、一覧は前と同じでも、開いているものは死んでいる
+    fn alive(&self) -> bool;
+}
+
 /// 開けなかったものを、もう一度試すまで
-const AGAIN: Duration = Duration::from_secs(4);
+const AGAIN: Duration = Duration::from_secs(2);
 /// 譲ってよくなってから、機器を離すまで（窓を少し切り替えただけでは、閉じたり開いたりしない）
 const AWAY: Duration = if cfg!(test) { Duration::from_millis(40) } else { Duration::from_secs(3) };
 
@@ -231,10 +253,11 @@ const AWAY: Duration = if cfg!(test) { Duration::from_millis(40) } else { Durati
 pub struct Hub(Arc<Shared>);
 
 impl Hub {
-    /// `to` は届け先。`changed` は、機器の様子が変わったときに呼ばれる。
-    /// `away` は、今はほかのアプリに譲ってよいか。続いたら機器を離して、また要るようになったら開く（同じ機器を 1 つのアプリからしか使えない PC があるので）
-    pub fn new(set: Settings, to: Told, changed: impl Fn() + Send + 'static, away: impl Fn() -> bool + Send + 'static) -> Hub {
-        let s = Arc::new(Shared { set: Mutex::new(set), ..Default::default() });
+    /// `set` は、設定ファイルを使わないとき（試験）の設定。`to` は届け先。`changed` は、機器の様子が変わったときに呼ばれる。
+    /// `away` は、今はほかのアプリに譲ってよいか。続いたら機器を離して、また要るようになったら開く（同じ機器を 1 つのアプリからしか使えない PC があるので）。
+    /// 戻ってきたときは、設定も読み直す（もう片方のアプリの環境設定で変えたものに合わせる）
+    pub fn new(set: Option<Settings>, to: Told, changed: impl Fn() + Send + 'static, away: impl Fn() -> bool + Send + 'static) -> Hub {
+        let s = Arc::new(Shared { fixed: set.is_some(), set: Mutex::new(set.unwrap_or_else(Settings::load)), ..Default::default() });
         let shared = s.clone();
         // （開く・閉じるのに時間のかかる機器があるので、画面とは別のスレッドで）
         let _ = std::thread::Builder::new().name("midi-hub".into()).spawn(move || watch(&shared, &to, &changed, &away));
@@ -246,8 +269,14 @@ impl Hub {
         lock(&self.0.list).clone()
     }
 
-    pub fn set(&self, set: Settings) {
-        *lock(&self.0.set) = set;
+    pub fn settings(&self) -> Settings {
+        lock(&self.0.set).clone()
+    }
+
+    /// 設定を変えて、残す
+    pub fn change(&self, new: Settings) {
+        let old = self.settings();
+        *lock(&self.0.set) = if self.0.fixed { new } else { new.save(&old) };
         self.0.wake();
     }
 }
@@ -288,7 +317,7 @@ impl Held {
 struct Opened {
     id: String,
     held: Arc<Held>,
-    _port: Box<dyn Send>,
+    port: Box<dyn Open>,
 }
 
 fn watch(s: &Arc<Shared>, to: &Told, changed: &dyn Fn(), away: &dyn Fn() -> bool) {
@@ -297,8 +326,8 @@ fn watch(s: &Arc<Shared>, to: &Told, changed: &dyn Fn(), away: &dyn Fn() -> bool
     // 譲ってよくなった時刻
     let mut since: Option<Instant> = None;
     let end = |o: Opened, to: &Told| {
-        let Opened { id, held, _port } = o;
-        drop(_port);
+        let Opened { id, held, port } = o;
+        drop(port);
         held.release(|m| to(&id, m));
     };
     let sleep = |long: Duration| {
@@ -309,7 +338,11 @@ fn watch(s: &Arc<Shared>, to: &Told, changed: &dyn Fn(), away: &dyn Fn() -> bool
         *w = false;
     };
     while !s.quit.load(Relaxed) {
-        since = if away() { since.or(Some(Instant::now())) } else { None };
+        let gone = away();
+        if !gone && since.is_some() && !s.fixed {
+            *lock(&s.set) = Settings::load();
+        }
+        since = gone.then(|| since.unwrap_or_else(Instant::now));
         if since.is_some_and(|t| t.elapsed() >= AWAY) {
             open.drain(..).for_each(|o| end(o, to));
             failed.clear();
@@ -319,7 +352,7 @@ fn watch(s: &Arc<Shared>, to: &Told, changed: &dyn Fn(), away: &dyn Fn() -> bool
         let found = list();
         let off = lock(&s.set).off.clone();
         // なくなったもの・使わないと決めたもの
-        let (keep, gone): (Vec<_>, Vec<_>) = open.drain(..).partition(|o| found.contains(&o.id) && !off.contains(&o.id));
+        let (keep, gone): (Vec<_>, Vec<_>) = open.drain(..).partition(|o| found.contains(&o.id) && !off.contains(&o.id) && o.port.alive());
         open = keep;
         gone.into_iter().for_each(|o| end(o, to));
         failed.retain(|f| found.contains(&f.0) && !off.contains(&f.0));
@@ -340,7 +373,7 @@ fn watch(s: &Arc<Shared>, to: &Told, changed: &dyn Fn(), away: &dyn Fn() -> bool
                 }
             });
             match open_port(id, sink) {
-                Ok(_port) => open.push(Opened { id: id.clone(), held, _port }),
+                Ok(port) => open.push(Opened { id: id.clone(), held, port }),
                 Err(e) => failed.push((id.clone(), e, Instant::now())),
             }
         }
@@ -372,12 +405,18 @@ pub fn list() -> Vec<String> {
     v
 }
 
-fn open_port(id: &str, to: Sink) -> Result<Box<dyn Send>, String> {
+fn open_port(id: &str, to: Sink) -> Result<Box<dyn Open>, String> {
     #[cfg(debug_assertions)]
     if let Some(p) = fake::open(id, &to) {
         return Ok(Box::new(p));
     }
     os::Port::open(id, to).map(|p| Box::new(p) as _)
+}
+
+impl Open for os::Port {
+    fn alive(&self) -> bool {
+        self.alive()
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -426,6 +465,11 @@ mod tests {
         let s = Settings { off: ["Pads".to_string()].into(), touch: Touch::Heavy };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Value::Null), Settings::default());
+        // もう片方のアプリで変えた所は、そのまま
+        let of = |off: &[&str], touch| Settings { off: off.iter().map(|n| n.to_string()).collect(), touch };
+        let got = of(&["A", "B"], Touch::Light).with(&of(&["B"], Touch::Plain), &of(&["C"], Touch::Plain));
+        assert_eq!(got, of(&["A", "C"], Touch::Light));
+        assert_eq!(got.with(&of(&[], Touch::Plain), &of(&[], Touch::Fixed)), of(&["A", "C"], Touch::Fixed));
         for t in Touch::ALL {
             let v: Vec<u8> = (1..=127).map(|v| t.of(v)).collect();
             assert!(v.windows(2).all(|w| w[0] <= w[1]) && v[0] >= 1 && (t == Touch::Fixed || v[126] == 127), "{t:?}");
@@ -439,7 +483,7 @@ mod tests {
         let g = got.clone();
         let away = Arc::new(AtomicBool::new(false));
         let a = away.clone();
-        let hub = Hub::new(Settings { off: ["test-off".to_string()].into(), touch: Touch::Fixed }, Arc::new(move |d, m| if d.starts_with("test-") { lock(&g).push((d.into(), m.channel, m.what)) }), || {}, move || a.load(Relaxed));
+        let hub = Hub::new(Some(Settings { off: ["test-off".to_string()].into(), touch: Touch::Fixed }), Arc::new(move |d, m| if d.starts_with("test-") { lock(&g).push((d.into(), m.channel, m.what)) }), || {}, move || a.load(Relaxed));
         let wait = |what: &str, f: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !f() {
@@ -473,8 +517,17 @@ mod tests {
         away.store(false, Relaxed);
         wait("戻る", &|| send("test-keys", [0x80, 1, 1]));
         unplug("test-keys");
+        // 見回りの間に、抜いて差し直した
+        plug("test-keys");
+        wait("つながる", &|| send("test-keys", [0x90, 7, 1]));
+        lock(&got).clear();
+        unplug("test-keys");
+        plug("test-keys");
+        wait("差し直しても届く", &|| send("test-keys", [0x90, 8, 1]));
+        assert!(lock(&got).iter().any(|g| g.2 == What::Off { key: 7 }));
+        unplug("test-keys");
         // 使うことにすると、すぐに開く
-        hub.set(Settings::default());
+        hub.change(Settings::default());
         wait("使う", &|| state("test-off") == Some(State::On));
         unplug("test-off");
     }

@@ -99,7 +99,7 @@ impl App {
 
     fn ai_run(&mut self, tool: &str, a: &Value) -> Work {
         // 録っている間に曲を変えると、録った歌の位置が分からなくなる
-        if self.rec.busy() && !["song_guide", "song_summary", "get_song_notes", "get_voice_notes"].contains(&tool) {
+        if (self.rec.busy() || self.midi_rec.on()) && !["song_guide", "song_summary", "get_song_notes", "get_voice_notes"].contains(&tool) {
             return Work::Now(Err("利用者が録音しています。終わってから、もう一度試してください".into()));
         }
         // 窓を最小化している間は、画面の更新が止まっている: 変わった曲と設定を、鳴らす側に渡しておく

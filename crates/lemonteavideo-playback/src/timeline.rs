@@ -183,9 +183,9 @@ impl AudioInner {
         self.pos_samples() / self.sr as f64
     }
 
-    /// 画面に出す今の時刻（秒）。`position` をコールバックの間もなめらかに進めたもの（`clock`）
-    fn heard_position(&self) -> f64 {
-        self.pos_from(self.tick.smooth(self.sr)) / self.sr as f64
+    /// 画面に出す、`ago` 秒前の時刻（秒）。`position` をコールバックの間もなめらかに進めたもの（`clock`）
+    fn heard_position(&self, ago: f64) -> f64 {
+        self.pos_from(self.tick.smooth(self.sr) - ago * self.sr as f64) / self.sr as f64
     }
 
     fn set_playing(&self, playing: bool) {
@@ -331,8 +331,13 @@ impl TimelineAudio {
 
     /// 現在のタイムライン時刻（秒）。出力の遅れを引いた、いま聞こえている音の時刻（映像はこれに合わせる）
     pub fn position(&self) -> f64 {
+        self.position_ago(0.0)
+    }
+
+    /// `ago` 秒前の `position`（機器で押した時刻など）。再生を始めた所・シークした所より前にはならない
+    pub fn position_ago(&self, ago: f64) -> f64 {
         self.refresh_latency();
-        self.inner.heard_position()
+        self.inner.heard_position(ago)
     }
 
     /// 出力の遅れ（秒）

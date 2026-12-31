@@ -277,10 +277,12 @@ impl<S: Float> Instrument<S> for PlugInst {
     fn process(&mut self, events: &[Event], out: [&mut [S]; 2]) {
         self.list.clear();
         self.list.append(&mut self.left);
+        // （プラグインの音の番号は、負だと「番号なし」）
+        let id = |note: u32| (note & 0x7fff_ffff) as i32;
         for e in events {
             let what = match e.kind {
-                Kind::On { note, key, vel, cents, .. } => What::On { note: note as i32, key, vel, cents },
-                Kind::Off { note, key } => What::Off { note: note as i32, key },
+                Kind::On { note, key, vel, cents, .. } => What::On { note: id(note), key, vel, cents },
+                Kind::Off { note, key } => What::Off { note: id(note), key },
                 Kind::Cc { cc, value } => What::Cc { cc, value },
                 Kind::Bend(v) => What::Bend(v),
                 Kind::Pressure(v) => What::Pressure(v),

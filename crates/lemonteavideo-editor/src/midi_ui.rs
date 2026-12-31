@@ -1,10 +1,11 @@
 //! MIDI キーボードやパッドでの操作: マルチカメラのアングルの切り替えと、再生・マーカーなど。
 //!
-//! - アングル: 「アングル 1 の鍵」から、右隣へ順に割り当てる（`Map::angle`）。決めていなければ、マルチカメラの上で最初に押した鍵がアングル 1 になる。
-//!   数字のキーと同じ `Doc::switch_angle` で切り替えるが、切り替える所は、機器に届いた時刻から求める（画面の描き直しを待った分だけ遅れない）
+//! - アングル: 「アングル 1 の鍵」から、右隣へ順に割り当てる（`Map::keys`）。決めていなければ、マルチカメラの上で最初に鍵を押したときに、
+//!   切り替えに使うかを聞く（`MidiUi::window`。映像を見ながら、つないだピアノを弾いているだけの人の動画に、勝手にカットを入れない）。使うと答えたら、その鍵がアングル 1。
+//!   数字のキーと同じ `Doc::switch_angle` で切り替えるが、切り替える所は、機器に届いた時刻から求める（`Doc::back_by`。画面の描き直しを待った分だけ遅れない）
 //! - ほかの操作（`Act`）: 1 つずつ、鍵かボタンを決める（環境設定で「押して決める」）
 //!
-//! キーボードのキーと同じく、この窓が前に出ているときだけ効く（音声編集で弾いている間に、後ろで切り替わらないように）。
+//! キーボードのキーと同じく、この窓が前に出ているときだけ効く（音声編集で弾いている間に、後ろで切り替わらないように。環境設定などの別窓を使っている間も）。
 //!
 //! 機器の設定（使うもの）は、音声編集と共通（`lemonteavideo_media::midi::Settings`）。割り当て（`Map`）は、動画編集だけのもの。
 
@@ -20,6 +21,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 const KEY: &str = "midi_editor";
+/// これより前（秒）に押したものは、使わない（窓をしまっていた間・ファイルを選ぶ窓を出していた間など）。再生中と、止まっているとき
+const OLD: [f64; 2] = [3.0, 0.5];
 
 /// 鍵やボタンに割り当てられる操作
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +63,7 @@ impl Act {
             Act::Forward => tr!("1 秒進む"),
             Act::Marker => tr!("再生位置にマーカーを追加"),
             Act::Split => tr!("再生位置で分割"),
-            Act::Undo => tr!("元に戻す"),
+            Act::Undo => tr!("元に戻す" @ "取り消し"),
             Act::In => tr!("イン点"),
             Act::Out => tr!("アウト点"),
         }
@@ -83,7 +86,8 @@ impl Trigger {
     fn of(device: &str, m: &Message, before: &mut Before) -> Option<Trigger> {
         match m.what {
             What::On { key, .. } => Some(Trigger::Key(key)),
-            What::Cc { cc, value } => {
+            // （120 からは、音を全部止めるなどの合図）
+            What::Cc { cc: cc @ ..120, value } => {
                 let old = before.insert((device.into(), m.channel, cc), value);
                 (value >= 64 && old.is_none_or(|o| o < 64 || o == value)).then_some(Trigger::Cc(cc))
             }
@@ -97,6 +101,18 @@ impl Trigger {
             Trigger::Cc(c) => format!("CC {c}"),
         }
     }
+
+    fn json(self) -> Value {
+        match self {
+            Trigger::Key(k) => json!({"key": k}),
+            Trigger::Cc(c) => json!({"cc": c}),
+        }
+    }
+
+    fn read(v: &Value) -> Option<Trigger> {
+        let n = |name: &str| v[name].as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n < 128);
+        n("key").map(Trigger::Key).or(n("cc").map(Trigger::Cc))
+    }
 }
 
 /// 割り当て
@@ -104,8 +120,8 @@ impl Trigger {
 pub struct Map {
     /// 鍵で、マルチカメラのアングルを切り替える
     pub angles: bool,
-    /// アングル 1 の鍵（まだ決めていなければ None）
-    pub first: Option<u8>,
+    /// アングル 1 の鍵かボタン（まだ決めていなければ None）
+    pub first: Option<Trigger>,
     /// 白い鍵だけで数える
     pub white: bool,
     pub acts: Vec<(Act, Trigger)>,
@@ -127,14 +143,23 @@ impl Map {
     }
 
     fn from_json(v: &Value) -> Map {
-        let n = |v: &Value| v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n < 128);
-        let acts = Act::ALL.into_iter().filter_map(|a| Some((a, n(&v["acts"][a.id()]["key"]).map(Trigger::Key).or(n(&v["acts"][a.id()]["cc"]).map(Trigger::Cc))?))).collect();
-        Map { angles: v["angles"].as_bool().unwrap_or(true), first: n(&v["first"]), white: v["white"].as_bool().unwrap_or(false), acts }
+        let acts = Act::ALL.into_iter().filter_map(|a| Some((a, Trigger::read(&v["acts"][a.id()])?))).collect();
+        let mut m = Map { angles: v["angles"].as_bool().unwrap_or(true), first: None, white: v["white"].as_bool().unwrap_or(false), acts };
+        m.begin(Trigger::read(&v["first"]));
+        m
     }
 
     fn to_json(&self) -> Value {
-        let acts: BTreeMap<&str, Value> = self.acts.iter().map(|(a, t)| (a.id(), match t { Trigger::Key(k) => json!({"key": k}), Trigger::Cc(c) => json!({"cc": c}) })).collect();
-        json!({"angles": self.angles, "first": self.first, "white": self.white, "acts": acts})
+        let acts: BTreeMap<&str, Value> = self.acts.iter().map(|(a, t)| (a.id(), t.json())).collect();
+        json!({"angles": self.angles, "first": self.first.map(Trigger::json), "white": self.white, "acts": acts})
+    }
+
+    /// アングル 1 の鍵を決める。白い鍵だけで数えるときの黒い鍵は、右隣の白い鍵に
+    fn begin(&mut self, first: Option<Trigger>) {
+        self.first = first.map(|t| match t {
+            Trigger::Key(k) if self.white && !is_white(k) => Trigger::Key(k + 1),
+            t => t,
+        });
     }
 
     fn act(&self, t: Trigger) -> Option<Act> {
@@ -148,14 +173,19 @@ impl Map {
     }
 
     /// アングルの鍵（アングルの順）
-    fn keys(&self) -> impl Iterator<Item = u8> {
-        let (first, white) = (self.first.filter(|_| self.angles).unwrap_or(128), self.white);
-        (first..128).filter(move |k| !white || is_white(*k))
+    fn keys(&self) -> impl Iterator<Item = Trigger> + use<> {
+        let (first, key) = match self.first.filter(|_| self.angles) {
+            Some(Trigger::Key(k)) => (k, true),
+            Some(Trigger::Cc(c)) => (c, false),
+            None => (128, true),
+        };
+        let white = self.white && key;
+        (first..128).filter(move |k| !white || is_white(*k)).map(move |k| if key { Trigger::Key(k) } else { Trigger::Cc(k) })
     }
 
-    /// 鍵 `key` のアングル（0 から）
-    fn angle(&self, key: u8) -> Option<usize> {
-        self.keys().position(|k| k == key)
+    /// `t` のアングル（0 から）
+    fn angle(&self, t: Trigger) -> Option<usize> {
+        self.keys().position(|k| k == t)
     }
 }
 
@@ -168,35 +198,40 @@ enum Learn {
 
 #[derive(Default)]
 pub struct MidiUi {
-    /// 自己テスト: 機器を開かず、保存した割り当てを読まない・書かない
+    /// 自己テスト: 機器を開かず、保存した設定と割り当てを読まない・書かない
     test: bool,
     hub: Option<Hub>,
-    set: Settings,
     pub map: Map,
     /// 押したものと、届いた時刻
     seen: Arc<Mutex<Vec<(Trigger, i64)>>>,
     learn: Option<Learn>,
+    /// 切り替えに使うかを聞いている鍵
+    ask: Option<u8>,
     /// 最後に押したもの（環境設定に出して、届いているか確かめられるように）
-    last: Option<String>,
+    last: Option<Trigger>,
+    /// 出しているマルチカメラのアングルの数
+    count: usize,
 }
 
 impl MidiUi {
     pub fn new(test: bool) -> MidiUi {
-        let (set, map) = if test { Default::default() } else { (Settings::load(), Map::load()) };
         // 音の名前の数え方（真ん中のドを C4 と呼ぶか C3 と呼ぶか）は、音声編集の設定に合わせる
         if !test && let Some(n) = read_setting("daw_middle_c").and_then(|v| v.as_i64()).filter(|n| *n == 3) {
             theory::set_middle(n as i32);
         }
-        MidiUi { test, set, map, ..Default::default() }
+        MidiUi { test, map: if test { Map::default() } else { Map::load() }, ..Default::default() }
     }
 
     /// 機器を開き始める（自己テストでは、偽の機器を使うときに）
     pub fn open(&mut self, ctx: &egui::Context) {
+        if self.hub.is_some() {
+            return;
+        }
         let (seen, a, b, c) = (self.seen.clone(), ctx.clone(), ctx.clone(), ctx.clone());
         // （自己テストの画面は、見えない所にあって、前に出ない）
         let (before, test) = (Mutex::<Before>::default(), self.test);
         self.hub = Some(Hub::new(
-            self.set.clone(),
+            test.then(Settings::default),
             Arc::new(move |device, m| {
                 if let Some(t) = Trigger::of(device, &m, &mut before.lock().unwrap()) {
                     seen.lock().unwrap().push((t, m.at));
@@ -212,40 +247,36 @@ impl MidiUi {
         self.hub.as_ref().map(Hub::devices).unwrap_or_default()
     }
 
-    /// アングルの鍵の名前（鍵で切り替えられるときだけ。タイルの名前の横に出す）
-    pub fn names(&self, count: usize) -> Vec<String> {
+    /// アングルの鍵の名前（鍵で切り替えられるときだけ。タイルの名前の横に出す）。`count` は、アングルの数
+    pub fn names(&mut self, count: usize) -> Vec<String> {
+        self.count = count;
         if self.map.first.is_none() || !self.devices().iter().any(|d| d.1 == State::On) {
             return Vec::new();
         }
         // （ほかの操作に決めた鍵では、切り替わらない）
-        self.map.keys().take(count).map(|k| if self.map.act(Trigger::Key(k)).is_none() { theory::shown(k, false) } else { String::new() }).collect()
+        self.map.keys().take(count).map(|t| if self.map.act(t).is_none() { t.label() } else { String::new() }).collect()
     }
 
-    /// 毎フレーム: 押されたものを受け取る。環境設定で鍵を決めるのを待っていれば、それに使う。`free` は、操作してよいとき（確認の画面などが出ていない）
-    pub fn tick(&mut self, ctx: &egui::Context, free: bool) -> Vec<(Trigger, i64)> {
-        if self.hub.is_none() && !self.test {
+    /// 毎フレーム: 押されたものと、押してからの秒数を受け取る。環境設定で鍵を決めるのを待っていれば、それに使う。
+    /// `free` は、操作してよいとき（確認の画面などが出ていない）
+    pub fn tick(&mut self, ctx: &egui::Context, free: bool, playing: bool) -> Vec<(Trigger, f64)> {
+        if !self.test {
             self.open(ctx);
         }
         let list = std::mem::take(&mut *self.seen.lock().unwrap());
         if list.is_empty() || !self.test && front(ctx) != Front::Me {
             return Vec::new();
         }
-        self.last = list.last().map(|l| l.0.label());
-        if let Some(l) = self.learn {
-            let hit = list.iter().find_map(|(t, _)| match (l, *t) {
-                (Learn::First, Trigger::Key(k)) => Some((Some(k), None)),
-                (Learn::First, _) => None,
-                (Learn::Act(a), t) => Some((None, Some((a, t)))),
+        let now = ticks();
+        let old = OLD[!playing as usize];
+        let list: Vec<(Trigger, f64)> = list.into_iter().map(|(t, at)| (t, ((now - at) as f64 / 1e7).max(0.0))).filter(|l| l.1 < old).collect();
+        self.last = list.last().map(|l| l.0).or(self.last);
+        if let (Some(l), Some((t, _))) = (self.learn, list.first()) {
+            self.learn = None;
+            self.change(|m| match l {
+                Learn::First => m.begin(Some(*t)),
+                Learn::Act(a) => m.set(a, Some(*t)),
             });
-            if let Some((first, act)) = hit {
-                self.learn = None;
-                self.change(|m| {
-                    m.first = first.or(m.first);
-                    if let Some((a, t)) = act {
-                        m.set(a, Some(t));
-                    }
-                });
-            }
             return Vec::new();
         }
         if free { list } else { Vec::new() }
@@ -259,53 +290,85 @@ impl MidiUi {
         }
     }
 
-    /// 使う機器の設定を変える
-    fn choose(&mut self, set: Settings) {
-        self.set = set;
-        if !self.test {
-            self.set.save();
-        }
-        if let Some(h) = &self.hub {
-            h.set(self.set.clone());
-        }
-    }
-
     /// 環境設定の「初期化」
     pub fn reset(&mut self) {
-        self.choose(Settings::default());
+        if let Some(h) = &self.hub {
+            h.change(Settings::default());
+        }
         self.change(|m| *m = Map::default());
     }
 
-    /// 押したもの `t` で、`doc` を操作する。`at` は届いた時刻。利用者への知らせを返す
-    pub fn play(&mut self, doc: &mut Doc, t: Trigger, at: i64) -> Option<String> {
-        let ago = ((ticks() - at) as f64 / 1e7).clamp(0.0, 1.0);
+    /// `ago` 秒前に押したもの `t` で、`doc` を操作する。利用者への知らせを返す
+    pub fn play(&mut self, doc: &mut Doc, t: Trigger, ago: f64) -> Option<String> {
         if let Some(a) = self.map.act(t) {
-            return act(doc, a, ago);
+            // 再生・停止と、再生位置を動かすものは、今の所から
+            return if matches!(a, Act::Play | Act::Start | Act::Back | Act::Forward) { act(doc, a) } else { doc.back_by(ago, |d| act(d, a)) };
         }
-        let Trigger::Key(k) = t else { return None };
-        if !self.map.angles || doc.multicam_clip_at(doc.position()).is_none() {
+        if self.map.first.is_none() {
+            // まだ決めていなければ、使うかを聞いてから（つまみを回しただけでは聞かない）
+            if let Trigger::Key(k) = t
+                && self.map.angles
+                && doc.multicam_clip_at(doc.position()).is_some()
+            {
+                self.ask.get_or_insert(k);
+            }
             return None;
         }
-        // まだ決めていなければ、最初に押した鍵がアングル 1
-        let first = self.map.first.is_none();
-        if first {
-            self.change(|m| m.first = Some(k));
-        }
-        let i = self.map.angle(k)?;
-        let done = doc.switch_angle_ago(i, ago).unwrap_or_else(|e| e);
-        Some(if first { tf!("押した鍵 ({}) をアングル 1 にしました。右隣へ順に、アングル 2・3… です (環境設定の「MIDI キーボード」で変えられます)", theory::shown(k, false)) } else { done })
+        let i = self.map.angle(t)?;
+        Some(doc.back_by(ago, |d| d.switch_angle(i)).unwrap_or_else(|e| e))
+    }
+
+    /// 初めて鍵を押したときの、切り替えに使うかを聞く窓。答えたときの知らせを返す
+    pub fn window(&mut self, ctx: &egui::Context) -> Option<String> {
+        let key = theory::shown(self.ask?, false);
+        let (mut yes, mut no) = (false, false);
+        egui::Window::new(tr!("MIDI キーボードで、アングルを切り替えますか?")).id(egui::Id::unique("midi-ask")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(tf!("つないだ MIDI キーボードやパッドの、{key} が押されました。鍵やパッドで、マルチカメラのアングルを切り替えられます (1〜9 のキーと同じです)。"));
+            ui.add_space(4.0);
+            ui.label(RichText::new(tf!("使うときは、{key} がアングル 1、その右隣がアングル 2、のように決まります。環境設定の「MIDI キーボード」で、いつでも変えられます")).small().weak());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                yes = ui.add(lemonteavideo_ui::theme::primary_button(ui, tr!("アングルの切り替えに使う"))).clicked();
+                no = ui.button(tr!("切り替えには使わない")).clicked();
+            });
+        });
+        if yes || no { self.answer(yes) } else { None }
+    }
+
+    /// 上の窓の答え
+    pub fn answer(&mut self, yes: bool) -> Option<String> {
+        let k = self.ask.take()?;
+        self.change(|m| {
+            m.angles = yes;
+            m.begin(yes.then_some(Trigger::Key(k)));
+        });
+        let key = self.map.first?.label();
+        Some(tf!("{key} をアングル 1 にしました。右隣へ順に、アングル 2・3… です (環境設定の「MIDI キーボード」で変えられます)"))
     }
 
     /// 環境設定の「MIDI キーボード」。変えたものは、すぐに効く
     pub fn prefs(&mut self, ui: &mut egui::Ui) {
+        if !self.test {
+            // （起動画面から環境設定を開いたとき）
+            self.open(ui.ctx());
+        }
         let note = |ui: &mut egui::Ui, t: &str| _ = ui.label(RichText::new(t).small().weak());
         ui.label(RichText::new(tr!("使う機器")).strong());
-        if let Some(s) = lemonteavideo_ui::midi::settings(ui, &self.devices(), &self.set, false) {
-            self.choose(s);
+        if let Some(h) = &self.hub
+            && let Some(s) = lemonteavideo_ui::midi::settings(ui, &h.devices(), &h.settings(), false)
+        {
+            h.change(s);
         }
-        if let Some(l) = &self.last {
-            note(ui, &tf!("最後に押したもの: {l}"));
+        if let Some(t) = self.last {
+            let does = match (self.map.act(t), self.map.angle(t)) {
+                (Some(a), _) => format!(" → {}", a.label()),
+                (None, Some(i)) => tf!(" → アングル {}", i + 1),
+                _ => String::new(),
+            };
+            ui.label(tf!("最後に押したもの: {}", t.label()) + &does);
         }
+        note(ui, tr!("この窓を使っている間は、押しても切り替わりません。押したものが、ここに出ます"));
         ui.add_space(10.0);
         ui.label(RichText::new(tr!("マルチカメラ")).strong());
         let mut on = self.map.angles;
@@ -316,7 +379,7 @@ impl MidiUi {
         ui.add_enabled_ui(on, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr!("アングル 1 の鍵"));
-                let now = self.map.first.map_or_else(|| tr!("最初に押した鍵").to_string(), |k| theory::shown(k, false));
+                let now = self.map.first.map_or_else(|| tr!("最初に押した鍵 (使うかを聞きます)").to_string(), Trigger::label);
                 ui.label(RichText::new(now).strong());
                 self.learn_button(ui, Learn::First);
                 if self.map.first.is_some() && ui.button(tr!("外す")).clicked() {
@@ -325,7 +388,10 @@ impl MidiUi {
             });
             let mut white = self.map.white;
             if ui.checkbox(&mut white, tr!("白い鍵だけで数える")).on_hover_text(tr!("オフ (既定): 黒い鍵も入れて、右隣へ順に割り当てます (パッドは、こちら)\nオン: 白い鍵だけに割り当てます (ド = アングル 1、レ = アングル 2、のように)")).changed() {
-                self.change(|m| m.white = white);
+                self.change(|m| {
+                    m.white = white;
+                    m.begin(m.first);
+                });
             }
         });
         ui.add_space(10.0);
@@ -344,12 +410,16 @@ impl MidiUi {
                     if now.is_some() && ui.button(tr!("外す")).clicked() {
                         self.change(|m| m.set(a, None));
                     }
+                    // アングルの鍵と重なっていたら（こちらが先）
+                    if let Some(i) = now.and_then(|t| self.map.angle(t)).filter(|i| *i < self.count.max(9)) {
+                        ui.label(RichText::new(tf!("アングル {} の鍵と同じです (こちらが優先)", i + 1)).small().color(ui.visuals().warn_fg_color));
+                    }
                 });
                 ui.end_row();
             }
         });
         ui.add_space(6.0);
-        note(ui, tr!("このページで変えたものは、すぐに効きます (「適用」は要りません)。使う機器は、音声編集と共通です。ほかのアプリや音声編集が前に出ている間は、押しても何もしません"));
+        note(ui, tr!("このページで変えたものは、すぐに効きます (「適用」は要りません)。使う機器は、音声編集と共通です。鍵やボタンは、動画編集の画面が前に出ているときだけ効きます"));
     }
 
     fn learn_button(&mut self, ui: &mut egui::Ui, l: Learn) {
@@ -365,8 +435,8 @@ impl MidiUi {
     }
 }
 
-/// 操作 `a` をする。`ago` は、押してからの秒数
-fn act(doc: &mut Doc, a: Act, ago: f64) -> Option<String> {
+/// 操作 `a` をする
+fn act(doc: &mut Doc, a: Act) -> Option<String> {
     match a {
         Act::Play => {
             let p = !doc.playing;
@@ -377,10 +447,7 @@ fn act(doc: &mut Doc, a: Act, ago: f64) -> Option<String> {
             let t = doc.position() + if a == Act::Back { -1.0 } else { 1.0 };
             doc.seek(t);
         }
-        Act::Marker => {
-            let back = if doc.playing { ago * doc.speed } else { 0.0 };
-            return doc.add_marker_at((doc.position() - back).max(0.0)).err();
-        }
+        Act::Marker => return doc.add_marker().err(),
         Act::Split => {
             return Some(match doc.split_at_playhead() {
                 Ok(0) => tr!("再生位置にクリップがありません").into(),
@@ -399,15 +466,34 @@ fn act(doc: &mut Doc, a: Act, ago: f64) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn key(k: u8) -> Trigger {
+        Trigger::Key(k)
+    }
+
     #[test]
     fn keys_become_angles() {
-        let m = Map { first: Some(36), ..Default::default() };
-        assert_eq!([35, 36, 37, 52].map(|k| m.angle(k)), [None, Some(0), Some(1), Some(16)]);
-        let w = Map { first: Some(48), white: true, ..Default::default() };
-        assert_eq!([48, 49, 50, 52, 53, 60].map(|k| w.angle(k)), [Some(0), None, Some(1), Some(2), Some(3), Some(7)]);
-        assert_eq!(w.keys().take(4).collect::<Vec<_>>(), [48, 50, 52, 53]);
-        assert_eq!(Map { angles: false, ..m }.angle(36), None);
-        assert_eq!(Map::default().angle(36), None);
+        let m = Map { first: Some(key(36)), ..Default::default() };
+        assert_eq!([35, 36, 37, 52].map(|k| m.angle(key(k))), [None, Some(0), Some(1), Some(16)]);
+        assert_eq!(m.angle(Trigger::Cc(37)), None);
+        let w = Map { first: Some(key(48)), white: true, ..Default::default() };
+        assert_eq!([48, 49, 50, 52, 53, 60].map(|k| w.angle(key(k))), [Some(0), None, Some(1), Some(2), Some(3), Some(7)]);
+        assert_eq!(w.keys().take(4).collect::<Vec<_>>(), [48, 50, 52, 53].map(key));
+        // ボタンの並びでも
+        let b = Map { first: Some(Trigger::Cc(32)), white: true, ..Default::default() };
+        assert_eq!([Trigger::Cc(32), Trigger::Cc(33), key(32)].map(|t| b.angle(t)), [Some(0), Some(1), None]);
+        assert_eq!(Map { angles: false, ..m }.angle(key(36)), None);
+        assert_eq!(Map::default().angle(key(36)), None);
+    }
+
+    /// 白い鍵だけのときに黒い鍵を選んだら、右隣の白い鍵から
+    #[test]
+    fn white_only_starts_on_a_white_key() {
+        let mut m = Map { white: true, ..Default::default() };
+        m.begin(Some(key(49)));
+        assert_eq!((m.first, m.angle(key(50))), (Some(key(50)), Some(0)));
+        m.begin(Some(key(48)));
+        assert_eq!(m.first, Some(key(48)));
+        assert_eq!(Map::from_json(&json!({"first": {"key": 126}, "white": true})).first, Some(key(127)));
     }
 
     /// ボタンは押すたびに、つまみは 64 を越えたときに 1 回だけ
@@ -417,36 +503,64 @@ mod tests {
         let mut of = |v: u8| Trigger::of("a", &Message { at: 0, channel: 0, what: What::Cc { cc: 20, value: v } }, &mut b).is_some();
         assert_eq!([127, 0, 127, 127, 0].map(&mut of), [true, false, true, true, false]);
         assert_eq!([60, 64, 65, 90, 63, 80].map(&mut of), [false, true, false, false, false, true]);
-        assert_eq!(Trigger::of("a", &Message { at: 0, channel: 9, what: What::On { key: 36, vel: 1 } }, &mut b), Some(Trigger::Key(36)));
+        assert_eq!(Trigger::of("a", &Message { at: 0, channel: 9, what: What::On { key: 36, vel: 1 } }, &mut b), Some(key(36)));
+        assert_eq!(Trigger::of("a", &Message { at: 0, channel: 9, what: What::Cc { cc: 123, value: 127 } }, &mut b), None);
     }
 
-    /// マルチカメラの上で押すと切り替わる。最初に押した鍵が、アングル 1 になる
+    /// マルチカメラがなければ、鍵では何もしない。ほかの操作に決めた鍵は、いつでも
     #[test]
-    fn pressing_a_key_switches_the_angle() {
+    fn keys_do_what_they_are_set_to() {
         let mut m = MidiUi { test: true, ..Default::default() };
         let mut d = Doc::new_empty();
-        // マルチカメラがなければ、何もしない（鍵も決めない）
-        assert_eq!((m.play(&mut d, Trigger::Key(48), ticks()), m.map.first), (None, None));
-        m.map.set(Act::Marker, Some(Trigger::Key(30)));
-        assert_eq!(m.play(&mut d, Trigger::Key(30), ticks()), None);
+        assert_eq!((m.play(&mut d, key(48), 0.0), m.ask), (None, None));
+        m.map.set(Act::Marker, Some(key(30)));
+        assert_eq!(m.play(&mut d, key(30), 0.0), None);
         assert_eq!(d.seq().markers.len(), 1);
         m.map.set(Act::Play, Some(Trigger::Cc(20)));
-        m.play(&mut d, Trigger::Cc(20), ticks());
+        m.play(&mut d, Trigger::Cc(20), 0.0);
         assert!(d.playing);
-        m.play(&mut d, Trigger::Cc(20), ticks());
+        m.play(&mut d, Trigger::Cc(20), 0.0);
         assert!(!d.playing);
+        // 使わないと答えたら、もう聞かない
+        m.ask = Some(50);
+        assert!(m.answer(false).is_none() && !m.map.angles && m.map.first.is_none());
+        m.ask = Some(50);
+        assert!(m.answer(true).is_some() && m.map.angles && m.map.first == Some(key(50)));
+        // 決めたあとは、切り替えられないわけを知らせる
+        m.map.begin(Some(key(48)));
+        assert!(m.play(&mut d, key(48), 0.0).is_some() && m.ask.is_none());
+    }
+
+    /// 溜まっていた古いものは使わない。押して決めるのを待っている間は、それに使う
+    #[test]
+    fn old_presses_are_dropped() {
+        let ctx = egui::Context::default();
+        let mut m = MidiUi { test: true, ..Default::default() };
+        let press = |m: &MidiUi, t, ago: f64| m.seen.lock().unwrap().push((t, ticks() - (ago * 1e7) as i64));
+        press(&m, key(40), 1.0);
+        press(&m, key(41), 0.1);
+        let v = m.tick(&ctx, true, false);
+        assert!(v.len() == 1 && v[0].0 == key(41) && (v[0].1 - 0.1).abs() < 0.05, "{v:?}");
+        press(&m, key(40), 1.0);
+        assert_eq!(m.tick(&ctx, true, true).len(), 1);
+        press(&m, key(40), 0.0);
+        assert!(m.tick(&ctx, false, false).is_empty() && m.last == Some(key(40)));
+        m.learn = Some(Learn::Act(Act::Undo));
+        press(&m, Trigger::Cc(9), 0.0);
+        assert!(m.tick(&ctx, false, false).is_empty() && m.learn.is_none());
+        assert_eq!(m.map.act(Trigger::Cc(9)), Some(Act::Undo));
     }
 
     #[test]
     fn the_map_is_kept() {
-        let mut m = Map { first: Some(40), white: true, ..Default::default() };
+        let mut m = Map { first: Some(key(40)), white: true, ..Default::default() };
         m.set(Act::Play, Some(Trigger::Cc(41)));
-        m.set(Act::Marker, Some(Trigger::Key(60)));
+        m.set(Act::Marker, Some(key(60)));
         assert_eq!(Map::from_json(&m.to_json()), m);
         assert_eq!(Map::from_json(&Value::Null), Map::default());
         // 同じ鍵に決め直すと、前の操作は外れる
-        m.set(Act::Undo, Some(Trigger::Key(60)));
-        assert_eq!((m.act(Trigger::Key(60)), m.act(Trigger::Cc(41)), m.acts.len()), (Some(Act::Undo), Some(Act::Play), 2));
+        m.set(Act::Undo, Some(key(60)));
+        assert_eq!((m.act(key(60)), m.act(Trigger::Cc(41)), m.acts.len()), (Some(Act::Undo), Some(Act::Play), 2));
         m.set(Act::Play, None);
         assert_eq!(m.act(Trigger::Cc(41)), None);
     }

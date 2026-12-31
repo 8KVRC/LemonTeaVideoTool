@@ -54,7 +54,7 @@ impl Ahead {
         }
     }
 
-    /// 弾いて鳴らしている間と、止まっている間の長さ。流しているだけのときより短くして、弾いてから聞こえるまでを早くする
+    /// MIDI キーボードなどで弾いている間の長さ。流しているだけのときより短くして、弾いてから聞こえるまでを早くする
     fn live_ms(self) -> f64 {
         match self {
             Ahead::Stable => 50.0,
@@ -96,12 +96,16 @@ pub struct Link {
     /// 足りなかった回数（再生中だけ数える）
     short: AtomicU64,
     busy: AtomicBool,
+    /// 止まっていても、弾いて鳴らしている（足りなかった回数を数える）
+    live: AtomicBool,
     /// 少し溜まるまで、鳴らさずに待つ（鳴らし始め・移ったとき。溜まる前に鳴らすと、すぐに途切れる）
     hold: AtomicBool,
     /// 機器が 1 回に取りに来る長さ
     ask: AtomicU64,
     /// 渡した音が聞こえるまで（`Player::latency_frames`）
     late: AtomicU32,
+    /// そのうち、出力のプラグイン・ASIO のドライバーが自分で言う分（もう 1 つの出力を合わせるのに使う）
+    told: AtomicU32,
     /// 今、溜めておく長さ（ミリ秒。`Maker::room`）
     room: AtomicU32,
     volume: AtomicU32,
@@ -111,7 +115,7 @@ const FRAMES: usize = 1 << 16;
 
 impl Link {
     pub fn new(rate: u32, volume: f32) -> Link {
-        Link { rate, ring: (0..FRAMES * LANES).map(|_| AtomicU32::new(0)).collect(), head: 0.into(), tail: 0.into(), skip: 0.into(), stamp: 0.into(), from: 0.into(), started: Instant::now(), out: 0.into(), slip: 0.into(), short: 0.into(), busy: false.into(), hold: false.into(), ask: 0.into(), late: 0.into(), room: (Ahead::Normal.ms() as f32).to_bits().into(), volume: volume.to_bits().into() }
+        Link { rate, ring: (0..FRAMES * LANES).map(|_| AtomicU32::new(0)).collect(), head: 0.into(), tail: 0.into(), skip: 0.into(), stamp: 0.into(), from: 0.into(), started: Instant::now(), out: 0.into(), slip: 0.into(), short: 0.into(), busy: false.into(), live: false.into(), hold: false.into(), ask: 0.into(), late: 0.into(), told: 0.into(), room: (Ahead::Normal.ms() as f32).to_bits().into(), volume: volume.to_bits().into() }
     }
 
     /// 溜めておく長さ。機器が 1 回に取りに来る分より短いと、毎回足りなくなる（バッファの大きな ASIO のドライバーなど）
@@ -167,11 +171,21 @@ impl Link {
 
     /// 今、耳に届いているフレームの番号
     pub fn heard(&self) -> f64 {
+        self.given() - self.late.load(Relaxed) as f64
+    }
+
+    /// もう 1 つの出力が追いかける所（共有モードと排他モードの遅れは、2 つの機器でほとんど同じなので、引かない）
+    pub fn follow(&self) -> f64 {
+        self.given() - self.told.load(Relaxed) as f64
+    }
+
+    /// 機器に渡し終えたフレームの番号（渡す間も、時計で進める）
+    fn given(&self) -> f64 {
         // 時刻を読んだあとにコールバックが来ると、印の方が新しいことがある
         let stamp = self.stamp.load(Acquire);
         let past = (self.started.elapsed().as_nanos() as u64).saturating_sub(stamp);
         let n = self.head.load(Relaxed) as f64;
-        (self.from.load(Relaxed) as f64 + past as f64 * 1e-9 * self.rate as f64).min(n) - self.late.load(Relaxed) as f64
+        (self.from.load(Relaxed) as f64 + past as f64 * 1e-9 * self.rate as f64).min(n)
     }
 }
 
@@ -231,7 +245,7 @@ impl Reader {
                 f[..2].copy_from_slice(&out);
             }
         }
-        if have < n && !hold && l.busy.load(Relaxed) {
+        if have < n && !hold && (l.busy.load(Relaxed) || l.live.load(Relaxed)) {
             l.short.fetch_add(1, Relaxed);
         }
         l.out.store(given + n as u64, Relaxed);
@@ -700,6 +714,7 @@ impl Player {
     fn heard(&self) -> f64 {
         // （出力の遅れは、途中で変わることもあるので、聞かれるたびに）
         self.link.late.store(self.latency_frames(), Relaxed);
+        self.link.told.store(self.output.as_ref().map(Output::latency_frames).unwrap_or(0), Relaxed);
         self.link.heard()
     }
 
@@ -807,15 +822,14 @@ impl Maker {
 
     /// 今、溜めておく長さ（ミリ秒）
     fn room(&mut self) -> f64 {
-        let playing = self.engine.playing() || self.lead.is_some();
         let live = self.played.is_some_and(|t| t.elapsed().as_secs_f32() < LIVE);
         let short = self.link.short.load(Relaxed);
         // 短くしたせいで足りなくなったら、少しずつ長くする
-        if short > self.shorts && live && playing {
+        if short > self.shorts && live {
             self.more += 8.0;
         }
         self.shorts = short;
-        if playing && !live { self.ahead.ms() } else { (self.ahead.live_ms() + self.more).min(self.ahead.ms()) }
+        if live { (self.ahead.live_ms() + self.more).min(self.ahead.ms()) } else { self.ahead.ms() }
     }
 
     /// 溜めた音を捨てて、すぐ次の音に移る
@@ -1042,6 +1056,7 @@ impl Maker {
         let (want, have) = (self.link.want(), self.link.waiting());
         // 止まっていて、しばらく静かなら作らない（プラグインの画面が開いていれば、画面の鍵盤や試しの音が鳴るように、続ける）
         let rest = self.quiet > 3.0 && self.heard.is_empty() && !self.bank.rack().is_some_and(|r| r.any_open());
+        self.link.live.store(!rest && self.played.is_some_and(|t| t.elapsed().as_secs_f32() < LIVE), Relaxed);
         if have < want.max(STEP as u64) && !rest {
             self.make();
             return None;
@@ -1136,32 +1151,47 @@ mod tests {
     /// 1 回に取りに来る分が、溜めておく長さより長い機器（バッファの大きな ASIO のドライバーなど）でも、途切れない
     #[test]
     fn keeps_up_with_a_large_buffer() {
-        let mut e = Editor::new(Song::default());
-        let t = Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, clips: vec![Arc::new(Clip::notes(0, TICKS * 400, vec![Note::new(0, TICKS * 400, 60, 100)]))], ..Default::default() };
-        e.apply(Op::AddTrack { track: t, index: None }).unwrap();
-        let mut p = Player::new(e.song(), None, 0.5, Ahead::Quick, true);
-        // 機器の代わりに、4096 フレームずつ取りに来る
-        p.silent.take().unwrap().store(true, Relaxed);
+        let song: Arc<Song> = Arc::default();
         let l = Arc::new(Link::new(48000, 0.5));
-        p.link = l.clone();
-        p.tx.send(Cmd::Link(l.clone())).unwrap();
-        let (over, l2) = (Arc::new(AtomicBool::new(false)), l.clone());
-        let o = over.clone();
-        let device = std::thread::spawn(move || {
-            let (mut r, t0, mut b, mut n) = (Reader::new(l2), Instant::now(), vec![0.0; 8192], 0);
-            while !o.load(Relaxed) {
-                std::thread::sleep((t0 + Duration::from_secs_f64(n as f64 * 4096.0 / 48000.0)).saturating_duration_since(Instant::now()));
-                r.fill(&mut b, 2);
-                n += 1;
+        let mut m = Maker::new(Arc::default(), Bank::new(48000, song.settings.audio_processing, None), l.clone(), song, Ahead::Quick);
+        m.command(Cmd::Play(true, Some(0)));
+        // 機器の代わりに、4096 フレームずつ取りに来る。その間に、作る側は「足りている」と言うまで作る
+        let (mut r, mut b) = (Reader::new(l.clone()), vec![0.0; 8192]);
+        for _ in 0..40 {
+            while m.turn().is_none() {}
+            r.fill(&mut b, 2);
+        }
+        // （はじめの 1 回は、取りに来る長さが、まだ分からない）
+        assert!(l.short.load(Relaxed) <= 1, "{} 回", l.short.load(Relaxed));
+        assert!((4096..4800).contains(&l.want()), "{}", l.want());
+    }
+
+    /// MIDI で弾いている間だけ、溜める長さを短くする。足りなくなったら、止まっていても長くする
+    #[test]
+    fn playing_by_hand_is_quick_but_not_broken() {
+        let mut e = Editor::new(Song::default());
+        let t = e.apply(Op::AddTrack { track: Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }, index: None }).unwrap().created[0].clone();
+        let l = Arc::new(Link::new(48000, 0.5));
+        let mut m = Maker::new(Arc::default(), Bank::new(48000, e.song().settings.audio_processing, None), l.clone(), e.song().clone(), Ahead::Normal);
+        let (mut r, mut b) = (Reader::new(l.clone()), vec![0.0; 960]);
+        let mut run = |m: &mut Maker, n: usize, slow: bool| {
+            for i in 0..n {
+                // 作る側が、ときどき遅れる
+                for _ in 0..if slow && i % 5 == 0 { 5 } else { 1 } {
+                    r.fill(&mut b, 2);
+                }
+                while m.turn().is_none() {}
             }
-        });
-        p.play(true, Some(0));
-        wait(|| p.position().is_some_and(|x| x > 72_000.0), "進む");
-        over.store(true, Relaxed);
-        device.join().unwrap();
-        // （ほかの処理で混んでいれば、1・2 回は間に合わないことがある。前は、毎回足りなかった）
-        assert!(p.dropouts() <= 2, "{} 回", p.dropouts());
-        assert!((85.0..100.0).contains(&p.ahead_ms()) && p.output_ms() == p.ahead_ms(), "{} {}", p.ahead_ms(), p.output_ms());
+        };
+        // 画面の鍵盤では、前の長さのまま
+        m.command(Cmd::Send(t.clone(), Kind::press(u32::MAX, 60, 0.8)));
+        run(&mut m, 20, true);
+        assert_eq!((l.want(), l.short.load(Relaxed)), (2400, 0));
+        m.command(Cmd::Live(t.clone(), Kind::press(u32::MAX - 1, 64, 0.8)));
+        run(&mut m, 20, false);
+        assert_eq!((l.want(), l.short.load(Relaxed)), (960, 0));
+        run(&mut m, 40, true);
+        assert!(l.short.load(Relaxed) > 0 && l.want() > 1500, "{} {}", l.short.load(Relaxed), l.want());
     }
 
     /// 取りに来る長さが、溜めている途中で短くなっても、鳴り始める

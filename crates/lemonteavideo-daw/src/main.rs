@@ -505,7 +505,7 @@ impl App {
             ui.menu_button(tr!("トラック"), |ui| {
                 sounds::add_menu(ui, &mut self.cx);
                 ui.separator();
-                if ui.add_enabled(!self.rec.busy(), egui::Button::new(tr!("録音の設定..."))).clicked() {
+                if ui.add_enabled(!self.rec.busy() && !self.midi_rec.on(), egui::Button::new(tr!("録音の設定..."))).clicked() {
                     self.rec.show_window(ui.ctx(), &self.cx);
                     ui.close();
                 }
@@ -548,6 +548,8 @@ impl App {
     }
 
     fn undo(&mut self, redo: bool) {
+        // 弾いて録っていれば、止めてから（取り消すのは、録ったもの）
+        self.midi_rec.stop(&mut self.cx);
         match self.cx.doc.undo(redo) {
             Some(w) => self.cx.say(if redo { tf!("やり直しました: {w}") } else { tf!("取り消しました: {w}") }),
             None => self.cx.say(if redo { tr!("やり直すものがありません") } else { tr!("取り消すものがありません") }),
@@ -1324,6 +1326,7 @@ impl eframe::App for App {
         }
         self.cx.tick();
         self.midi.tick(ctx, &mut self.cx, self.rec.busy() || self.midi_rec.on());
+        self.cx.view.rec.hand = self.midi_track();
         self.midi_rec.tick(&mut self.cx);
         self.rec.tick(ctx, &mut self.cx);
         if self.checked.elapsed().as_secs_f32() > 1.0 {

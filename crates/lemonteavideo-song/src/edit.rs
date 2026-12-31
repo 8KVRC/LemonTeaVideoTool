@@ -1329,6 +1329,11 @@ impl Editor {
         self.undo.len()
     }
 
+    /// いちばん新しい、取り消しの段の印（段が変われば変わる）
+    pub fn step(&self) -> usize {
+        self.undo.last().map_or(0, |s| Arc::as_ptr(&s.song) as usize)
+    }
+
     pub fn can_undo(&self) -> Option<&str> {
         self.undo.last().map(|s| s.label.as_str())
     }
