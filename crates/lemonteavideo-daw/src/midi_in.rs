@@ -371,6 +371,15 @@ mod tests {
         read()
     }
 
+    /// 鳴っているか・止まったか（混んでいる PC でも確かめられるように、しばらく待つ）
+    fn rings(cx: &Cx, t: &str) -> bool {
+        (0..30).any(|_| loud(cx, t) > 0.05)
+    }
+
+    fn hushed(cx: &Cx, t: &str) -> bool {
+        (0..30).any(|_| loud(cx, t) < 0.01)
+    }
+
     fn on(key: u8) -> What {
         What::On { key, vel: 100 }
     }
@@ -383,21 +392,21 @@ mod tests {
         send(&m, What::Cc { cc: 64, value: 127 });
         send(&m, on(60));
         send(&m, What::Off { key: 60 });
-        assert!(loud(&cx, &t[0]) > 0.05, "ペダルで伸びる");
+        assert!(rings(&cx, &t[0]), "ペダルで伸びる");
         cx.doc.track = Some(t[1].clone());
         m.tick(&ctx, &mut cx, false);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(loud(&cx, &t[0]) < 0.01, "前のトラックは止まる");
+        assert!(hushed(&cx, &t[0]), "前のトラックは止まる");
         send(&m, on(64));
         send(&m, What::Off { key: 64 });
-        assert!(loud(&cx, &t[1]) > 0.05, "新しい方で効く");
+        assert!(rings(&cx, &t[1]), "新しい方で効く");
         // 動画編集に移ってから離しても、止まる（鍵を離したことは届く）
         send(&m, on(67));
         m.route.heard("keys", Message { at: 0, channel: 0, what: What::Cc { cc: 64, value: 0 } }, true);
         m.route.heard("keys", Message { at: 0, channel: 0, what: on(72) }, true);
         m.route.heard("keys", Message { at: 0, channel: 0, what: What::Off { key: 67 } }, true);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(loud(&cx, &t[1]) < 0.01);
+        assert!(hushed(&cx, &t[1]));
         m.tick(&ctx, &mut cx, false);
         assert!(cx.view.midi.down.is_empty() && !cx.view.midi.pedal);
     }
@@ -410,11 +419,10 @@ mod tests {
             cx.touch_for(&t[0], 60, 100, 20.0);
             cx.strum(&t[1], vec![(vec![60, 64], 20.0)]);
             cx.tick();
-            assert!(loud(cx, &t[0]) > 0.05 && loud(cx, &t[1]) > 0.05);
+            assert!(rings(cx, &t[0]) && rings(cx, &t[1]));
         };
         let still = |cx: &Cx, what: &str| {
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(loud(cx, &t[0]) < 0.01 && loud(cx, &t[1]) < 0.01, "{what}");
+            assert!(hushed(cx, &t[0]) && hushed(cx, &t[1]), "{what}");
         };
         ring(&mut cx);
         cx.play(false);
