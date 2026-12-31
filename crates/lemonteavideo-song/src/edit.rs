@@ -1139,14 +1139,36 @@ const SOFT: f64 = 0.005;
 pub fn cut(c: &Clip, from: Tick, to: Tick, map: &TimeMap) -> Vec<Clip> {
     let soft = |mut c: Clip, end: bool| {
         let long = map.secs(c.end(map) as f64) - map.secs(c.at as f64);
-        if let Body::Audio(a) = &mut c.body {
-            let f = if end { &mut a.fade_out } else { &mut a.fade_in };
-            *f = f.max(SOFT.min(long / 4.0));
+        match &mut c.body {
+            Body::Audio(a) => {
+                let f = if end { &mut a.fade_out } else { &mut a.fade_in };
+                *f = f.max(SOFT.min(long / 4.0));
+            }
+            Body::Notes(n) if end => let_go(n),
+            _ => {}
         }
         c
     };
     let before = split(c, from, map).map(|x| soft(x.0, true));
     before.into_iter().chain(split(c, to, map).map(|x| soft(x.1, false))).collect()
+}
+
+/// 切り取った前の残りの終わりで、踏んだままのペダルを離し、曲げたままのベンドを戻す（切り取った所を越えて、鳴り続けないように）
+fn let_go(n: &mut NotesClip) {
+    let once = n.cycle.filter(|k| *k > 0 && *k < n.len).unwrap_or(n.len);
+    let left = |p: &Arc<Vec<Point>>| value_at(p, once as f64 - 0.5).unwrap_or(0.0);
+    let held: Vec<&str> = [("cc64", 64.0), ("bend", 1e-3)].iter().filter(|(k, least)| n.controls.get(*k).is_some_and(|p| left(p).abs() >= *least)).map(|x| x.0).collect();
+    if held.is_empty() || n.len < 2 {
+        return;
+    }
+    *n = n.flat();
+    for k in held {
+        let Some(p) = n.controls.get(k) else { continue };
+        // 値を送るのは、クリップの終わりの手前まで
+        let mut v = cut_points(p, n.len - 1).0;
+        v.push(Point { at: n.len - 1, value: 0.0, shape: Shape::Hold });
+        n.controls.insert(k.to_string(), Arc::new(v));
+    }
 }
 
 /// センドを入れ替える。オートメーションは番号で指しているので、減ったときは、送り先が同じものの番号に付け替える（なくなったものの動きは消す）
@@ -1291,6 +1313,11 @@ impl Editor {
         Some(s.label)
     }
 
+    /// 取り消せる段の数
+    pub fn depth(&self) -> usize {
+        self.undo.len()
+    }
+
     pub fn can_undo(&self) -> Option<&str> {
         self.undo.last().map(|s| s.label.as_str())
     }
@@ -1313,11 +1340,6 @@ mod tests {
     fn start() -> (Editor, String, String, String) {
         let mut e = Editor::new(Song::default());
         let r = e.apply_all(vec![
-    /// 取り消せる段の数
-    pub fn depth(&self) -> usize {
-        self.undo.len()
-    }
-
             op(json!({ "op": "add_track", "track": { "id": "", "name": "メロディー", "kind": "notes" } })),
             op(json!({ "op": "add_track", "track": { "id": "", "name": "歌", "kind": "audio" } })),
             op(json!({ "op": "add_track", "track": { "id": "", "name": "響き", "kind": "bus" } })),
@@ -1408,6 +1430,33 @@ mod tests {
         let of = |e: &Editor, id: &str| { let c = e.song().clip(id).unwrap().clone(); let n = c.as_notes().unwrap(); (c.at, n.len, n.list.iter().map(|n| (n.at, n.len, n.key)).collect::<Vec<_>>()) };
         assert_eq!((of(&e, &n), of(&e, &r)), ((1000, 2000, vec![(0, 2000, 60)]), (5000, 4000, vec![(1000, 1000, 64)])));
         assert!(e.apply(Op::CutClips { ids: vec!["nothing".into()], from: 0, to: 10 }).is_err());
+    }
+
+    /// 切り取った所を越えて、ペダルやベンドが残らない。離してある・真ん中にあるものは、そのまま
+    #[test]
+    fn held_pedals_and_bends_end_where_the_clip_was_cut() {
+        let (mut e, t, ..) = start();
+        let clip = |more: serde_json::Value| {
+            let mut n = json!({ "len": 400, "list": [[0, 0, 300, 60, 100]] });
+            n.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            op(json!({ "op": "add_clips", "track": t, "clips": [{ "id": "", "at": 1000, "notes": n }] }))
+        };
+        let value = |e: &Editor, id: &str, k: &str, at: f64| { let c = e.song().clip(id).unwrap().clone(); let n = c.as_notes().unwrap(); value_at(&n.moves(&n.controls[k]), at).unwrap() };
+        // 100 で踏んで 300 で離す・100 から 300 まで曲げていく。150〜250 を切り取る
+        let c = e.apply(clip(json!({ "controls": { "cc64": [[100, 127.0, "hold"], [300, 0.0, "hold"]], "bend": [[100, 0.0], [300, 2.0]], "cc1": [[0, 90.0]] } }))).unwrap().created[0].clone();
+        let r = e.apply(Op::CutClips { ids: vec![c.clone()], from: 1150, to: 1250 }).unwrap().created[0].clone();
+        assert_eq!([120.0, 148.9, 149.0].map(|t| value(&e, &c, "cc64", t)), [127.0, 127.0, 0.0]);
+        assert!((value(&e, &c, "bend", 140.0) - 0.4).abs() < 0.01 && value(&e, &c, "bend", 149.0) == 0.0 && value(&e, &c, "cc1", 149.0) == 90.0);
+        // 後ろの残りは、切り口の値から
+        assert_eq!((value(&e, &r, "cc64", 0.0), value(&e, &r, "cc64", 60.0), value(&e, &r, "bend", 0.0)), (127.0, 0.0, 1.5));
+        // 離したあとで切ったら、点は増えない
+        e.undo();
+        e.apply(Op::CutClips { ids: vec![c.clone()], from: 1350, to: 1400 }).unwrap();
+        assert_eq!(e.song().clip(&c).unwrap().as_notes().unwrap().controls["cc64"].len(), 2);
+        // くり返しの切れ目でも
+        let c = e.apply(clip(json!({ "cycle": 100, "controls": { "cc64": [[10, 0.0, "hold"], [60, 127.0, "hold"]] } }))).unwrap().created[0].clone();
+        e.apply(Op::CutClips { ids: vec![c.clone()], from: 1200, to: 1400 }).unwrap();
+        assert_eq!([98.0, 120.0, 180.0, 199.0].map(|t| value(&e, &c, "cc64", t)), [127.0, 0.0, 127.0, 0.0]);
     }
 
     /// マイクは、音声のトラックだけに付いて、曲と一緒に残る
