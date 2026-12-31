@@ -592,43 +592,64 @@ fn with_stereo_sei(stream: &[u8], hevc: bool) -> Vec<u8> {
 #[test]
 fn stereo_marks_in_two_places() {
     use lemonteavideo_core::testsupport::encoder_here;
+    use lemonteavideo_media::hw::HwKind;
     use lemonteavideo_media::proxy::{Backend, Created, ProxySettings, create_on};
     let d = Dir::new("stereo");
     let ff = builder::find_ffmpeg();
     let src = "-f lavfi -i testsrc2=s=320x160:r=10:d=1 -pix_fmt yuv420p -c:v";
     let boxed = |p: &Path, name: &str| d.make(&format!("-framerate 10 -i {} -c copy -metadata:s:v:0 stereo_mode=left_right", p.display()), name);
-    // 読めたコマの数と、エラー
-    let read = |p: &Path, own: Option<&str>| {
-        let o = std::process::Command::new(&ff).args(["-v", "error"]).args(own.iter().flat_map(|f| ["-bsf:0", f])).arg("-i").arg(p).args(["-fps_mode", "passthrough", "-f", "framecrc", "-"]).output().unwrap();
-        (String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).count(), String::from_utf8_lossy(&o.stderr).into_owned())
+    // ffmpeg.exe が、入力の前に `own` を付けて読んだ絵と、エラー
+    let read = |p: &Path, own: &[String]| {
+        let o = std::process::Command::new(&ff).args(["-v", "error"]).args(own).arg("-i").arg(p).args(["-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]).output().unwrap();
+        (o.stdout, String::from_utf8_lossy(&o.stderr).into_owned())
     };
     let mut both = Vec::new();
-    for (codec, ext, hevc, filter) in [("libopenh264", "h264", false, "filter_units=remove_types=6"), ("libkvazaar", "hevc", true, "filter_units=remove_types=39-40")] {
+    for (codec, ext, hevc) in [("libopenh264", "h264", false), ("libkvazaar", "hevc", true)] {
         // コンテナのない形で作る。B フレームがあると、コンテナに入れるときに時刻が決まらない
         let codec = encoder_here(codec);
         let own = if codec == "libkvazaar" { "-kvazaar-params gop=0" } else { "-bf 0" };
         let raw = d.make(&format!("{src} {codec} {own}"), &format!("a.{ext}"));
         let inside = d.0.join(format!("inside.{ext}"));
         std::fs::write(&inside, with_stereo_sei(&std::fs::read(&raw).unwrap(), hevc)).unwrap();
-        // コンテナだけ・映像の中だけ
-        for (p, stereo) in [(boxed(&raw, &format!("box_{ext}.mkv")), true), (d.make(&format!("-framerate 10 -i {} -c copy", inside.display()), &format!("in_{ext}.mp4")), false)] {
+        // どちらにもない・映像の中だけ・コンテナだけ
+        let plain = |p: &Path, name: String| d.make(&format!("-framerate 10 -i {} -c copy", p.display()), &name);
+        for (p, stereo) in [(plain(&raw, format!("no_{ext}.mp4")), false), (plain(&inside, format!("in_{ext}.mp4")), true), (boxed(&raw, &format!("box_{ext}.mkv")), true)] {
             let f = probe::picture_flags(&p, 0).unwrap();
-            assert_eq!((f.stereo, f.stereo_twice, read(&p, None)), (stereo, None, (10, String::new())), "{}", p.display());
+            assert_eq!((f.stereo, f.stereo_twice, f.input_args(0)), (stereo, None, vec![]), "{}", p.display());
+            let (pictures, error) = read(&p, &[]);
+            assert_eq!((pictures.len(), error.as_str()), (320 * 160 * 3 / 2 * 10, ""), "{}", p.display());
         }
-        both.push((boxed(&inside, &format!("both_{ext}.mkv")), filter));
+        both.push((boxed(&inside, &format!("both_{ext}.mkv")), (320, 160), 10));
     }
     // MPEG-2 のエンコーダーは、コンテナのものを映像の中にも書く
     let p = d.0.join("box_h264.mkv");
-    both.push((d.make(&format!("-i {} -c:v mpeg2video -q:v 3", p.display()), "both_mpeg2.mkv"), "filter_units=remove_types=178"));
-    for (p, filter) in both {
+    both.push((d.make(&format!("-i {} -c:v mpeg2video -q:v 3", p.display()), "both_mpeg2.mkv"), (320, 160), 10));
+    // オープン GOP の途中から始まる H.264 (x264 で作って切り出したもの): 最初の I のあとの 2 枚は、参照する絵がないので見せない
+    let p = d.0.join("open_gop.mkv");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/open_gop_3d.mkv"), &p).unwrap();
+    both.push((p, (96, 48), 36));
+    for (p, (w, h), count) in both {
         let f = probe::picture_flags(&p, 0).unwrap();
-        assert_eq!((f.stereo, f.stereo_twice), (true, Some(filter)), "{}", p.display());
-        println!("{}: そのまま読むと {:?}", p.display(), read(&p, None));
-        assert_eq!(read(&p, Some(filter)), (10, String::new()), "{}", p.display());
+        assert!(f.stereo && f.stereo_twice.is_some(), "{}: {f:?}", p.display());
+        println!("{}: そのまま読むと {:?}", p.display(), read(&p, &[]).1);
+        // アプリの中の読み込みは、そのままで読める (CPU・GPU のどの読み方でも。その PC で使えないものは CPU になる)。ffmpeg.exe でも同じ絵になる
+        let (shown, error) = read(&p, &f.input_args(0));
+        assert_eq!(error, "", "{}", p.display());
+        for kinds in [&[][..], &[HwKind::Cuda], &[HwKind::D3d12], &[HwKind::Vulkan]] {
+            let mut dec = video::VideoDecoder::open_kinds(&p, w, h, video::OutFormat::Yuv420p, false, kinds).unwrap();
+            let mut mine = Vec::new();
+            while let Some(f) = dec.next_frame().unwrap() {
+                mine.extend_from_slice(&f.data);
+            }
+            assert_eq!(mine.len(), (w * h * 3 / 2) as usize * count, "{} {kinds:?}", p.display());
+            // (MPEG-2 は、GPU では計算の丸めが少し違う)
+            let far = mine.iter().zip(&shown).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / mine.len() as f64;
+            assert!(far < if kinds.is_empty() { 1e-9 } else { 0.5 }, "{} {kinds:?}: 絵が違う {far}", p.display());
+        }
         for b in [Backend::Cpu, Backend::Nvenc { gpu: 0, steps: 0 }] {
             let r = create_on(&ff, &p, &ProxySettings::default(), true, &b, &Default::default(), &mut |_| {}).unwrap();
             let Created::Made(px) = r else { panic!("{r:?}") };
-            assert_eq!(probe::packet_sizes(&px, 0).unwrap().len(), 10, "{b:?}");
+            assert_eq!(probe::packet_sizes(&px, 0).unwrap().len(), count, "{} {b:?}", p.display());
         }
     }
 }

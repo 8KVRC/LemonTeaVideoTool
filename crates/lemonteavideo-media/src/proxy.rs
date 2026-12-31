@@ -783,13 +783,7 @@ pub fn build_args(
         a.extend(["-f".into(), "nut".into(), "-i".into(), "-".into()]);
     }
     let main = main_video(input);
-    // 入れ物の切り抜きの印のとおりに、ffmpeg に切り抜かせない（このアプリは、切り抜かずに読む）
-    if main.is_some_and(|m| m.flags.crop) {
-        a.extend(["-apply_cropping", "codec"].map(String::from));
-    }
-    if let Some((m, f)) = main.and_then(|m| Some((m, m.flags.stereo_twice?))) {
-        a.extend([format!("-bsf:{}", m.stream), f.to_string()]);
-    }
+    a.extend(main.iter().flat_map(|m| m.flags.input_args(m.stream)));
     // 回転の情報（スマートフォンの縦撮りなど）で ffmpeg に絵を回させない: このアプリは元素材を回さずに読むので、向きと大きさをそろえる
     a.push("-noautorotate".into());
     // 向きを直して作るときは、元のメタデータを外す（残すと、ほかのソフトがもう一度回して見せる）
@@ -1177,6 +1171,8 @@ fn create_at(ffmpeg: &Path, input: &Path, out: &Path, s: &ProxySettings, backend
             }
             run_on(ffmpeg, &args, total, hw.then_some(crate::cpu::Work::Background), cancel, progress)
         });
+        // 音声だけのプロキシを「できた」にしない（絵が 1 コマも出なくても、ffmpeg は成功で終わる）
+        let r = r.and_then(|_| if crate::probe::has_picture(&tmp) { Ok(()) } else { Err(tr!("映像を作れませんでした (エンコーダーが何も書きませんでした)").to_string()) });
         match r {
             Ok(()) => {
                 // アルファマットを先に置く（色のファイルだけがあると、透明にできないため）

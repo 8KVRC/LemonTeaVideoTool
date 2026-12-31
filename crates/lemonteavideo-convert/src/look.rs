@@ -4,6 +4,7 @@ use lemonteavideo_core::{ColorSpace, Rational};
 use lemonteavideo_core::vr::Vr;
 use lemonteavideo_media::cut::{self, StreamInfo, StreamKind};
 use lemonteavideo_media::letterbox::{self, Letterbox};
+use lemonteavideo_media::probe::PictureFlags;
 use lemonteavideo_media::source_fx::{self, Detection};
 use std::path::Path;
 
@@ -43,7 +44,7 @@ pub struct Picture {
     pub full_range: bool,
     /// 入れ物に切り抜きのメタデータがある
     pub crop_mark: bool,
-    /// 立体 (3D・VR) のメタデータがある・それが映像の中にもあるときに掛けるフィルター (`PictureFlags::stereo_twice`)
+    /// 立体 (3D・VR) のメタデータがある・それがコンテナと映像の中の両方にあるときに、読む前に掛けるフィルター (`PictureFlags`)
     pub stereo: bool,
     pub stereo_twice: Option<&'static str>,
     /// インターレースか・画素の縦横比
@@ -96,21 +97,7 @@ impl Picture {
 
     /// ffmpeg.exe に渡す、入力の前に置く引数
     pub fn input_args(&self) -> Vec<String> {
-        let mut a = vec![];
-        // 切り抜きの印のとおりに切り抜かせない (大きさ・位置は、切り抜く前の絵で決める)
-        if self.crop_mark {
-            a.extend(["-apply_cropping", "codec"].map(String::from));
-        }
-        if let Some(f) = self.stereo_twice {
-            a.extend([format!("-bsf:{}", self.stream), f.to_string()]);
-        }
-        a
-    }
-
-    /// `encoder` で作って `ext` のファイルに書くとき、立体のメタデータをコマから外すか。映像の中とコンテナの 2 か所に書くと、できたファイルを
-    /// ffmpeg で読めなくなる。コンテナに書かれない形式では、映像の中のものだけが頼りなので残す (VR なら、いつもコンテナに書く)
-    pub fn drops_stereo(&self, encoder: &str, ext: &str) -> bool {
-        self.stereo && lemonteavideo_media::probe::writes_stereo(encoder) && (self.vr.is_vr() || matches!(ext, "mkv" | "webm" | "mov"))
+        PictureFlags { crop: self.crop_mark, stereo_twice: self.stereo_twice, ..Default::default() }.input_args(self.stream)
     }
 
     /// 8 ビットの 4:2:0 か (いちばん広く再生できる)

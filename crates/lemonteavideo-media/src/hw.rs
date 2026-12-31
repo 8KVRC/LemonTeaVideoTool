@@ -837,18 +837,30 @@ pub fn cuda_scale(iw: u32, ih: u32, w: u32, h: u32, format: &str) -> String {
     s
 }
 
-/// Vulkan の縮小のフィルタ（双線形）`iw` x `ih` → `w` x `h`。双線形は 1 点につき元の 2 x 2 画素しか見ないので、一度に半分より小さくすると
-/// 間の画素を飛ばし、細かい模様がちらつく。半分ずつ重ねて縮める
-fn vulkan_scale(iw: u32, ih: u32, w: u32, h: u32) -> String {
-    let (mut cw, mut ch) = (iw, ih);
+/// Vulkan で、GPU の上に作る絵の大きさの刻み（横, 縦）。NVIDIA のドライバーは、映像の回路でも使える絵をこの倍数に切り上げて作り、
+/// `scale_vulkan` は切り上げた大きさを絵の大きさとみなす。倍数でない大きさに縮めると、絵が少し引き伸ばされて、右と下の端が切れる
+/// （1920x1080 なら、縦に 0.7 % 伸びて、下の 8 行がなくなる）
+const VULKAN_GRID: (u32, u32) = (64, 16);
+
+/// Vulkan の縮小のフィルタ（双線形）`from` → `to` と、できる大きさ（`to` 以上の、`VULKAN_GRID` の倍数。残りは、取り出してから CPU で合わせる）。
+/// 同じ大きさなら、フィルタはいらない（空）。
+/// 双線形は 1 点につき元の 2 x 2 画素しか見ないので、一度に半分より小さくすると間の画素を飛ばし、細かい模様がちらつく。半分ずつ重ねて縮める
+fn vulkan_scale(from: (u32, u32), to: (u32, u32)) -> (Vec<String>, (u32, u32)) {
+    if from == to {
+        return (Vec::new(), to);
+    }
+    let (w, h) = (to.0.next_multiple_of(VULKAN_GRID.0), to.1.next_multiple_of(VULKAN_GRID.1));
+    let (mut cw, mut ch) = from;
     let mut steps = Vec::new();
     while cw > w * 2 || ch > h * 2 {
-        let half = |c: u32, to: u32| if c > to * 2 { (c / 2).next_multiple_of(2) } else { c.max(to) };
-        (cw, ch) = (half(cw, w), half(ch, h));
+        let half = |c: u32, to: u32, grid: u32| if c > to * 2 { (c / 2).next_multiple_of(grid) } else { to };
+        (cw, ch) = (half(cw, w, VULKAN_GRID.0), half(ch, h, VULKAN_GRID.1));
         steps.push((cw, ch));
     }
-    steps.push((w, h));
-    steps.iter().map(|(w, h)| format!("scale_vulkan=w={w}:h={h}:scaler=bilinear")).collect::<Vec<_>>().join(",")
+    if steps.last() != Some(&(w, h)) {
+        steps.push((w, h));
+    }
+    (steps.iter().map(|(w, h)| format!("scale_vulkan=w={w}:h={h}:scaler=bilinear,")).collect(), (w, h))
 }
 
 /// デコーダーの画像を余分に持たない大きさか（`lean`）
@@ -1070,7 +1082,8 @@ impl HwPipe {
             format!("format={}", self.out.ff_name())
         };
         let (w, h) = (self.out_w, self.out_h);
-        let (ew, eh) = (w.next_multiple_of(2), h.next_multiple_of(2));
+        // GPU の上の NV12・P010 は幅と高さが偶数でないと作れないので、奇数なら 1 つ大きくして、取り出してから合わせる
+        let (shrink, (ew, eh)) = if hw && self.kind == HwKind::Vulkan { vulkan_scale((f.width(), f.height()), (w, h)) } else { (Vec::new(), (w.next_multiple_of(2), h.next_multiple_of(2))) };
         let fix = if (ew, eh) == (w, h) { String::new() } else { format!("scale=w={w}:h={h},") };
         // 縮めて取り出したあとの形式（RGB にするフィルターに入る形式）
         let before = if hw && self.kind == HwKind::Cuda { self.cuda_format(&sw_format) } else { sw_format.as_str() };
@@ -1085,9 +1098,8 @@ impl HwPipe {
             HwKind::Cuda => format!("{},hwdownload,format={before},{tail}", cuda_scale(f.width(), f.height(), w, h, before)),
             // 形式は変えずに縮小して取り出し、出力の形式へは CPU で（縮小したあとなので軽い）。D3D12VA は、比べるときだけここを通る
             // （1.0.0 と同じ読み方。普段は `process_d3d12`）
-            // GPU の上の NV12・P010 は幅と高さが偶数でないと作れないので、奇数なら 1 つ大きくして、取り出してから合わせる
             HwKind::D3d12 => format!("scale_d3d12=w={ew}:h={eh},hwdownload,format={sw_format},{fix}{tail}"),
-            HwKind::Vulkan => format!("{},hwdownload,format={sw_format},{fix}{tail}", vulkan_scale(f.width(), f.height(), ew, eh)),
+            HwKind::Vulkan => format!("{}hwdownload,format={sw_format},{fix}{tail}", shrink.concat()),
         };
         g.output("in", 0)?.input("out", 0)?.parse(&spec).map_err(|e| MediaError::Other(format!("parse({spec}): {e}")))?;
         g.validate().map_err(|e| MediaError::Other(format!("validate: {e}")))?;
@@ -1564,22 +1576,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Vulkan の縮小は、一度に半分より小さくしない（双線形で元の画素を飛ばさないように）
+    /// Vulkan の縮小は、一度に半分より小さくしない（双線形で元の画素を飛ばさないように）。どの段も、決まった刻みの大きさに（`VULKAN_GRID`）
     #[test]
     fn vulkan_scales_by_halves() {
-        let sizes = |iw, ih, w, h| -> Vec<(u32, u32)> {
-            vulkan_scale(iw, ih, w, h).split(',').map(|s| s.strip_prefix("scale_vulkan=w=").unwrap().strip_suffix(":scaler=bilinear").unwrap().split_once(":h=").map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap()).collect()
+        let sizes = |from, to| -> Vec<(u32, u32)> {
+            let (steps, last) = vulkan_scale(from, to);
+            let v: Vec<(u32, u32)> = steps.iter().map(|s| s.strip_prefix("scale_vulkan=w=").unwrap().strip_suffix(":scaler=bilinear,").unwrap().split_once(":h=").map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap()).collect();
+            assert_eq!(v.last().copied().unwrap_or(from), last);
+            v
         };
-        assert_eq!(sizes(7680, 4320, 3840, 2160), [(3840, 2160)]);
-        assert_eq!(sizes(7680, 4320, 960, 540), [(3840, 2160), (1920, 1080), (960, 540)]);
-        assert_eq!(sizes(7680, 4320, 1280, 720), [(3840, 2160), (1920, 1080), (1280, 720)]);
-        assert_eq!(sizes(1280, 720, 1280, 720), [(1280, 720)]);
-        assert_eq!(sizes(640, 360, 1280, 720), [(1280, 720)]);
-        for (iw, ih, w, h) in [(7680, 4320, 122, 70), (3840, 1600, 2, 2), (8192, 256, 128, 254)] {
-            let s = sizes(iw, ih, w, h);
-            let from = std::iter::once((iw, ih)).chain(s.iter().copied());
-            assert!(from.zip(&s).all(|(a, b)| a.0 <= b.0 * 2 + 2 && a.1 <= b.1 * 2 + 2 && b.0 % 2 == 0 && b.1 % 2 == 0), "{s:?}");
-            assert_eq!(s.last(), Some(&(w, h)));
+        assert_eq!(sizes((7680, 4320), (3840, 2160)), [(3840, 2160)]);
+        assert_eq!(sizes((7680, 4320), (960, 540)), [(3840, 2160), (1920, 1088), (960, 544)]);
+        assert_eq!(sizes((7680, 4320), (1280, 720)), [(3840, 2160), (1920, 1088), (1280, 720)]);
+        assert_eq!(sizes((1920, 1080), (1920, 1080)), []);
+        assert_eq!(sizes((640, 360), (1280, 720)), [(1280, 720)]);
+        for (from, to) in [((7680, 4320), (122, 70)), ((3840, 1600), (2, 2)), ((8192, 256), (128, 254)), ((1920, 1080), (1919, 1079)), ((854, 480), (853, 479))] {
+            let s = sizes(from, to);
+            let steps = std::iter::once(from).chain(s.iter().copied()).zip(&s);
+            assert!(steps.clone().all(|(a, b)| a.0 <= b.0 * 2 + 128 && a.1 <= b.1 * 2 + 32 && b.0 % 64 == 0 && b.1 % 16 == 0), "{s:?}");
+            let last = s.last().unwrap();
+            assert!(last.0 >= to.0 && last.0 < to.0 + 64 && last.1 >= to.1 && last.1 < to.1 + 16, "{s:?}");
         }
     }
 

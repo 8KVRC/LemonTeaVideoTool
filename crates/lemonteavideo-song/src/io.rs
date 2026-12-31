@@ -14,7 +14,7 @@ use lemonteavideo_core::project::{is_newer_app_version, parse_app_version};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const FORMAT: &str = "lemonteavideo.song";
@@ -256,9 +256,13 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = abs.parent() {
         each_path(&mut s, &mut |p, rel, _| {
-            // 開いたときに見つからなかったもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）
-            let at = rel.take().map_or_else(|| PathBuf::from(p.as_str()), |r| dir.join(r));
-            *rel = lemonteavideo_core::io::relative_path(dir, &at).map(|r| r.to_string_lossy().replace('\\', "/"));
+            // 開いたときから見つからないもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）
+            let near = rel.take().map(|r| dir.join(r)).filter(|_| !Path::new(p.as_str()).exists());
+            let at = near.as_deref().unwrap_or(Path::new(p.as_str()));
+            // (絶対パスでないものは、ほかの OS の場所)
+            let r = lemonteavideo_core::io::relative_path(dir, at).filter(|_| at.is_absolute());
+            // ドライブが違って相対にできなくても、あるはずの場所は忘れない（自動保存は、曲と別のドライブのことが多い）
+            *rel = r.or(near).map(|r| r.to_string_lossy().replace('\\', "/"));
         });
     }
     write_atomic(path, to_string(&s).as_bytes()).map_err(|e| tf!("{} に保存できません: {e}", path.display()))
@@ -427,6 +431,24 @@ mod tests {
             save(&load(&auto).unwrap(), to).unwrap();
             assert_eq!(rel(to), "素材/歌.wav");
         }
+        // ドライブが違っても忘れず（Windows）、ほかの OS の場所には、相対パスを作らない
+        let media = |path: &str, rel: Option<&str>| Song { media: vec![Arc::new(Media { id: "m1".into(), path: path.into(), relative_path: rel.map(Into::into), ..Default::default() })], ..Default::default() };
+        if cfg!(windows) {
+            save(&media("R:\\曲\\素材\\歌.wav", Some("Q:\\work\\素材\\歌.wav")), &auto).unwrap();
+            assert_eq!(rel(&auto), "Q:/work/素材/歌.wav");
+            assert_eq!(load(&auto).unwrap().media[0].relative_path.as_deref(), Some("Q:\\work\\素材\\歌.wav"));
+        } else {
+            save(&media("C:/素材/歌.wav", None), &auto).unwrap();
+            assert_eq!(rel(&auto), "");
+        }
+        // 開いたあとで、元の場所に素材が戻れば、そこから数える
+        let back = at("戻る");
+        std::fs::copy(&c, &back).unwrap();
+        let s = load(&back).unwrap();
+        put();
+        save(&s, &back).unwrap();
+        assert_eq!(rel(&back), "../元/素材/歌.wav");
+        gone();
         // あとから、記録の場所に素材を置けば見つかる
         std::fs::create_dir_all(c.with_file_name("素材")).unwrap();
         std::fs::write(c.with_file_name("素材").join("歌.wav"), "x").unwrap();

@@ -20,7 +20,7 @@ use lemonteavideo_media::letterbox::{self, Trim};
 /// 「小さくして保存」「どこでも再生」で選ぶ形式。書き出しの web・legacy と同じもの
 pub use lemonteavideo_media::formats::Combo as Preset;
 use lemonteavideo_media::presets::{self, Backend};
-use lemonteavideo_media::probe::DROP_STEREO;
+use lemonteavideo_media::probe::stereo_filter;
 use lemonteavideo_media::sites::{self, Refusal};
 use lemonteavideo_media::source_fx;
 use lemonteavideo_media::still::Trc;
@@ -565,8 +565,12 @@ pub struct Make {
     audio: Vec<String>,
     /// 字幕も入れる
     pub subtitles: bool,
-    /// 元の映像 (入力の前に置く引数と、立体のメタデータの扱いを決める)
-    source: Picture,
+    /// 入力の前に置く引数 (`Picture::input_args`)
+    input: Vec<String>,
+    /// 元の映像に、立体のメタデータがある
+    stereo: bool,
+    /// できたファイルのコンテナに、VR の種類を書く (`exec::finish_vr`)
+    marks_vr: bool,
     /// 音声の大きさの見込み (1 秒あたりのバイト)
     pub audio_rate: f64,
     /// マルチパス (`Want::multipass`)
@@ -722,19 +726,20 @@ impl Make {
             Decode::Gpu(k) => a.extend(s(&["-hwaccel", k])),
             Decode::Cpu => {}
         }
-        a.extend(self.source.input_args());
+        a.extend(self.input.iter().cloned());
         a.extend(s(&["-i", IN]));
         for m in &self.maps {
             a.extend(["-map".to_string(), format!("0:{m}")]);
         }
         a.extend(self.pre.iter().cloned());
         a.push("-vf".into());
-        let mut vf = if decode == Decode::Cuda { self.work.cuda(self.size, self.deep) } else { self.work.cpu(self.size, if self.deep { "yuv420p10le" } else { "yuv420p" }, lut) };
-        if video.windows(2).any(|w| w[0] == "-c:v" && self.source.drops_stereo(&w[1], self.ext)) {
-            vf = format!("{vf},{DROP_STEREO}");
-        }
-        a.push(vf);
+        a.push(if decode == Decode::Cuda { self.work.cuda(self.size, self.deep) } else { self.work.cpu(self.size, if self.deep { "yuv420p10le" } else { "yuv420p" }, lut) });
         a.extend(video.iter().cloned());
+        // MKV にするときも、途中の MOV を通ると (`exec::split_coreaudio`)、コンテナには残らない
+        let mid_mov = self.mid_ext() == "mov" && self.audio.iter().any(|x| x == "aac_at");
+        if self.stereo && (self.marks_vr || self.ext == "mov" || matches!(self.ext, "mkv" | "webm") && !mid_mov) {
+            a.extend(one_stereo(video));
+        }
         if self.site.is_none() {
             let (p, t, m) = self.work.tags();
             a.extend(s(&["-color_primaries", p, "-color_trc", t, "-colorspace", m, "-color_range", "tv"]));
@@ -1043,6 +1048,20 @@ pub fn standard_video(look: Option<&Look>, w: &Want, first: impl Fn(&Make) -> En
     }
 }
 
+/// `v` を `ext` のファイルに変換したあとで、VR の種類をコンテナに書くか (平らにするときに、消すのも)
+fn marks_vr(w: &Want, v: &Picture, ext: &str) -> bool {
+    let vr = w.vr_of(v);
+    (vr.is_vr() || vr != v.vr) && lemonteavideo_media::vr::can_hold(ext)
+}
+
+/// 立体のメタデータをコンテナに書く動画で、映像の中からは外す引数 (`video` は、エンコーダーとその引数)。2 か所にあると、できた動画を ffmpeg で
+/// 読めない (`PictureFlags::stereo_twice`)。x264 のオープン GOP とイントラリフレッシュは、途中から再生するときの目印も同じ所にあるので、外さない
+fn one_stereo(video: &[String]) -> Vec<String> {
+    let has = |k: &str| video.iter().any(|a| a.contains(k));
+    let filter = video.windows(2).find(|w| w[0] == "-c:v").and_then(|w| stereo_filter(&w[1]));
+    filter.filter(|_| !["-bsf", "open", "refresh"].into_iter().any(has)).map_or(vec![], |f| vec!["-bsf:v".into(), f.into()])
+}
+
 /// ファイル 1 つですることを決める。`keep` は、残すストリーム (`Look::streams` の並び)
 pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -> Decision {
     let w = &Want { custom: w.custom.with_sound(aac), ..*w };
@@ -1053,7 +1072,7 @@ pub fn decide(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder) -
     let mut d = decide_flat(look, keep, fix, w, aac, vr != v.vr);
     let shows = d.plan.streams.iter().any(|(s, a)| s.index == v.stream && matches!(a, Action::Copy | Action::Convert(_)));
     if (vr.is_vr() || vr != v.vr) && shows && matches!(d.kind, Kind::Copy | Kind::Make(_) | Kind::Raw(..)) {
-        if d.plan.outputs.iter().all(|o| lemonteavideo_media::vr::can_hold(&o.ext)) {
+        if d.plan.outputs.iter().all(|o| marks_vr(w, v, &o.ext)) {
             d.vr = Some(vr);
             d.notes.extend((vr != v.vr).then_some(Note::VrMark(vr)));
         } else if vr.is_vr() {
@@ -1247,7 +1266,6 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
         let (pw, ph, _) = shape(v, &SourceFx { pixel_aspect: None, ..fx.clone() });
         chain.extend((size != (pw, ph) || v.rgb()).then(|| format!("scale=w={}:h={}:flags=lanczos{matrix}", size.0, size.1)));
         chain.extend(fx.pixel_aspect.is_some().then(|| "setsar=1".to_string()));
-        chain.extend(v.drops_stereo(enc, f.ext).then(|| DROP_STEREO.to_string()));
         for o in &mut p.outputs {
             if let Some(i) = o.args.iter().position(|x| x == "-i") {
                 o.args.splice(i..i, v.input_args());
@@ -1259,6 +1277,11 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             a.extend(presets::split_args(&own));
             // 試験的なエンコーダーも使えるように
             a.extend(["-strict", "experimental"].map(String::from));
+            // (この指定があると、ffmpeg は MP4 にも立体のメタデータを書く)
+            if v.stereo && (marks_vr(w, v, f.ext) || matches!(f.ext, "mkv" | "webm" | "mov" | "mp4")) {
+                let extra = one_stereo(&a);
+                a.extend(extra);
+            }
             if (f.ext == "mp4" || f.ext == "mov") && Codec::from_encoder(enc) == Some(Codec::Hevc) && !own.contains("-tag") {
                 a.extend(["-tag:v", "hvc1"].map(String::from));
             }
@@ -1453,7 +1476,9 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
                 pre,
                 audio: args,
                 subtitles: look.streams.iter().zip(&kept).any(|(s, k)| *k && s.kind == StreamKind::Subtitle),
-                source: v.clone(),
+                input: v.input_args(),
+                stereo: v.stereo,
+                marks_vr: marks_vr(w, v, ext),
                 audio_rate: sound_kbps * 1000.0 / 8.0,
             };
             done(m, acts, String::new(), notes)
@@ -1543,7 +1568,9 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
                 maps: std::iter::once(v.stream).chain(audio.first().map(|a| a.index)).collect(),
                 pre: vec![],
                 subtitles: false,
-                source: v.clone(),
+                input: v.input_args(),
+                stereo: v.stereo,
+                marks_vr: marks_vr(w, v, "mov"),
                 // MOV の PCM には隙間を書けないので、抜けた所は無音で埋める (詰まると、そこから先がずっと早く鳴る)
                 audio: [if matches!(plan.audio, sites::Audio::Pcm(_)) && !audio.is_empty() { vec!["-af".to_string(), plan::FILL.into()] } else { vec![] }, if stereo { vec!["-ac".into(), "2".into()] } else { vec![] }].concat(),
                 audio_rate: plan.audio_bps as f64 / 8.0,

@@ -328,10 +328,7 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
                 l.ready().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
             }
             last = make_once(exe, fdk, input, output, &m, &video, d, lut.as_ref().map(|l| l.0.as_path()), cancel, progress);
-            // エンコーダーが何も書かないまま、成功で終わることがある (短い動画の H.266 など。起きない設定にしてあるが、念のため)
-            if last.is_ok() && !lemonteavideo_media::probe::has_picture(output) {
-                last = Err(tr!("映像を作れませんでした (エンコーダーが何も書きませんでした)").into());
-            }
+            last = last.and_then(|_| has_picture(output));
             match &last {
                 Ok(()) => {
                     // 作り直すときは、うまくいった読み方だけ
@@ -372,6 +369,12 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
         }
     }
     unreachable!("上で返す")
+}
+
+/// 作り直した映像が、1 コマでも入っているか。何も書かないまま、ffmpeg が成功で終わることがある (短い動画の H.266・読み始められない映像など。
+/// どちらも起きない設定にしてあるが、念のため)
+pub fn has_picture(output: &Path) -> Result<(), String> {
+    if lemonteavideo_media::probe::has_picture(output) { Ok(()) } else { Err(tr!("映像を作れませんでした (エンコーダーが何も書きませんでした)").into()) }
 }
 
 /// `make` の進み具合を、(作り直した回数, その回の 0〜1) に分ける
@@ -1036,6 +1039,62 @@ mod tests {
                     assert!(s.iter().any(|s| s.kind == StreamKind::Audio), "{what}: {s:?}");
                     let log = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap().stderr;
                     assert!(log.is_empty(), "{what}: {}", String::from_utf8_lossy(&log));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VR でない 3D の動画: 左右・上下のメタデータがどこにあっても、作り直した動画では 1 か所だけになって、ffmpeg で読める。
+    /// (同梱の ffmpeg で、映像の中にも書くエンコーダーは MPEG-2 だけ。x264 の入った ffmpeg では、x264 も)
+    #[test]
+    fn flat_3d_keeps_one_mark() {
+        use crate::look::look;
+        use crate::make::{decide, Codec, Custom, Fix, Kind, Purpose, VideoMode, Want};
+        use crate::plan::{AacEncoder, AudioMode, VIDEO_FORMATS};
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        let dir = std::env::temp_dir().join(format!("ltv-convert-3d-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_ff = |args: &str, name: &str| {
+            let out = dir.join(name);
+            let o = quiet(&ff).args(["-v", "error", "-y"]).args(args.split(' ')).arg(&out).output().unwrap();
+            assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+            out
+        };
+        // コンテナだけ・両方・映像の中だけ
+        let plain = run_ff("-f lavfi -i testsrc2=s=320x160:r=25:d=1 -c:v mpeg4 -q:v 3 -g 10", "plain.mkv");
+        let boxed = run_ff(&format!("-i {} -c copy -metadata:s:v:0 stereo_mode=left_right", plain.display()), "box.mkv");
+        let twice = run_ff(&format!("-i {} -c:v mpeg2video -q:v 3", boxed.display()), "twice.mkv");
+        let inside = run_ff(&format!("-bsf:0 filter_units=remove_types=178 -i {} -c:v mpeg2video -q:v 3", twice.display()), "inside.mpg");
+        let flags = |p: &Path| lemonteavideo_media::probe::picture_flags(p, 0).unwrap();
+        assert_eq!([&boxed, &twice, &inside].map(|p| (flags(p).stereo, flags(p).stereo_twice.is_some())), [(true, false), (true, true), (true, false)]);
+        let custom = |ext: &str, video| Want { purpose: Purpose::Custom, keep: false, custom: Custom { container: VIDEO_FORMATS.iter().position(|f| f.ext == ext).unwrap(), video, audio: AudioMode::Keep, ..Want::default().custom }, ..Default::default() };
+        let mut wants = vec![custom("mkv", VideoMode::Make(Codec::H262)), custom("mkv", VideoMode::Raw("mpeg2video")), custom("mp4", VideoMode::Raw("mpeg2video")), custom("mpg", VideoMode::Make(Codec::H262)), Want { purpose: Purpose::Web, ..Default::default() }];
+        if lemonteavideo_core::testsupport::encoder_here("libopenh264") == "libx264" {
+            wants.extend(["mkv", "mov", "mp4"].map(|e| custom(e, VideoMode::Raw("libx264"))));
+        }
+        for src in [&boxed, &twice, &inside] {
+            for w in &wants {
+                for vr in [None, Some(Vr::HalfLeftRight)] {
+                    let w = Want { vr, ..*w };
+                    let l = look(src).unwrap();
+                    let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::Ffmpeg);
+                    let o = &d.plan.outputs[0];
+                    let out = dir.join(format!("out.{}", o.ext));
+                    let what = format!("{} → {} {vr:?} {:?}", src.file_name().unwrap().to_string_lossy(), o.ext, o.args);
+                    let go = AtomicBool::new(false);
+                    match &d.kind {
+                        Kind::Make(m) => super::make(&ff, None, src, &out, m, &go, &mut |_| {}).map(|_| ()),
+                        _ => run(&ff, None, src, &out, &plan::fill(&o.args, src, &out), 1.0, &go, &mut |_| {}),
+                    }
+                    .and_then(|_| finish_vr(&out, d.vr, &go))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    // 3D であることは残り、そのまま ffmpeg で読める
+                    let f = flags(&out);
+                    assert_eq!((f.stereo, f.stereo_twice), (true, None), "{what}");
+                    let o = quiet(&ff).args(["-v", "error", "-i"]).arg(&out).args(["-fps_mode", "passthrough", "-f", "framecrc", "-"]).output().unwrap();
+                    assert!(o.stderr.is_empty(), "{what}: {}", String::from_utf8_lossy(&o.stderr));
+                    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).count(), 25, "{what}");
                 }
             }
         }

@@ -866,11 +866,12 @@ impl App {
                     } }
                     Work::Args(outs, chosen) => {
                         let n = outs.len() as f64;
+                        let remade = chosen.is_some();
                         err = chosen.and_then(|(a, size)| exec::wrong_size(&ffmpeg, &a, size));
                         let outs = if err.is_some() { Vec::new() } else { outs };
                         for (k, (out, mut args)) in outs.into_iter().enumerate() {
                             let out = claim(out, Some(&mut args));
-                            match exec::run_marked(&ffmpeg, fdk.as_deref(), input, &out, &args, j.seconds, j.vr, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n)).and_then(|_| exec::finish_vr(&out, j.vr, &c)) {
+                            match exec::run_marked(&ffmpeg, fdk.as_deref(), input, &out, &args, j.seconds, j.vr, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n)).and_then(|_| if remade { exec::has_picture(&out) } else { Ok(()) }).and_then(|_| exec::finish_vr(&out, j.vr, &c)) {
                                 Ok(()) => done.push(out),
                                 Err(e) => {
                                     unclaim(&out);
