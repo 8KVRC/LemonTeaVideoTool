@@ -296,7 +296,8 @@ pub fn source_audio(path: &Path) -> crate::Result<Vec<SrcAudio>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
     /// NVIDIA NVENC（`gpu` は CUDA の GPU の番号）
-    Nvenc { gpu: u32 },
+    /// `steps`: 前の世代の NVENC が対応していない所を、何段外したか（P7 → P5 → B フレームなし。`presets::stepped`）
+    Nvenc { gpu: u32, steps: usize },
     /// Intel QSV（`adapter` は D3D11 のアダプターの番号。None はドライバーに任せる）
     Qsv { adapter: Option<u32>, integrated: bool },
     /// AMD AMF
@@ -337,7 +338,7 @@ impl Backend {
     fn decode_args(&self) -> Vec<String> {
         let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         match self {
-            Backend::Nvenc { gpu } => v(&["-hwaccel", "cuda", "-hwaccel_device", &gpu.to_string(), "-hwaccel_output_format", "cuda"]),
+            Backend::Nvenc { gpu, .. } => v(&["-hwaccel", "cuda", "-hwaccel_device", &gpu.to_string(), "-hwaccel_output_format", "cuda"]),
             Backend::Qsv { adapter: Some(_), .. } | Backend::Amf { adapter: Some(_), .. } => v(&["-hwaccel", "d3d11va", "-hwaccel_device", "dx"]),
             _ => Vec::new(),
         }
@@ -358,10 +359,10 @@ impl Backend {
         let q = cq.to_string();
         let mut a = match self {
             // 書き出しの基本の設定 (master。docs/PLAN.md) から。プロキシは小さく作りたいので固定 QP ではなく画質の目標 (-cq) の VBR
-            Backend::Nvenc { gpu } => v(&[
+            Backend::Nvenc { gpu, steps } => crate::presets::stepped(v(&[
                 "-c:v", "hevc_nvenc", "-gpu", &gpu.to_string(), "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", &q, "-b:v", "0", "-multipass", "fullres",
                 "-rc-lookahead", &gop.min(29).to_string(), "-spatial-aq", "1", "-temporal-aq", "1", "-bf", "2",
-            ]),
+            ]), *steps),
             Backend::Qsv { .. } => v(&["-c:v", "hevc_qsv", "-preset", "medium", "-global_quality", &q]),
             Backend::Amf { .. } => v(&["-c:v", "hevc_amf", "-usage", "transcoding", "-quality", "balanced", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q]),
             // x265 / Kvazaar は NVENC の CQ より少し低めで同じくらいの画質。
@@ -675,11 +676,9 @@ fn detect_slots(ffmpeg: &Path) -> Vec<Slot> {
             .collect();
         let (_, log) = ffmpeg_output(ffmpeg, &args);
         for (gpu, name) in parse_nvenc_gpus(&log) {
-            let b = Backend::Nvenc { gpu };
-            if encoder_works(ffmpeg, &b) {
-                for e in 0..decoder_count(0x10de, &name) {
-                    out.push(Slot { backend: b.clone(), gpu: name.clone(), engine: e });
-                }
+            let Some(b) = (0..3).map(|steps| Backend::Nvenc { gpu, steps }).find(|b| encoder_works(ffmpeg, b)) else { continue };
+            for e in 0..decoder_count(0x10de, &name) {
+                out.push(Slot { backend: b.clone(), gpu: name.clone(), engine: e });
             }
         }
     }
@@ -1981,7 +1980,7 @@ mod tests {
     /// （NVENC が無い環境では飛ばす。素材は一時フォルダに写して、その横の Proxies に作る）
     #[test]
     fn split_matches_single_on_nvenc() {
-        let b = Backend::Nvenc { gpu: 0 };
+        let b = Backend::Nvenc { gpu: 0, steps: 0 };
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
         let Some(ff) = std::iter::once(repo).chain(crate::ffmpeg_exe::candidates()).filter(|f| f.exists()).find(|f| has_scale_cuda(f) && encoder_works(f, &b)) else {
             eprintln!("NVENC・scale_cuda が無いので飛ばします");
@@ -2126,12 +2125,16 @@ mod tests {
     #[test]
     fn args_nvenc() {
         let s = ProxySettings::default();
-        let a = build_args(Path::new("in.mov"), Path::new("out.mkv"), &s, &Backend::Nvenc { gpu: 1 }, true, (7680, 4320), Some(Rational::integer(60)), &[AudioPlan::Opus, AudioPlan::Copy], &enc(), None, None);
+        let a = build_args(Path::new("in.mov"), Path::new("out.mkv"), &s, &Backend::Nvenc { gpu: 1, steps: 0 }, true, (7680, 4320), Some(Rational::integer(60)), &[AudioPlan::Opus, AudioPlan::Copy], &enc(), None, None);
         let after = |k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
         assert_eq!(after("-g"), "30");
         assert_eq!(after("-gpu"), "1");
         assert_eq!(after("-hwaccel_device"), "1");
         assert_eq!(after("-c:v"), "hevc_nvenc");
+        // 前の世代の NVENC: P7 → P5 → B フレームなし
+        let old = |steps| Backend::Nvenc { gpu: 1, steps }.encoder_args(26, 15, CpuEncoder::Kvazaar).join(" ");
+        assert!(old(0).contains("-preset p7") && old(1).contains("-preset p5") && old(1).contains("-temporal-aq 1 -bf 2"), "{}", old(1));
+        assert!(old(2).contains("-preset p5") && old(2).ends_with("-temporal-aq 0 -bf 0 -g 15"), "{}", old(2));
         assert!(a.iter().any(|x| x.starts_with("scale_cuda=w=640:h=360")));
         assert_eq!(after("-c:a:0"), "libopus");
         assert_eq!(after("-c:a:1"), "copy");
@@ -2140,7 +2143,7 @@ mod tests {
         // 縦撮りの回転の情報で絵を回さない (入力の前に置く)
         assert!(a.iter().position(|x| x == "-noautorotate").unwrap() < a.iter().rposition(|x| x == "-i").unwrap());
         // CPU でデコードするときは CPU で縮小
-        let a = build_args(Path::new("in.mov"), Path::new("out.mkv"), &ProxySettings { resolution: ProxyResolution::R720, ..s }, &Backend::Nvenc { gpu: 0 }, false, (1080, 1920), None, &[], &enc(), None, None);
+        let a = build_args(Path::new("in.mov"), Path::new("out.mkv"), &ProxySettings { resolution: ProxyResolution::R720, ..s }, &Backend::Nvenc { gpu: 0, steps: 0 }, false, (1080, 1920), None, &[], &enc(), None, None);
         assert!(!a.contains(&"-hwaccel".to_string()));
         assert!(a.iter().any(|x| x == "scale=w=720:h=1280:flags=lanczos,format=yuv420p"));
     }
@@ -2271,7 +2274,7 @@ mod tests {
 
     #[test]
     fn slot_filter() {
-        let nv = |e| Slot { backend: Backend::Nvenc { gpu: 0 }, gpu: "G".into(), engine: e };
+        let nv = |e| Slot { backend: Backend::Nvenc { gpu: 0, steps: 0 }, gpu: "G".into(), engine: e };
         let q = Slot { backend: Backend::Qsv { adapter: Some(1), integrated: true }, gpu: "I".into(), engine: 0 };
         let all = vec![nv(0), nv(1), q.clone()];
         assert_eq!(filter_slots(all.clone(), None, None).len(), 3);

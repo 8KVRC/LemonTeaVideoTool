@@ -990,6 +990,10 @@ mod tests {
         let max = format!("{}k", pl.video_max_bps / 1000);
         let n = encoder_args(Encoder::Nvenc, &pl, 18);
         assert!(has(&n, "-c:v", "hevc_nvenc") && has(&n, "-cq", "18") && has(&n, "-maxrate", &max) && has(&n, "-tag:v", "hvc1") && has(&n, "-write_tmcd", "0") && has(&n, "-c:a", "pcm_s16le"), "{n:?}");
+        // 前の世代の NVENC では、P7 → P5 → B フレームなしの順に（確かめるときも、本番の書き出しも `presets::working_args`）。上限はそのまま
+        let old: Vec<Vec<String>> = (0..4).map(|k| crate::presets::stepped(n.clone(), k)).collect();
+        assert!(has(&old[0], "-preset", "p7") && has(&old[1], "-preset", "p5") && has(&old[1], "-bf", "2") && has(&old[2], "-preset", "p5") && has(&old[2], "-bf", "0") && old[3] == old[2], "{old:?}");
+        assert!(old.iter().all(|a| has(a, "-cq", "18") && has(a, "-maxrate", &max) && has(a, "-c:a", "pcm_s16le")), "{old:?}");
         let x = encoder_args(Encoder::X265, &pl, 18);
         assert!(has(&x, "-crf", "16") && has(&x, "-maxrate", &max), "{x:?}");
         let k = encoder_args(Encoder::Kvazaar, &pl, 18);
