@@ -167,6 +167,9 @@ pub struct AutoSave {
     _lock: Option<std::fs::File>,
     seen: u64,
     at: Instant,
+    /// 裏で書いているもの（終わる前に待つ。`last`）
+    #[cfg(not(windows))]
+    writing: Option<std::thread::JoinHandle<()>>,
 }
 
 /// 残っていた自動保存
@@ -178,18 +181,7 @@ pub struct Left {
 }
 
 fn dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join("song-autosave"))
-}
-
-fn lock(p: &Path) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(0);
-    }
-    o.open(p)
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("song-autosave"))
 }
 
 impl AutoSave {
@@ -199,8 +191,16 @@ impl AutoSave {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             Some(d.join(format!("{}-{t}", std::process::id())))
         });
-        let l = base.as_ref().and_then(|b| lock(&b.with_extension("lock")).ok());
-        AutoSave { round: Default::default(), base, _lock: l, seen: 0, at: Instant::now() }
+        let l = base.as_ref().and_then(|b| lemonteavideo_core::io::lock_file(&b.with_extension("lock")).ok());
+        AutoSave {
+            round: Default::default(),
+            base,
+            _lock: l,
+            seen: 0,
+            at: Instant::now(),
+            #[cfg(not(windows))]
+            writing: None,
+        }
     }
 
     /// 変わっていれば、30 秒ごとに書く（書くのは裏で）
@@ -211,7 +211,7 @@ impl AutoSave {
         let (song, info) = (doc.song().clone(), json!({ "name": doc.title(), "path": doc.path }));
         let round = self.round.clone();
         let now = round.load(std::sync::atomic::Ordering::Acquire);
-        std::thread::spawn(move || {
+        let _job = std::thread::spawn(move || {
             if io::save(&song, &b.with_extension(io::EXT)).is_ok() {
                 let _ = std::fs::write(b.with_extension("json"), info.to_string());
             }
@@ -219,6 +219,21 @@ impl AutoSave {
                 forget(&b);
             }
         });
+        #[cfg(not(windows))]
+        (self.writing = Some(_job));
+    }
+
+    /// 閉じてよいかを聞けずに終わるとき: 保存していなければ、次に開いたときに戻せるように、今すぐ書く
+    #[cfg(not(windows))]
+    pub fn last(&mut self, doc: &Doc) {
+        // 同じファイルに、裏でも書いている途中かもしれない
+        if let Some(t) = self.writing.take() {
+            let _ = t.join();
+        }
+        let Some(b) = self.base.clone().filter(|_| doc.dirty()) else { return self.close() };
+        if io::save(doc.song(), &b.with_extension(io::EXT)).is_ok() {
+            let _ = std::fs::write(b.with_extension("json"), json!({ "name": doc.title(), "path": doc.path }).to_string());
+        }
     }
 
     /// 保存した・何もせずに閉じるときは、もう要らない
@@ -255,7 +270,7 @@ impl AutoSave {
             .map(|f| f.path())
             .filter(|p| ext(p) == "json" && p.with_extension(io::EXT).is_file())
             // 開いたままなら、ほかの窓が使っている
-            .filter(|p| lock(&p.with_extension("lock")).is_ok())
+            .filter(|p| lemonteavideo_core::io::lock_file(&p.with_extension("lock")).is_ok())
             .filter_map(|p| {
                 let j: Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
                 Some(Left { file: p.with_extension(io::EXT), name: j["name"].as_str().unwrap_or("").into(), path: j["path"].as_str().map(PathBuf::from) })

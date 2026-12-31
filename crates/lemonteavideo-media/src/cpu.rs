@@ -31,7 +31,14 @@ fn memory() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATU
 pub fn free_commit() -> Option<u64> {
     #[cfg(windows)]
     return memory().map(|m| m.ullAvailPageFile);
-    #[cfg(not(windows))]
+    // 空いている分（すぐに空けられるキャッシュも入る）と、スワップの空き
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.trim().split(' ').next()?.parse::<u64>().ok());
+        Some((kb("MemAvailable:")? + kb("SwapFree:").unwrap_or(0)) * 1024)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
 }
 
@@ -39,8 +46,12 @@ pub fn free_commit() -> Option<u64> {
 pub fn total_memory() -> Option<u64> {
     #[cfg(windows)]
     return memory().map(|m| m.ullTotalPhys);
-    #[cfg(not(windows))]
-    None
+    #[cfg(unix)]
+    {
+        // SAFETY: 設定を読むだけ
+        let get = |n| u64::try_from(unsafe { libc::sysconf(n) }).ok().filter(|v| *v > 0);
+        Some(get(libc::_SC_PHYS_PAGES)? * get(libc::_SC_PAGESIZE)?)
+    }
 }
 
 /// 物理コアの種類
@@ -335,7 +346,7 @@ pub fn this_thread() -> u32 {
     0
 }
 
-/// 今のスレッドが CPU を使った時間（待っていた時間は入らない。細かさは約 16 ミリ秒）。Windows 以外は None
+/// 今のスレッドが CPU を使った時間（待っていた時間は入らない。Windows での細かさは約 16 ミリ秒）
 pub fn thread_cpu_time() -> Option<std::time::Duration> {
     #[cfg(windows)]
     {
@@ -348,8 +359,15 @@ pub fn thread_cpu_time() -> Option<std::time::Duration> {
         let v = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
         ok.then(|| std::time::Duration::from_nanos((v(&t[2]) + v(&t[3])) * 100))
     }
-    #[cfg(not(windows))]
-    None
+    #[cfg(unix)]
+    {
+        // SAFETY: t は書き込める timespec
+        let t = unsafe {
+            let mut t: libc::timespec = std::mem::zeroed();
+            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) == 0).then_some(t)?
+        };
+        Some(std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+    }
 }
 
 /// このプロセスの、動いているスレッド `tid` の優先度を変える（Windows だけ。ほかの OS では何もしない）
@@ -649,6 +667,7 @@ pub struct Census {
 
 /// このプロセスのスレッドを、選んでいる CPU Set ごとに数える（Windows 以外は全部 0）
 pub fn census() -> Census {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut c = Census::default();
     #[cfg(windows)]
     {
@@ -879,6 +898,23 @@ fn mark_vcache(domains: &mut [Domain]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_and_the_cpu_time_are_read() {
+        let all = total_memory().unwrap();
+        assert!((1u64 << 30..1 << 50).contains(&all), "{all}");
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(free_commit().unwrap() > 1 << 20);
+        }
+        let a = thread_cpu_time().unwrap();
+        let t = std::time::Instant::now();
+        let mut x = 1u64;
+        // ほかの仕事に CPU を取られている間は進まないので、進むまで
+        while thread_cpu_time().unwrap() <= a {
+            (0..10_000).for_each(|_| x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1)));
+            assert!(t.elapsed().as_secs() < 30, "CPU の時間が進まない ({x})");
+        }
+    }
 
     fn core(kind: CoreKind, smt: bool, domain: usize, n: &mut u8) -> Core {
         let mut l = vec![Logical { group: 0, number: *n, cpu_set_id: None }];

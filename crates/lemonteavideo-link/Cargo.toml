@@ -7,5 +7,10 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+lemonteavideo-core.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+
+# ほかのプロセスが動いているかを調べる (process.rs)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

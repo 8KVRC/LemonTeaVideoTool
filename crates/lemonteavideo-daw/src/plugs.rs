@@ -294,7 +294,7 @@ pub fn short(v: f64) -> String {
 // ---------------------------------------------------------------------------
 
 fn shots_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("plugin_shots"))
+    Some(lemonteavideo_core::dirs::local()?.join("lemonteavideo").join("plugin_shots"))
 }
 
 fn shot_file(id: &str) -> Option<PathBuf> {

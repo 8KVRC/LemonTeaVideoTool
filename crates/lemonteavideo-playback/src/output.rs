@@ -205,6 +205,7 @@ impl Output {
         match &self._stream {
             Stream::Plugin(s) => s.set_volume(gain),
             Stream::Cpal(_) => self.session.as_ref().is_some_and(|v| v.set(gain)),
+            #[cfg(windows)]
             _ => false,
         }
     }
@@ -214,6 +215,7 @@ impl Output {
         match &self._stream {
             Stream::Plugin(s) => s.volume(),
             Stream::Cpal(_) => self.session.as_ref().and_then(|v| v.get()),
+            #[cfg(windows)]
             _ => None,
         }
     }

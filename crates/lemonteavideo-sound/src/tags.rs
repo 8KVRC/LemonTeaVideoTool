@@ -530,7 +530,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     fn tool() -> PathBuf {
-        ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin/ffmpeg.exe"))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find)
+        ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin").join(ffmpeg_exe::EXE))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find)
     }
 
     fn folder(n: &str) -> PathBuf {

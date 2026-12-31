@@ -98,6 +98,9 @@ pub fn load_from_str(s: &str) -> Result<(Project, LoadReport), LoadError> {
     let max_id = max_id_number(&v);
     let mut p: Project = serde_json::from_value(v)?;
     check_values(&p)?;
+    if cfg!(not(windows)) {
+        each_path(&mut p, &mut |s| if let Some(u) = from_windows_path(s) { *s = u });
+    }
     fix_handles(&mut p);
     crate::animation::settle(&mut p);
     // 手書き・AI が作ったファイルで通し番号がない・小さいとき、もうある ID を新しいものに付けない
@@ -372,15 +375,118 @@ pub fn to_string(p: &Project) -> String {
     p.written_by = crate::written_by();
     p.app_version = APP_VERSION.to_string();
     p.min_app_version = APP_VERSION.to_string();
+    if cfg!(not(windows)) {
+        each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
+    }
     let mut v = serde_json::to_value(&p).expect("Project は常に JSON 化できる");
     // この版が読めずに外しておいた値を元の場所へ戻す（A95）
     crate::unknown::restore(&mut v);
     serde_json::to_string_pretty(&v).expect("Project は常に JSON 化できる") + "\n"
 }
 
+// ---------------------------------------------------------------------------
+// Linux・macOS で、Windows の絶対パスを扱う
+//
+// プロジェクトには素材の絶対パスも書いてある。Linux・macOS の `Path` は `\` を区切りと読まないので、`C:\素材\a.mov` は名前もフォルダも
+// 取り出せない（画面に出す名前、名前で探すとき）。そこで、読んだら区切りを `/` にして持ち、保存するときに元へ戻す（Windows に
+// 戻したときに、元と同じ文字になる）。Windows では何もしない。相対パスは、どの OS でも `/` で書いてある（`to_slash`）
+// ---------------------------------------------------------------------------
+
+/// Windows の絶対パス（`C:\…`・`\\サーバー\…`）なら、区切りを `/` にしたもの
+pub fn from_windows_path(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1..3] == *b":\\";
+    (drive || s.starts_with("\\\\")).then(|| s.replace('\\', "/"))
+}
+
+/// `from_windows_path` の逆（`C:/…`・`//サーバー/…` を `\` の区切りに）
+pub fn to_windows_path(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1..3] == *b":/";
+    (drive || s.starts_with("//")).then(|| s.replace('/', "\\"))
+}
+
+/// プロジェクトの中の、ファイルの絶対パスを順に（プラグインの値は、プラグインが読むものなので入らない）
+fn each_path(p: &mut Project, f: &mut dyn FnMut(&mut String)) {
+    for m in &mut p.media {
+        f(&mut m.path);
+        m.home_path.iter_mut().for_each(&mut *f);
+        if let Some(Value::Object(o)) = m.extra.get_mut(IMPORTED_FROM) {
+            for (k, v) in o.iter_mut() {
+                match (k.as_str(), v) {
+                    ("original" | "home_original", Value::String(s)) => f(s),
+                    ("files", Value::Array(a)) => a.iter_mut().for_each(|x| if let Value::String(s) = x { f(s) }),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(px) = &mut m.proxy {
+            f(&mut px.path);
+            px.home_path.iter_mut().for_each(&mut *f);
+        }
+    }
+    // スライサーの映像のグループの、曲の側の動画の場所 → 素材（`song_film::files`）
+    for s in &mut p.sequences {
+        if let Some(Value::Object(files)) = s.extra.get_mut(crate::song_film::GROUP).and_then(|g| g.get_mut("files")) {
+            *files = std::mem::take(files)
+                .into_iter()
+                .map(|(mut k, v)| {
+                    f(&mut k);
+                    (k, v)
+                })
+                .collect();
+        }
+    }
+    p.lut_paths_mut(f);
+    for l in &mut p.lut_files {
+        f(&mut l.path);
+        l.home_path.iter_mut().for_each(&mut *f);
+    }
+    // 渡した人の PC での場所（別の人から受け取っていたときの記録も）
+    let mut next = p.collaboration.as_mut();
+    while let Some(c) = next {
+        c.luts.iter_mut().for_each(&mut *f);
+        next = c.received.as_mut().map(|r| {
+            r.media.values_mut().chain(r.proxies.values_mut()).for_each(&mut *f);
+            r.luts = std::mem::take(&mut r.luts)
+                .into_iter()
+                .map(|(mut k, mut v)| {
+                    f(&mut k);
+                    f(&mut v);
+                    (k, v)
+                })
+                .collect();
+            &mut r.record
+        });
+    }
+}
+
 /// 絶対パス。"proj.ltvproj" のようにファイル名だけだと `parent()` が空になり、素材の相対パスを作れない
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 大文字と小文字だけが違う名前を、同じファイルとして扱う置き方か（Windows と macOS の、ふつうの設定）
+pub const CASELESS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// 2 つのパス（や、その一部）が、文字の上で同じか。大文字と小文字の違いは、`CASELESS` の OS でだけ見逃す
+pub fn same_name(a: impl AsRef<std::ffi::OsStr>, b: impl AsRef<std::ffi::OsStr>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    if CASELESS { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// ロックのファイルを開く（なければ作る）。持っている間は、ほかのプロセスも、このプロセスの別の所も開けない。使っているプロセスが
+/// 終わったかを調べるのにも使う（落ちても、OS が放す）
+pub fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    let f = o.open(path)?;
+    // Windows のほかには「ほかから開けない開き方」がないので、ロックを掛ける
+    #[cfg(not(windows))]
+    f.try_lock()?;
+    Ok(f)
 }
 
 /// ファイル `path` を、別のファイルで置き換えられるか（ほかのソフトが、消されない開き方で開いていないか）。なければ Ok。
@@ -656,7 +762,7 @@ pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
     let target = std::path::absolute(target).ok()?;
     let b: Vec<Component> = base.components().collect();
     let t: Vec<Component> = target.components().collect();
-    let eq = |a: &Component, b: &Component| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    let eq = |a: &Component, b: &Component| same_name(a, b);
     if b.is_empty() || t.is_empty() || !eq(&b[0], &t[0]) {
         return None;
     }
@@ -758,7 +864,9 @@ pub fn find_spare_proxy(media_path: &Path, source_fx: Option<&str>) -> Option<Pa
 /// 同じフォルダに、拡張子だけ違う同じ名前の動画があるか（a.mov と a.mp4）
 fn has_twin(media_path: &Path) -> bool {
     let own = media_path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    PROXY_READ_EXTS.iter().any(|e| *e != own && media_path.with_extension(e).is_file())
+    // 大文字と小文字を区別する OS では、カメラの付ける大文字の拡張子 (IMG_1.MP4) も見る
+    let there = |e: &str| media_path.with_extension(e).is_file() || cfg!(not(windows)) && media_path.with_extension(e.to_uppercase()).is_file();
+    PROXY_READ_EXTS.iter().any(|e| *e != own && there(e))
 }
 
 /// 規約の場所のプロキシの拡張子（探す順）。今作るのは .mkv、.mov・.mp4 は以前に作ったもの・ほかで作ったもの（作り直さずにそのまま使う）
@@ -898,6 +1006,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lock_is_held_by_one() {
+        let p = std::env::temp_dir().join(format!("ltv-lock-{}", std::process::id()));
+        let a = lock_file(&p).unwrap();
+        assert!(lock_file(&p).is_err());
+        drop(a);
+        drop(lock_file(&p).unwrap());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// Windows の絶対パスは、区切りだけを変えて持ち、元に戻せる。ほかのものは変えない
+    #[test]
+    fn windows_paths_turn_and_return() {
+        for (w, u, name) in [(r"C:\素材\a b.mov", "C:/素材/a b.mov", "a b.mov"), (r"\\NAS\v\a.mov", "//NAS/v/a.mov", "a.mov"), (r"d:\x", "d:/x", "x")] {
+            assert_eq!((from_windows_path(w).as_deref(), to_windows_path(u).as_deref()), (Some(u), Some(w)));
+            assert_eq!(Path::new(u).file_name().and_then(|n| n.to_str()), Some(name));
+        }
+        for s in ["/home/a/b.mov", "../素材/a.mov", r"a\b.mov", "C:", "", "日本語"] {
+            assert!(from_windows_path(s).is_none() && to_windows_path(s).is_none(), "{s}");
+        }
+    }
+
+    /// 1.1.0 の見本（パスのある項目を全部使っている）の中の Windows の絶対パスが、1 つ残らず変わり、元に戻る
+    #[test]
+    fn every_path_in_a_project_is_turned() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.1.0");
+        // ir.wav は、プラグインの値の見本
+        let left = |p: &Project| {
+            let s = serde_json::to_string(p).unwrap();
+            s.matches(r":\\").count() - s.matches("ir.wav").count()
+        };
+        let mut turned = 0;
+        for f in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "ltvproj")) {
+            let (mut p, _) = load_from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            // 1.1.0 の見本にない項目（1.1.1 から）
+            if let Some(s) = p.sequences.first_mut() {
+                s.extra.insert(crate::song_film::GROUP.into(), serde_json::json!({ "media": "m1", "files": { (r"C:\v\a.mp4"): "m1", (r"C:\v\b.mp4"): "m2" } }));
+            }
+            each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
+            let windows = p.clone();
+            turned += left(&windows);
+            each_path(&mut p, &mut |s| if let Some(u) = from_windows_path(s) { *s = u });
+            assert_eq!(left(&p), 0, "{} に変わらないパスがある", f.display());
+            each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
+            assert!(p == windows, "{}", f.display());
+        }
+        assert!(turned > 10, "見本の中の Windows のパス {turned}");
+    }
+
+    #[test]
     fn proxy_file_by_name_anywhere() {
         assert!(looks_like_proxy_file(Path::new("C:/a/Proxies/cam1_Proxy.mov")));
         assert!(looks_like_proxy_file(Path::new("C:/a/cam1_proxy.MP4")));
@@ -906,7 +1063,7 @@ mod tests {
         // アルファマットの名前
         assert_eq!(alpha_matte_path(Path::new("C:/a/rec 1.2.mov")), Path::new("C:/a/rec 1.2.alpha.mov"));
         let pair = |m: &str, v: &str| is_alpha_matte_of(Path::new(m), Path::new(v));
-        assert!(pair("C:/a/Rec.alpha.mov", "C:/a/rec.mov") && pair("C:\\a\\rec.ALPHA.mp4", "c:/a/rec.flv"));
+        assert!(pair("C:/a/Rec.alpha.mov", "C:/a/rec.mov") && (cfg!(not(windows)) || pair("C:\\a\\rec.ALPHA.mp4", "c:/a/rec.flv")));
         assert!(!pair("C:/b/rec.alpha.mov", "C:/a/rec.mov") && !pair("C:/a/rec2.alpha.mov", "C:/a/rec.mov") && !pair("C:/a/rec.mov", "C:/a/rec.alpha.mov"));
         assert!(looks_like_proxy_file(Path::new("D:/別の場所/cam1_PROXY.mov")));
         assert!(!looks_like_proxy_file(Path::new("C:/a/Proxies/cam1.mov")));
@@ -917,7 +1074,7 @@ mod tests {
     fn relative() {
         let r = relative_path(Path::new("C:/a/b/proj"), Path::new("C:/a/c/x.mov")).unwrap();
         assert_eq!(to_slash(r), "../../c/x.mov");
-        assert!(relative_path(Path::new("C:/a"), Path::new("D:/x.mov")).is_none());
+        assert!(cfg!(not(windows)) || relative_path(Path::new("C:/a"), Path::new("D:/x.mov")).is_none());
     }
 
     /// ファイル名だけのパスでも、プロジェクトのフォルダが分かり、素材の相対パスを作れる

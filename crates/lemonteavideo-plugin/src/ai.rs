@@ -92,7 +92,7 @@ pub fn root() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("LEMONTEAVIDEO_AI_PLUGINS").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("ai_plugins"))
+    Some(lemonteavideo_core::dirs::local()?.join("lemonteavideo").join("ai_plugins"))
 }
 
 /// SDK の写しの置き場所（`%LOCALAPPDATA%\lemonteavideo\ltv_plugin_sdk`）
@@ -290,27 +290,38 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// DLL（Windows の PE）か（先頭が MZ）
+/// この OS の DLL か（先頭の文字で。Windows の PE は MZ、Linux の ELF、macOS の Mach-O は、1 つの CPU 用と、いくつもの CPU 用）
 fn looks_like_dll(p: &Path) -> bool {
     use std::io::Read;
-    let mut b = [0u8; 2];
-    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"MZ"
+    let mut b = Vec::new();
+    std::fs::File::open(p).and_then(|f| f.take(4).read_to_end(&mut b)).is_ok() && DLL_HEADS.iter().any(|h| b.starts_with(h))
 }
+
+const DLL_HEADS: &[&[u8]] = if cfg!(windows) {
+    &[b"MZ"]
+} else if cfg!(target_os = "macos") {
+    &[&[0xcf, 0xfa, 0xed, 0xfe], &[0xca, 0xfe, 0xba, 0xbe]]
+} else {
+    &[b"\x7fELF"]
+};
 
 /// DLL を `dir` に写す。前の DLL が使われていて上書きできなければ、別の名前で置く（前のものはあとで消す）
 fn place_binary(src: &Path, dir: &Path, name: &str) -> Result<String, String> {
-    let main = format!("{name}.ltvplugin");
-    let mut file = main.clone();
+    let is_dll = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvplugin"));
+    let mut file = format!("{name}.ltvplugin");
     let target = dir.join(&file);
-    if !same_dir(src, &target) && std::fs::copy(src, &target).is_err() {
-        file = format!("{name}-{}.ltvplugin", now());
+    // Windows のほかでは、使われているものにも上書きできてしまい、使っている側が落ちる。一度使った名前に戻しても、読み込んだことのある
+    // アプリでは前の中身が動く。なので、置くのが 2 回目からなら、いつも新しい名前にする
+    let again = || cfg!(not(windows)) && (crate::dll::Library::loaded(&target) || std::fs::read_dir(dir).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| is_dll(&e.path())))));
+    if !same_dir(src, &target) && (again() || std::fs::copy(src, &target).is_err()) {
+        file = (now()..).map(|t| format!("{name}-{t}.ltvplugin")).find(|f| cfg!(windows) || !dir.join(f).exists()).unwrap();
         std::fs::copy(src, dir.join(&file)).map_err(|e| format!("{}: {e}", src.display()))?;
     }
     // 使わなくなった DLL は消してみる (読み込まれているものは消せないので、そのまま)
     if let Ok(rd) = std::fs::read_dir(dir) {
         for p in rd.flatten().map(|e| e.path()) {
             let n = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            if n != file && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvplugin")) {
+            if n != file && is_dll(&p) {
                 let _ = std::fs::remove_file(&p);
             }
         }
@@ -672,7 +683,7 @@ mod tests {
     }
 
     fn fake_dll(p: &Path, body: &[u8]) {
-        let mut b = b"MZ".to_vec();
+        let mut b = DLL_HEADS[0].to_vec();
         b.extend_from_slice(body);
         std::fs::write(p, b).unwrap();
     }

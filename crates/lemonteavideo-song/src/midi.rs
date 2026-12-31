@@ -88,9 +88,28 @@ fn sjis(b: &[u8]) -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
-fn sjis(_: &[u8]) -> Option<String> {
-    None
+/// C の標準ライブラリーの iconv で
+#[cfg(unix)]
+#[allow(deprecated)] // libc クレートは 1.0 で iconv の定義をやめる予定（関数そのものは、OS にずっとある）
+fn sjis(b: &[u8]) -> Option<String> {
+    // SAFETY: 名前は 0 で終わる。渡す長さは、それぞれの場所の大きさ。開いたものは閉じる
+    unsafe {
+        let cd = libc::iconv_open(c"UTF-8".as_ptr(), c"CP932".as_ptr());
+        if cd as isize == -1 {
+            return None;
+        }
+        // 1 バイトの字（半角カナ）は UTF-8 で 3 バイトになる
+        let mut out = vec![0u8; b.len() * 3 + 4];
+        let (mut from, mut left) = (b.as_ptr() as *mut libc::c_char, b.len());
+        let (mut to, mut room) = (out.as_mut_ptr() as *mut libc::c_char, out.len());
+        let r = libc::iconv(cd, &mut from, &mut left, &mut to, &mut room);
+        libc::iconv_close(cd);
+        if r == usize::MAX || left > 0 {
+            return None;
+        }
+        out.truncate(out.len() - room);
+        String::from_utf8(out).ok()
+    }
 }
 
 #[derive(Default)]

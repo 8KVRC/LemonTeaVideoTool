@@ -94,6 +94,7 @@ fn main() -> eframe::Result<()> {
             "--render" => {
                 let (Some(song), Some(out)) = (args.next(), args.next()) else { std::process::exit(2) };
                 let code = headless::render(Path::new(&song), Path::new(&out));
+                lemonteavideo_media::child::end_all();
                 lemonteavideo_plugin::live::quit(code, std::time::Duration::from_secs(10));
                 std::process::exit(code);
             }
@@ -140,6 +141,7 @@ fn main() -> eframe::Result<()> {
         }),
     );
     // プラグインを使っていれば、片付けてから、その場で終わる
+    lemonteavideo_media::child::end_all();
     lemonteavideo_plugin::live::quit(r.is_err() as i32, std::time::Duration::from_secs(5));
     r
 }
@@ -1171,6 +1173,14 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         lemonteavideo_ui::save_window(storage);
+    }
+
+    /// macOS の Cmd+Q・Dock の「終了」・ログアウトは、閉じてよいかを聞かずにここへ来る
+    #[cfg(not(windows))]
+    fn on_exit(&mut self) {
+        if self.test.is_none() && !self.leave {
+            self.autosave.last(&self.cx.doc);
+        }
     }
 
     fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {

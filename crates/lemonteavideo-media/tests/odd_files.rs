@@ -434,8 +434,10 @@ fn photo_chroma_stays_in_place() {
     let mut dec = video::VideoDecoder::open(&webp, 320, 64).unwrap();
     let f = dec.next_frame().unwrap().unwrap();
     let row = &f.data[32 * 320 * 4..][..320 * 4];
-    // 赤と青の量から、境目の位置を出す (ずれていれば 160 から離れる)
-    let (red, blue) = row.chunks(4).fold((0.0, 0.0), |s, p| (s.0 + p[0] as f64 / 255.0, s.1 + p[2] as f64 / 255.0));
+    // 赤と青の量から、境目の位置を出す (ずれていれば 160 から離れる)。平らな所の値は、丸めで 254 になることがある (Apple シリコン)
+    let full = (row[0] as f64, row[319 * 4 + 2] as f64);
+    assert!(full.0 >= 253.0 && full.1 >= 253.0, "{full:?}");
+    let (red, blue) = row.chunks(4).fold((0.0, 0.0), |s, p| (s.0 + p[0] as f64 / full.0, s.1 + p[2] as f64 / full.1));
     let at = (red - blue + 320.0) / 2.0;
     assert!((at - 160.0).abs() < 0.15, "境目が {at}");
 }
@@ -468,8 +470,9 @@ fn phone_pictures_stand_up() {
         let ok = std::process::Command::new(lemonteavideo_media::ffmpeg_exe::find()).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).arg(out).status().is_ok_and(|s| s.success());
         assert!(ok, "素材を作れません: {}", out.display());
     };
+    // 縦も横も 16 の倍数に: 比べる相手の ffmpeg は、ARM では、幅が 16 の倍数のときだけ別の計算で RGB にする
     let base = d.join("base.mp4");
-    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1", "-c:v", "libopenh264", "-b:v", "8M", "-pix_fmt", "yuv420p"], &base);
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x352:r=30:d=1", "-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-b:v", "8M", "-pix_fmt", "yuv420p"], &base);
     // ffmpeg が (印のとおりに回して) 見せる 1 枚目
     let shown = |p: &Path, pix: &str, vf: &str| -> Vec<u8> {
         let mut c = std::process::Command::new(lemonteavideo_media::ffmpeg_exe::find());
@@ -488,7 +491,7 @@ fn phone_pictures_stand_up() {
         let turn = probe(&p).unwrap().video.unwrap().turn;
         assert!(!turn.is_none(), "{option}");
         let fx = Some(SourceFx { turn, ..Default::default() });
-        let size = turn.size((640, 360));
+        let size = turn.size((640, 352));
         for kinds in [&[][..], &[HwKind::Cuda], &[HwKind::D3d12], &[HwKind::Vulkan]] {
             for (fmt, pix) in [(OutFormat::Yuv420p, "yuv420p"), (OutFormat::Rgba, "rgba")] {
                 let what = format!("{option} {kinds:?} {pix}");
@@ -535,7 +538,7 @@ fn phone_pictures_stand_up() {
         let p = d.join(format!("exif{o}.jpg"));
         std::fs::write(&p, [&plain[..2], &[0xff, 0xe1], &(body.len() as u16 + 2).to_be_bytes(), &body, &plain[2..]].concat()).unwrap();
         let turn = probe(&p).unwrap().video.unwrap().turn;
-        let size = turn.size((640, 360));
+        let size = turn.size((640, 352));
         register(&p, Some(SourceFx { turn, ..Default::default() }));
         let want = shown(&p, "rgba", "null");
         let mut dec = VideoDecoder::open(&p, 4096, 4096).unwrap();

@@ -48,7 +48,7 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 接続先のファイルを置くフォルダ
 pub fn dir(kind: Kind) -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join(kind.folder()))
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join(kind.folder()))
 }
 
 fn now_ms() -> u64 {
@@ -187,7 +187,10 @@ impl Host {
         let Some(d) = dir(self.kind) else { return };
         let _ = std::fs::create_dir_all(&d);
         let f = d.join(format!("{}.json", std::process::id()));
-        let v = json!({"pid": std::process::id(), "port": self.port, "token": self.token, "title": cur.0, "path": cur.1, "active_at": self.active_at});
+        let mut v = json!({"pid": std::process::id(), "port": self.port, "token": self.token, "title": cur.0, "path": cur.1, "active_at": self.active_at});
+        if cfg!(target_os = "linux") {
+            v["mark"] = json!(process::mark(std::process::id()));
+        }
         let tmp = f.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap()).is_ok() && std::fs::rename(&tmp, &f).is_ok() {
             self.file = Some(f);
@@ -288,7 +291,7 @@ fn running_in(d: &Path) -> Vec<Value> {
         }
         let Some(info) = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
         let Some(pid) = info.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) else { continue };
-        if !ended(pid, info.get("active_at").and_then(Value::as_u64)) {
+        if !ended(pid, &info) {
             v.push(info);
         } else if f.file_stem().is_some_and(|s| s.to_string_lossy() == pid.to_string()) {
             let _ = std::fs::remove_file(&f);
@@ -299,10 +302,16 @@ fn running_in(d: &Path) -> Vec<Value> {
 }
 
 /// 接続先のファイルを書いた画面 `pid` が終わっているか。
-/// Windows は番号を使い回すので、ファイルの時刻 `active_at` よりあとに始まったプロセスは別のもの (時計の合わせ直しの分は見逃す)
-fn ended(pid: u32, active_at: Option<u64>) -> bool {
+/// OS は番号を使い回すので、ファイルの時刻 `active_at` よりあとに始まったプロセスは別のもの (時計の合わせ直しの分は見逃す)。
+/// Linux の始まった時刻は、時計を合わせ直すと大きく変わるので、書いたときの `process::mark` と比べる
+fn ended(pid: u32, info: &Value) -> bool {
     const SLACK_MS: u64 = 60_000;
-    let reused = || matches!((active_at, process::started(pid)), (Some(at), Some(s)) if process::filetime_to_ms(s) > at.saturating_add(SLACK_MS));
+    let num = |k: &str| info.get(k).and_then(Value::as_u64);
+    let reused = || match (num("mark"), num("active_at")) {
+        (Some(m), _) => process::mark(pid).is_some_and(|now| now != m),
+        (None, Some(at)) => process::started(pid).is_some_and(|s| process::filetime_to_ms(s) > at.saturating_add(SLACK_MS)),
+        _ => false,
+    };
     process::gone(pid) || reused()
 }
 
@@ -423,11 +432,13 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let put = |name: &str, pid: u32, at: u64| std::fs::write(d.join(name), json!({"pid": pid, "port": 1, "token": "", "title": name, "active_at": at}).to_string()).unwrap();
         let (me, now) = (std::process::id(), now_ms());
-        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let mut child = if cfg!(windows) { std::process::Command::new("cmd").args(["/c", "exit"]).spawn() } else { std::process::Command::new("true").spawn() }.unwrap();
         child.wait().unwrap();
         let done = child.id();
         put(&format!("{me}.json"), me, now);
-        put("4.json", 4, now - 1); // System: 動いているが、普通の権限では調べられない
+        // 動いているが、普通の権限では調べられないもの（Windows の System、Linux・macOS の最初のプロセス）
+        let system = if cfg!(windows) { 4 } else { 1 };
+        put(&format!("{system}.json"), system, now - 1);
         put(&format!("{done}.json"), done, now);
         put("4294967280.json", 4_294_967_280, now); // ない番号
         put("other.json", 4_294_967_280, now); // 名前が番号と違うものは、出さないが消さない
@@ -438,8 +449,8 @@ mod tests {
             v
         };
         let pids: Vec<u64> = running_in(&d).iter().map(|i| i["pid"].as_u64().unwrap()).collect();
-        assert_eq!(pids, [me as u64, 4]);
-        let mut left = vec![format!("{me}.json"), "4.json".into(), "broken.json".into(), "other.json".into()];
+        assert_eq!(pids, [me as u64, system as u64]);
+        let mut left = vec![format!("{me}.json"), format!("{system}.json"), "broken.json".into(), "other.json".into()];
         left.sort();
         assert_eq!(names(), left);
         // 同じ番号でも、ファイルを書いたあとに始まったプロセスは別のもの

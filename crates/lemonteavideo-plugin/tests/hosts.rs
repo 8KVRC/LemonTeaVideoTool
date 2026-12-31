@@ -23,9 +23,10 @@ fn vals(v: &[(&str, f64)]) -> BTreeMap<String, f64> {
 /// 試験用のプラグインの DLL（cargo が作ったもののうち一番新しいもの）
 fn testkit_dll() -> Option<PathBuf> {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
-    let mut c: Vec<PathBuf> = vec![target.join("lemonteavideo_plugin_testkit.dll"), target.join("deps").join("lemonteavideo_plugin_testkit.dll")];
+    let name = dll::file_name("lemonteavideo_plugin_testkit");
+    let mut c: Vec<PathBuf> = vec![target.join(&name), target.join("deps").join(&name)];
     if let Ok(rd) = std::fs::read_dir(target.join("build").join("lemonteavideo-plugin-testkit")) {
-        c.extend(rd.flatten().map(|e| e.path().join("out").join("lemonteavideo_plugin_testkit.dll")));
+        c.extend(rd.flatten().map(|e| e.path().join("out").join(&name)));
     }
     c.into_iter().filter(|p| p.is_file()).max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
@@ -403,7 +404,7 @@ fn ltv_samples_all_extension_points() {
     assert!(p.reports >= 2);
     assert_eq!(p.outputs, [dir.join("movie_v_360.mp4")]);
     // 縦が 360 になっている
-    let probe = std::process::Command::new(ffmpeg.with_file_name("ffprobe.exe")).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"]).arg(&p.outputs[0]).output().unwrap();
+    let probe = std::process::Command::new(ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"]).arg(&p.outputs[0]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "360");
     // 止める合図
     struct Stop;

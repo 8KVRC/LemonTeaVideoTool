@@ -1066,7 +1066,7 @@ mod tests {
     /// 全部の形式を 1 回で作って、読み戻した音・長さ・ビットレートを確かめる
     #[test]
     fn every_format_comes_back_right() {
-        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin/ffmpeg.exe"))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
+        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin").join(ffmpeg_exe::EXE))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
         let dir = std::env::temp_dir().join(format!("ltv-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let e = crate::render::tests::small();
@@ -1148,7 +1148,7 @@ mod tests {
         use crate::clips::{Meter, Want, study};
         use lemonteavideo_song::model::{Fx, Insert, Media};
         use lemonteavideo_song::{Editor, Op, place};
-        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin/ffmpeg.exe"))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
+        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin").join(ffmpeg_exe::EXE))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
         let dir = std::env::temp_dir().join(format!("ltv-each-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("in")).unwrap();
         let go = AtomicBool::new(false);
@@ -1242,7 +1242,7 @@ mod tests {
         use lemonteavideo_song::{Editor, Op, place};
         use rayon::prelude::*;
         let (Some(from), Some(out)) = (std::env::var_os("LTV_EACH_IN"), std::env::var_os("LTV_EACH_OUT")) else { return };
-        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin/ffmpeg.exe"))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
+        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin").join(ffmpeg_exe::EXE))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
         let mut files: Vec<PathBuf> = std::fs::read_dir(from).unwrap().flatten().map(|e| e.path()).collect();
         files.sort_by(|a, b| place::natural(&a.to_string_lossy(), &b.to_string_lossy()));
         let go = AtomicBool::new(false);
@@ -1271,7 +1271,7 @@ mod tests {
     #[test]
     fn old_files_survive_a_failure() {
         use std::os::windows::fs::OpenOptionsExt;
-        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin/ffmpeg.exe"))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
+        let ffmpeg = ffmpeg_exe::bundled().or_else(|| option_env!("FFMPEG_DIR").map(|d| Path::new(d).join("bin").join(ffmpeg_exe::EXE))).filter(|p| p.is_file()).unwrap_or_else(ffmpeg_exe::find);
         let dir = std::env::temp_dir().join(format!("ltv-keep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let e = crate::render::tests::small();

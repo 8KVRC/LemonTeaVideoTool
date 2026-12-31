@@ -1,5 +1,8 @@
 //! FFmpeg ラッパー: プローブ、音声デコード、映像デコード、プロキシ作成コマンド。
 
+// ほかの OS では、Windows でだけ使う部品が余る (docs/PORTING.md)
+#![cfg_attr(not(windows), allow(dead_code))]
+
 #[macro_use]
 extern crate lemonteavideo_i18n;
 
@@ -14,6 +17,7 @@ pub mod codecs;
 pub mod container;
 pub mod bulk_io;
 pub mod child;
+pub mod clock;
 pub mod coreaudio_aac;
 pub mod crash;
 pub mod cursor;

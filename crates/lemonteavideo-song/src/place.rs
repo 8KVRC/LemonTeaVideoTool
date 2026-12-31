@@ -23,7 +23,7 @@ pub fn ops(song: &Song, list: Vec<Sound>, track: Option<&str>, index: Option<usi
     let mut index = index;
     for s in list {
         let secs = s.media.secs;
-        let same = |m: &Media| m.path == s.media.path || m.path.eq_ignore_ascii_case(&s.media.path);
+        let same = |m: &Media| lemonteavideo_core::io::same_name(&m.path, &s.media.path);
         let seen = e.song().media.iter().find(|m| same(m)).map(|m| m.id.clone());
         let mut run = |e: &mut Editor, op: Op| -> Result<Vec<String>> {
             let r = e.apply(op.clone())?;
@@ -74,7 +74,7 @@ pub fn row(song: &Song, name: &str, list: Vec<(Sound, Cut)>, at: Tick, gap: f64)
     let map = song.map();
     let mut t = map.secs(at as f64);
     for (s, c) in list {
-        let same = |m: &Media| m.path == s.media.path || m.path.eq_ignore_ascii_case(&s.media.path);
+        let same = |m: &Media| lemonteavideo_core::io::same_name(&m.path, &s.media.path);
         let seen = e.song().media.iter().find(|m| same(m)).map(|m| m.id.clone());
         let media = match seen {
             Some(id) => id,

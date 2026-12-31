@@ -81,7 +81,7 @@ pub fn autotest_step(ctx: &egui::Context, doc: &mut crate::state::Doc, mgr: &mut
             // AI が作ったプラグインの置き場所を一時フォルダにする (利用者の %LOCALAPPDATA% には書かない。調べる子のプロセスにも渡る)
             unsafe { std::env::set_var("LEMONTEAVIDEO_AI_PLUGINS", &root) };
             let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default();
-            let sample = exe_dir.join("ltv_samples.dll");
+            let sample = exe_dir.join(lemonteavideo_plugin::dll::file_name("ltv_samples"));
             let sdk = tmp.join("sdk");
             if let Err(e) = ai::write_sdk(&sdk) {
                 println!("autotest: [信頼] SDK を写せません: {e}");
@@ -114,7 +114,7 @@ pub fn autotest_step(ctx: &egui::Context, doc: &mut crate::state::Doc, mgr: &mut
             // ふつうの新しいプラグイン (信頼しない方を選ぶ)
             let plain = tmp.join("plain");
             let _ = std::fs::create_dir_all(&plain);
-            let _ = std::fs::copy(exe_dir.join("lemonteavideo_plugin_testkit.dll"), plain.join("test_effects.clap"));
+            let _ = std::fs::copy(exe_dir.join(lemonteavideo_plugin::dll::file_name("lemonteavideo_plugin_testkit")), plain.join("test_effects.clap"));
             let mut cfg = registry::catalog().config;
             cfg.folders = vec![plain];
             registry::set_config_unsaved(cfg);

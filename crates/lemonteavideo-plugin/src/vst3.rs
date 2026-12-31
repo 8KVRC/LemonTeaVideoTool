@@ -21,16 +21,57 @@ unsafe impl Sync for Factory {}
 
 static MODULES: Mutex<Option<HashMap<PathBuf, (Arc<Library>, Factory)>>> = Mutex::new(None);
 
-/// `.vst3` の場所から読み込む DLL の場所（フォルダの形なら中の `Contents\x86_64-win\名前.vst3`）
+/// `.vst3` の場所から読み込む DLL の場所（フォルダの形なら、中の、この OS のもの）
 pub fn dll_path(p: &Path) -> PathBuf {
-    if p.is_dir() {
-        let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-        let inner = p.join("Contents").join("x86_64-win").join(&name);
-        if inner.is_file() {
-            return inner;
-        }
+    crate::dll::binary(p)
+}
+
+/// 読み込んだあとの、最初の 1 回の初期化（OS ごとに、呼ぶ関数が決まっている）
+#[cfg(windows)]
+fn enter(lib: &Library, _path: &Path) -> bool {
+    let Some(init) = lib.sym("InitDll") else { return true };
+    let f: unsafe extern "system" fn() -> bool = unsafe { std::mem::transmute(init) };
+    unsafe { f() }
+}
+
+/// Linux は、読み込んだときの番号を渡す
+#[cfg(target_os = "linux")]
+fn enter(lib: &Library, _path: &Path) -> bool {
+    let Some(init) = lib.sym("ModuleEntry") else { return true };
+    let f: unsafe extern "C" fn(*mut c_void) -> bool = unsafe { std::mem::transmute(init) };
+    unsafe { f(lib.handle()) }
+}
+
+/// macOS は、バンドル（`名前.vst3` のフォルダ）を CFBundle にして渡す。渡したものは、ずっと持っておく
+#[cfg(target_os = "macos")]
+fn enter(lib: &Library, path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(allocator: *const c_void, path: *const u8, len: isize, is_dir: u8) -> *const c_void;
+        fn CFBundleCreate(allocator: *const c_void, url: *const c_void) -> *mut c_void;
+        fn CFRelease(p: *const c_void);
     }
-    p.to_path_buf()
+    let Some(init) = lib.sym("bundleEntry") else { return true };
+    // `path` は `名前.vst3/Contents/MacOS/名前`
+    let Some(dir) = path.ancestors().nth(3).filter(|d| d.extension().is_some()) else { return false };
+    let b = dir.as_os_str().as_bytes();
+    // SAFETY: b は渡した長さまで読める。作った URL は、使い終わったら返す
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), b.as_ptr(), b.len() as isize, 1);
+        if url.is_null() {
+            return false;
+        }
+        let bundle = CFBundleCreate(std::ptr::null(), url);
+        CFRelease(url);
+        let f: unsafe extern "C" fn(*mut c_void) -> bool = std::mem::transmute(init);
+        !bundle.is_null() && f(bundle)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn enter(_lib: &Library, _path: &Path) -> bool {
+    true
 }
 
 /// 試験用: DLL を使わずに、プラグインの一覧（`GetPluginFactory` の返すもの）を登録する（`path` は見かけの場所）
@@ -47,11 +88,8 @@ fn module(path: &Path) -> Result<Factory> {
         return Ok(*f);
     }
     let lib = Library::load(&path)?;
-    if let Some(init) = lib.sym("InitDll") {
-        let f: unsafe extern "system" fn() -> bool = unsafe { std::mem::transmute(init) };
-        if !unsafe { f() } {
-            return Err(tr!("プラグインの初期化 (InitDll) に失敗しました").into());
-        }
+    if !enter(&lib, &path) {
+        return Err(tr!("プラグインの初期化 (InitDll) に失敗しました").into());
     }
     let sym = lib.sym("GetPluginFactory").ok_or(tr!("GetPluginFactory がありません (VST3 プラグインではない)"))?;
     let get: unsafe extern "system" fn() -> *mut c_void = unsafe { std::mem::transmute(sym) };

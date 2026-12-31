@@ -1,7 +1,8 @@
-//! Windows のシャットダウン・再起動・サインアウトのとき、保存していない編集を自動保存に書いてから終わる。
+//! シャットダウン・再起動・サインアウトのとき、保存していない編集を自動保存に書いてから終わる。
 //!
 //! winit も eframe もセッションの終わり (WM_ENDSESSION) を扱わないので、そのままでは確認も自動保存もなく終わる。
 //! 別のスレッドに見えない窓を 1 つ作って知らせを受ける (画面のスレッドが書き出しの準備などで忙しくても書けるように)。
+//! Linux・macOS では、終わる合図 (SIGTERM。端末を閉じたときの SIGHUP、Ctrl+C の SIGINT も) を受ける。
 //! 書く中身は、編集のたびに `update` で預けておく。終わらせるのを止めはしない: 次に起動したとき、自動保存から復元できる。
 
 use lemonteavideo_core::Project;
@@ -84,8 +85,46 @@ pub fn start() {
     });
 }
 
-#[cfg(not(windows))]
-pub fn start() {}
+/// 知らせを受け始める。合図の中でできるのは、パイプに 1 バイト書くくらいなので、別のスレッドがそれを待っていて、書いてから、
+/// 合図の本来の動き (終わる) をさせる
+#[cfg(unix)]
+pub fn start() {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static TO: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn on_signal(n: libc::c_int) {
+        let b = n as u8;
+        // SAFETY: write は、合図の中で呼んでよい関数。パイプは閉じない
+        unsafe { libc::write(TO.load(Ordering::Relaxed), (&raw const b).cast(), 1) };
+    }
+
+    let Ok((mut from, to)) = std::io::pipe() else { return };
+    TO.store(to.into_raw_fd(), Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("session-end".into()).spawn(move || {
+        let mut b = [0u8];
+        if from.read(&mut b).is_ok_and(|n| n > 0) {
+            let _ = std::panic::catch_unwind(write_now);
+            lemonteavideo_media::child::end_all();
+            // SAFETY: 合図の受け方を元に戻して、自分に送り直すだけ
+            unsafe {
+                libc::signal(b[0].into(), libc::SIG_DFL);
+                libc::kill(libc::getpid(), b[0].into());
+            }
+        }
+    });
+    for n in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: 今の受け方を読んで、替えるだけ。on_signal は、合図を受ける形の関数
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            // 起動した側が「無視する」と決めたもの (nohup など) は、そのままにする
+            if libc::sigaction(n, std::ptr::null(), &mut now) != 0 || now.sa_sigaction != libc::SIG_IGN {
+                libc::signal(n, on_signal as *const () as libc::sighandler_t);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +144,30 @@ mod tests {
         let written = lemonteavideo_core::io::load(&file);
         update(None);
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written.expect("自動保存を読めません").0.name, "試験の編集");
+    }
+
+    /// 終わる合図を受けたら、預けてある編集を書いてから終わる。この試験のプログラムをもう 1 つ動かして、アプリの代わりにする
+    #[cfg(unix)]
+    #[test]
+    fn a_terminated_app_writes_the_pending_edit() {
+        use std::os::unix::process::ExitStatusExt;
+        const FILE: &str = "LTV_TEST_SESSION_END";
+        if let Some(file) = std::env::var_os(FILE) {
+            start();
+            update(Some((Arc::new(Project::new("試験の編集", lemonteavideo_core::SequenceSettings::default())), None, file.into())));
+            // SAFETY: 自分に合図を送るだけ
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            panic!("終わらない");
+        }
+        let dir = std::env::temp_dir().join(format!("ltv-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.ltvproj");
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "session_end::tests::a_terminated_app_writes_the_pending_edit", "--nocapture"]).env(FILE, &file).output().unwrap();
+        let written = lemonteavideo_core::io::load(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(o.status.signal(), Some(libc::SIGTERM), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(written.expect("自動保存を読めません").0.name, "試験の編集");
     }
 }

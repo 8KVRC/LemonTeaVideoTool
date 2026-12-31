@@ -40,7 +40,7 @@ pub fn main_dir(base: &Path) -> PathBuf {
 }
 
 pub fn local_app_data() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    lemonteavideo_core::dirs::local()
 }
 
 /// ファイルかフォルダの中の合計のバイト数 (ないものは 0)

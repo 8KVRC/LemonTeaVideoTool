@@ -115,7 +115,7 @@ pub fn gallery_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("LEMONTEAVIDEO_GALLERY_DIR") {
         return Some(PathBuf::from(d));
     }
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("gallery"))
+    Some(lemonteavideo_core::dirs::local()?.join("lemonteavideo").join("gallery"))
 }
 
 /// 調整するクリップ: 選んでいる映像のクリップ、なければ再生位置の一番上の映像のクリップ

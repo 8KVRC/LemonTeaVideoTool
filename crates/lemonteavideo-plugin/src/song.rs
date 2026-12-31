@@ -21,7 +21,7 @@ pub fn is_song(file: &Path) -> bool {
 
 /// 音声編集の exe（同じフォルダのもの。試験では環境変数で）
 fn exe() -> PathBuf {
-    std::env::var_os("LEMONTEAVIDEO_DAW").map(PathBuf::from).unwrap_or_else(|| std::env::current_exe().unwrap_or_default().with_file_name("lemonteavideo-daw.exe"))
+    std::env::var_os("LEMONTEAVIDEO_DAW").map(PathBuf::from).unwrap_or_else(|| std::env::current_exe().unwrap_or_default().with_file_name(format!("lemonteavideo-daw{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// 一覧に出るプラグインと同じ形にしたもの。版は、音の作り方が変わったときに上げる（前の中間ファイルを使わないように）
@@ -73,7 +73,7 @@ pub fn depends(file: &Path) -> String {
 
 /// 設定ファイルの文字の値（media に頼らないように、ここで読む）
 fn setting(key: &str) -> Option<String> {
-    let f = PathBuf::from(std::env::var_os("APPDATA")?).join("lemonteavideo").join("settings.json");
+    let f = lemonteavideo_core::dirs::config()?.join("lemonteavideo").join("settings.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
     v[key].as_str().map(str::to_string)
 }

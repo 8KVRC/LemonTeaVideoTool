@@ -35,7 +35,14 @@ pub fn parse_color(s: &str) -> Option<[u8; 4]> {
     }
 }
 
-const DEFAULT_FONTS: &[&str] = &["YuGothB.ttc", "meiryob.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "arial.ttf"];
+/// 既定のフォント（あるものの最初）。どれもなければ、同梱のフォント
+const DEFAULT_FONTS: &[&str] = if cfg!(windows) {
+    &["YuGothB.ttc", "meiryob.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "arial.ttf", lemonteavideo_core::dirs::BUNDLED_FONT]
+} else if cfg!(target_os = "macos") {
+    &["ヒラギノ角ゴシック W6.ttc", lemonteavideo_core::dirs::BUNDLED_FONT]
+} else {
+    &["NotoSansCJK-Bold.ttc", lemonteavideo_core::dirs::BUNDLED_FONT]
+};
 
 /// 指定（ファイル名・絶対パス。後ろに `#番号` が付くことがある。`crate::fonts::split_spec`）のファイル
 fn font_path(name: &str) -> Option<PathBuf> {
@@ -43,7 +50,7 @@ fn font_path(name: &str) -> Option<PathBuf> {
     if p.is_absolute() {
         return p.exists().then(|| p.to_path_buf());
     }
-    crate::fonts::font_dirs().into_iter().map(|d| d.join(name)).find(|p| p.exists())
+    crate::fonts::locate(name)
 }
 
 /// このパソコンにそのフォントがあるか（空の指定は既定のフォントなので true）
@@ -1922,13 +1929,14 @@ mod tests {
         let rows = |img: &RgbaImage| (0..img.h).filter(|&y| { let p = at(img, y); p[3] == 255 && (p[0] > 40 || p[2] > 40) }).collect::<Vec<_>>();
         let whole = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(0.0, 0.0))).unwrap();
         let ys = rows(&whole);
-        let (top, bottom) = (at(&whole, ys[0]), at(&whole, *ys.last().unwrap()));
+        // いちばん端の行は、縁取りと混ざっていることがある
+        let (top, bottom) = (at(&whole, ys[1]), at(&whole, ys[ys.len() - 2]));
         assert!(top[0] > 150 && top[2] < 100 && bottom[2] > 150 && bottom[0] < 100, "{top:?} {bottom:?}");
         // 行ごと: 2 行目の上端は赤に近い
         let lines = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(1.0, 0.0))).unwrap();
         let ys = rows(&lines);
         let second_top = ys.windows(2).find(|w| w[1] > w[0] + 1).map(|w| w[1]).unwrap();
-        let p = at(&lines, second_top);
+        let p = at(&lines, second_top + 1);
         assert!(p[0] > 150 && p[2] < 100, "{p:?}");
         // 縁取りだけ: 塗りは白のまま
         let edge = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(0.0, 1.0))).unwrap();
@@ -1982,7 +1990,8 @@ mod tests {
         assert!(band.iter().any(|p| p == &vec![0, 0, 0, 255]), "2 行目の上の縁取りは黒: {band:?}");
         assert!(band.iter().any(|p| p == &vec![0, 0, 255, 255]), "1 行目の下の縁取りは青: {band:?}");
         let first_blue = band.iter().position(|p| p == &vec![0, 0, 255, 255]).unwrap();
-        assert!(band[..first_blue].iter().all(|p| p[2] < 128), "黒の帯の中に青が混じらない: {band:?}");
+        // (塗りとの境の画素は、灰色のことがある)
+        assert!(band[..first_blue].iter().all(|p| p[2].saturating_sub(p[0]) < 128), "黒の帯の中に青が混じらない: {band:?}");
     }
 
     /// 色送りの始まり: 進みが少しだけなら、行の頭の字の外側の縁取りはまだ元の色 (境は縁取りの外から動き出す)

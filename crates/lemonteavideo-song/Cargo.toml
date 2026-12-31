@@ -15,3 +15,7 @@ serde_json.workspace = true
 # 歌声合成ソフトのデータ (XML・ZIP)
 roxmltree = "0.21"
 flate2 = "1"
+
+# MIDI の中の Shift_JIS の名前を読む (midi.rs。C の標準ライブラリーの iconv)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

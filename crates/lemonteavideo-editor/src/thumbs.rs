@@ -85,7 +85,7 @@ pub struct Thumbs {
 
 impl Default for Thumbs {
     fn default() -> Self {
-        Self::new(std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|d| d.join("lemonteavideo").join("thumbs")))
+        Self::new(lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("thumbs")))
     }
 }
 

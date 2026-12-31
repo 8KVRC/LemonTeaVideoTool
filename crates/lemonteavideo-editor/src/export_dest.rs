@@ -108,7 +108,7 @@ mod tests {
         // 点を含む名前でも拡張子と取り違えない
         assert_eq!(default_output("v1.2", "mov", dir, None), dir.join("v1.2.mov"));
         // 空ならプロジェクトのファイル名、なければ「書き出し」
-        assert_eq!(default_output("", "mkv", dir, Some(Path::new(r"C:\p\案件.ltvproj"))), dir.join("案件.mkv"));
+        assert_eq!(default_output("", "mkv", dir, Some(Path::new(if cfg!(windows) { r"C:\p\案件.ltvproj" } else { "/p/案件.ltvproj" }))), dir.join("案件.mkv"));
         assert_eq!(default_output("", "mkv", dir, None), dir.join("書き出し.mkv"));
     }
 

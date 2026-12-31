@@ -285,7 +285,7 @@ static PROBED: std::sync::LazyLock<Mutex<HashMap<HwKind, std::result::Result<(),
 /// 試験用の動画（HEVC か H.264、4:2:0 8 ビット、1280x720 の 4 フレーム。%LOCALAPPDATA%\lemonteavideo\decode_test.mp4）。
 /// なければ ffmpeg.exe（ソフトウェアのエンコーダー）で作る
 pub fn test_clip() -> std::result::Result<PathBuf, String> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(tr!("LOCALAPPDATA がありません"))?).join("lemonteavideo");
+    let dir = lemonteavideo_core::dirs::local().ok_or(tr!("LOCALAPPDATA がありません"))?.join("lemonteavideo");
     let p = dir.join("decode_test.mp4");
     if p.exists() {
         return Ok(p);
@@ -1640,9 +1640,21 @@ mod tests {
         for id in [AV_CODEC_ID_FFV1, AV_CODEC_ID_PRORES, AV_CODEC_ID_DPX, AV_CODEC_ID_MPEG4] {
             assert!(hw_decoder(id, HwKind::Vulkan).is_none(), "{id:?}");
         }
-        assert!(hw_decoder(AV_CODEC_ID_HEVC, HwKind::Vulkan).is_some() && hw_decoder(AV_CODEC_ID_H264, HwKind::Vulkan).is_some());
+        // この ffmpeg に入っている経路か（DirectX 12 は Windows だけ。Homebrew のものには CUDA も Vulkan もない）
+        let built = |k: HwKind| {
+            let mut t = ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
+            loop {
+                // SAFETY: 種類の一覧をたどるだけ
+                t = unsafe { ffi::av_hwdevice_iterate_types(t) };
+                if t == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE || t == k.device_type() {
+                    return t == k.device_type();
+                }
+            }
+        };
+        assert!(cfg!(not(windows)) || HwKind::ALL.into_iter().all(built));
+        assert!(!built(HwKind::Vulkan) || hw_decoder(AV_CODEC_ID_HEVC, HwKind::Vulkan).is_some() && hw_decoder(AV_CODEC_ID_H264, HwKind::Vulkan).is_some());
         for kind in [HwKind::Cuda, HwKind::D3d12] {
-            assert!(hw_decoder(AV_CODEC_ID_FFV1, kind).is_none() && hw_decoder(AV_CODEC_ID_HEVC, kind).is_some());
+            assert!(hw_decoder(AV_CODEC_ID_FFV1, kind).is_none() && hw_decoder(AV_CODEC_ID_HEVC, kind).is_some() == built(kind));
         }
     }
 

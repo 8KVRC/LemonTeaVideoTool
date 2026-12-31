@@ -394,12 +394,11 @@ pub mod clap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn layouts_are_packed() {
         // 詰め物のない並びでの大きさ（ヘッダーの項目を足したもの）
         assert_eq!(size_of::<ARAAudioSourceProperties>(), 8 * 3 + 8 + 8 + 4 + 4 + 4 + 8);

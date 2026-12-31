@@ -9,6 +9,7 @@
 
 use crate::Result;
 use crate::model::{Body, Song, Source};
+use lemonteavideo_core::io::{from_windows_path, to_windows_path};
 use lemonteavideo_core::project::{is_newer_app_version, parse_app_version};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -136,7 +137,13 @@ fn step(x: &mut Value, at: &mut String, rest: &Rest) {
 
 pub fn to_string(song: &Song) -> String {
     let mut out = String::new();
-    write(&to_value(song), 0, &mut out);
+    // Linux・macOS では、Windows の絶対パスの区切りを `/` にして持っている（`lemonteavideo_core::io::from_windows_path`）
+    let back = cfg!(not(windows)).then(|| {
+        let mut s = song.clone();
+        each_path(&mut s, &mut |p, _, home| [Some(p), home.as_mut()].into_iter().flatten().for_each(|x| if let Some(w) = to_windows_path(x) { *x = w }));
+        s
+    });
+    write(&to_value(back.as_ref().unwrap_or(song)), 0, &mut out);
     out.push('\n');
     out
 }
@@ -209,6 +216,9 @@ pub fn from_str(s: &str) -> Result<Song> {
     }
     song.rest = Arc::new(rest);
     song.mended = crate::limits::settle(&mut song, None) | crate::limits::unloop(&mut song);
+    if cfg!(not(windows)) {
+        each_path(&mut song, &mut |p, _, home| [Some(p), home.as_mut()].into_iter().flatten().for_each(|x| if let Some(u) = from_windows_path(x) { *x = u }));
+    }
     Ok(song)
 }
 
@@ -249,8 +259,8 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
             // 開いたときから見つからないもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）
             let near = rel.take().map(|r| dir.join(r)).filter(|_| !Path::new(p.as_str()).exists());
             let at = near.as_deref().unwrap_or(Path::new(p.as_str()));
-            // (絶対パスでないものからは、数えられない)
-            let here = at.is_absolute();
+            // (絶対パスでないものと、Linux・macOS で見た Windows の場所からは、数えられない)
+            let here = at.is_absolute() && (cfg!(windows) || to_windows_path(&at.to_string_lossy()).is_none());
             let r = lemonteavideo_core::io::relative_path(dir, at).filter(|_| here);
             // ドライブが違って相対にできなくても、あるはずの場所は忘れない（自動保存は、曲と別のドライブのことが多い）
             *rel = r.or(near).map(|r| r.to_string_lossy().replace('\\', "/"));

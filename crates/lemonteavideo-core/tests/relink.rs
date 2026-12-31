@@ -38,7 +38,12 @@ fn wanted(t: &Tmp, id: &str, was: &str, data: Option<&[u8]>) -> Wanted {
         std::fs::remove_file(p).unwrap();
         f
     });
-    Wanted { media_id: id.into(), path: PathBuf::from(was), fingerprint }
+    Wanted { media_id: id.into(), path: PathBuf::from(kept(was)), fingerprint }
+}
+
+/// Windows の絶対パスを、開いたプロジェクトの中での形に（Windows のほかでは、区切りが `/` になっている）
+fn kept(p: &str) -> String {
+    if cfg!(windows) { p.into() } else { io::from_windows_path(p).unwrap() }
 }
 
 fn find(w: &[Wanted], dir: &Path) -> Vec<(String, PathBuf, bool)> {
@@ -176,8 +181,8 @@ fn relink(id: &str, path: &str, info: Option<MediaInfo>) -> Command {
 /// 映像と 2 本目の音声を置いたタイムライン
 fn project() -> (Editor, String, String) {
     let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
-    let px = ProxyRef { path: r"D:\rec\Proxies\cam1_Proxy.mkv".into(), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None };
-    let m = ed.apply(Command::AddMedia { path: r"D:\rec\cam1.mov".into(), info: Some(info(Some(0), &[1, 2])), proxy: Some(px), fingerprint: None }).unwrap().created[0].clone();
+    let px = ProxyRef { path: kept(r"D:\rec\Proxies\cam1_Proxy.mkv"), relative_path: None, home_path: None, origin: ProxyOrigin::Auto, source_fx: None, alpha: None };
+    let m = ed.apply(Command::AddMedia { path: kept(r"D:\rec\cam1.mov"), info: Some(info(Some(0), &[1, 2])), proxy: Some(px), fingerprint: None }).unwrap().created[0].clone();
     let s = ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap().created[0].clone();
     for (kind, stream) in [(TrackKind::Video, None), (TrackKind::Audio, Some(2))] {
         let t = ed.apply(Command::AddTrack { timeline_id: s.clone(), kind, name: "T".into() }).unwrap().created[0].clone();
@@ -209,7 +214,7 @@ fn moves_the_file_and_keeps_the_rest() {
     assert_eq!(ed.project.media, before.media);
     // 同じ場所なら、元に戻す履歴を増やさない
     let n = ed.revision;
-    assert!(ed.apply(relink(&m, r"D:\rec\cam1.mov", None)).unwrap().unchanged);
+    assert!(ed.apply(relink(&m, &kept(r"D:\rec\cam1.mov"), None)).unwrap().unchanged);
     assert_eq!(ed.revision, n);
     // プロキシを外す・替える
     ed.apply(Command::RelinkMedia { media_id: m.clone(), path: r"E:\b.mov".into(), info: None, fingerprint: None, proxy: None, clear_proxy: true }).unwrap();

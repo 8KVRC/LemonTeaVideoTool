@@ -5,6 +5,9 @@
 //! - 探す・調べる・一覧の保存は `scan`、使えるプラグインの一覧とエフェクトの実体を作るのは `registry`
 //! - FFmpeg・GPU・画面に依存しない（render・playback・editor から使う）
 
+// ほかの OS では、Windows でだけ使う部品が余る (docs/PORTING.md)
+#![cfg_attr(not(windows), allow(dead_code))]
+
 #[macro_use]
 extern crate lemonteavideo_i18n;
 
@@ -14,7 +17,7 @@ pub mod b64;
 pub mod clap;
 pub mod clap_abi;
 pub mod colour;
-mod dll;
+pub mod dll;
 pub mod gm;
 pub mod outputs;
 pub mod import;

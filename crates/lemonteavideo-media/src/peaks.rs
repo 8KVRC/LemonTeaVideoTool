@@ -39,7 +39,7 @@ impl Peaks {
 }
 
 fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("lemonteavideo").join("peaks")
+    lemonteavideo_core::dirs::local_or_temp().join("lemonteavideo").join("peaks")
 }
 
 fn cache_path(path: &Path, stream: Option<usize>) -> Option<PathBuf> {

@@ -21,6 +21,7 @@ fn reg(key: &str, value: &str) -> Option<String> {
 
 impl Pc {
     pub fn read(gpu: &str) -> Pc {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut pc = Pc { gpu: gpu.to_string(), ..Default::default() };
         #[cfg(windows)]
         {

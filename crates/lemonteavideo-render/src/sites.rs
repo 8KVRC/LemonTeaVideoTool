@@ -278,7 +278,7 @@ mod tests {
             assert_eq!(r.plan.audio, Audio::Pcm(pcm), "{o:?}");
             assert_eq!(info.audio.first().map(|a| a.codec.as_str()), Some(pcm), "{o:?}");
             // 映像と音声の 2 本だけ (タイムコードのトラックを入れない)
-            let n = std::process::Command::new(ff.with_file_name("ffprobe.exe")).args(["-v", "error", "-show_entries", "stream=index", "-of", "csv=p=0"]).arg(&out).output();
+            let n = std::process::Command::new(ff.with_file_name(lemonteavideo_media::ffmpeg_exe::PROBE_EXE)).args(["-v", "error", "-show_entries", "stream=index", "-of", "csv=p=0"]).arg(&out).output();
             if let Ok(n) = n {
                 assert_eq!(String::from_utf8_lossy(&n.stdout).lines().count(), 2, "{o:?}");
             }
@@ -293,7 +293,7 @@ mod tests {
         let info = lemonteavideo_media::probe::probe(&out).unwrap();
         assert!(info.audio.is_empty() && info.video.is_some_and(|v| v.codec == "hevc"));
         // HDR (BT.2020 PQ / HLG・10 bpc) のタイムライン: YouTube は HDR のまま (PQ はマスタリングディスプレイの情報も)、niconico は SDR に変換
-        let probe_exe = ff.with_file_name("ffprobe.exe");
+        let probe_exe = ff.with_file_name(lemonteavideo_media::ffmpeg_exe::PROBE_EXE);
         for (cs, site, want) in [
             (ColorSpace::Bt2020Pq, Site::YouTube, ("bt2020", "smpte2084", "bt2020nc", "yuv420p10le")),
             (ColorSpace::Bt2020Hlg, Site::YouTube, ("bt2020", "arib-std-b67", "bt2020nc", "yuv420p10le")),

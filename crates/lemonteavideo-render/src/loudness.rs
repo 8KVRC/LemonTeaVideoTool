@@ -182,7 +182,7 @@ pub fn generation() -> u64 {
 }
 
 fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("lemonteavideo").join("loudness")
+    lemonteavideo_core::dirs::local_or_temp().join("lemonteavideo").join("loudness")
 }
 
 /// 鍵の測った値（メモリ → 保存したもの）。まだなら None

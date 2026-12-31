@@ -26,7 +26,7 @@ pub const ORIGIN_EXT: &str = "ltvimport.json";
 
 /// 中間ファイルの置き場所
 pub fn cache_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("imported"))
+    Some(lemonteavideo_core::dirs::local()?.join("lemonteavideo").join("imported"))
 }
 
 /// プラグインの読む拡張子（小文字。"*" はすべて）

@@ -211,6 +211,7 @@ pub(crate) type PartFrame = (crate::bands::Win, Arc<dyn lemonteavideo_media::gpu
 
 /// `video_parts` の結果
 pub(crate) struct Parts {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) parts: Vec<PartFrame>,
     /// 素材の全体の大きさ
     pub(crate) size: (u32, u32),
@@ -3760,7 +3761,8 @@ pub(crate) mod tests {
         let (side_flat, side_bend) = (render(60.0, 55.0, 0.0), render(60.0, 55.0, 1.0));
         let (max, mean) = diff(&side_flat, &side_bend);
         eprintln!("横: max {max} mean {mean:.4}");
-        assert!(mean > 1.0, "横の文字が曲がっていない: max {max} mean {mean}");
+        // 既定のフォントの太さで変わる (游ゴシックの太字と、Noto Sans CJK の標準)
+        assert!(mean > if cfg!(windows) { 1.0 } else { 0.7 }, "横の文字が曲がっていない: max {max} mean {mean}");
     }
 
     #[track_caller]
@@ -3937,7 +3939,7 @@ pub(crate) mod tests {
     /// .ts を開き直す合図（再生の開始）は、プラグインのエフェクトを付けたクリップのデコーダーにも届く（A55 / A67）
     #[test]
     fn fragile_reset_reaches_plugin_cursors() {
-        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(lemonteavideo_media::ffmpeg_exe::EXE);
         if !ff.is_file() {
             return;
         }
@@ -4092,6 +4094,10 @@ pub(crate) mod tests {
     #[test]
     fn text_ink_center() {
         use lemonteavideo_core::TextVCenter;
+        // 行の高さの真ん中と、数字の見た目の真ん中がずれているフォントで確かめる（Windows の既定のフォントは、どれもずれている）
+        if !cfg!(windows) && !crate::text::font_available("yumin.ttf") {
+            return lemonteavideo_core::testsupport::skip_optional("游明朝 (yumin.ttf)");
+        }
         let (w, h) = (400u32, 300u32);
         let mut c = comp(w, h);
         // 白い画素の範囲の中心 (x, y)

@@ -177,10 +177,8 @@ impl QueueJob {
 
 /// 今の日時（「2026-12-22 15:30」）
 pub fn now_label() -> String {
-    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-    // SAFETY: t は書き込める SYSTEMTIME
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+    let t = lemonteavideo_media::clock::now();
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute)
 }
 
 /// 履歴を書くか (自己テストでは、キューのフォルダを `LEMONTEAVIDEO_QUEUE_DIR` で別にしたときだけ)
@@ -354,7 +352,7 @@ pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("LEMONTEAVIDEO_QUEUE_DIR") {
         return PathBuf::from(d);
     }
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("lemonteavideo").join("queue")
+    lemonteavideo_core::dirs::local_or_temp().join("lemonteavideo").join("queue")
 }
 
 fn lock_path() -> PathBuf {
@@ -362,10 +360,9 @@ fn lock_path() -> PathBuf {
 }
 
 /// ほかから開けないようにロックのファイルを開く（キューの画面が開いている間持つ）
-fn open_lock() -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
+pub fn open_lock() -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir())?;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(lock_path())
+    lemonteavideo_core::io::lock_file(&lock_path())
 }
 
 /// キューの画面が開いているか

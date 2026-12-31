@@ -16,8 +16,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(45);
 /// 子のプロセスが結果の前に付ける印（プラグインが標準出力に何か書いても見分けられるように）
 const MARK: &str = "LTV-PLUGIN-SCAN:";
 
-/// 標準のフォルダ（形式ごと。ないフォルダも含む）
-pub fn standard_dirs() -> Vec<(Format, PathBuf)> {
+/// 形式ごとに決まっているフォルダ
+#[cfg(windows)]
+fn system_dirs() -> Vec<(Format, PathBuf)> {
     let mut v = Vec::new();
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     if let Some(c) = env("CommonProgramFiles") {
@@ -28,6 +29,35 @@ pub fn standard_dirs() -> Vec<(Format, PathBuf)> {
     if let Some(l) = env("LOCALAPPDATA") {
         v.push((Format::Vst3, l.join("Programs").join("Common").join("VST3")));
         v.push((Format::Clap, l.join("Programs").join("Common").join("CLAP")));
+    }
+    v
+}
+
+/// 形式ごとに決まっているフォルダ
+#[cfg(not(windows))]
+fn system_dirs() -> Vec<(Format, PathBuf)> {
+    let mac = cfg!(target_os = "macos");
+    // OpenFX の決まりでは、macOS は「;」で区切る（「:」で書かれることもある）
+    let own = std::env::var_os("OFX_PLUGIN_PATH").map(|p| if mac { p.to_string_lossy().replace(';', ":").into() } else { p });
+    let mut v: Vec<(Format, PathBuf)> = own.iter().flat_map(std::env::split_paths).filter(|d| !d.as_os_str().is_empty()).map(|d| (Format::Ofx, d)).collect();
+    v.push((Format::Ofx, PathBuf::from(if mac { "/Library/OFX/Plugins" } else { "/usr/OFX/Plugins" })));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for (format, up, low) in [(Format::Vst3, "VST3", "vst3"), (Format::Clap, "CLAP", "clap")] {
+        if mac {
+            v.extend(home.iter().map(|h| h.join("Library")).chain([PathBuf::from("/Library")]).map(|l| (format, l.join("Audio/Plug-Ins").join(up))));
+        } else {
+            v.extend(home.iter().map(|h| (format, h.join(format!(".{low}")))));
+            // lib64 は Fedora など
+            v.extend(["/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64"].map(|l| (format, Path::new(l).join(low))));
+        }
+    }
+    v
+}
+
+/// 標準のフォルダ（形式ごと。ないフォルダも含む）
+pub fn standard_dirs() -> Vec<(Format, PathBuf)> {
+    let mut v = system_dirs();
+    if let Some(l) = lemonteavideo_core::dirs::local() {
         v.push((Format::Ltv, l.join("lemonteavideo").join("plugins")));
     }
     if let Some(p) = std::env::var_os("CLAP_PATH") {
@@ -61,13 +91,14 @@ fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let p = e.path();
         let is_dir = p.is_dir();
         match Format::of_path(&p) {
-            // VST3 はフォルダの形でもファイルとして扱う
+            // VST3 (macOS では CLAP も) は、フォルダの形でもファイルとして扱う
             Some(Format::Vst3) => out.push(p),
+            Some(Format::Clap) if cfg!(target_os = "macos") => out.push(p),
             Some(_) if !is_dir => out.push(p),
             _ if is_dir => {
-                // OpenFX の bundle: Contents\Win64\*.ofx
+                // OpenFX の bundle: Contents\Win64\*.ofx (Win64 は OS で変わる)
                 if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bundle")) {
-                    let w = p.join("Contents").join("Win64");
+                    let w = p.join("Contents").join(crate::dll::OFX_ARCH);
                     if let Ok(rd) = std::fs::read_dir(&w) {
                         out.extend(rd.flatten().map(|e| e.path()).filter(|q| Format::of_path(q) == Some(Format::Ofx)));
                     }
@@ -111,9 +142,9 @@ pub struct FileEntry {
     pub sha256: String,
 }
 
-/// ファイルの大きさと更新日時（VST3 のフォルダの形は中の DLL）
+/// ファイルの大きさと更新日時（フォルダの形のプラグインは、中の DLL）
 pub fn stamp(path: &Path) -> (u64, u64) {
-    let p = if path.is_dir() { crate::vst3::dll_path(path) } else { path.to_path_buf() };
+    let p = crate::dll::binary(path);
     let m = std::fs::metadata(&p).ok();
     let size = m.as_ref().map(|m| m.len()).unwrap_or(0);
     let modified = m.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
@@ -238,7 +269,7 @@ pub struct Cache {
 pub const VERSION: u32 = 4;
 
 pub fn cache_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("plugin_cache.json"))
+    Some(lemonteavideo_core::dirs::local()?.join("lemonteavideo").join("plugin_cache.json"))
 }
 
 impl Cache {

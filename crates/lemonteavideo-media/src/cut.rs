@@ -736,7 +736,8 @@ impl Drop for WorkDir {
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
-        _ => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        _ if lemonteavideo_core::io::CASELESS => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        _ => a == b,
     }
 }
 
@@ -819,7 +820,7 @@ mod tests {
         assert!(!gone.exists());
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        assert!(same_file(&mine, &dir.join("TRIP_CUT_part001.MOV")) == cfg!(windows));
+        assert_eq!(same_file(&mine, &dir.join("TRIP_CUT_part001.MOV")), lemonteavideo_core::io::CASELESS);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

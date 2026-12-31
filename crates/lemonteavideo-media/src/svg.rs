@@ -57,6 +57,9 @@ mod tests {
     /// 大きさの書き方ごとに、素材の情報の大きさが描くときの大きさ（縦横比）と合う
     #[test]
     fn probe_uses_the_drawn_size() {
+        if !lemonteavideo_core::testsupport::has_codec("librsvg") {
+            return lemonteavideo_core::testsupport::skip_optional("SVG を読める ffmpeg");
+        }
         let dir = std::env::temp_dir().join(format!("ltv_svg_size_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (i, (attrs, want)) in [

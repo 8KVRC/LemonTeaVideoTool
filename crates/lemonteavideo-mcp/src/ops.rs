@@ -1380,7 +1380,9 @@ mod tests {
         assert!(sub(&srt, false).unwrap_err().to_string().contains("overwrite=true"));
         for over in [false, true] {
             assert!(sub(&cam, over).unwrap_err().to_string().contains("素材"));
-            assert!(sub(&dir.join("CAM.MOV"), over).is_err());
+            // 大文字と小文字を区別しない置き方なら、同じファイル
+            let same = dir.join("CAM.MOV");
+            assert!(!same.exists() || sub(&same, over).is_err());
             assert!(sub(&proj, over).is_err());
             assert!(sub(Path::new("rel.srt"), over).is_err());
             assert!(export_video(&e.project, &json!({"timeline_id": tl, "output": cam, "overwrite": over})).unwrap_err().to_string().contains("素材"));

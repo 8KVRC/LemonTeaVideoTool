@@ -60,9 +60,9 @@ pub fn key(path: &Path) -> String {
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-/// 中身を確かめるファイル（VST3 のフォルダの形は中の DLL）
+/// 中身を確かめるファイル（フォルダの形のプラグインは、中の DLL）
 pub fn content_file(path: &Path) -> PathBuf {
-    if path.is_dir() { crate::vst3::dll_path(path) } else { path.to_path_buf() }
+    crate::dll::binary(path)
 }
 
 /// ファイルの中身の SHA-256（16 進の小文字。読めなければ None）

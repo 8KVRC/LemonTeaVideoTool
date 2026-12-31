@@ -656,7 +656,13 @@ pub fn quit(code: i32, wait: Duration) {
         let _ = std::io::stdout().flush();
         TerminateProcess(GetCurrentProcess(), code as u32);
     }
-    std::process::exit(code)
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: 後始末（atexit に登録されたもの。DLL のものも）を動かさずに、自分のプロセスを終えるだけ
+        unsafe { libc::_exit(code) }
+    }
 }
 
 /// 使う側の持つ手。最後の手を放すと、メインのスレッドで片付ける
@@ -1012,7 +1018,31 @@ fn running(pid: u32) -> bool {
 
 #[cfg(not(windows))]
 fn running(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+    // SAFETY: シグナル 0 は、あるかどうかを調べるだけで、何も送らない（0 と負の番号は、プロセスのまとまりを指すので除く）
+    let alive = libc::pid_t::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0);
+    // 番号は、終わったあとで、ほかのソフトに使われることがある
+    alive && program(pid).is_none_or(|p| std::env::current_exe().is_ok_and(|e| e.file_name() == p.file_name()))
+}
+
+/// プロセスの実行ファイル（調べられなければ None）
+#[cfg(target_os = "linux")]
+fn program(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn program(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut b = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: b は、渡した長さまで書き込める
+    let n = unsafe { libc::proc_pidpath(pid as libc::c_int, b.as_mut_ptr().cast(), b.len() as u32) };
+    b.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+    Some(std::ffi::OsString::from_vec(b).into())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn program(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 fn marked<T>(id: &str, f: impl FnOnce() -> T) -> T {

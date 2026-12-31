@@ -22,7 +22,7 @@ pub const DIR_NAME: &str = "Auto Save";
 
 /// ドキュメントのフォルダ（ほかの場所に移していればそこ）
 pub fn documents_dir() -> Option<PathBuf> {
-    win::documents().or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Documents")))
+    lemonteavideo_media::folders::documents().or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|u| PathBuf::from(u).join("Documents")))
 }
 
 /// プロジェクトの既定の保存先（`ドキュメント\LemonTea Video Tool`）。なければ作る
@@ -62,12 +62,14 @@ impl Entry {
     }
 }
 
-/// 自動保存のファイルの中の情報: (元のプロジェクト, 書いたプロセスの番号, そのプロセスの始まった時刻 (なければ 0))
+/// 自動保存のファイルの中の情報: (元のプロジェクト, 書いたプロセスの番号, そのプロセスを見分ける値 (`process::mark`。なければ 0))
 fn read_meta(file: &Path) -> Option<(Option<PathBuf>, u32, u64)> {
     let s = std::fs::read_to_string(file).ok()?;
     let v: serde_json::Value = serde_json::from_str(&s).ok()?;
     let m = v.get(KEY)?;
-    let source = m.get("source").and_then(|s| s.as_str()).map(PathBuf::from);
+    // Windows で書いたものを、フォルダごと Linux・macOS へ持ってきたとき（`io::from_windows_path`）
+    let here = |s: &str| io::from_windows_path(s).filter(|_| cfg!(not(windows))).unwrap_or_else(|| s.into());
+    let source = m.get("source").and_then(|s| s.as_str()).map(|s| PathBuf::from(here(s)));
     let pid = m.get("pid").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
     let started = m.get("started").and_then(|p| p.as_u64()).unwrap_or(0);
     Some((source, pid, started))
@@ -86,7 +88,7 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Entry> {
             }
             let Some((source, pid, started)) = read_meta(&p) else { continue };
             // Windows は番号を使い回すので、始まった時刻も同じときだけ、書いた動画編集がまだ動いているとみなす
-            if pid != 0 && process::alive(pid) && (started == 0 || process::started(pid) == Some(started)) {
+            if pid != 0 && process::alive(pid) && (started == 0 || process::mark(pid) == Some(started)) {
                 continue;
             }
             let source = source.map(|s| moved_source(&s, d).unwrap_or(s));
@@ -166,7 +168,7 @@ pub fn load(e: &Entry) -> anyhow::Result<(Project, Option<PathBuf>, io::LoadRepo
 
 /// 今の日時（ファイル名用。例: 20261209-153012）
 fn stamp() -> String {
-    win::local_stamp().unwrap_or_else(|| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs().to_string()).unwrap_or_default())
+    lemonteavideo_media::clock::now().compact()
 }
 
 /// 開いているプロジェクトの自動保存（毎フレーム `tick`）
@@ -370,7 +372,7 @@ impl AutoSaver {
             };
             let file = dir.join(format!("{name}.ltvproj"));
             // 同じプロジェクトを開いている、ほかの動画編集が書いているなら、別の名前で (互いに上書き・削除しないように)
-            let taken = read_meta(&file).is_some_and(|(_, pid, started)| pid != 0 && pid != std::process::id() && process::alive(pid) && (started == 0 || process::started(pid) == Some(started)));
+            let taken = read_meta(&file).is_some_and(|(_, pid, started)| pid != 0 && pid != std::process::id() && process::alive(pid) && (started == 0 || process::mark(pid) == Some(started)));
             Some(if taken { dir.join(format!("{name} {}.ltvproj", std::process::id())) } else { file })
         })
     }
@@ -394,7 +396,7 @@ pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> st
     let mut p = project.clone();
     p.extra.insert(
         KEY.into(),
-        serde_json::json!({ "source": source.map(|s| s.to_string_lossy().into_owned()), "pid": std::process::id(), "started": process::started(std::process::id()).unwrap_or(0) }),
+        serde_json::json!({ "source": source.map(|s| s.to_string_lossy().into_owned()), "pid": std::process::id(), "started": process::mark(std::process::id()).unwrap_or(0) }),
     );
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
@@ -407,70 +409,6 @@ pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> st
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, file)
-}
-
-/// Windows の機能（ドキュメントの場所・日時）
-pub(crate) mod win {
-    use std::path::PathBuf;
-
-    #[repr(C)]
-    struct Guid(u32, u16, u16, [u8; 8]);
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        ms: u16,
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut std::ffi::c_void, path: *mut *mut u16) -> i32;
-    }
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(p: *mut std::ffi::c_void);
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(t: *mut SystemTime);
-    }
-
-    /// ドキュメントのフォルダ（FOLDERID_Documents）
-    pub fn documents() -> Option<PathBuf> {
-        let id = Guid(0xFDD39AD0, 0x238F, 0x46AF, [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7]);
-        let mut p: *mut u16 = std::ptr::null_mut();
-        // SAFETY: 受け取った文字列は 0 終端。使い終わったら CoTaskMemFree で返す
-        unsafe {
-            let hr = SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut p);
-            let out = if hr >= 0 && !p.is_null() {
-                let mut n = 0;
-                while *p.add(n) != 0 {
-                    n += 1;
-                }
-                Some(PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, n))))
-            } else {
-                None
-            };
-            if !p.is_null() {
-                CoTaskMemFree(p.cast());
-            }
-            out
-        }
-    }
-
-    /// 今の日時（例: 20261209-153012）
-    pub fn local_stamp() -> Option<String> {
-        let mut t = SystemTime::default();
-        // SAFETY: t は書き込める SYSTEMTIME
-        unsafe { GetLocalTime(&mut t) };
-        Some(format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second))
-    }
 }
 
 #[cfg(test)]
@@ -501,7 +439,7 @@ mod tests {
         let s = std::fs::read_to_string(&file).unwrap().replace("\"pid\": 0", &format!("\"pid\": {}", std::process::id()));
         std::fs::write(&file, &s).unwrap();
         assert!(list(&[dir.join(DIR_NAME)]).is_empty(), "自分が書いたもの");
-        let started = process::started(std::process::id()).unwrap();
+        let started = process::mark(std::process::id()).unwrap();
         std::fs::write(&file, s.replace(&started.to_string(), "12345")).unwrap();
         assert_eq!(list(&[dir.join(DIR_NAME)]).len(), 1);
         // フォルダの場所が変わった: 移した先のプロジェクトのものとして出る

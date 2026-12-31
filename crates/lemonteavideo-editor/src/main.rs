@@ -1116,7 +1116,7 @@ fn main() -> eframe::Result<()> {
     if autotest.is_none() {
         session_end::write_on_panic();
     }
-    eframe::run_native(
+    let ended = eframe::run_native(
         "lemonteavideo",
         options,
         Box::new(move |cc| {
@@ -1311,7 +1311,13 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // 画面の管理とのつながりが、終わる合図より先に切れると (Linux のログアウトなど)、失敗して戻ってくる
+    #[cfg(not(windows))]
+    if ended.is_err() {
+        session_end::write_now();
+    }
+    ended
 }
 
 /// タイムライン `id` と、その中で使うグループ・マルチカメラ (入れ子も) の ID
@@ -1349,7 +1355,7 @@ fn save_png(out: &Path, img: &egui::ColorImage) {
 impl App {
     /// 音声編集を開いて、この窓を閉じる（曲のファイルを渡せば、それを開く。`--record` なら録音の画面）
     fn to_audio(&mut self, ctx: &egui::Context, arg: Option<&Path>) {
-        match launch_sibling("lemonteavideo-daw.exe", arg) {
+        match launch_sibling("lemonteavideo-daw", arg) {
             Ok(()) => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -11280,7 +11286,8 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                 }
                                 ui.horizontal(|ui| {
                                     if ui.button(tr!("参照...")).clicked() {
-                                        if let Some(p) = rfd::FileDialog::new().add_filter("ffmpeg.exe", &["exe"]).pick_file() {
+                                        let d = rfd::FileDialog::new();
+                                        if let Some(p) = if cfg!(windows) { d.add_filter("ffmpeg.exe", &["exe"]) } else { d }.pick_file() {
                                             self.prefs.ffmpeg_path = p.display().to_string();
                                         }
                                     }
@@ -11288,7 +11295,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                         *self.ffmpeg_list.lock().unwrap() = None;
                                         self.ffmpeg_detecting = false;
                                     }
-                                    if !list.iter().any(|(_, i)| i.as_ref().is_some_and(|i| i.gpl)) {
+                                    if cfg!(windows) && !list.iter().any(|(_, i)| i.as_ref().is_some_and(|i| i.gpl)) {
                                         if ui
                                             .button(tf!("winget で GPL 版をインストール ({})...", lemonteavideo_media::ffmpeg_exe::WINGET_ID))
                                             .on_hover_text(tf!(
@@ -12140,6 +12147,15 @@ impl eframe::App for App {
         lemonteavideo_ui::save_window(storage);
     }
 
+    /// macOS の Cmd+Q・Dock の「終了」・ログアウトは、閉じてよいかを聞かずにここへ来る。保存していない編集を、自動保存に書いてから終わる
+    #[cfg(not(windows))]
+    fn on_exit(&mut self) {
+        if self.autotest.is_none() && !self.allow_close && self.closing.is_none() {
+            self.autosaver.arm_session_end(self.doc.as_ref());
+            session_end::write_now();
+        }
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         // ホイールの入力そのものは、このあと lemonteavideo_ui::scroll のプラグインが、どの窓でも同じように整える
         self.wheel.set_fine(self.prefs.fine_wheel);
@@ -12269,14 +12285,14 @@ impl eframe::App for App {
                 launcher::Action::Discard(i) => self.discard_ask = autosaves.get(i).cloned(),
                 launcher::Action::Audio => self.to_audio(ctx, None),
                 launcher::Action::Record => self.to_audio(ctx, Some(Path::new("--record"))),
-                launcher::Action::Fast => match launch_sibling("lemonteavideo-fast.exe", None) {
+                launcher::Action::Fast => match launch_sibling("lemonteavideo-fast", None) {
                     Ok(()) => {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(e) => self.message = e,
                 },
-                launcher::Action::Convert => match launch_sibling("lemonteavideo-convert.exe", None) {
+                launcher::Action::Convert => match launch_sibling("lemonteavideo-convert", None) {
                     Ok(()) => {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
