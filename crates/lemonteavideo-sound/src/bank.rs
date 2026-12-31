@@ -1243,6 +1243,56 @@ pub(crate) mod tests {
         v[0].clone()
     }
 
+    /// くり返すスライス: 長い音符でも、音符と一緒に終わる（時計の丸めがたまって、頭に戻らない）。ペダルを踏んでいる間は、音符が終わっても続く
+    #[test]
+    fn repeats_keep_time_and_follow_the_pedal() {
+        use lemonteavideo_song::slicer::{FIRST, Long};
+        let dir = std::env::temp_dir().join(format!("ltv-repeats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("v.wav");
+        wav(&p, &(0..48000).map(|i| (i as f64 * 0.05).sin() * 0.5).collect::<Vec<_>>());
+        let mut e = Editor::new(Song { tempo: vec![Tempo { at: 0, bpm: 120.0, ramp: false }], ..Default::default() });
+        let m = e.apply(Op::AddMedia { media: Media { path: p.to_string_lossy().into(), secs: 1.0, channels: 1, ..Default::default() } }).unwrap().created[0].clone();
+        let mut kit = Slicer { long: Long::Repeat, ..Slicer::spread(&m, &[(0.0, 0.5)], FIRST) };
+        let t = e.apply(Op::AddTrack { track: Track { source: kit.clone().into_source(), ..Default::default() }, index: None }).unwrap().created[0].clone();
+        // `at` 秒からの 0.05 秒の、いちばん大きい所
+        let peaks = |e: &Editor, rate: u32, at: &[f64]| -> Vec<bool> {
+            let bank = Bank::new(rate, Processing::Float32, None);
+            assert_eq!(bank.wait(e.song(), &AtomicBool::new(false)).unwrap(), vec![]);
+            let mut g = Engine::new(rate as f64, Processing::Float32);
+            g.set_song(e.song(), &bank.view(e.song()));
+            g.reset();
+            g.play(true);
+            let n = ((at.iter().fold(0.0, |m: f64, v| m.max(*v)) + 0.1) * rate as f64) as usize;
+            let mut v = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+            let [a, b, c, d] = &mut v;
+            g.process(Out { master: [a, b], cue: [c, d] });
+            at.iter().map(|s| (s * rate as f64) as usize).map(|i| v[0][i..i + rate as usize / 20].iter().any(|x| x.abs() > 1e-3)).collect()
+        };
+        // 32 秒 = ちょうど 64 回
+        let clip = |ticks: i64, pedal: Option<i64>| {
+            let mut c = Clip::notes(0, TICKS * 80, vec![lemonteavideo_song::Note::new(0, ticks, FIRST, 100)]);
+            if let (Some(to), lemonteavideo_song::Body::Notes(n)) = (pedal, &mut c.body) {
+                let hold = |at: i64, value: f64| lemonteavideo_song::Point { at, value, shape: lemonteavideo_song::Shape::Hold };
+                n.controls.insert("cc64".into(), Arc::new(vec![hold(0, 127.0), hold(to, 0.0)]));
+            }
+            Arc::new(c)
+        };
+        let id = e.apply(Op::AddClips { track: t.clone(), clips: vec![clip(TICKS * 64, None).as_ref().clone()] }).unwrap().created[0].clone();
+        for (rate, whole) in [(44100, true), (44100, false), (96000, true)] {
+            kit.whole = whole;
+            e.apply(Op::SetTrack { id: t.clone(), name: None, color: None, source: Some(kit.clone().into_source()), fixed: None, index: None }).unwrap();
+            assert_eq!(peaks(&e, rate, &[31.9, 32.05, 32.3]), [true, false, false], "{rate} {whole}");
+        }
+        // 1.2 秒の音符。ペダルは 4 秒まで
+        kit.whole = false;
+        e.apply(Op::SetTrack { id: t.clone(), name: None, color: None, source: Some(kit.into_source()), fixed: None, index: None }).unwrap();
+        e.apply(Op::RemoveClips { ids: vec![id] }).unwrap();
+        e.apply(Op::AddClips { track: t, clips: vec![clip(TICKS * 12 / 5, Some(TICKS * 8)).as_ref().clone()] }).unwrap();
+        assert_eq!(peaks(&e, 48000, &[1.0, 1.6, 2.6, 3.8, 4.3]), [true, true, true, true, false]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// スライサー: 強さ 100 なら、素材と同じ音が同じ大きさで鳴る。切り方を変えている間も、前の音で鳴り続ける
     #[test]
     fn slices_play_the_material_as_it_is() {

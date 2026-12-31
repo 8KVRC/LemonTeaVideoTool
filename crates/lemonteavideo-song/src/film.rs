@@ -448,6 +448,8 @@ mod tests {
         // 1 回分とほとんど同じ長さの音符（拍からの丸め）では、余計にくり返さない
         let near = |more: f64| Slicer { long: Long::Repeat, whole: true, ..kit() }.runs(&kit().slices[0], FIRST, 0.5 + more);
         assert_eq!([-0.001, 0.0, 0.001, 0.01].map(near), [0.5, 0.5, 0.5, 0.75]);
+        let cut = |more: f64| Slicer { long: Long::Repeat, ..kit() }.runs(&kit().slices[0], FIRST, 0.5 + more);
+        assert_eq!([-0.125, 0.0, 0.004, 0.125].map(cut), [0.375, 0.5, 0.5, 0.625]);
         // 自分だけに流すトラックと、オートメーションでミュートにした所は、映さない
         let mut m = s.clone();
         Arc::make_mut(&mut m.tracks[0]).channel.cue = true;

@@ -220,9 +220,9 @@ struct Voice {
     cutoff: f64,
     /// 鳴り始めるまでの残り（サンプル）
     wait: usize,
-    /// 計算の区切りまでの残りと、時間（秒）
+    /// 計算の区切りまでの残りと、時間（秒。足していくので、長い音でもずれないように 64 ビットで）
     left: usize,
-    t: f32,
+    t: f64,
     /// 音符の長さ（秒。スライサーのものだけ。ほかは無限大）
     long: f32,
     /// 左右の音量（今と、次の区切りまでの動き）
@@ -234,6 +234,8 @@ struct Voice {
     held: bool,
     /// ペダルで残っている
     pedal: bool,
+    /// 今、ペダルを踏んでいる
+    foot: bool,
     off_by: u32,
     age: u64,
     done: bool,
@@ -329,7 +331,7 @@ impl Voice {
     fn skip(&mut self, secs: f64, rate: f64) {
         let z = &self.inst.zones[self.zone];
         let (ls, le) = (z.loop_start as f64, z.loop_end as f64);
-        self.t = secs as f32;
+        self.t = secs;
         self.pos = (self.pos + secs * rate * self.ratio).round();
         if self.looping && self.pos >= le {
             (self.pos, self.wrapped) = (ls + (self.pos - ls) % (le - ls), true);
@@ -345,7 +347,7 @@ impl Voice {
         // ピッチベンド
         m.pitch += h.bend as f64 * if h.bend >= 0.0 { inst.bend.0 } else { inst.bend.1 } as f64;
         let dt = STEP as f32 / rate as f32;
-        let (vib, lfo) = (wave(&z.vibrato, self.t), wave(&z.lfo, self.t));
+        let (vib, lfo) = (wave(&z.vibrato, self.t as f32), wave(&z.lfo, self.t as f32));
         let env = if z.env_convex && self.env.stage == Stage::Attack { curve(self.env.level, Curve::Convex) } else { self.env.level };
         let cents = (self.key as f64 - z.root as f64) * z.track as f64 + z.tune as f64 + self.cents as f64 + m.pitch + env * (z.env_pitch as f64 + m.env_pitch) + vib * (z.vibrato_depth as f64 + m.vibrato) + lfo * z.lfo_pitch as f64;
         self.ratio = (self.sample.rate / rate * 2f64.powf(cents / 1200.0)).clamp(1e-4, 256.0);
@@ -360,7 +362,8 @@ impl Voice {
         }
         self.amp.step(if first { 0.0 } else { dt });
         self.env.step(if first { 0.0 } else { dt });
-        self.t += if first { 0.0 } else { dt };
+        self.t += if first { 0.0 } else { STEP as f64 / rate };
+        self.foot = h.cc[64] >= 0.5;
         // 区切りの終わりでの音量へ、まっすぐ動かす
         let mut end = self.amp;
         end.step(dt);
@@ -461,8 +464,8 @@ impl Voice {
             }
             self.pos += self.ratio;
             if self.looping {
-                if self.pos >= le as f64 && self.t as f64 > self.long as f64 - SLACK {
-                    // 音符がちょうど終わる: 頭には戻らず、このまま終わりへ
+                if self.pos >= le as f64 && !self.pedal && !self.foot && self.t > self.long as f64 - SLACK {
+                    // 音符がちょうど終わる: 頭には戻らず、このまま終わりへ（ペダルで続くなら、くり返す）
                     self.looping = false;
                 } else if self.pos >= le as f64 {
                     let len = (le - ls) as f64;
@@ -617,6 +620,7 @@ impl Sampler {
                 wrapped: false,
                 held: !release,
                 pedal: false,
+                foot: false,
                 off_by: if z.off_by != 0 { z.off_by } else { z.group },
                 age: self.age + 1,
                 done: false,
@@ -650,7 +654,7 @@ impl Sampler {
         let pedal = self.hands.cc[64] >= 0.5;
         let mut last = None;
         for v in self.voices.iter_mut().filter(|v| v.note == note && v.key == key && v.held && !v.pedal) {
-            last = Some((v.vel, v.t, v.cents));
+            last = Some((v.vel, v.t as f32, v.cents));
             if pedal {
                 v.pedal = true;
             } else {
@@ -674,7 +678,7 @@ impl Sampler {
         let mut list: Vec<(u32, u8, f32, f32, f32)> = Vec::new();
         for v in self.voices.iter_mut().filter(|v| v.pedal) {
             if !list.iter().any(|l| (l.0, l.1) == (v.note, v.key)) {
-                list.push((v.note, v.key, v.vel, v.t, v.cents));
+                list.push((v.note, v.key, v.vel, v.t as f32, v.cents));
             }
             let_go(v);
         }

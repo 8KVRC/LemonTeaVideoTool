@@ -247,8 +247,11 @@ impl Slicer {
     pub fn runs(&self, s: &Slice, key: u8, held: f64) -> f64 {
         let once = s.secs / self.speed(s, key);
         match self.long {
-            Long::Repeat if self.whole => ((held - SLACK) / once).ceil().max(1.0) * once,
-            Long::Repeat => held,
+            // 何回目かの終わりで、ちょうど音符が終わるなら、頭には戻らない（音の側と同じ数え方）
+            Long::Repeat => {
+                let all = ((held - SLACK) / once).ceil().max(1.0) * once;
+                if self.whole { all } else { all.min(held) }
+            }
             _ if self.whole => once,
             _ => once.min(held),
         }
