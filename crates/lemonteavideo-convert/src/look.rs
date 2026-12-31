@@ -4,6 +4,7 @@ use lemonteavideo_core::{ColorSpace, Rational};
 use lemonteavideo_core::vr::Vr;
 use lemonteavideo_media::cut::{self, StreamInfo, StreamKind};
 use lemonteavideo_media::letterbox::{self, Letterbox};
+use lemonteavideo_media::probe::PictureFlags;
 use lemonteavideo_media::source_fx::{self, Detection};
 use std::path::Path;
 
@@ -43,6 +44,9 @@ pub struct Picture {
     pub full_range: bool,
     /// 入れ物に切り抜きのメタデータがある
     pub crop_mark: bool,
+    /// 立体 (3D・VR) のメタデータがある・それがコンテナと映像の中の両方にあるときに、読む前に掛けるフィルター (`PictureFlags`)
+    pub stereo: bool,
+    pub stereo_twice: Option<&'static str>,
     /// インターレースか・画素の縦横比
     pub scan: Detection,
     /// 映像に焼き付いた帯 (回す前の向き)。調べるのに少しかかるので、`look` では調べず、あとで `bands` で調べて入れる
@@ -89,6 +93,11 @@ impl Picture {
     /// 画素が RGB か
     pub fn rgb(&self) -> bool {
         lemonteavideo_media::probe::is_rgb(&self.pix_fmt)
+    }
+
+    /// ffmpeg.exe に渡す、入力の前に置く引数
+    pub fn input_args(&self) -> Vec<String> {
+        PictureFlags { crop: self.crop_mark, stereo_twice: self.stereo_twice, ..Default::default() }.input_args(self.stream)
     }
 
     /// 8 ビットの 4:2:0 か (いちばん広く再生できる)
@@ -152,6 +161,8 @@ pub fn look(path: &Path) -> Result<Look, String> {
             mirror: flags.mirror,
             full_range: flags.full_range,
             crop_mark: flags.crop,
+            stereo: flags.stereo,
+            stereo_twice: flags.stereo_twice,
             scan: scan.unwrap_or_default(),
             letterbox: None,
             // VR の動画の、絵のない所 (180 度の外など) を帯とみなして削ると、向きの決まりが崩れる

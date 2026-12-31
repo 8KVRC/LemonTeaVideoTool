@@ -45,6 +45,86 @@ pub struct PictureFlags {
     pub full_range: bool,
     /// 入れ物に切り抜きの印がある（MKV の PixelCrop、MP4・MOV の clap）。ffmpeg.exe は、何も指定しなければ切り抜いて読む
     pub crop: bool,
+    /// 立体（3D・VR の左右や上下）のメタデータがある（コンテナか、映像の中に。`stereo_marks`）
+    pub stereo: bool,
+    /// コンテナと映像の中の両方にあるとき、ffmpeg.exe で読む前に、映像の中のほうを外すビットストリームフィルター
+    pub stereo_twice: Option<&'static str>,
+}
+
+impl PictureFlags {
+    /// ffmpeg.exe に、映像 `stream` をこのアプリと同じ絵で読ませる引数（入力の前に置く）
+    pub fn input_args(&self, stream: usize) -> Vec<String> {
+        let mut a = Vec::new();
+        // 切り抜きの印のとおりに切り抜かせない（このアプリは切り抜かずに読み、大きさ・位置も、切り抜く前の絵で決める）
+        if self.crop {
+            a.extend(["-apply_cropping", "codec"].map(String::from));
+        }
+        if let Some(f) = self.stereo_twice {
+            a.extend([format!("-bsf:{stream}"), f.to_string()]);
+            // H.264 は、途中から読むときの目印（回復点の SEI）も外れる。なくても、読み始めた所から絵を出させる
+            if f == H264_TWICE {
+                a.extend([format!("-flags:{stream}"), "+output_corrupt".to_string()]);
+            }
+        }
+        a
+    }
+}
+
+/// 立体のメタデータの入っている単位（H.264・H.265・H.266 の SEI、MPEG-2 のユーザーデータ）を外すビットストリームフィルター。
+/// H.264 を読むときは、最初の絵より前に見せる絵も落とす: オープン GOP の途中から始まると、参照する絵がなくて崩れている（回復点の SEI が
+/// あれば、デコーダーが落とすもの）
+const H264_TWICE: &str = "filter_units=remove_types=6,noise=drop=lt(pts\\,startpts)";
+const MPEG2_USER_DATA: &str = "filter_units=remove_types=178";
+
+/// `encoder` が、コマに付いた立体のメタデータを映像の中にも書くものなら、できた映像からそれを外すビットストリームフィルター
+pub fn stereo_filter(encoder: &str) -> Option<&'static str> {
+    match encoder {
+        "libx264" | "libx264rgb" => Some("filter_units=remove_types=6"),
+        "mpeg2video" => Some(MPEG2_USER_DATA),
+        _ => None,
+    }
+}
+
+/// 映像の最初のコマに付く、立体のメタデータの数（コンテナのものと、映像の中のもの）と、映像の中のものを外して読むビットストリームフィルター。
+/// 2 つあると、ffmpeg.exe（9.1 まで）は「File exists」と言って、そこでやめてしまう。3D 映画の MKV に多い。
+/// 映像の中に書く所のない形式・読めない映像なら None
+fn stereo_marks(ictx: &mut ff::format::context::Input, stream: usize) -> Option<(usize, &'static str)> {
+    use ff::codec::Id;
+    let par = ictx.stream(stream)?.parameters();
+    let filter = match par.id() {
+        Id::H264 => H264_TWICE,
+        Id::HEVC => "filter_units=remove_types=39-40",
+        Id::VVC => "filter_units=remove_types=23-24",
+        Id::MPEG2VIDEO => MPEG2_USER_DATA,
+        _ => return None,
+    };
+    let mut dec = ff::codec::context::Context::from_parameters(par).ok()?.decoder().video().ok()?;
+    let mut frame = ff::frame::Video::empty();
+    // FFmpeg で読めない映像（32K の HEVC など）で、大きなファイルを終わりまで読まないように
+    const ENOUGH: usize = 100;
+    const BROKEN: usize = 5;
+    let mut packets = ictx.packets().filter(|(s, _)| s.index() == stream).map(|(_, p)| p).take(ENOUGH);
+    let mut broken = 0;
+    loop {
+        let sent = match packets.next() {
+            Some(p) => dec.send_packet(&p),
+            None => dec.send_eof(),
+        };
+        if dec.receive_frame(&mut frame).is_ok() {
+            break;
+        }
+        broken += matches!(sent, Err(e) if e != ff::Error::Other { errno: ff::error::EAGAIN }) as usize;
+        // 全部送っても出てこない
+        if sent == Err(ff::Error::Eof) || broken >= BROKEN {
+            return None;
+        }
+    }
+    // SAFETY: 受け取ったコマに付いている情報の一覧を読むだけ
+    let marks = unsafe {
+        let f = &*frame.as_ptr();
+        (0..f.nb_side_data as usize).filter(|i| (**f.side_data.add(*i)).type_ == ff::ffi::AVFrameSideDataType::AV_FRAME_DATA_STEREO3D).count()
+    };
+    Some((marks, filter))
 }
 
 /// 画素の形式 `name` が RGB か（色の一覧を持つ pal8 も）。YUV にするときは、色の行列を決めて変換する（ffmpeg.exe に任せると BT.601 になる）
@@ -79,10 +159,10 @@ pub fn has_picture(path: &Path) -> bool {
 /// 映像ストリーム `stream` の `PictureFlags`
 pub fn picture_flags(path: &Path, stream: usize) -> Result<PictureFlags> {
     crate::init();
-    let ictx = ff::format::input(path)?;
+    let mut ictx = ff::format::input(path)?;
     let Some(st) = ictx.stream(stream) else { return Ok(PictureFlags::default()) };
     // SAFETY: 開いている入力のストリームの項目と、その付属の情報を読むだけ
-    unsafe {
+    let mut flags = unsafe {
         use ff::ffi;
         let par = st.parameters();
         let par = &*par.as_ptr();
@@ -92,9 +172,16 @@ pub fn picture_flags(path: &Path, stream: usize) -> Result<PictureFlags> {
             let name = ffi::av_get_pix_fmt_name(std::mem::transmute::<i32, ffi::AVPixelFormat>(par.format));
             !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes().starts_with(b"yuvj")
         });
-        let crop = list.iter().any(|d| d.type_ == ffi::AVPacketSideDataType::AV_PKT_DATA_FRAME_CROPPING);
-        Ok(PictureFlags { turn: turn.degrees as i32, mirror: turn.mirror, full_range: full, crop })
+        let has = |t| list.iter().any(|d| d.type_ == t);
+        let crop = has(ffi::AVPacketSideDataType::AV_PKT_DATA_FRAME_CROPPING);
+        let stereo = has(ffi::AVPacketSideDataType::AV_PKT_DATA_STEREO3D);
+        PictureFlags { turn: turn.degrees as i32, mirror: turn.mirror, full_range: full, crop, stereo, stereo_twice: None }
+    };
+    if let Some((marks, filter)) = stereo_marks(&mut ictx, stream) {
+        flags.stereo_twice = (flags.stereo && marks > 1).then_some(filter);
+        flags.stereo |= marks > 0;
     }
+    Ok(flags)
 }
 
 /// 曲のジャケットなど、カバーの画像か

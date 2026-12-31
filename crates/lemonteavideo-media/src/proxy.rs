@@ -783,10 +783,8 @@ pub fn build_args(
         a.extend(["-f".into(), "nut".into(), "-i".into(), "-".into()]);
     }
     let main = main_video(input);
-    // 入れ物の切り抜きの印のとおりに、ffmpeg に切り抜かせない（このアプリは、切り抜かずに読む）
-    if main.is_some_and(|m| m.crop_mark) {
-        a.extend(["-apply_cropping", "codec"].map(String::from));
-    }
+    // (タイルの素材では、このファイルからは音声だけを使う)
+    a.extend(main.iter().filter(|_| merged.is_none()).flat_map(|m| m.flags.input_args(m.stream)));
     // 回転の情報（スマートフォンの縦撮りなど）で ffmpeg に絵を回させない: このアプリは元素材を回さずに読むので、向きと大きさをそろえる
     a.push("-noautorotate".into());
     // 向きを直して作るときは、元のメタデータを外す（残すと、ほかのソフトがもう一度回して見せる）
@@ -856,12 +854,12 @@ pub fn build_args(
     a
 }
 
-/// プロキシにする映像: ストリームの番号・画素が RGB か・入れ物に切り抜きの印があるか
+/// プロキシにする映像: ストリームの番号・画素が RGB か・コンテナに書かれた見せ方
 #[derive(Clone, Copy)]
 struct MainVideo {
     stream: usize,
     rgb: bool,
-    crop_mark: bool,
+    flags: crate::probe::PictureFlags,
 }
 
 fn main_video(input: &Path) -> Option<MainVideo> {
@@ -870,7 +868,7 @@ fn main_video(input: &Path) -> Option<MainVideo> {
     let ictx = ffmpeg_next::format::input(input).ok()?;
     let stream = crate::video::pick_video(&ictx, want)?.index();
     let rgb = crate::probe::probe(input).ok().and_then(|i| i.video).is_some_and(|v| crate::probe::is_rgb(&v.pix_fmt));
-    Some(MainVideo { stream, rgb, crop_mark: crate::probe::picture_flags(input, stream).is_ok_and(|f| f.crop) })
+    Some(MainVideo { stream, rgb, flags: crate::probe::picture_flags(input, stream).unwrap_or_default() })
 }
 
 /// 映像の始まりが、ファイル全体の始まり（ふつうは音声の始まり）よりどれだけ遅いか（秒。分からなければ 0）
@@ -1174,6 +1172,8 @@ fn create_at(ffmpeg: &Path, input: &Path, out: &Path, s: &ProxySettings, backend
             }
             run_on(ffmpeg, &args, total, hw.then_some(crate::cpu::Work::Background), cancel, progress)
         });
+        // 音声だけのプロキシを「できた」にしない（絵が 1 コマも出なくても、ffmpeg は成功で終わる）
+        let r = r.and_then(|_| if crate::probe::has_picture(&tmp) { Ok(()) } else { Err(tr!("映像を作れませんでした (エンコーダーが何も書きませんでした)").to_string()) });
         match r {
             Ok(()) => {
                 // アルファマットを先に置く（色のファイルだけがあると、透明にできないため）

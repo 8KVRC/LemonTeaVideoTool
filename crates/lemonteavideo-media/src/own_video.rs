@@ -166,7 +166,7 @@ impl Split {
     fn join(&self, made: &str, fps: Rational, at: Option<usize>) -> Vec<String> {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         // 映像だけのときも、題名・チャプターなどは元から引き継ぐ (ffmpeg は、はじめの入力のものを写す)
-        let mut a = without_hwaccel(&self.inputs);
+        let mut a = without_decoding(&self.inputs);
         a.extend(s(&["-i", made]));
         let mine = format!("{}:0", self.count);
         match at {
@@ -184,12 +184,13 @@ impl Split {
     }
 }
 
-/// 入力の引数から、GPU で読むためのものを除く (まとめるときは、映像を読まない)
-fn without_hwaccel(inputs: &[String]) -> Vec<String> {
+/// 入力の引数から、映像を読むためのものを除く (まとめるときは、映像を読まない)。使わない映像にビットストリームフィルター
+/// (`probe::PictureFlags::input_args`) を付けると、ffmpeg 9.1 は落ちる
+fn without_decoding(inputs: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < inputs.len() {
-        if inputs[i].starts_with("-hwaccel") || inputs[i] == "-init_hw_device" {
+        if ["-hwaccel", "-init_hw_device", "-apply_cropping", "-bsf:", "-flags:"].iter().any(|k| inputs[i].starts_with(k)) {
             i += 2;
         } else {
             out.push(inputs[i].clone());
