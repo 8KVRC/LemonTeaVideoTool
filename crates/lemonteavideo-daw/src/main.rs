@@ -1350,8 +1350,10 @@ impl eframe::App for App {
         self.rec.tick(ctx, &mut self.cx);
         if self.checked.elapsed().as_secs_f32() > 1.0 {
             self.checked = Instant::now();
-            if self.cx.player.recover() {
-                self.cx.say(tr!("音声の出力先を開き直しました"));
+            if self.cx.player.recover(self.focused) {
+                // （ほかの方式に替わったときは、そのわけも）
+                let why = self.cx.player.output().and_then(|o| o.warning.as_ref()).map(|w| format!(" / {}", w.replace('\n', " / "))).unwrap_or_default();
+                self.cx.say(format!("{}{why}", tr!("音声の出力先を開き直しました")));
             }
             self.prefs.keep(&self.cx.player);
             self.cx.player.bank().tidy(self.cx.doc.song());

@@ -238,6 +238,32 @@ impl Prefs {
         }
     }
 
+    /// 音声編集でも変えられる項目。読み込んだあとに、音声編集で変えていることがあるので、`save` では書かず、ここで変えたときだけ書く（`save_shared`）
+    const SHARED: [&str; 3] = ["audio_output_mode", "audio_output_device", "allow_ai"];
+
+    /// 音声編集でも変えられる項目のうち、`before` から変えたものを保存する
+    pub fn save_shared(&self, before: &Prefs) {
+        let (Ok(a), Ok(b)) = (serde_json::to_value(before), serde_json::to_value(self)) else { return };
+        for k in Self::SHARED.iter().filter(|k| a[**k] != b[**k]) {
+            lemonteavideo_media::ffmpeg_exe::write_setting(k, b[*k].clone());
+        }
+    }
+
+    /// 音声編集でも変えられる項目を、ファイルにある今の値にする
+    pub fn take_shared(&mut self) {
+        let get = |k: &str| lemonteavideo_media::ffmpeg_exe::read_setting(k);
+        let text = |k: &str| get(k).and_then(|v| v.as_str().map(String::from));
+        if let Some(v) = text(Self::SHARED[0]) {
+            self.audio_output_mode = v;
+        }
+        if let Some(v) = text(Self::SHARED[1]) {
+            self.audio_output_device = v;
+        }
+        if let Some(v) = get(Self::SHARED[2]).and_then(|v| v.as_bool()) {
+            self.allow_ai = v;
+        }
+    }
+
     /// 保存する。ほかの機能（変換・テーマの切り替えなど）が読み込んだあとに書いた項目は、ファイルにある今の値を残す
     pub fn save(&self) {
         if let Some(p) = path() {
@@ -265,7 +291,8 @@ impl Prefs {
         if let Ok(Value::Object(mine)) = serde_json::to_value(&me) {
             for (k, v) in mine {
                 let untouched = self.unread.contains(&k) && defaults.as_ref().and_then(|d| d.get(&k)) == Some(&v) && all.contains_key(&k);
-                if !untouched {
+                let shared = Self::SHARED.contains(&k.as_str()) && all.contains_key(&k);
+                if !untouched && !shared {
                     all.insert(k, v);
                 }
             }
@@ -277,6 +304,19 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 音声編集で変えた出力と MCP の設定を、読み込んだときの古い値で書き戻さない
+    #[test]
+    fn shared_items_are_left_alone() {
+        let p = Prefs { snapping: false, ..Default::default() };
+        let (out, broken) = p.merged_file(Some(r#"{"audio_output_mode": "asio", "audio_output_device": "asio:x", "allow_ai": false, "snapping": true}"#));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((v["audio_output_mode"].as_str(), v["audio_output_device"].as_str(), v["allow_ai"].as_bool(), v["snapping"].as_bool(), broken), (Some("asio"), Some("asio:x"), Some(false), Some(false), false));
+        // まだ書かれていなければ、書く
+        let v: serde_json::Value = serde_json::from_str(&p.merged_file(None).0).unwrap();
+        assert_eq!((v["audio_output_mode"].as_str(), v["allow_ai"].as_bool()), (Some("wasapi_shared"), Some(true)));
+        assert!(Prefs::SHARED.iter().all(|k| v.get(k).is_some()));
+    }
 
     #[test]
     fn merge_changes_keeps_other_updates() {

@@ -686,6 +686,8 @@ struct App {
     ai: Option<lemonteavideo_mcp::link::Host>,
     /// 前のフレームでウィンドウが前面にあったか
     ai_focused: bool,
+    /// 前に出ている（`follow_shared`）
+    front: bool,
 }
 
 use lemonteavideo_ui::os_pointer::os_pointer_pos;
@@ -8609,10 +8611,6 @@ impl App {
                     // 環境設定の方式に戻す
                     self.prefs.audio_output_mode = at.names.first().cloned().unwrap_or_default();
                     self.prefs.audio_output_device = at.names.get(1).cloned().unwrap_or_default();
-                    // 途中でほかの設定と一緒に保存されていたら、元の方式で書き直す
-                    if prefs::Prefs::load().audio_output_mode != self.prefs.audio_output_mode {
-                        self.prefs.save();
-                    }
                     let mode = OutputMode::from_str(&self.prefs.audio_output_mode);
                     doc.reopen_audio(&OutputSettings { mode, device: self.prefs.audio_output_device.clone() });
                     at.done.store(true, std::sync::atomic::Ordering::Release);
@@ -10746,7 +10744,19 @@ impl App {
         }
     }
 
-    /// 環境設定の画面（左に項目の一覧、右に選んだ項目の設定）
+    /// 音声編集で変えた、共通の設定（音声の出力・MCP）に合わせる。前に出てきたときと、環境設定を開いたときに
+    fn follow_shared(&mut self) {
+        let before = self.output_settings();
+        self.prefs.take_shared();
+        let now = self.output_settings();
+        if let Some(d) = self.doc.as_mut().filter(|_| now != before) {
+            d.reopen_audio(&now);
+            if let Some(w) = d.audio.as_ref().and_then(|a| a.warning.as_ref()) {
+                self.message = w.replace('\n', " / ");
+            }
+        }
+    }
+
     /// 環境設定の音声の出力（方式とデバイス）
     fn output_settings(&self) -> lemonteavideo_playback::output::OutputSettings {
         use lemonteavideo_playback::output::{OutputMode, OutputSettings};
@@ -10955,6 +10965,9 @@ impl App {
                 self.cache_measuring = false;
             }
             return;
+        }
+        if self.prefs_draft.is_none() && self.autotest.is_none() {
+            self.follow_shared();
         }
         // 画面では下書きを変え、「適用」を押すまで反映しない。閉じたら下書きを捨てる (タイムライン設定と同じ)。
         // 描く間だけ下書きを self.prefs に入れる (項目を描く関数がそのまま下書きを変えるように)
@@ -11508,6 +11521,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
         plugin_ui::save_mcp_trust(self.prefs.allow_ai, Some(ai_trust));
         if self.prefs != before {
             self.prefs.save();
+            self.prefs.save_shared(&before);
             lemonteavideo_media::drive_queue::set_mode(lemonteavideo_media::drive_queue::ReadMode::from_str(&self.prefs.read_mode));
             lemonteavideo_media::hw::set_path(lemonteavideo_media::hw::DecodePath::from_str(&self.prefs.decode_path));
             lemonteavideo_media::proxy::use_spare_dir(self.prefs.proxy_spare, &self.prefs.proxy_spare_dir);
@@ -12328,6 +12342,11 @@ impl eframe::App for App {
     /// 画面を描かなくても続けること (閉じる確認・自動保存・AI の操作・文字起こしの続き・書き出しの終わり) はここで進める
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.guard_close(ctx);
+        let front = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        if front && !std::mem::replace(&mut self.front, front) && self.autotest.is_none() {
+            self.follow_shared();
+        }
+        self.front = front;
         self.poll_ai(ctx);
         // 素材の映像の処理（向き・クロップなど）は、サムネイルなどを読み始める前に登録する（開いてすぐの 1 つ目が、処理なしの絵で残らないように）
         if let Some(d) = self.doc.as_ref() {

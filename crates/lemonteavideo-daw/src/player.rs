@@ -565,8 +565,9 @@ impl Player {
         self.tx.send(Cmd::Roll(r)).ok();
     }
 
-    /// 機器が使えなくなっていたら開き直す（ときどき呼ぶ）。開き直したら true
-    pub fn recover(&mut self) -> bool {
+    /// 機器が使えなくなっていたら開き直す（ときどき呼ぶ）。開き直したら true。動画編集で変えた設定に合わせるのは、窓が前に出ている（`front`）ときだけ
+    /// （動画編集が、選んだばかりの ASIO のドライバーを開くところに、割り込まないように。1 つのアプリでしか使えないドライバーが多い）
+    pub fn recover(&mut self, front: bool) -> bool {
         // 録音の間は、録音の方で見る
         if self.timed.is_some() || self.shut {
             return false;
@@ -574,7 +575,7 @@ impl Player {
         if !self.mute {
             self.second.tick();
         }
-        let changed = !self.mute && self.settings != OutputSettings::load();
+        let changed = front && !self.mute && self.settings != OutputSettings::load();
         // 機器が 1 つもなければ、つながるのを待つ
         let back = !self.mute && self.output.is_none() && self.looked.elapsed() > Duration::from_secs(3) && {
             self.looked = Instant::now();
