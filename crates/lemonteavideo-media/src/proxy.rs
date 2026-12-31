@@ -127,7 +127,7 @@ impl ProxySettings {
 
 /// 素材の隣に書けないときにプロキシを作るフォルダの既定（`%LOCALAPPDATA%\lemonteavideo\proxies`）
 pub fn default_spare_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join("proxies"))
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("proxies"))
 }
 
 /// 素材の隣に書けないときにプロキシを作るフォルダを決める（`on` が false なら作らない。`dir` が空なら既定のフォルダ）
@@ -1885,7 +1885,7 @@ mod tests {
     /// （環境変数なしでは AVX2 版の 4×4 の変換で落ち、gop=0 なしでは period が 16 の倍数でなくて開けなかった）
     #[test]
     fn bundled_kvazaar_encodes() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !p.exists() {
             return;
         }
@@ -1981,7 +1981,7 @@ mod tests {
     #[test]
     fn split_matches_single_on_nvenc() {
         let b = Backend::Nvenc { gpu: 0, steps: 0 };
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         let Some(ff) = std::iter::once(repo).chain(crate::ffmpeg_exe::candidates()).filter(|f| f.exists()).find(|f| has_scale_cuda(f) && encoder_works(f, &b)) else {
             eprintln!("NVENC・scale_cuda が無いので飛ばします");
             return;
@@ -2336,7 +2336,7 @@ mod tests {
     /// 圧縮 / ロスレスで作り、映像の大きさ・音声の形式・トラック数・タグを確かめる。CPU と、見つかった最初の GPU のエンコーダーで
     #[test]
     fn creates_real_proxies() {
-        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !ff.exists() {
             return;
         }
@@ -2409,7 +2409,7 @@ mod tests {
     #[test]
     fn alpha_sources_get_a_matte() {
         use crate::video::{OutFormat, RgbaFrame, VideoDecoder};
-        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !ff.exists() {
             return;
         }
@@ -2493,7 +2493,7 @@ mod tests {
 
     #[test]
     fn creates_many() {
-        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !ff.exists() {
             return;
         }

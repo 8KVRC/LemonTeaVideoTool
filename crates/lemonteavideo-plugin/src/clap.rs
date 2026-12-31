@@ -53,7 +53,7 @@ fn module(path: &Path) -> Result<Entry> {
     if let Some((_, e)) = MODULES.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
         return Ok(*e);
     }
-    let lib = Library::load(path)?;
+    let lib = Library::load(&crate::dll::binary(path))?;
     let sym = lib.sym("clap_entry").ok_or(tr!("clap_entry がありません (CLAP プラグインではない)"))?;
     let e = init_entry(path, sym as *const clap_plugin_entry)?;
     MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (lib, e));

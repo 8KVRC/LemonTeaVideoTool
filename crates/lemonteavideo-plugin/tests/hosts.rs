@@ -403,7 +403,7 @@ fn ltv_samples_all_extension_points() {
     assert!(p.reports >= 2);
     assert_eq!(p.outputs, [dir.join("movie_v_360.mp4")]);
     // 縦が 360 になっている
-    let probe = std::process::Command::new(ffmpeg.with_file_name("ffprobe.exe")).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"]).arg(&p.outputs[0]).output().unwrap();
+    let probe = std::process::Command::new(ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"]).arg(&p.outputs[0]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "360");
     // 止める合図
     struct Stop;

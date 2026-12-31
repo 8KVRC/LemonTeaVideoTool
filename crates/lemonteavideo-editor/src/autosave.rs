@@ -22,7 +22,7 @@ pub const DIR_NAME: &str = "Auto Save";
 
 /// ドキュメントのフォルダ（ほかの場所に移していればそこ）
 pub fn documents_dir() -> Option<PathBuf> {
-    win::documents().or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Documents")))
+    lemonteavideo_media::folders::documents().or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|u| PathBuf::from(u).join("Documents")))
 }
 
 /// プロジェクトの既定の保存先（`ドキュメント\LemonTea Video Tool`）。なければ作る
@@ -166,7 +166,7 @@ pub fn load(e: &Entry) -> anyhow::Result<(Project, Option<PathBuf>, io::LoadRepo
 
 /// 今の日時（ファイル名用。例: 20261209-153012）
 fn stamp() -> String {
-    win::local_stamp().unwrap_or_else(|| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs().to_string()).unwrap_or_default())
+    lemonteavideo_media::clock::now().compact()
 }
 
 /// 開いているプロジェクトの自動保存（毎フレーム `tick`）
@@ -407,70 +407,6 @@ pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> st
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, file)
-}
-
-/// Windows の機能（ドキュメントの場所・日時）
-pub(crate) mod win {
-    use std::path::PathBuf;
-
-    #[repr(C)]
-    struct Guid(u32, u16, u16, [u8; 8]);
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        ms: u16,
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut std::ffi::c_void, path: *mut *mut u16) -> i32;
-    }
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(p: *mut std::ffi::c_void);
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(t: *mut SystemTime);
-    }
-
-    /// ドキュメントのフォルダ（FOLDERID_Documents）
-    pub fn documents() -> Option<PathBuf> {
-        let id = Guid(0xFDD39AD0, 0x238F, 0x46AF, [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7]);
-        let mut p: *mut u16 = std::ptr::null_mut();
-        // SAFETY: 受け取った文字列は 0 終端。使い終わったら CoTaskMemFree で返す
-        unsafe {
-            let hr = SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut p);
-            let out = if hr >= 0 && !p.is_null() {
-                let mut n = 0;
-                while *p.add(n) != 0 {
-                    n += 1;
-                }
-                Some(PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, n))))
-            } else {
-                None
-            };
-            if !p.is_null() {
-                CoTaskMemFree(p.cast());
-            }
-            out
-        }
-    }
-
-    /// 今の日時（例: 20261209-153012）
-    pub fn local_stamp() -> Option<String> {
-        let mut t = SystemTime::default();
-        // SAFETY: t は書き込める SYSTEMTIME
-        unsafe { GetLocalTime(&mut t) };
-        Some(format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second))
-    }
 }
 
 #[cfg(test)]

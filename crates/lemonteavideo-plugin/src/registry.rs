@@ -42,7 +42,7 @@ impl Config {
 }
 
 pub fn config_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("lemonteavideo").join("plugins.json"))
+    Some(lemonteavideo_core::dirs::config()?.join("lemonteavideo").join("plugins.json"))
 }
 
 impl Config {

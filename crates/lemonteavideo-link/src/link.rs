@@ -48,7 +48,7 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 接続先のファイルを置くフォルダ
 pub fn dir(kind: Kind) -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join(kind.folder()))
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join(kind.folder()))
 }
 
 fn now_ms() -> u64 {

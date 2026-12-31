@@ -178,7 +178,7 @@ pub struct Left {
 }
 
 fn dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join("song-autosave"))
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("song-autosave"))
 }
 
 fn lock(p: &Path) -> std::io::Result<std::fs::File> {

@@ -8,13 +8,18 @@
 
 use std::path::{Path, PathBuf};
 
+/// ffmpeg の実行ファイルの名前（Windows は `ffmpeg.exe`、ほかの OS は `ffmpeg`）
+pub const EXE: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+/// ffprobe の実行ファイルの名前（配布物には入れない。試験で使う）
+pub const PROBE_EXE: &str = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+
 /// winget で入れる FFmpeg（GPL のフルビルド。PATH に ffmpeg が登録される）
 pub const WINGET_ID: &str = "Gyan.FFmpeg";
 
 /// 設定ファイル（%APPDATA%\lemonteavideo\settings.json。全機能共通）。
 /// 旧名のフォルダの設定しかなければ、新しい場所に写す（古いほうは消さない）
 pub fn settings_file() -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("APPDATA")?);
+    let base = lemonteavideo_core::dirs::config()?;
     let p = base.join("lemonteavideo").join("settings.json");
     if !p.exists() {
         if let Some(old) = OLD_DIR_NAMES.iter().map(|n| base.join(n).join("settings.json")).find(|o| o.exists()) {
@@ -74,7 +79,7 @@ pub const OLD_DIR_NAMES: &[&str] = &["lemonkajuvideo", "mcedit"];
 
 /// `%LOCALAPPDATA%\<以前の内部名>\<sub>` の一覧（新しい順。読むだけ）
 pub fn old_local_dirs(sub: &str) -> Vec<PathBuf> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return vec![] };
+    let Some(base) = lemonteavideo_core::dirs::local() else { return vec![] };
     OLD_DIR_NAMES.iter().map(|n| base.join(n).join(sub)).collect()
 }
 
@@ -92,7 +97,7 @@ pub fn bundled() -> Option<PathBuf> {
     // 試験の exe は target/debug/build/<名前>/<ハッシュ>/out にあるので、開発用のビルドでは深く探す
     let depth = if cfg!(debug_assertions) { 8 } else { 4 };
     for anc in exe.ancestors().skip(1).take(depth) {
-        for cand in [anc.join("ffmpeg.exe"), anc.join("deps").join("ffmpeg").join("bin").join("ffmpeg.exe")] {
+        for cand in [anc.join(EXE), anc.join("deps").join("ffmpeg").join("bin").join(EXE)] {
             if cand.exists() {
                 return Some(cand);
             }
@@ -104,12 +109,12 @@ pub fn bundled() -> Option<PathBuf> {
 /// PATH 上の ffmpeg.exe（winget のリンクのフォルダも見る。インストール直後は PATH に入っていないことがあるため）
 pub fn on_path() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(l) = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)) {
         dirs.push(PathBuf::from(l).join("Microsoft").join("WinGet").join("Links"));
     }
     let mut out: Vec<PathBuf> = Vec::new();
     for d in dirs {
-        let c = d.join("ffmpeg.exe");
+        let c = d.join(EXE);
         if c.exists() && !out.iter().any(|o| o == &c) {
             out.push(c);
         }
@@ -222,7 +227,7 @@ mod tests {
     /// 同梱（開発時は deps/ffmpeg）の ffmpeg.exe は LGPL 版
     #[test]
     fn bundled_is_lgpl() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !p.exists() {
             return;
         }

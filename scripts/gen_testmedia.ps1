@@ -6,7 +6,7 @@
 # 使い方:
 #   pwsh scripts/gen_testmedia.ps1                         # 8K (7680x4320)。GPU の H.265 があれば使う
 #   pwsh scripts/gen_testmedia.ps1 -Small                  # 小さい素材 (1280x720)。CI や GPU のない PC 向け
-#   pwsh scripts/gen_testmedia.ps1 -Encoder libkvazaar     # エンコーダーを決める (auto・hevc_nvenc・hevc_amf・hevc_qsv・libkvazaar)
+#   pwsh scripts/gen_testmedia.ps1 -Encoder libkvazaar     # エンコーダーを決める (auto・hevc_nvenc・hevc_amf・hevc_qsv・libkvazaar・libx265)
 #   pwsh scripts/gen_testmedia.ps1 -Ffmpeg C:\ffmpeg\bin\ffmpeg.exe -OutDir D:\tm
 #
 # 作るもの: cam1〜4.mov (H.265 + PCM)、master.wav、truth.json (各カメラの開始のずれ。同期の試験の答え)、
@@ -15,23 +15,26 @@
 # 作らないもの: test.ltvproj・compose_test.ltvproj (動画編集で素材を読み込んで保存したもの)
 #
 # ffmpeg は既定で deps/ffmpeg (scripts/fetch_ffmpeg.ps1) のもの。GPL の x264 / x265 は入っていないので、
-# CPU では Kvazaar (H.265) を使う。8K を CPU で作ると長くかかるので、そのときは -Small を勧める。
-# -Small の素材では、8K を前提にした一部の試験 (VRAM の見積もりなど) の確かめ方が変わる
+# CPU では Kvazaar (H.265) を使う (Kvazaar のない ffmpeg では x265)。8K を CPU で作ると長くかかるので、そのときは -Small を勧める。
+# -Small の素材では、8K を前提にした一部の試験 (VRAM の見積もりなど) の確かめ方が変わる。
+# Linux と macOS でも PowerShell (pwsh) で動く
 param(
-    [string]$Ffmpeg = "$PSScriptRoot\..\deps\ffmpeg\bin\ffmpeg.exe",
-    [ValidateSet('auto', 'hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'libkvazaar')]
+    [string]$Ffmpeg = '',
+    [ValidateSet('auto', 'hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'libkvazaar', 'libx265')]
     [string]$Encoder = 'auto',
     [switch]$Small,
     [int]$Width = 0,
     [int]$Height = 0,
     [int]$Fps = 60,
     [double]$Duration = 20,
-    [string]$OutDir = "$PSScriptRoot\..\testmedia"
+    [string]$OutDir = "$PSScriptRoot/../testmedia"
 )
 $ErrorActionPreference = 'Stop'
+$win = $IsWindows -ne $false # Windows PowerShell 5.1 には $IsWindows がない
+if (-not $Ffmpeg) { $Ffmpeg = "$PSScriptRoot/../deps/ffmpeg/bin/ffmpeg$(if ($win) { '.exe' })" }
 if (-not (Test-Path $Ffmpeg)) {
     $Ffmpeg = 'C:\ffmpeg\bin\ffmpeg.exe'
-    if (-not (Test-Path $Ffmpeg)) { throw 'ffmpeg が見つかりません。scripts/fetch_ffmpeg.ps1 で deps/ffmpeg を入れるか、-Ffmpeg で指定してください' }
+    if (-not (Test-Path $Ffmpeg)) { throw 'ffmpeg が見つかりません。scripts/fetch_ffmpeg.ps1 (Linux・macOS は setup_unix.sh) で deps/ffmpeg を入れるか、-Ffmpeg で指定してください' }
 }
 if ($Width -le 0) { $Width = if ($Small) { 1280 } else { 7680 } }
 if ($Height -le 0) { $Height = if ($Small) { 720 } else { 4320 } }
@@ -50,6 +53,7 @@ function Get-VideoArgs([string]$enc, [string]$pixFmt = 'yuv420p') {
         'hevc_amf' { return @('-c:v', 'hevc_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '28', '-qp_p', '28', '-pix_fmt', $pixFmt) }
         'hevc_qsv' { return @('-c:v', 'hevc_qsv', '-global_quality', '28', '-pix_fmt', $(if ($pixFmt -eq 'yuv420p') { 'nv12' } else { $pixFmt })) }
         'libkvazaar' { return @('-c:v', 'libkvazaar', '-kvazaar-params', 'preset=ultrafast,qp=28,gop=0', '-pix_fmt', $pixFmt) }
+        'libx265' { return @('-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'log-level=error', '-qp', '28', '-pix_fmt', $pixFmt) }
     }
 }
 
@@ -64,8 +68,8 @@ function Test-Encoder([string]$enc, [string]$pixFmt = 'yuv420p') {
 }
 
 if ($Encoder -eq 'auto') {
-    $Encoder = 'libkvazaar'
-    foreach ($e in 'hevc_nvenc', 'hevc_amf', 'hevc_qsv') {
+    $Encoder = 'libx265'
+    foreach ($e in 'hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'libkvazaar') {
         if (Test-Encoder $e) { $Encoder = $e; break }
     }
 } elseif (-not (Test-Encoder $Encoder)) {
@@ -85,7 +89,7 @@ if ($LASTEXITCODE -ne 0) { throw 'master.wav を作れません' }
 
 $truth = [ordered]@{}
 # filtergraph 内でドライブ文字のエスケープを避けるため、フォントを作業フォルダに置いて相対指定する
-Copy-Item 'C:\Windows\Fonts\arial.ttf' (Join-Path $OutDir 'font.ttf') -Force
+Copy-Item $(if ($win) { 'C:\Windows\Fonts\arial.ttf' } else { "$PSScriptRoot/../assets/fonts/NotoSansCJK-Regular.ttc" }) (Join-Path $OutDir 'font.ttf') -Force
 $proxies = Join-Path $OutDir 'Proxies'
 New-Item -ItemType Directory -Force $proxies | Out-Null
 Push-Location $OutDir

@@ -557,7 +557,7 @@ fn fonts(ui: &mut egui::Ui, s: &HtmlSurvey) {
 
 /// ページを、いつものブラウザーで開く
 fn open_page(f: &Path) {
-    let _ = std::process::Command::new("explorer").arg(f).spawn();
+    lemonteavideo_ui::os_shell::open_file(f);
 }
 
 /// 自己テスト (`--autotest-html [画像 ..]`): タイムライン（画像を渡すと、それを使ったアニメーション）の窓 (はじめ・設定を変えたところ)・

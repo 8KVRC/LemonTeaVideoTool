@@ -1,0 +1,79 @@
+# CI (Linux と macOS)。Windows は ci.yml。
+#
+# どちらの OS もまだ移植の途中 (docs/PORTING.md)。組み立てられること、OS によらない試験が通ること、画面が出ることを確かめる。
+# - build-test: ワークスペース全体を --no-default-features (文字起こしは CPU) で作って試験。
+#   Linux は Mesa の CPU で描く Vulkan (lavapipe)、macOS は GitHub の環境の Metal で、GPU の試験も走る
+# - 画面の写真 (--autotest) を、成果物 (screenshots-*) に残す
+#
+# アクションはコミットのハッシュで固定し、Dependabot (dependabot.yml) が上げる。
+name: CI (Linux・macOS)
+
+on:
+  push:
+    branches: [main, port-linux-mac]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  build-test:
+    name: ビルドと試験 (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: Linux
+          - os: macos-15
+            name: macOS
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml のもの)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: 要るもの (Linux)
+        if: runner.os == 'Linux'
+        # 後ろの行は、画面と GPU の試験を、画面のない PC で走らせるためのもの
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $(bash scripts/setup_unix.sh --packages) \
+            xvfb mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - name: 要るもの (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install $(bash scripts/setup_unix.sh --packages)
+      - name: FFmpeg と環境の確認
+        run: bash scripts/setup_unix.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: unix-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: unix-${{ runner.os }}-
+      - name: ビルド
+        run: cargo build --workspace --no-default-features --locked
+      - name: 試験の素材 (小さいもの)
+        shell: pwsh
+        run: ./scripts/gen_testmedia.ps1 -Small -Duration 20
+      - name: 試験
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+          LTV_TEST_REQUIRE: ffmpeg
+        run: cargo test --workspace --no-default-features --locked --no-fail-fast

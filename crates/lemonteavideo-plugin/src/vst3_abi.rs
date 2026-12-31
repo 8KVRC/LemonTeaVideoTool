@@ -11,15 +11,26 @@ pub type ParamValue = f64;
 pub type TBool = u8;
 pub type String128 = [u16; 128];
 
+// 結果の番号と、クラス ID のバイトの並びは、Windows（COM_COMPATIBLE）とほかの OS で違う（SDK の funknown.h）
 pub const kResultOk: tresult = 0;
 pub const kResultTrue: tresult = 0;
 pub const kResultFalse: tresult = 1;
-pub const kNoInterface: tresult = 0x80004002u32 as i32;
-pub const kInvalidArgument: tresult = 0x80070057u32 as i32;
-pub const kNotImplemented: tresult = 0x80004001u32 as i32;
+pub const kNoInterface: tresult = if cfg!(windows) { 0x80004002u32 as i32 } else { -1 };
+pub const kInvalidArgument: tresult = if cfg!(windows) { 0x80070057u32 as i32 } else { 2 };
+pub const kNotImplemented: tresult = if cfg!(windows) { 0x80004001u32 as i32 } else { 3 };
 
-/// DECLARE_CLASS_IID の 4 つの数から、Windows（COM_COMPATIBLE）のバイトの並びにする
+/// DECLARE_CLASS_IID の 4 つの数から、この OS のバイトの並びにする
 pub const fn iid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUID {
+    let w = windows_iid(l1, l2, l3, l4);
+    if cfg!(windows) { w } else { swapped(&w) }
+}
+
+/// Windows の並びと、ほかの OS の並び（4 つの数を、上の桁から）を入れ替える（2 回で元に戻る）
+const fn swapped(c: &TUID) -> TUID {
+    [c[3], c[2], c[1], c[0], c[5], c[4], c[7], c[6], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]
+}
+
+const fn windows_iid(l1: u32, l2: u32, l3: u32, l4: u32) -> TUID {
     [
         l1 as u8,
         (l1 >> 8) as u8,
@@ -491,7 +502,9 @@ pub fn utf16(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..n])
 }
 
+/// プロジェクトなどに書くクラス ID。どの OS でも Windows の並びにする（同じプラグインを、別の OS で開いても見つけられるように）
 pub fn cid_hex(c: &TUID) -> String {
+    let c = if cfg!(windows) { *c } else { swapped(c) };
     c.iter().map(|b| format!("{b:02X}")).collect()
 }
 
@@ -503,5 +516,20 @@ pub fn cid_from_hex(s: &str) -> Option<TUID> {
     for (i, o) in out.iter_mut().enumerate() {
         *o = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
-    Some(out)
+    Some(if cfg!(windows) { out } else { swapped(&out) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 書く ID は、どの OS でも同じ（ここに書いた文字は、Windows の版が今までに保存したもの）
+    #[test]
+    fn a_class_id_is_written_the_same_on_every_os() {
+        let c = iid(0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10);
+        assert_eq!(cid_hex(&c), "0403020106050807090A0B0C0D0E0F10");
+        assert_eq!(cid_from_hex(&cid_hex(&c)), Some(c));
+        assert_eq!(windows_iid(0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10), [4, 3, 2, 1, 6, 5, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(swapped(&windows_iid(0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10)), std::array::from_fn(|i| i as u8 + 1));
+    }
 }

@@ -558,7 +558,7 @@ impl ExportUi {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button(tr!("フォルダを開く")).clicked() {
-                    let _ = std::process::Command::new("explorer").arg(&folder).spawn();
+                    lemonteavideo_ui::os_shell::open_folder(&folder);
                 }
                 close = ui.button(tr!("閉じる")).clicked();
             });

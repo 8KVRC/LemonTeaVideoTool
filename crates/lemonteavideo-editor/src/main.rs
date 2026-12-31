@@ -1349,7 +1349,7 @@ fn save_png(out: &Path, img: &egui::ColorImage) {
 impl App {
     /// 音声編集を開いて、この窓を閉じる（曲のファイルを渡せば、それを開く。`--record` なら録音の画面）
     fn to_audio(&mut self, ctx: &egui::Context, arg: Option<&Path>) {
-        match launch_sibling("lemonteavideo-daw.exe", arg) {
+        match launch_sibling("lemonteavideo-daw", arg) {
             Ok(()) => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1621,7 +1621,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button(tr!("フォルダを開く")).on_hover_text(tr!("一番新しいレポートを選んだ状態でエクスプローラーを開きます")).clicked() {
-                        let _ = reveal_file(&list[0]);
+                        let _ = lemonteavideo_ui::os_shell::show_file(&list[0]);
                     }
                     if ui.button(tr!("閉じる")).on_hover_text(tr!("次からはこれらのレポートを知らせません (ファイルは残ります)")).clicked() {
                         close = true;
@@ -10651,7 +10651,7 @@ impl App {
             ui.label(RichText::new(dir.display().to_string()).monospace());
             if ui.small_button(tr!("場所を開く")).clicked() {
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                lemonteavideo_ui::os_shell::open_folder(&dir);
             }
         });
         ui.add_space(8.0);
@@ -10936,7 +10936,7 @@ impl App {
                             ui.label(RichText::new(dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| tr!("(ドキュメントのフォルダが見つかりません)").into())).monospace());
                             if ui.small_button(tr!("フォルダを開く")).clicked() {
                                 if let Some(d) = autosave::project_dir() {
-                                    let _ = std::process::Command::new("explorer").arg(d).spawn();
+                                    lemonteavideo_ui::os_shell::open_folder(&d);
                                 }
                             }
                         });
@@ -11208,7 +11208,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                         self.prefs.proxy_spare_dir.clear();
                                     }
                                     if ui.add_enabled(dir.is_dir(), egui::Button::new(tr!("フォルダを開く"))).on_disabled_hover_text(tr!("まだ何も作っていないので、フォルダがありません")).clicked() {
-                                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                                        lemonteavideo_ui::os_shell::open_folder(&dir);
                                     }
                                 });
                             });
@@ -11931,18 +11931,6 @@ fn html_target(doc: &Doc) -> lemonteavideo_render::html::HtmlTarget {
     }
 }
 
-/// エクスプローラーで、ファイルを選んだ状態でフォルダを開く
-fn reveal_file(p: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // 引数を引用符で囲ませない (「"/select,…"」はエクスプローラーが読めず、別のフォルダが開く)
-        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = p;
-}
-
 /// まだ調べていない・調べられないファイルを置いたときの仮の枠: 音声の拡張子なら音声 1 本、ほかは映像と音声 1 本ずつ (5 秒)
 fn ghost_unknown(p: &Path) -> state::PlaceItem {
     const AUDIO: [&str; 9] = ["wav", "mp3", "aac", "m4a", "flac", "ogg", "opus", "aif", "aiff"];
@@ -12281,14 +12269,14 @@ impl eframe::App for App {
                 launcher::Action::Discard(i) => self.discard_ask = autosaves.get(i).cloned(),
                 launcher::Action::Audio => self.to_audio(ctx, None),
                 launcher::Action::Record => self.to_audio(ctx, Some(Path::new("--record"))),
-                launcher::Action::Fast => match launch_sibling("lemonteavideo-fast.exe", None) {
+                launcher::Action::Fast => match launch_sibling("lemonteavideo-fast", None) {
                     Ok(()) => {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(e) => self.message = e,
                 },
-                launcher::Action::Convert => match launch_sibling("lemonteavideo-convert.exe", None) {
+                launcher::Action::Convert => match launch_sibling("lemonteavideo-convert", None) {
                     Ok(()) => {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

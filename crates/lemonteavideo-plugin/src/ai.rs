@@ -92,7 +92,7 @@ pub fn root() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("LEMONTEAVIDEO_AI_PLUGINS").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("lemonteavideo").join("ai_plugins"))
+    Some(lemonteavideo_core::dirs::local()?.join("lemonteavideo").join("ai_plugins"))
 }
 
 /// SDK の写しの置き場所（`%LOCALAPPDATA%\lemonteavideo\ltv_plugin_sdk`）

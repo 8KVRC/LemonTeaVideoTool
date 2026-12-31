@@ -107,6 +107,23 @@ pub fn split_spec(spec: &str) -> (&str, u32) {
 }
 
 /// フォントのフォルダ（システム全体・ユーザーごと）。この順に探す
+#[cfg(not(windows))]
+pub fn font_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        let mut v: Vec<PathBuf> = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"].map(PathBuf::from).to_vec();
+        v.extend(home.map(|h| h.join("Library/Fonts")));
+        v
+    } else {
+        let mut v: Vec<PathBuf> = ["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from).to_vec();
+        v.extend(lemonteavideo_core::dirs::local().map(|d| d.join("fonts")));
+        v.extend(home.map(|h| h.join(".fonts")));
+        v
+    }
+}
+
+/// フォントのフォルダ（システム全体・ユーザーごと）。この順に探す
+#[cfg(windows)]
 pub fn font_dirs() -> Vec<PathBuf> {
     let windir = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SYSTEMROOT")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
     let mut v = vec![windir.join("Fonts")];
@@ -119,10 +136,42 @@ pub fn font_dirs() -> Vec<PathBuf> {
     v
 }
 
+/// `name` という名前のフォントのファイル: フォントのフォルダの中、なければ同梱のもの。
+/// Windows のほかでは、フォントのフォルダの中がフォルダで分かれているので、その中も探す
+pub fn locate(name: &str) -> Option<PathBuf> {
+    font_dirs().iter().map(|d| d.join(name)).find(|p| p.is_file()).or_else(|| nested(name)).or_else(|| lemonteavideo_core::dirs::bundled_fonts().map(|d| d.join(name)).filter(|p| p.is_file()))
+}
+
+/// フォントのフォルダの、下のフォルダも含めた中から（1 回だけ調べて覚える。シンボリックリンクのフォルダはたどらない）
+#[cfg(not(windows))]
+fn nested(name: &str) -> Option<PathBuf> {
+    fn walk(d: &Path, depth: usize, out: &mut HashMap<std::ffi::OsString, PathBuf>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth < 6 => walk(&e.path(), depth + 1, out),
+                Ok(t) if !t.is_dir() => _ = out.entry(e.file_name()).or_insert_with(|| e.path()),
+                _ => {}
+            }
+        }
+    }
+    static ALL: OnceLock<HashMap<std::ffi::OsString, PathBuf>> = OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        let mut m = HashMap::new();
+        font_dirs().iter().for_each(|d| walk(d, 0, &mut m));
+        m
+    });
+    all.get(std::ffi::OsStr::new(name)).cloned()
+}
+
+#[cfg(windows)]
+fn nested(_name: &str) -> Option<PathBuf> {
+    None
+}
+
 /// ファイルと番号から指定を作る: フォントのフォルダにあるならファイル名、ほかは絶対パス
 pub fn spec_of(path: &Path, index: u32) -> String {
     let dirs = font_dirs();
-    let in_dir = path.parent().is_some_and(|p| dirs.iter().any(|d| same_dir(d, p)));
+    let in_dir = path.parent().is_some_and(|p| dirs.iter().any(|d| same_dir(d, p))) || path.file_name().and_then(|n| n.to_str()).and_then(nested).is_some_and(|p| p == path);
     let base = match (in_dir, path.file_name()) {
         (true, Some(n)) => n.to_string_lossy().into_owned(),
         _ => path.to_string_lossy().into_owned(),
@@ -185,17 +234,18 @@ fn name_lang() -> u16 {
 }
 
 /// 新しく作る文字のクリップのフォントの指定。画面の言語が中国語・韓国語なら、その言語の字がある Windows のフォント
-/// （空 = 既定のフォントは日本語用で、簡体字・ハングルがない）。ほかの言語とフォントがない PC では空。
+/// （空 = 既定のフォントは日本語用で、簡体字・ハングルがない。Windows のほかでは、同梱のフォントの、その言語の書体）。
+/// ほかの言語とフォントがない PC では空。
 /// 指定としてプロジェクトに書くので、ほかの言語の画面で開いても同じに見える
 pub fn new_text_spec() -> String {
     use lemonteavideo_i18n::Lang;
     let name = match lemonteavideo_i18n::lang() {
         Lang::Ja | Lang::JaEasy | Lang::En => return String::new(),
-        Lang::ZhHans => "msyhbd.ttc",
-        Lang::ZhHant => "msjhbd.ttc",
-        Lang::Ko => "malgunbd.ttf",
+        Lang::ZhHans => if cfg!(windows) { "msyhbd.ttc" } else { "NotoSansCJK-Regular.ttc#2" },
+        Lang::ZhHant => if cfg!(windows) { "msjhbd.ttc" } else { "NotoSansCJK-Regular.ttc#3" },
+        Lang::Ko => if cfg!(windows) { "malgunbd.ttf" } else { "NotoSansCJK-Regular.ttc#1" },
     };
-    if font_dirs().iter().any(|d| d.join(name).is_file()) { name.into() } else { String::new() }
+    if locate(split_spec(name).0).is_some() { name.into() } else { String::new() }
 }
 
 /// name 表から読んだ名前
@@ -307,6 +357,8 @@ mod tests {
         assert_eq!(split_spec("YuGothB.ttc"), ("YuGothB.ttc", 0));
         assert_eq!(split_spec("C:\\a#b\\x.ttf"), ("C:\\a#b\\x.ttf", 0));
         assert_eq!(split_spec("x.ttf#"), ("x.ttf#", 0));
+        assert_eq!(locate(lemonteavideo_core::dirs::BUNDLED_FONT).map(|p| p.is_file()), Some(true), "同梱のフォント");
+        assert_eq!(locate("NoSuchFont.ttf"), None);
         let sys = font_dirs()[0].join("arial.ttf");
         assert_eq!(spec_of(&sys, 0), "arial.ttf");
         assert_eq!(spec_of(&sys, 2), "arial.ttf#2");

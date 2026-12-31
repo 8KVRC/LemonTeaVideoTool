@@ -76,7 +76,7 @@ fn prores_and_ffv1_files() {
             assert!(r.encoder_note.as_ref().is_none_or(|n| place == Place::Auto && n.contains("GPU")), "{id} {place:?}: {:?}", r.encoder_note);
             assert_eq!((v.codec.as_str(), v.pix_fmt.replace("yuva", "yuv").replace("12le", "10le").as_str()), ("prores", pix), "{id} {place:?}");
             assert_eq!((i.audio[0].codec.as_str(), sums(&out, pix).len()), ("pcm_s24le", 30), "{id} {place:?}");
-            let o = Run::new(ff.with_file_name("ffprobe.exe")).args("-v error -select_streams v -show_entries stream=profile -of csv=p=0".split(' ')).arg(&out).output().unwrap();
+            let o = Run::new(ff.with_file_name(lemonteavideo_media::ffmpeg_exe::PROBE_EXE)).args("-v error -select_streams v -show_entries stream=profile -of csv=p=0".split(' ')).arg(&out).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), profile, "{id} {place:?}");
         }
     }

@@ -14,7 +14,7 @@ fn ff(name: &str) -> PathBuf {
 
 /// 映像のコマの番号を順に（上半分に下 4 ビット、下半分に上のビットを、明るさで）。`only_keys` ならキーフレームだけ
 fn numbers(p: &Path, only_keys: bool) -> Vec<u32> {
-    let o = Command::new(ff("ffmpeg.exe")).args(["-v", "error"]).args(["-skip_frame", if only_keys { "nokey" } else { "default" }, "-i"]).arg(p).args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", "extractplanes=y,scale=64:64:flags=area", "-f", "rawvideo", "-"]).output().unwrap();
+    let o = Command::new(ff(lemonteavideo_media::ffmpeg_exe::EXE)).args(["-v", "error"]).args(["-skip_frame", if only_keys { "nokey" } else { "default" }, "-i"]).arg(p).args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", "extractplanes=y,scale=64:64:flags=area", "-f", "rawvideo", "-"]).output().unwrap();
     let mean = |r: &[u8]| r.iter().map(|&b| b as f64).sum::<f64>() / r.len() as f64;
     o.stdout
         .as_chunks::<4096>()
@@ -31,14 +31,14 @@ fn numbers(p: &Path, only_keys: bool) -> Vec<u32> {
 /// AVI どうしの結合: 12 区間をつないでも、圧縮していない音声は映像と同じ長さ (つなぎ目ごとの差が積み重ならない)
 #[test]
 fn joined_avi_stays_in_sync() {
-    if !ff("ffmpeg.exe").exists() {
+    if !ff(lemonteavideo_media::ffmpeg_exe::EXE).exists() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ltv_join_avi_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("a.avi");
     let run = |a: &[String]| {
-        let r = Command::new(ff("ffmpeg.exe")).args(a).output().unwrap();
+        let r = Command::new(ff(lemonteavideo_media::ffmpeg_exe::EXE)).args(a).output().unwrap();
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     };
     let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
@@ -53,7 +53,7 @@ fn joined_avi_stays_in_sync() {
     let (list, out) = (dir.join("l.txt"), dir.join("out.avi"));
     std::fs::write(&list, cut::concat_list(&parts)).unwrap();
     run(&cut::concat_args(&list, &out));
-    let raw = |map: &str, more: &[&str]| Command::new(ff("ffmpeg.exe")).args(["-v", "error", "-i"]).arg(&out).args(["-map", map]).args(more).arg("-").output().unwrap().stdout.len();
+    let raw = |map: &str, more: &[&str]| Command::new(ff(lemonteavideo_media::ffmpeg_exe::EXE)).args(["-v", "error", "-i"]).arg(&out).args(["-map", map]).args(more).arg("-").output().unwrap().stdout.len();
     let frames = raw("0:v", &["-vf", "scale=8:8,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo"]) / 64;
     let sound = raw("0:a", &["-f", "s16le", "-ac", "1"]) as f64 / 2.0 / 48000.0;
     assert!((frames as f64 / 30.0 - sound).abs() < 0.06, "映像 {} 秒、音声 {sound} 秒", frames as f64 / 30.0);
@@ -63,7 +63,7 @@ fn joined_avi_stays_in_sync() {
 /// カバー画像の付いた音声は、映像のない音声と同じに、選んだ所からちょうど始まる
 #[test]
 fn covers_do_not_move_the_start_of_a_sound() {
-    if !ff("ffmpeg.exe").exists() {
+    if !ff(lemonteavideo_media::ffmpeg_exe::EXE).exists() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ltv_cut_cover_{}", std::process::id()));
@@ -71,7 +71,7 @@ fn covers_do_not_move_the_start_of_a_sound() {
     let mut tried = 0;
     for (name, enc) in [("a.mp3", "-c:a libmp3lame -id3v2_version 3"), ("a.m4a", "-c:a aac"), ("a.flac", "-c:a flac")] {
         let src = dir.join(name);
-        let ok = Command::new(ff("ffmpeg.exe"))
+        let ok = Command::new(ff(lemonteavideo_media::ffmpeg_exe::EXE))
             .args("-v error -y -f lavfi -i sine=440:r=48000:d=12 -f lavfi -i color=red:s=64x64:d=0.04 -map 0:a -map 1:v -frames:v 1 -c:v mjpeg -disposition:v attached_pic".split(' '))
             .args(enc.split(' '))
             .arg(&src)
@@ -92,7 +92,7 @@ fn covers_do_not_move_the_start_of_a_sound() {
 
 #[test]
 fn cuts_start_on_the_shown_keyframe() {
-    if !ff("ffmpeg.exe").exists() {
+    if !ff(lemonteavideo_media::ffmpeg_exe::EXE).exists() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ltv_cut_starts_{}", std::process::id()));
@@ -114,7 +114,7 @@ fn cuts_start_on_the_shown_keyframe() {
     let mut tried = 0;
     for (name, enc) in list {
         let src = dir.join(name);
-        let ok = Command::new(ff("ffmpeg.exe"))
+        let ok = Command::new(ff(lemonteavideo_media::ffmpeg_exe::EXE))
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=12", "-f", "lavfi", "-i", "sine=440:r=48000:d=12", "-vf", &format!("scale=320:320,{pic}")])
             .args(enc.split(' '))
             .arg(&src)
@@ -143,7 +143,7 @@ fn cuts_start_on_the_shown_keyframe() {
             if cut::joins_at_once(&[&input], &out) {
                 cut::join_at_once(&[&input], &out, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
             } else {
-                let r = Command::new(ff("ffmpeg.exe")).args(cut::multi_segment_args(&input, &out)).output().unwrap();
+                let r = Command::new(ff(lemonteavideo_media::ffmpeg_exe::EXE)).args(cut::multi_segment_args(&input, &out)).output().unwrap();
                 assert!(r.status.success(), "{name}: {}", String::from_utf8_lossy(&r.stderr));
             }
             let got = numbers(&out, false);

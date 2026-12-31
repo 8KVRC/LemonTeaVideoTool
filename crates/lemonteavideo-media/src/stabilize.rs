@@ -46,7 +46,7 @@ impl Motion {
 }
 
 fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("lemonteavideo").join("stabilize")
+    lemonteavideo_core::dirs::local_or_temp().join("lemonteavideo").join("stabilize")
 }
 
 /// 素材を見分ける文字列（素材の指紋。なければパス）から、保存先を決める

@@ -1,6 +1,7 @@
-//! ユーザーの、決まったフォルダ（ビデオ・ミュージック）の場所と、ファイルの名前に使う日時。
+//! ユーザーの、決まったフォルダ（ビデオ・ミュージック・ドキュメント）の場所、ドライブの空き、ファイルの名前に使う日時。
+//! 設定と作業用のデータの置き場所は、`lemonteavideo_core::dirs`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 fn known(id: windows_sys::core::GUID) -> Option<PathBuf> {
@@ -22,12 +23,39 @@ fn known(id: windows_sys::core::GUID) -> Option<PathBuf> {
     }
 }
 
+/// Linux の決まり（`~/.config/user-dirs.dirs`。`xdg-user-dirs` が、使う言語の名前で作る）から読む。`key` は `XDG_VIDEOS_DIR` など
+#[cfg(any(target_os = "linux", test))]
+fn from_user_dirs(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
+    let line = text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim_start().strip_prefix('='))?;
+    let v = line.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let p = match v.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(v),
+    };
+    // 使わないフォルダは、ホームそのものになっている
+    (p != home && p.has_root()).then_some(p)
+}
+
+/// 書いてあれば決まりの場所、なければホームの `name`（あるときだけ）
+#[cfg(not(windows))]
+fn in_home(_key: &str, name: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    #[cfg(target_os = "linux")]
+    {
+        let conf = lemonteavideo_core::dirs::config().unwrap_or_else(|| home.join(".config")).join("user-dirs.dirs");
+        if let Some(p) = std::fs::read_to_string(conf).ok().and_then(|t| from_user_dirs(&t, _key, &home)) {
+            return Some(p);
+        }
+    }
+    Some(home.join(name)).filter(|p| p.is_dir())
+}
+
 /// ビデオ
 pub fn videos() -> Option<PathBuf> {
     #[cfg(windows)]
     return known(windows_sys::Win32::UI::Shell::FOLDERID_Videos);
     #[cfg(not(windows))]
-    None
+    in_home("XDG_VIDEOS_DIR", if cfg!(target_os = "macos") { "Movies" } else { "Videos" })
 }
 
 /// ミュージック
@@ -35,19 +63,71 @@ pub fn music() -> Option<PathBuf> {
     #[cfg(windows)]
     return known(windows_sys::Win32::UI::Shell::FOLDERID_Music);
     #[cfg(not(windows))]
-    None
+    in_home("XDG_MUSIC_DIR", "Music")
+}
+
+/// ドキュメント
+pub fn documents() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return known(windows_sys::Win32::UI::Shell::FOLDERID_Documents);
+    #[cfg(not(windows))]
+    in_home("XDG_DOCUMENTS_DIR", "Documents")
+}
+
+/// `path` のドライブの空き（バイト）。調べられなければ None
+#[cfg(windows)]
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: w は 0 で終わる文字列、free は書き込める u64
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // 数の型が OS で違う
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: c は 0 で終わる文字列、s は書き込める statvfs
+    let s = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut s) == 0).then_some(s)?
+    };
+    Some(s.f_bavail as u64 * s.f_frsize as u64)
 }
 
 /// ファイルの名前に使う、今の日時（2026-12-29 18-30-05）
 pub fn stamp() -> String {
-    crate::crash::now().1.replace(':', "-")
+    crate::clock::now().to_string().replace(':', "-")
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_linux_user_folders_are_read() {
+        let home = Path::new("/home/a");
+        let t = "# コメント\nXDG_DESKTOP_DIR=\"$HOME/デスクトップ\"\nXDG_VIDEOS_DIR=\"$HOME/ビデオ\"\nXDG_MUSIC_DIR=\"/mnt/music\"\nXDG_PICTURES_DIR=\"$HOME/\"\n";
+        assert_eq!(from_user_dirs(t, "XDG_VIDEOS_DIR", home), Some("/home/a/ビデオ".into()));
+        assert_eq!(from_user_dirs(t, "XDG_MUSIC_DIR", home), Some("/mnt/music".into()));
+        assert_eq!(from_user_dirs(t, "XDG_PICTURES_DIR", home), None);
+        assert_eq!(from_user_dirs(t, "XDG_NONE_DIR", home), None);
+    }
+
+    #[test]
+    fn the_free_space_is_read() {
+        let n = free_space(&std::env::temp_dir()).unwrap();
+        assert!(n > 1 << 20, "{n}");
+        assert_eq!(free_space(Path::new("この名前のフォルダはない/x")), None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn the_folders_are_found() {
-        assert!(super::videos().is_some() && super::music().is_some());
+        assert!(super::videos().is_some() && super::music().is_some() && super::documents().is_some());
         assert_ne!(super::videos(), super::music());
     }
 }

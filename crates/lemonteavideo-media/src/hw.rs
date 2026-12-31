@@ -285,7 +285,7 @@ static PROBED: std::sync::LazyLock<Mutex<HashMap<HwKind, std::result::Result<(),
 /// 試験用の動画（HEVC か H.264、4:2:0 8 ビット、1280x720 の 4 フレーム。%LOCALAPPDATA%\lemonteavideo\decode_test.mp4）。
 /// なければ ffmpeg.exe（ソフトウェアのエンコーダー）で作る
 pub fn test_clip() -> std::result::Result<PathBuf, String> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(tr!("LOCALAPPDATA がありません"))?).join("lemonteavideo");
+    let dir = lemonteavideo_core::dirs::local().ok_or(tr!("LOCALAPPDATA がありません"))?.join("lemonteavideo");
     let p = dir.join("decode_test.mp4");
     if p.exists() {
         return Ok(p);

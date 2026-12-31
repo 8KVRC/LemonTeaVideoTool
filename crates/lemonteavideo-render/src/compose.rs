@@ -3937,7 +3937,7 @@ pub(crate) mod tests {
     /// .ts を開き直す合図（再生の開始）は、プラグインのエフェクトを付けたクリップのデコーダーにも届く（A55 / A67）
     #[test]
     fn fragile_reset_reaches_plugin_cursors() {
-        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(lemonteavideo_media::ffmpeg_exe::EXE);
         if !ff.is_file() {
             return;
         }

@@ -34,7 +34,7 @@ struct Cache {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join("update_check.json"))
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("update_check.json"))
 }
 
 fn now() -> u64 {

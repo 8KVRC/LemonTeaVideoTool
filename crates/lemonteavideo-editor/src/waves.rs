@@ -666,7 +666,7 @@ mod tests {
     }
 
     fn make(out: &Path, n_audio: usize) -> bool {
-        let ff = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(lemonteavideo_media::ffmpeg_exe::EXE);
         if !ff.exists() {
             return false;
         }

@@ -14,6 +14,7 @@ pub mod codecs;
 pub mod container;
 pub mod bulk_io;
 pub mod child;
+pub mod clock;
 pub mod coreaudio_aac;
 pub mod crash;
 pub mod cursor;

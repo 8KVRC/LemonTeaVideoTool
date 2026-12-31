@@ -56,7 +56,7 @@ pub fn download_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("LEMONTEAVIDEO_MODEL_DIR") {
         return PathBuf::from(d);
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = lemonteavideo_core::dirs::local_or_temp();
     base.join("lemonteavideo").join("models")
 }
 

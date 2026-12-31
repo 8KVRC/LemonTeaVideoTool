@@ -185,7 +185,7 @@ pub fn for_path(path: &Path) -> Option<Arc<TimeMap>> {
 }
 
 fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("lemonteavideo").join("timemap")
+    lemonteavideo_core::dirs::local_or_temp().join("lemonteavideo").join("timemap")
 }
 
 /// ファイルの場所・大きさ・更新日時から作る名前

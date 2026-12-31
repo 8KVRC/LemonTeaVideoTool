@@ -875,7 +875,7 @@ impl Corpus {
             }
             if ui.small_button(tr!("フォルダを開く")).clicked() {
                 let _ = std::fs::create_dir_all(&self.seen);
-                let _ = std::process::Command::new("explorer").arg(&self.seen).spawn();
+                lemonteavideo_ui::os_shell::open_folder(&self.seen);
             }
             if !bad.is_empty() && ui.add_enabled(!self.recording(), egui::Button::new(RichText::new(tf!("確かめた方がよいもの: {}", bad.len())).color(pal.warn())).small()).on_hover_text(tr!("押すたびに、次のものへ移ります")).clicked() {
                 self.leave();

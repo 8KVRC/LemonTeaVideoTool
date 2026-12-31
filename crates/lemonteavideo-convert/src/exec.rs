@@ -1122,7 +1122,7 @@ mod tests {
             ..Default::default()
         };
         let frames = |p: &Path| {
-            let o = quiet(&ff.with_file_name("ffprobe.exe")).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(p).output().unwrap();
+            let o = quiet(&ff.with_file_name(lemonteavideo_media::ffmpeg_exe::PROBE_EXE)).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(p).output().unwrap();
             String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim_end_matches(',').parse().unwrap_or(f64::NAN)).collect::<Vec<f64>>()
         };
         assert!(lemonteavideo_media::probe::probe(&uneven).unwrap().video.unwrap().vfr_suspected);

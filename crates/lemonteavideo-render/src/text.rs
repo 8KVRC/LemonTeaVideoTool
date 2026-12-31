@@ -35,7 +35,14 @@ pub fn parse_color(s: &str) -> Option<[u8; 4]> {
     }
 }
 
-const DEFAULT_FONTS: &[&str] = &["YuGothB.ttc", "meiryob.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "arial.ttf"];
+/// 既定のフォント（あるものの最初）。どれもなければ、同梱のフォント
+const DEFAULT_FONTS: &[&str] = if cfg!(windows) {
+    &["YuGothB.ttc", "meiryob.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "arial.ttf", lemonteavideo_core::dirs::BUNDLED_FONT]
+} else if cfg!(target_os = "macos") {
+    &["ヒラギノ角ゴシック W6.ttc", lemonteavideo_core::dirs::BUNDLED_FONT]
+} else {
+    &["NotoSansCJK-Bold.ttc", lemonteavideo_core::dirs::BUNDLED_FONT]
+};
 
 /// 指定（ファイル名・絶対パス。後ろに `#番号` が付くことがある。`crate::fonts::split_spec`）のファイル
 fn font_path(name: &str) -> Option<PathBuf> {
@@ -43,7 +50,7 @@ fn font_path(name: &str) -> Option<PathBuf> {
     if p.is_absolute() {
         return p.exists().then(|| p.to_path_buf());
     }
-    crate::fonts::font_dirs().into_iter().map(|d| d.join(name)).find(|p| p.exists())
+    crate::fonts::locate(name)
 }
 
 /// このパソコンにそのフォントがあるか（空の指定は既定のフォントなので true）

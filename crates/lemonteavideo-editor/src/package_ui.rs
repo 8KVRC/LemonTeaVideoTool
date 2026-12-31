@@ -371,14 +371,8 @@ pub fn fmt_size(b: u64) -> String {
 
 /// 今の日時（ZIP の中のファイルの日時。MS-DOS の形式）
 fn dos_now() -> (u16, u16) {
-    #[cfg(windows)]
-    {
-        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-        collab::dos_time(t.wYear, t.wMonth as u8, t.wDay as u8, t.wHour as u8, t.wMinute as u8, t.wSecond as u8)
-    }
-    #[cfg(not(windows))]
-    collab::dos_time(1980, 1, 1, 0, 0, 0)
+    let t = lemonteavideo_media::clock::now();
+    collab::dos_time(t.year, t.month, t.day, t.hour, t.minute, t.second)
 }
 
 /// 自己テスト (`--autotest-collab`): 渡す窓 (ZIP・ZIP + 本体) を撮り、本体を入れた ZIP を作って中を確かめる。

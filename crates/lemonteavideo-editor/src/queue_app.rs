@@ -571,7 +571,7 @@ impl eframe::App for QueueApp {
 
 /// キューの画面を開く（`main` から）。すでに開いていれば何もしないで終わる
 pub fn run() -> eframe::Result<()> {
-    let lock = match std::fs::create_dir_all(export_queue::dir()).ok().and_then(|_| open_lock_now()) {
+    let lock = match std::fs::create_dir_all(export_queue::dir()).ok().and_then(|_| export_queue::open_lock().ok()) {
         Some(f) => Some(f),
         None => {
             eprintln!("キューの画面はすでに開いています");
@@ -606,23 +606,35 @@ pub fn run() -> eframe::Result<()> {
 /// シャットダウンまで待つ秒数
 const SHUTDOWN_WAIT: f64 = 60.0;
 
-/// PC をシャットダウンする（Windows の shutdown コマンド）。自己テストでは実行せずに書くだけ
+/// PC をシャットダウンするコマンド
+#[cfg(windows)]
+fn shutdown_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::var_os("SystemRoot").map(|r| std::path::PathBuf::from(r).join("System32").join("shutdown.exe")).unwrap_or_else(|| "shutdown.exe".into());
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["/s", "/t", "0"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
+
+/// 管理者の権限なしで頼めるもの（保存していない書類があれば、macOS はそこで止まる）
+#[cfg(not(windows))]
+fn shutdown_command() -> std::process::Command {
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = std::process::Command::new("osascript");
+        cmd.args(["-e", "tell application \"System Events\" to shut down"]);
+    } else {
+        cmd = std::process::Command::new("systemctl");
+        cmd.arg("poweroff");
+    }
+    cmd
+}
+
+/// PC をシャットダウンする。自己テストでは実行せずに書くだけ
 fn shutdown(autotest: bool) {
     if autotest || std::env::var_os("LEMONTEAVIDEO_NO_SHUTDOWN").is_some() {
         println!("autotest: [キュー] シャットダウンする (自己テストなので実行しない)");
         return;
     }
-    let exe = std::env::var_os("SystemRoot").map(|r| std::path::PathBuf::from(r).join("System32").join("shutdown.exe")).unwrap_or_else(|| "shutdown.exe".into());
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["/s", "/t", "0"]);
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let _ = cmd.spawn();
-}
-
-fn open_lock_now() -> Option<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(export_queue::dir().join(".lock")).ok()
+    let _ = shutdown_command().spawn();
 }

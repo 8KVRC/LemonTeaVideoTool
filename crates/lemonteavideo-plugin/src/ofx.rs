@@ -4,9 +4,10 @@
 //! - 画素は RGBA の 8 ビットか 32 ビット float（プラグインが対応する方。float を優先）。タイルは使わない（画像全体を 1 回で）。
 //!   画像は OpenFX の決まり（左下が原点）どおり下の行から並べて渡す
 //! - スイート: Property / ImageEffect / Parameter / Memory / MultiThread / Message。ほかは NULL を返す
-//! - 値の読み書き（paramGetValue など）は C の可変長引数。Rust では可変長引数の関数を作れないので、Windows x64 の呼び出し規約
+//! - 値の読み書き（paramGetValue など）は C の可変長引数。Windows では、Windows x64 の呼び出し規約
 //!   （可変長引数も先頭 4 つはレジスタ、浮動小数点は整数のレジスタにも入る、5 つ目からはスタックの 8 バイトずつ）で
-//!   同じ場所を読む固定の引数の関数を作り、可変長引数の関数の型にして渡す（`param_get` など。x86_64 の Windows だけ）
+//!   同じ場所を読む固定の引数の関数を作り、可変長引数の関数の型にして渡す（`param_get` など。x86_64 の Windows だけ）。
+//!   ほかの OS では、Rust の可変長引数の関数で受け取る（`va`）
 //! - キーフレームはホストで評価して、フレームごとに値を入れ直す（プラグインには「アニメーションしない値」として見せる）
 //! - 色の管理（OpenFX 1.5）: ホストは Core の方式まで対応する。対応を宣言したプラグイン（Basic 以上）には、
 //!   GetClipPreferences で頼まれた色空間（`crate::colour` で変換できる最初のもの。なければタイムラインに近いもの）に直して渡し、
@@ -800,6 +801,113 @@ unsafe extern "C" fn p_edit_end(_h: OfxParamSetHandle) -> OfxStatus {
     kOfxStatOK
 }
 
+/// 可変長引数で受け取る形（Windows のほか）。取り出す数と型は、値の種類で決まる
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+mod va {
+    use super::*;
+    use std::ffi::VaList;
+
+    /// 可変長引数で渡ってくる数（文字は 1 つ、数の値は次元の数）
+    fn count(p: &Param) -> usize {
+        if p.ty == "OfxParamTypeString" { 1 } else { p.dims().min(4) }
+    }
+
+    /// 書き込み先のポインターを、決まった数だけ取り出す
+    ///
+    /// # Safety
+    /// `a` は、OpenFX の決まりどおりに、値の数だけのポインターを渡されたもの
+    unsafe fn pointers(p: &Param, a: &mut VaList<'_>) -> [usize; 4] {
+        let n = count(p);
+        std::array::from_fn(|i| if i < n { unsafe { a.next_arg::<*mut c_void>() as usize } } else { 0 })
+    }
+
+    /// 値を、決まった数だけ取り出す（`read_value` の受け取る、8 バイトの形で）
+    ///
+    /// # Safety
+    /// `a` は、OpenFX の決まりどおりに、値の種類の型で、値の数だけ渡されたもの
+    unsafe fn values(p: &Param, a: &mut VaList<'_>) -> [u64; 4] {
+        let n = count(p);
+        std::array::from_fn(|i| {
+            if i >= n {
+                0
+            } else if p.ty == "OfxParamTypeString" {
+                unsafe { a.next_arg::<*const c_char>() as u64 }
+            } else if p.is_int() {
+                unsafe { a.next_arg::<c_int>() as u32 as u64 }
+            } else {
+                unsafe { a.next_arg::<f64>() }.to_bits()
+            }
+        })
+    }
+
+    unsafe extern "C" fn get(h: OfxParamHandle, mut a: ...) -> OfxStatus {
+        let Some(p) = param(h) else { return kOfxStatErrBadHandle };
+        unsafe {
+            let [x, y, z, w] = pointers(p, &mut a);
+            param_get(h, x, y, z, w)
+        }
+    }
+    unsafe extern "C" fn get_at(h: OfxParamHandle, t: OfxTime, mut a: ...) -> OfxStatus {
+        let Some(p) = param(h) else { return kOfxStatErrBadHandle };
+        unsafe {
+            let [x, y, z, w] = pointers(p, &mut a);
+            param_get_at(h, t, x, y, z, w)
+        }
+    }
+    unsafe extern "C" fn deriv(h: OfxParamHandle, t: OfxTime, mut a: ...) -> OfxStatus {
+        let Some(p) = param(h) else { return kOfxStatErrBadHandle };
+        unsafe {
+            let [x, y, z, w] = pointers(p, &mut a);
+            param_deriv(h, t, x, y, z, w)
+        }
+    }
+    unsafe extern "C" fn integral(h: OfxParamHandle, t1: OfxTime, t2: OfxTime, mut a: ...) -> OfxStatus {
+        let Some(p) = param(h) else { return kOfxStatErrBadHandle };
+        unsafe {
+            let [x, y, z, w] = pointers(p, &mut a);
+            param_integral(h, t1, t2, x, y, z, w)
+        }
+    }
+    unsafe extern "C" fn set(h: OfxParamHandle, mut a: ...) -> OfxStatus {
+        let Some(p) = param(h) else { return kOfxStatErrBadHandle };
+        unsafe {
+            let [x, y, z, w] = values(p, &mut a);
+            param_set(h, x, y, z, w)
+        }
+    }
+    unsafe extern "C" fn set_at(h: OfxParamHandle, t: OfxTime, mut a: ...) -> OfxStatus {
+        let Some(p) = param(h) else { return kOfxStatErrBadHandle };
+        unsafe {
+            let [x, y, z, w] = values(p, &mut a);
+            param_set_at(h, t, x, y, z, w)
+        }
+    }
+
+    pub static PARAM_SUITE: std::sync::LazyLock<OfxParameterSuiteV1> = std::sync::LazyLock::new(|| OfxParameterSuiteV1 {
+        paramDefine: p_define,
+        paramGetHandle: p_get_handle,
+        paramSetGetPropertySet: p_set_props,
+        paramGetPropertySet: p_props,
+        paramGetValue: get,
+        paramGetValueAtTime: get_at,
+        paramGetDerivative: deriv,
+        paramGetIntegral: integral,
+        paramSetValue: set,
+        paramSetValueAtTime: set_at,
+        paramGetNumKeys: p_num_keys,
+        paramGetKeyTime: p_key_time,
+        paramGetKeyIndex: p_key_index,
+        paramDeleteKey: p_delete_key,
+        paramDeleteAllKeys: p_delete_all,
+        paramCopy: p_copy,
+        paramEditBegin: p_edit_begin,
+        paramEditEnd: p_edit_end,
+    });
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+use va::PARAM_SUITE;
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 static PARAM_SUITE: std::sync::LazyLock<OfxParameterSuiteV1> = std::sync::LazyLock::new(|| unsafe {
     // 可変長引数の関数の型にする（モジュールの説明のとおり、Windows x64 の呼び出し規約で同じ場所を読む）
@@ -983,14 +1091,7 @@ unsafe extern "C" fn fetch_suite(_h: OfxPropertySetHandle, n: *const c_char, v: 
     } else if t(kOfxImageEffectSuite) && v == 1 {
         &IE_SUITE as *const _ as *const c_void
     } else if t(kOfxParameterSuite) && v == 1 {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            &*PARAM_SUITE as *const _ as *const c_void
-        }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        {
-            std::ptr::null()
-        }
+        &*PARAM_SUITE as *const _ as *const c_void
     } else if t(kOfxMemorySuite) && v == 1 {
         &MEM_SUITE as *const _ as *const c_void
     } else if t(kOfxMultiThreadSuite) && v == 1 {

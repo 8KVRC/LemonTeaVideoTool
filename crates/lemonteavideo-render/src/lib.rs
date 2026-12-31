@@ -418,16 +418,14 @@ struct KillOnCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl KillOnCancel {
     fn watch(child: &std::process::Child, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> KillOnCancel {
-        use std::os::windows::io::{AsHandle, AsRawHandle};
         use std::sync::atomic::Ordering;
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let (Some(cancel), Ok(h)) = (cancel, child.as_handle().try_clone_to_owned()) {
+        if let (Some(cancel), Some(k)) = (cancel, lemonteavideo_media::child::Killer::new(child)) {
             let done = done.clone();
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
                     if cancel.load(Ordering::Relaxed) {
-                        // SAFETY: h は複製した、開いているプロセスのハンドル
-                        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(h.as_raw_handle() as _, 1) };
+                        k.kill();
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -456,15 +454,7 @@ impl Drop for Encoder {
     }
 }
 
-/// `path` のドライブの空き（バイト）。調べられなければ None
-pub fn free_space(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: w は 0 で終わる文字列、free は書き込める u64
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(free)
-}
+pub use lemonteavideo_media::folders::free_space;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / 1e9)
@@ -1063,7 +1053,7 @@ fn export_inner(project: &Project, spec: &ExportSpec, part: Part, pass: Option<(
         made_frames.as_ref().map_or(given, |n| n.load(Relaxed).min(matte_made.as_ref().map_or(u64::MAX, |m| m.load(Relaxed))).min(total_frames))
     };
     let stderr = child.0.stderr.take().unwrap();
-    let killer = pipes.is_some().then(|| tile_pipes::Killer::new(&child.0)).flatten();
+    let killer = pipes.is_some().then(|| lemonteavideo_media::child::Killer::new(&child.0)).flatten();
     let err_thread = std::thread::spawn(move || tile_pipes::read_errors(stderr, killer));
     let own_file = own_file.filter(|_| tile_enc.is_some());
     let picture = fed.as_ref().zip(own_dir.as_ref()).map(|(f, d)| OwnPicture::start(f.clone(), spec, child.0.stdout.take().unwrap(), total_frames, d.file(f.picture_name())));
@@ -2697,7 +2687,7 @@ mod tests {
     #[test]
     fn tiled_output_reads_back_whole() {
         use lemonteavideo_media::video::{OutFormat, VideoDecoder};
-        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(lemonteavideo_media::ffmpeg_exe::EXE);
         if !ff.exists() {
             return;
         }
@@ -2855,7 +2845,7 @@ mod tests {
     fn export_ntsc_drop_frame_timecode() {
         use lemonteavideo_core::command::Command;
         let ff = lemonteavideo_media::builder::find_ffmpeg();
-        let probe_exe = ff.with_file_name("ffprobe.exe");
+        let probe_exe = ff.with_file_name(lemonteavideo_media::ffmpeg_exe::PROBE_EXE);
         if !ff.exists() || !probe_exe.exists() {
             eprintln!("ffmpeg / ffprobe がないので飛ばす");
             return;

@@ -294,14 +294,14 @@ impl TrustDialog {
     }
 }
 
-/// フォルダ `dir` をエクスプローラーで開く。絶対パスで、ドライブの直下より深い、ある (フォルダの) ときだけ。
+/// フォルダ `dir` を開く。絶対パスで、ドライブの直下より深い、ある (フォルダの) ときだけ。
 /// 自己テスト (`--autotest`) では開かない (利用者の画面に窓を出さない)
 pub fn open_folder(dir: &Path) {
     let deep = dir.is_absolute() && dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count() >= 1;
     if !deep || !dir.is_dir() || std::env::args().any(|a| a.starts_with("--autotest")) {
         return;
     }
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    crate::os_shell::open_folder(dir);
 }
 
 fn item_ui(ui: &mut egui::Ui, it: &mut Item) {

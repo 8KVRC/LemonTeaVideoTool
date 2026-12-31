@@ -5,6 +5,7 @@
 //! 生の映像の入力（`\\.\pipe\...`）として渡し、タイルごとにエンコーダーを付けて 1 本の MKV に書く（`tile_pipe_args`）。
 //! 全体のフレームは 1 つを分け合い（`Arc`）、タイルごとのスレッドが自分の範囲を写して送る。
 
+use lemonteavideo_media::child::Killer;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
@@ -96,30 +97,6 @@ pub fn fit_vram(args: &mut Vec<String>, w: u32, h: u32) -> bool {
 
 /// パイプへ 1 度に書く大きさ（パイプのバッファと同じ）
 const WRITE_PART: usize = 4 << 20;
-
-/// 別のスレッドから FFmpeg を止めるためのハンドル
-pub struct Killer(#[cfg(windows)] std::os::windows::io::OwnedHandle);
-
-impl Killer {
-    #[cfg(windows)]
-    pub fn new(child: &std::process::Child) -> Option<Killer> {
-        use std::os::windows::io::AsHandle;
-        child.as_handle().try_clone_to_owned().ok().map(Killer)
-    }
-    #[cfg(not(windows))]
-    pub fn new(_child: &std::process::Child) -> Option<Killer> {
-        None
-    }
-
-    fn kill(&self) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            // SAFETY: 複製した、開いているプロセスのハンドル
-            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0.as_raw_handle() as _, 1) };
-        }
-    }
-}
 
 /// FFmpeg の標準エラーを終わりまで読む。`killer` があれば（タイルごとのパイプのとき）、FFmpeg の中のどれかの処理が失敗した時点で
 /// FFmpeg を止める。1 つのタイルのエンコーダーを開けないと、FFmpeg はそのタイルのパイプだけ読むのをやめて、ほかのタイルの続きを待つ。

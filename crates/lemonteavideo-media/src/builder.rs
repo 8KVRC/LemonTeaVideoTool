@@ -69,7 +69,7 @@ pub fn time_offset_for_angle(project: &Project, mc: &lemonteavideo_core::Sequenc
         .enumerate()
         .map(|(i, a)| (i != ti).then_some((a.offset.as_f64(), if a.id == reference { 1.0 } else { 0.5 })))
         .collect();
-    let local = estimate_local_offset(&times).unwrap_or_else(crate::autosync::local_utc_offset);
+    let local = estimate_local_offset(&times).unwrap_or_else(crate::clock::utc_offset);
     let p = place_by_time(&times, &known, local)[ti].ok_or_else(|| tf!("{} と比べられる時刻を持つアングルがほかにありません", angles[ti].name))?;
     Ok((p.offset_secs, p.source))
 }

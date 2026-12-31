@@ -191,18 +191,3 @@ fn creation_time(path: &Path) -> Option<String> {
     }
     ictx.streams().find_map(|s| s.metadata().get("creation_time").map(|v| v.to_string()))
 }
-
-/// このパソコンの、現地時刻 - UTC（秒）
-pub fn local_utc_offset() -> f64 {
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-        let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
-        let r = GetTimeZoneInformation(&mut tz);
-        // 2 = TIME_ZONE_ID_DAYLIGHT（夏時間中）。UTC = 現地時刻 + Bias（分）
-        let bias = tz.Bias + if r == 2 { tz.DaylightBias } else { tz.StandardBias };
-        -(bias as f64) * 60.0
-    }
-    #[cfg(not(windows))]
-    0.0
-}

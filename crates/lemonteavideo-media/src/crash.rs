@@ -30,7 +30,7 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("LEMONTEAVIDEO_CRASH_DIR") {
         return Some(PathBuf::from(d));
     }
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("lemonteavideo").join("crash"))
+    lemonteavideo_core::dirs::local().map(|d| d.join("lemonteavideo").join("crash"))
 }
 
 /// パニックと例外の記録を始める。`app` は機能の名前 (「動画編集」など)。各 exe の main の最初に呼ぶ
@@ -177,22 +177,9 @@ pub fn mark_seen() {
 }
 
 /// (ファイル名に使う日時 20261218-153012, 読む日時 2026-12-18 15:30:12)
-pub(crate) fn now() -> (String, String) {
-    #[cfg(windows)]
-    {
-        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-        // SAFETY: t は書き込める SYSTEMTIME
-        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-        (
-            format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond),
-            format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond),
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        (s.to_string(), s.to_string())
-    }
+fn now() -> (String, String) {
+    let t = crate::clock::now();
+    (t.compact(), t.to_string())
 }
 
 fn os_version() -> String {

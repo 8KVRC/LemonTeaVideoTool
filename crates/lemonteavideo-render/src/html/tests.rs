@@ -28,7 +28,7 @@ fn dir(name: &str) -> PathBuf {
 }
 
 fn spec(dir: &Path) -> HtmlSpec {
-    let ffmpeg = std::env::var_os("LEMONTEAVIDEO_FFMPEG").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe"));
+    let ffmpeg = std::env::var_os("LEMONTEAVIDEO_FFMPEG").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(lemonteavideo_media::ffmpeg_exe::EXE));
     HtmlSpec { lang: "ja".into(), ..HtmlSpec::new(HtmlTarget::Animation("an1".into()), dir.into(), ffmpeg, Default::default()) }
 }
 

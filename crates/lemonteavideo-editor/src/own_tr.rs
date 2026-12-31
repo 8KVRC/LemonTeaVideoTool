@@ -347,29 +347,15 @@ pub fn folder(sort: Sort) -> Option<PathBuf> {
     with(sort, false, |s| s.dir.clone()).filter(|d| d.is_dir())
 }
 
-/// ファイルをごみ箱へ移す
-#[cfg(all(windows, not(test)))]
+/// ファイルをごみ箱へ移す（試験では、ごみ箱に入れずに消す）
 fn trash(p: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
-    // 絶対パスでないと、ごみ箱に入らずに消える
-    if !p.is_absolute() || !p.is_file() {
+    if cfg!(test) {
+        return std::fs::remove_file(p).map_err(|e| e.to_string());
+    }
+    if !p.is_file() {
         return Err(tf!("{} がありません", p.display()));
     }
-    let from: Vec<u16> = p.as_os_str().encode_wide().chain([0, 0]).collect();
-    // SAFETY: 終わりが 0 が 2 つの文字の並びを渡し、呼び終わるまで持っている。ほかの項目は 0（使わない）
-    let (r, stopped) = unsafe {
-        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
-        (op.wFunc, op.pFrom) = (FO_DELETE, from.as_ptr());
-        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as _;
-        (SHFileOperationW(&mut op), op.fAnyOperationsAborted != 0)
-    };
-    if r != 0 || stopped { Err(tf!("{} をごみ箱へ移せません", p.display())) } else { Ok(()) }
-}
-
-#[cfg(any(not(windows), test))]
-fn trash(p: &Path) -> Result<(), String> {
-    std::fs::remove_file(p).map_err(|e| e.to_string())
+    if lemonteavideo_ui::os_shell::trash(p) { Ok(()) } else { Err(tf!("{} をごみ箱へ移せません", p.display())) }
 }
 
 impl Doc {

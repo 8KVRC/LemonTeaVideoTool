@@ -1012,7 +1012,8 @@ fn running(pid: u32) -> bool {
 
 #[cfg(not(windows))]
 fn running(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+    // SAFETY: シグナル 0 は、あるかどうかを調べるだけで、何も送らない（0 と負の番号は、プロセスのまとまりを指すので除く）
+    libc::pid_t::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
 }
 
 fn marked<T>(id: &str, f: impl FnOnce() -> T) -> T {

@@ -69,11 +69,9 @@ impl OutlineBuilder for Pen<'_> {
 impl Ink {
     /// 同梱のフォント（配布物では exe の横の `fonts`、開発中は `assets/fonts`）。なければ Windows の日本語のフォント
     pub fn find() -> Result<Ink> {
-        const FILE: &str = "NotoSansCJK-Regular.ttc";
-        let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("fonts").join(FILE)));
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(FILE);
-        exe.into_iter()
-            .chain([repo])
+        lemonteavideo_core::dirs::bundled_fonts()
+            .map(|d| d.join(lemonteavideo_core::dirs::BUNDLED_FONT))
+            .into_iter()
             .chain(["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"].map(|f| Path::new("C:\\Windows\\Fonts").join(f)))
             .find_map(|p| std::fs::read(p).ok())
             .filter(|d| Face::parse(d, 0).is_ok())

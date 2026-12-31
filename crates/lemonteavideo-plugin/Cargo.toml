@@ -22,3 +22,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 lemonteavideo-plugin-testkit = { path = "../lemonteavideo-plugin-testkit" }
 ltv-samples = { path = "../../plugins/ltv-samples" }
+
+# プラグインのファイルの読み込み (dll.rs)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

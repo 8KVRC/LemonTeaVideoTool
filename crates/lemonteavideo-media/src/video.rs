@@ -1832,7 +1832,7 @@ mod tests {
     #[test]
     fn rgb_source_uses_timeline_matrix() {
         crate::init();
-        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !ff.is_file() {
             return;
         }
@@ -2126,7 +2126,7 @@ mod tests {
     }
 
     fn ffmpeg_exe() -> Option<std::path::PathBuf> {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         p.is_file().then_some(p)
     }
 
@@ -2194,7 +2194,7 @@ mod tests {
     #[test]
     fn av1_uses_gpu_decoder() {
         crate::init();
-        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         // この PC で動く経路だけ (GPU のない PC では、経路の候補はあっても装置を作れない)
         let kinds: Vec<_> = crate::hw::kinds_to_try().into_iter().filter(|k| crate::hw::probe(*k, false).is_ok()).collect();
         if !ff.is_file() || kinds.is_empty() {

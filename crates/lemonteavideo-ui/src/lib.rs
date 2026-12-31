@@ -23,6 +23,7 @@ pub mod labels;
 pub mod lang;
 pub mod look;
 pub mod os_pointer;
+pub mod os_shell;
 pub mod outputs;
 pub mod plugin_trust;
 pub mod plugins;
@@ -227,7 +228,7 @@ pub fn app_icon() -> egui::IconData {
 use std::sync::Arc;
 
 /// 同梱の GUI のフォントのファイル名（Noto Sans CJK。SIL OFL 1.1。配布物の `fonts` フォルダ、開発中はリポジトリの `assets/fonts`）
-pub const UI_FONT_FILE: &str = "NotoSansCJK-Regular.ttc";
+pub const UI_FONT_FILE: &str = lemonteavideo_core::dirs::BUNDLED_FONT;
 
 /// Noto Sans CJK の OTC の中の書体の番号（0 JP・1 KR・2 SC・3 TC・4 HK）。漢字の字形が言語ごとに違うので、画面の言語に合わせる
 /// （英語は日本語と同じ。素材・クリップの名前の漢字が日本の字形で出る）
@@ -243,9 +244,7 @@ fn ui_font_face() -> u32 {
 
 /// 同梱の GUI のフォントの場所: exe と同じフォルダの `fonts`、なければリポジトリの `assets/fonts`（`cargo run`・テスト）
 pub fn ui_font_path() -> Option<std::path::PathBuf> {
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("fonts").join(UI_FONT_FILE)));
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(UI_FONT_FILE);
-    exe_dir.into_iter().chain([repo]).find(|p| p.is_file())
+    lemonteavideo_core::dirs::bundled_fonts().map(|d| d.join(UI_FONT_FILE))
 }
 
 /// GUI のフォントを読み込む。同梱の Noto Sans CJK（Windows・Mac・Linux で同じ見た目。英数字もこれ）。
@@ -298,10 +297,10 @@ pub fn attach_parent_console() {
     }
 }
 
-/// 同じフォルダにある別の機能のアプリを起動する（高速編集 ⇔ 動画編集）
-pub fn launch_sibling(exe: &str, arg: Option<&std::path::Path>) -> Result<(), String> {
+/// 同じフォルダにある別の機能のアプリを起動する（高速編集 ⇔ 動画編集）。`name` は、実行ファイルの名前から `.exe` を除いたもの
+pub fn launch_sibling(name: &str, arg: Option<&std::path::Path>) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = me.with_file_name(exe);
+    let path = me.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if !path.exists() {
         return Err(tf!("{} が見つかりません", path.display()));
     }

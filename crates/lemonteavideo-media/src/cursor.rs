@@ -692,7 +692,7 @@ mod tests {
     /// 映像が音声より 2 フレーム短い素材: 終わりへ直接シークしても、続けて再生してきたときと同じく最後のフレームを出す（0.1 秒まで）
     #[test]
     fn seek_just_past_the_last_frame_holds_it() {
-        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !ff.is_file() {
             return;
         }
@@ -726,7 +726,7 @@ mod tests {
     /// フレームを出す（進んだ先のフレームで止まらない）。すき間の中では最初のフレームを出し、1 コマごとにはシークしない
     #[test]
     fn late_video_start_goes_back() {
-        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin/ffmpeg.exe");
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);
         if !ff.is_file() {
             return;
         }

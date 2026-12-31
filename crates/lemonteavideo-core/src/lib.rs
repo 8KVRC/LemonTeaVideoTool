@@ -11,6 +11,7 @@ pub mod collab;
 pub mod color;
 pub mod command;
 pub mod copy;
+pub mod dirs;
 pub mod effects;
 pub mod grade;
 mod history;
