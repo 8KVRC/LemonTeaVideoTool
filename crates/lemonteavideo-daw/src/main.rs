@@ -278,9 +278,9 @@ impl App {
         files::import(&mut self.cx, list, track, tick);
     }
 
-    /// 弾いて録れるときの、先のトラック: MIDI の機器がつながっていて、楽器のトラックを選んでいる（歌などのトラックや、「録音する先」を決めてあるときは、マイクで録る）
+    /// 弾いて録れるときの、先のトラック: 弾いたことのある MIDI の機器がつながっていて、楽器のトラックを選んでいる（歌などのトラックなら、マイクで録る）
     fn midi_track(&self) -> Option<String> {
-        self.cx.doc.track.clone().filter(|t| self.midi.ready() && self.cx.view.rec.target.is_none() && midi_in::plays(self.cx.doc.song(), t))
+        self.cx.doc.track.clone().filter(|t| self.midi.known() && midi_in::plays(self.cx.doc.song(), t))
     }
 
     /// 録音のボタンと R
@@ -745,7 +745,6 @@ impl App {
                 r.context_menu(|ui| {
                     self.rec.lead_menu(ui);
                     ui.separator();
-                    // （MIDI の端子の付いたオーディオインターフェースなど、鍵盤がなくても、つながっていることになるもの）
                     if ui.button(tr!("マイクで録る...")).clicked() {
                         self.rec.show_window(ui.ctx(), &self.cx);
                         ui.close();

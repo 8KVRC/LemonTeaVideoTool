@@ -615,13 +615,13 @@ impl SongRec {
         if let Some((id, only)) = to.filter(|t| *t != (device.clone(), only) || track.mic.is_none()) {
             self.choose(cx, &track.id, &id, only);
             // マイクを選んだトラックに、録るつもり
-            cx.view.rec.target = Some(track.id.clone());
+            arm(cx, &track.id);
             if id != device && !self.gear.test {
                 self.gear.look(ctx);
             }
         }
         if more {
-            cx.view.rec.target = Some(track.id.clone());
+            arm(cx, &track.id);
             (cx.view.rec.pick, self.picking) = (None, false);
             self.show_window(ctx, cx);
         } else if !open {
@@ -794,8 +794,13 @@ pub fn target(ui: &mut egui::Ui, cx: &mut Cx, t: &Track) {
     crate::parts::paint_toggle(ui, rect, "", on, RED, &r);
     icons::paint_at(ui.painter(), rect.center(), 11.0, Icon::Record, if on { Color32::WHITE } else { Pal::of(ui).gray(190) });
     if r.on_hover_text(tr!("録音する先にする")).clicked() && cx.view.rec.live.is_none() {
-        cx.view.rec.target = (!on).then(|| t.id.clone());
+        if on { cx.view.rec.target = None } else { arm(cx, &t.id) }
     }
+}
+
+/// 録音する先にする。選んでいるのが楽器のトラックだと、● は弾いて録ることになるので、選びもする
+fn arm(cx: &mut Cx, track: &str) {
+    (cx.view.rec.target, cx.doc.track) = (Some(track.into()), Some(track.into()));
 }
 
 /// トラックの見出しの、録るときのマイク。押すと選べる

@@ -37,7 +37,7 @@
 crates/
   lemonteavideo-core    プロジェクトモデル、有理数時間、編集コマンド (Undo/Redo)、
                  スキーマバージョンとマイグレーション。FFmpeg 非依存。
-  lemonteavideo-media   FFmpeg ラッパー: probe、デコード、音声抽出、プロキシ作成コマンド生成
+  lemonteavideo-media   FFmpeg ラッパー: probe、デコード、音声抽出、プロキシ作成コマンド生成。OS ごとの部品 (時計・フォルダ・子のプロセス・MIDI の入力など) も
   lemonteavideo-sync    音声波形の相互相関によるオフセット推定
   lemonteavideo-cli     ヘッドレス CLI: probe / proxy / sync / validate / apply / export / cut / transcribe など (一覧は `--help`、`src/main.rs` の `Cmd`)
   lemonteavideo-render  書き出し: タイムライン評価・音声ミックス・ffmpeg へ生フレーム送出・プリセット
@@ -276,6 +276,10 @@ CUDA のデコーダーは、どれも GPU の primary context で動かす (`hw
 同時に動く数も論理数の 4 分の 3 まで (`cpu::with_tile_slot`)。再生に 1 秒より遅れたら、順に読むのをやめて手前のキーフレームへ飛ぶ。プロキシのない大きな素材 (2K より大きい) の画素数の合計が 8K の 8 台分を超えたら、全部は開かず、
 数本のスレッドで交代に 1 枚ずつ読む (`playback::turns`。再生中は 1 本だけで、キーフレームを 1 秒に 1 回まで)。2026-12-28 に 100 台 (2K 60 fps) で測った値: プロキシありで画面 55 回/秒・メモリー 1.4 GB (前は 37 回/秒・3.4 GB)、
 プロキシなしで 44 回/秒 (前は 1 回/秒)。8K を 40 台・プロキシなしで 60 回/秒・4.9 GB (前は止まって 43 GB)。
+
+MIDI のキーボード・パッドでの切り替え (`editor/midi_ui.rs`): 数字のキーと同じ `Doc::switch_angle` で切り替えるが、切り替える所は、機器に届いた時刻から求める (`switch_angle_ago`)。描き直しを待った分だけ遅れない。
+割り当て (設定の `midi_editor`) は、アングル 1 の鍵 (決めていなければ、はじめに押した鍵) から右隣へ順に。ほかの操作は 1 つずつ。ボタンやつまみ (コントロールチェンジ) は、値が 64 以上になったときに 1 回だけ押したことにする。
+動画編集が前に出ていて、確認の画面・環境設定・アニメーションの作画が開いていないときだけ効く。機器を読む部品は、音声編集と同じ `media::midi` (docs/DAW.md の「MIDI キーボードで弾く・録る」)。
 
 マルチパス (`media/passes.rs`): 引数の中の `-pass 2` (`-passlogfile` のないもの) を「2 回通す」の印にする。書き出し (`export_passes`) は同じ合成を 2 回、変換 (`exec::ffmpeg`) は ffmpeg を 2 回動かす。対応する形式と設定は `passes::fit`。
 D3D12VA の縮小は、FFmpeg の `scale_d3d12` (D3D12 のビデオプロセッサー = ドライバーの縮小) を使わず、`d3d12_read.rs` の計算シェーダーで行う (横と縦に分けた

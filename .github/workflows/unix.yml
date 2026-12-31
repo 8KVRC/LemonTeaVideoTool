@@ -45,30 +45,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (rust-toolchain.toml のもの)
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: 要るもの (Linux)
+      - name: 調べる
         if: runner.os == 'Linux'
-        # 後ろの行は、画面と GPU の試験を、画面のない PC で走らせるためのもの
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends $(bash scripts/setup_unix.sh --packages) \
-            xvfb mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
-      # MIDI の試験 (仮の機器を作って、見つけて受け取る) のため。なければ、その試験は飛ばすだけなので、失敗しても続ける
-      - name: ALSA のシーケンサー (Linux)
-        if: runner.os == 'Linux'
-        continue-on-error: true
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
-          sudo modprobe snd-seq
-          sudo chmod a+rw /dev/snd/seq
-      - name: 要るもの (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install $(bash scripts/setup_unix.sh --packages)
-      - name: FFmpeg と環境の確認
-        run: bash scripts/setup_unix.sh
-      - name: MIDI の試験
-        run: cargo test -p lemonteavideo-media --no-default-features --locked --lib midi -- --nocapture --test-threads 1
+          uname -a
+          grep -i "SND_SEQ\|CONFIG_SOUND\|CONFIG_SND=" /boot/config-$(uname -r) || true
+          find /lib/modules/$(uname -r) -name 'snd*' | head -40
+          sudo modprobe snd-seq && echo "modprobe OK" || echo "modprobe NG"
+          ls -l /dev/snd || true
+          sudo apt-get update -q | tail -1
+          apt-cache search linux-modules | grep -i "$(uname -r)\|extra.*aws\|extra.*azure" | head -20
+          apt-cache policy linux-modules-extra-aws linux-modules-extra-azure linux-generic | head -20
+          ls /lib/modules /usr/src | head -20

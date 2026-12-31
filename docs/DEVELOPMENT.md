@@ -128,6 +128,12 @@ ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 (`asio/tests/fake.rs`・`lemonteavideo-playback` の `tests/asio.rs`)。`cargo test --workspace` なら一緒に作られる。`-p lemonteavideo-playback` だけを試すときは、先に `cargo build -p lemonteavideo-for-asio`。
 画面で試すときは、開発用のビルドのアプリに、環境変数 `LEMONTEAVIDEO_FAKE_ASIO` で偽のドライバーを渡す (例: `fake:outs=8;pref2=512`)。`LEMONTEAVIDEO_AUDIO_DEVICE` を決めた試験では、本物のドライバーを開かない。
 
+### MIDI の試験
+
+開発用のビルドには、偽の MIDI の機器が入る (`lemonteavideo_media::midi::{plug, send, unplug}`)。つなぐ・抜く・送るを、試験から決められる。画面は、音声編集の `--autotest` (弾いて録る・スライサーの映像) と、
+動画編集の `--autotest-midi` (マルチカメラのあるプロジェクトを渡す。パッドで切り替えて、カットの入った所を出す) で撮る。`LEMONTEAVIDEO_AUDIO_DEVICE` を決めた試験では、つながっている本物の機器を開かない。
+Linux と macOS では、OS の仕組みで仮の機器を作り、本物と同じ口を通して確かめる (`midi::tests::a_virtual_device_of_the_os`。Linux は ALSA のシーケンサー `/dev/snd/seq` が要り、なければ飛ばす)。
+
 ## 配布物を作る
 
 ```powershell

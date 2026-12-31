@@ -54,9 +54,10 @@ pub const OTHERS: &[Component] = &[
     #[cfg(windows)]
     Component { name: "ASIO® SDK (Steinberg)", role: nt!("ASIO のドライバーでの出力 (asio フォルダの、別のプログラムだけで使う)"), license: "GPL 3.0", url: "https://github.com/audiosdk/asio" },
     Component { name: "rustfft", role: nt!("音声での自動同期 (相互相関)、手ブレ補正の動きの解析"), license: "MIT / Apache-2.0", url: "https://github.com/ejmahler/RustFFT" },
-    Component { name: "windows-sys", role: nt!("CPU の構成 (コアの種類・キャッシュの共有範囲) の読み取り・ビデオフォルダの場所の読み取り"), license: "MIT / Apache-2.0", url: "https://github.com/microsoft/windows-rs" },
+    Component { name: "windows-sys", role: nt!("CPU の構成 (コアの種類・キャッシュの共有範囲) の読み取り・ビデオフォルダの場所の読み取り・MIDI キーボードの入力"), license: "MIT / Apache-2.0", url: "https://github.com/microsoft/windows-rs" },
     Component { name: "windows", role: nt!("音声の WASAPI 排他モードでの再生・GPU のメモリ (VRAM) の空きの読み取り (DXGI)・デコードした映像を GPU の上で合成に渡す (DirectX 12 の共有テクスチャ)"), license: "MIT / Apache-2.0", url: "https://github.com/microsoft/windows-rs" },
     #[cfg(not(windows))]
+    Component { name: "alsa", role: nt!("MIDI キーボードの入力 (Linux)"), license: "MIT / Apache-2.0", url: "https://github.com/diwic/alsa-rs" },
     Component { name: "libc", role: nt!("OS の機能を使う (Windows のほか)"), license: "MIT / Apache-2.0", url: "https://github.com/rust-lang/libc" },
     Component { name: "ebur128", role: nt!("ラウドネスの測定 (EBU R128)"), license: "MIT", url: "https://github.com/sdroege/ebur128" },
     Component { name: "rayon", role: nt!("並列処理 (合成の高速化)"), license: "MIT / Apache-2.0", url: "https://github.com/rayon-rs/rayon" },

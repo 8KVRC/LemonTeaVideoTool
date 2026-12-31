@@ -10,17 +10,20 @@ use crate::view::Cx;
 use eframe::egui;
 use lemonteavideo_i18n::tr;
 use lemonteavideo_media::clock::ticks;
+use lemonteavideo_media::ffmpeg_exe::{read_setting, write_setting};
 use lemonteavideo_media::midi::{Hub, Message, Settings, State, What};
 use lemonteavideo_song::Song;
 use lemonteavideo_song::model::TrackKind;
 use lemonteavideo_sound::event::Kind;
 use lemonteavideo_ui::midi::{Front, front};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// 弾いた音の番号の始まり（曲の音符・試しに鳴らす音と重ならない）
 const FIRST: u32 = 0xE000_0000;
+/// 弾いたことのある機器の名前（設定）
+const KNOWN: &str = "midi_played";
 /// 弾いたこと
 #[derive(Clone, Debug, PartialEq)]
 pub struct Played {
@@ -78,6 +81,9 @@ struct Way {
     seen: Vec<Played>,
     /// 最後に届いた機器
     last: Option<String>,
+    /// 弾いたことのある機器の名前と、増えたか
+    known: BTreeSet<String>,
+    grown: bool,
     /// 録っている間は、どの窓が前でも受け取る
     keep: bool,
     /// 窓をしまっている（流していれば、しまっていないものとする）
@@ -106,6 +112,9 @@ impl Route {
         let mut to = None;
         match m.what {
             What::On { key, vel } => {
+                if !w.known.contains(device) {
+                    w.grown = w.known.insert(device.into());
+                }
                 let id = (device.to_string(), m.channel, key);
                 // 離したことが届いていないもの
                 if let Some((t, note)) = w.held.remove(&id) {
@@ -147,6 +156,7 @@ impl Route {
 }
 
 pub struct MidiIn {
+    test: bool,
     hub: Option<Hub>,
     pub set: Settings,
     route: Arc<Route>,
@@ -160,8 +170,9 @@ impl MidiIn {
     /// `test` なら、機器を開かない
     pub fn new(ctx: &egui::Context, hands: Hands, test: bool) -> MidiIn {
         let set = if test { Settings::default() } else { Settings::load() };
-        let route = Arc::new(Route { hands: Mutex::new(hands), state: Mutex::default(), ctx: ctx.clone() });
-        let mut m = MidiIn { hub: None, set, route, last: None, told: None };
+        let known = read_setting(KNOWN).filter(|_| !test).and_then(|v| Some(v.as_array()?.iter().filter_map(|n| n.as_str().map(String::from)).collect())).unwrap_or_default();
+        let route = Arc::new(Route { hands: Mutex::new(hands), state: Mutex::new(Way { known, ..Default::default() }), ctx: ctx.clone() });
+        let mut m = MidiIn { test, hub: None, set, route, last: None, told: None };
         if !test {
             m.open();
         }
@@ -187,6 +198,13 @@ impl MidiIn {
         self.devices().iter().any(|d| d.1 == State::On)
     }
 
+    /// 弾いたことのある機器があるか（鍵盤をつないでいない、オーディオインターフェースの MIDI の端子などを除く）
+    pub fn known(&self) -> bool {
+        let devices = self.devices();
+        let w = self.route.state.lock().unwrap();
+        devices.iter().any(|d| d.1 == State::On && w.known.contains(&d.0))
+    }
+
     pub fn change(&mut self, set: Settings) {
         self.set = set;
         self.set.save();
@@ -199,11 +217,15 @@ impl MidiIn {
     pub fn tick(&mut self, ctx: &egui::Context, cx: &mut Cx, keep: bool) {
         *self.route.hands.lock().unwrap() = cx.player.hands();
         let to = goal(ctx, cx);
-        let (fresh, last) = {
+        let (fresh, last, known) = {
             let mut w = self.route.state.lock().unwrap();
             (w.to, w.keep) = (to, keep);
-            (std::mem::take(&mut w.seen), w.last.take())
+            let grown = std::mem::take(&mut w.grown);
+            (std::mem::take(&mut w.seen), w.last.take(), grown.then(|| w.known.clone()))
         };
+        if let Some(k) = known.filter(|_| !self.test) {
+            write_setting(KNOWN, k.into_iter().collect());
+        }
         if let Some(d) = last {
             self.last = Some((d, Instant::now()));
         }

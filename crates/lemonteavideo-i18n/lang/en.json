@@ -210,7 +210,6 @@
   "CPU でデコード": "Decode on CPU",
   "CPU で合成しています": "Compositing on the CPU",
   "CPU の上にないフレームです": "The frame is not on the CPU",
-  "CPU の構成 (コアの種類・キャッシュの共有範囲) の読み取り・ビデオフォルダの場所の読み取り": "Reading the CPU layout (core types, cache sharing) and the location of the Videos folder",
   "CPU を指定": "CPU specified",
   "CUDA がありません": "CUDA is not available",
   "CUDA の GPU が見つかりません": "No CUDA GPU was found",
@@ -6784,5 +6783,12 @@
   "弾いた強さ": "Touch",
   "鍵盤やパッドの固さに合わせて、弾いた強さの伝わり方を変えられます": "Changes how your playing strength is read, to suit how stiff the keys or pads are",
   "このページで変えたものは、すぐに効きます (「適用」は要りません)。使う機器は、音声編集と共通です。ほかのアプリや音声編集が前に出ている間は、押しても何もしません": "Changes on this page take effect immediately (no need for \"Apply\"). The devices to use are shared with audio editing. Keys and pads do nothing here while another app or audio editing is in front",
-  "マイクで録る...": "Record with a microphone..."
+  "マイクで録る...": "Record with a microphone...",
+  "鍵盤・パッド": "Keys / pads",
+  "選んでいる楽器のトラックを弾く": "Play the selected instrument track",
+  "弾いたとおりに、音符を録る (楽器のトラックを選んでいるとき)": "Record what you play as notes (with an instrument track selected)",
+  "ペダル": "Pedal",
+  "ステップ入力の間は、休符の分だけ進む": "During step input, move on by one rest",
+  "CPU の構成 (コアの種類・キャッシュの共有範囲) の読み取り・ビデオフォルダの場所の読み取り・MIDI キーボードの入力": "Reading the CPU layout (core types, cache sharing) and the location of the Videos folder, and MIDI keyboard input",
+  "MIDI キーボードの入力 (Linux)": "MIDI keyboard input (Linux)"
 }
