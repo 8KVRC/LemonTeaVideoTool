@@ -313,6 +313,8 @@ pub struct View {
     pub touch: Option<(String, u8, Instant)>,
     /// 音を切らずに進めた先（`Cx::nudge`）
     pub nudged: Option<f64>,
+    /// ピアノロールが追いかけた `nudged`
+    pub nudge_seen: Option<f64>,
     /// 1 音ずつに分けるように頼んだクリップ
     pub sing_ask: Option<String>,
     pub compose: crate::compose::Compose,
@@ -411,6 +413,7 @@ impl Default for View {
             roll_fit: None,
             touch: None,
             nudged: None,
+            nudge_seen: None,
             sing_ask: None,
             compose: Default::default(),
             transpose: Default::default(),

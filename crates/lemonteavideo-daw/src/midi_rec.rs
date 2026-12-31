@@ -74,6 +74,8 @@ struct Run {
 pub struct MidiRec {
     run: Option<Run>,
     steps: Steps,
+    /// 録り終わって、音符ができた（ピアノロールを出して、すぐ Q などで直せるように。見たら false に戻す）
+    pub done: bool,
 }
 
 /// ステップ入力: 同時に押した音は、同じ所に置く。全部離すと、次へ進む。ペダルを踏むと、置かずに進む（休符）
@@ -81,6 +83,8 @@ pub struct MidiRec {
 struct Steps {
     held: BTreeSet<u32>,
     at: Tick,
+    /// 押したときに開いていたクリップ
+    clip: String,
     /// ペダルを踏んでいる（踏み込みを細かく送るペダルでも、休符は 1 つ）
     down: bool,
 }
@@ -90,6 +94,10 @@ impl Steps {
         let fresh = cx.view.midi.fresh.clone();
         let Some((track, clip)) = cx.doc.opened().filter(|(_, c)| c.as_notes().is_some()).map(|(t, c)| (t.id.clone(), c.id.clone())) else { return };
         let map = cx.doc.map();
+        // 押したまま、別のクリップを開いた（前のクリップで離したことは、もう届かない）
+        if self.clip != clip {
+            (self.clip, self.held) = (clip.clone(), BTreeSet::new());
+        }
         for p in fresh.iter().filter(|p| p.to.as_ref().is_some_and(|t| t.0 == track)) {
             let note = p.to.as_ref().map_or(0, |t| t.1);
             match p.what {
@@ -98,11 +106,17 @@ impl Steps {
                     let Some(c) = song.clip(&clip) else { return };
                     let first = self.held.is_empty();
                     if first {
-                        self.at = (cx.view.cursor.round() as Tick).max(c.at);
+                        self.at = Steps::here(cx, &map).max(c.at);
+                    }
+                    if self.at > c.end(&map) {
+                        cx.say(tr!("再生位置が、開いているクリップより後ろです。クリップの中か、すぐ後ろに置いてください"));
+                        return;
                     }
                     self.held.insert(note);
                     let (len, Some(n)) = (Steps::len(cx, &map, self.at), c.as_notes()) else { return };
+                    // くり返すクリップなら、もとの 1 回分の中に
                     let at = self.at - c.at;
+                    let at = n.cycle.filter(|k| *k > 0).map_or(at, |k| at % k);
                     let id = n.last_id() + 1;
                     let mut ops: Vec<Op> = crate::roll::grow(c, n, n.len, &map, at + len).into_iter().collect();
                     ops.push(Op::EditNotes { clip: clip.clone(), add: vec![Note { id, ..Note::new(at, len, key, vel) }], set: vec![], remove: vec![] });
@@ -113,7 +127,7 @@ impl Steps {
                 What::Cc { cc: 64, value } => {
                     let was = std::mem::replace(&mut self.down, value >= 64);
                     if self.down && !was && self.held.is_empty() {
-                        self.at = cx.view.cursor.round() as Tick;
+                        self.at = Steps::here(cx, &map);
                         self.next(cx, &map);
                     }
                 }
@@ -127,9 +141,24 @@ impl Steps {
         cx.nudge((self.at + len) as f64);
     }
 
-    /// 1 つ分の長さ: ピアノロールの「合わせる」の間隔。自動か、合わせないなら、最後に描いた音符の長さ
+    /// 置く所。ルーラーを押した・曲を途中で止めた所は半端なので、「合わせる」の間隔（自動なら 1/16）にそろえてから始める
+    fn here(cx: &Cx, map: &TimeMap) -> Tick {
+        use crate::view::Snap;
+        let t = cx.view.cursor;
+        let step = match cx.view.roll_snap {
+            Snap::Off => return t.round() as Tick,
+            Snap::Auto => TICKS / 4,
+            s => s.step(&cx.view.roll, map, t as Tick),
+        };
+        if cx.view.nudged == Some(t) { t.round() as Tick } else { crate::view::snap(map, t, step) }
+    }
+
+    /// 1 つ分の長さ: ピアノロールの「合わせる」の間隔。自動か、合わせないなら、最後に描いた音符の長さ（ドラムのマス目では、1 マス）
     fn len(cx: &Cx, map: &TimeMap, at: Tick) -> Tick {
         use crate::view::Snap;
+        if crate::drums::shown(cx) {
+            return crate::drums::step(cx, map, at).max(LEAST);
+        }
         match cx.view.roll_snap {
             Snap::Auto | Snap::Off => cx.view.last_len,
             s => s.step(&cx.view.roll, map, at),
@@ -199,6 +228,7 @@ impl MidiRec {
         });
         cx.view.rec.live = Some(Live { track: track.into(), from: at, mask: false, notes: true, cycle, count: None, pass: 0, wave: Vec::new() });
         cx.doc.end_live();
+        cx.player.keep_short(true);
         cx.player.roll(r);
     }
 
@@ -257,6 +287,7 @@ impl MidiRec {
 
     fn finish(&mut self, cx: &mut Cx) -> bool {
         let Some(mut run) = self.run.take() else { return false };
+        cx.player.keep_short(false);
         cx.view.rec.live = None;
         let map = run.map.clone();
         // 押したままの鍵は、止めた所まで
@@ -274,7 +305,8 @@ impl MidiRec {
         // 録ったものの全体が見えるように
         cx.view.roll_fit = None;
         cx.doc.notes = run.notes.iter().filter(|n| n.0 == clip).map(|n| n.1).collect();
-        cx.say(tf!("{} 個の音符を録りました。始まりをそろえるには、ピアノロールで Q を押します", run.notes.len()));
+        cx.say(tf!("{} 個の音符を録りました。始まりをそろえるには、Q を押します (間隔は、ピアノロールの「合わせる」。自動なら 1/16)", run.notes.len()));
+        self.done = true;
         true
     }
 }
@@ -323,7 +355,15 @@ impl Run {
                 (What::On { key, vel }, Some((_, note))) if !early => self.held.push(Tone { note: *note, key: *key, vel: *vel, from: x.max(self.start) }),
                 (What::Off { .. }, Some((_, note))) => {
                     if let Some(i) = self.held.iter().position(|t| t.note == *note) {
-                        let t = self.held.remove(i);
+                        let mut t = self.held.remove(i);
+                        // 終わりのすぐ手前で、短く叩いた: いちばん短い音符も入らないので、次の回の頭に（クリップが、くり返しの外へ伸びないように）
+                        let end = self.close(t.from);
+                        if x < end && end - t.from < self.beat * LEAST as f64 / TICKS as f64 {
+                            let long = (x - t.from).max(0.0);
+                            t.from = end;
+                            done.push((t, end + long));
+                            continue;
+                        }
                         done.push(self.cut(t, x).unwrap_or_else(|t| (t, x)));
                     }
                 }
@@ -385,7 +425,9 @@ impl Run {
             let open = |c: &&Arc<Clip>| c.at <= a && free(c);
             let home = track.clips.iter().filter(open).filter(|c| a < c.end(map)).max_by_key(|c| c.at);
             // 途切れずに続くように、この録りで置いたものは伸ばす（ほかのクリップをまたがない所まで）
-            let mine = || track.clips.iter().filter(open).filter(|c| self.clips.contains(&c.id)).max_by_key(|c| c.at).filter(|m| !track.clips.iter().any(|c| c.at > m.at && c.at <= a));
+            // （縮めて隠した音符が、また鳴り出すまでは伸ばさない。その先は、新しいクリップに）
+            let hidden = |c: &Clip| c.as_notes().and_then(|n| n.list.iter().map(|x| x.at).filter(|at| *at >= n.len).min()).map_or(Tick::MAX, |t| c.at + t);
+            let mine = || track.clips.iter().filter(open).filter(|c| self.clips.contains(&c.id)).max_by_key(|c| c.at).filter(|m| hidden(m) >= b && !track.clips.iter().any(|c| c.at > m.at && c.at <= a));
             // 伸ばすのは、小節の終わりまで。後ろにクリップがあれば、その前まで（それより長い音なら、音の終わりまで）
             let (x, y) = map.bar_of(b);
             let next = track.clips.iter().map(|c| c.at).filter(|t| *t > a).min().unwrap_or(Tick::MAX);
@@ -394,7 +436,8 @@ impl Run {
                 Some(c) => {
                     let id = c.as_notes().map_or(0, |n| n.last_id()) + 1;
                     let mut ops = Vec::new();
-                    if b > c.end(map) {
+                    let edge = edge.min(hidden(c));
+                    if b > c.end(map) && edge > c.end(map) {
                         ops.push(Op::SetClips { clips: vec![ClipChange { id: c.id.clone(), len: Some(edge - c.at), ..Default::default() }] });
                     }
                     ops.push(Op::EditNotes { clip: c.id.clone(), add: vec![Note { id, ..Note::new(a - c.at, b - a, t.key, t.vel) }], set: vec![], remove: vec![] });
@@ -543,6 +586,17 @@ mod tests {
         near(r.place(r.held[0].from).1, 2.3);
     }
 
+    /// 終わりのすぐ手前で短く叩いた音は、次の回の頭に（クリップが、くり返しの外へ伸びない）
+    #[test]
+    fn a_tap_just_before_the_end_goes_to_the_head() {
+        let mut r = run(Some((2.0, 4.0)));
+        // 終わり（2 秒後）の 0.01 秒前に押して、0.004 秒で離す。1/32 拍は 0.0156 秒
+        let v = frame(&mut r, 2.1, 2.1, &[on(1.99, 60, 1), off(1.994, 60, 1), on(1.9, 61, 2), off(1.95, 61, 2)]);
+        assert_eq!((v[0].0, v[0].1), (60, 2.0));
+        near(v[1].1, 3.9);
+        assert_eq!(r.place(r.lin).0, 1);
+    }
+
     /// どのテンポでも、くり返しの頭を少し早く押した音は、範囲の頭に入る（範囲の外に、はみ出さない）
     #[test]
     fn early_heads_stay_inside_the_loop() {
@@ -667,6 +721,55 @@ mod tests {
         // 和音は、1 回で取り消せる
         (0..4).for_each(|_| _ = cx.doc.undo(false));
         assert!(list(&cx).is_empty());
+    }
+
+    /// ステップ入力: 半端な所から始めても、1/16 にそろう。クリップより後ろでは置かない。くり返すクリップでは、もとの 1 回分に入る
+    #[test]
+    fn steps_start_on_the_grid() {
+        let mut doc = Doc::new(Song::default(), None);
+        let t = doc.add_track(Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }).unwrap();
+        doc.new_clip(&t, 0, TICKS * 4);
+        let clip = doc.open.clone().unwrap();
+        let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
+        let mut cx = Cx::new(doc, player);
+        (cx.view.midi.step, cx.view.last_len) = (true, TICKS / 2);
+        let mut rec = MidiRec::default();
+        let mut hit = |cx: &mut Cx, key: u8| {
+            cx.view.midi.fresh = [on(0.0, key, 1), off(0.0, key, 1)].map(|p| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p }).into();
+            rec.tick(cx);
+        };
+        let list = |cx: &Cx| cx.doc.song().clip(&clip).unwrap().as_notes().unwrap().list.iter().map(|n| (n.at * 16 / TICKS, n.key)).collect::<Vec<_>>();
+        cx.view.cursor = TICKS as f64 * 1.03;
+        hit(&mut cx, 60);
+        hit(&mut cx, 62);
+        assert_eq!(list(&cx), [(16, 60), (24, 62)]);
+        cx.view.cursor = TICKS as f64 * 20.0;
+        hit(&mut cx, 64);
+        assert_eq!((list(&cx).len(), cx.doc.song().clip(&clip).unwrap().as_notes().unwrap().len), (2, TICKS * 4));
+        // 1 小節を 2 回くり返すクリップの、2 回目
+        cx.doc.apply(Op::SetClips { clips: vec![ClipChange { id: clip.clone(), len: Some(TICKS * 8), cycle: Some(Some(TICKS * 4)), ..Default::default() }] });
+        cx.view.cursor = TICKS as f64 * 6.0;
+        hit(&mut cx, 65);
+        assert_eq!(list(&cx).last(), Some(&(32, 65)));
+    }
+
+    /// 縮めて隠した音符は、続きを録っても鳴り出さない（その先は、新しいクリップに）
+    #[test]
+    fn hidden_notes_stay_hidden() {
+        let mut doc = Doc::new(Song::default(), None);
+        let t = doc.add_track(Track { source: Source::Synth { preset: "organ".into(), values: Default::default() }, ..Default::default() }).unwrap();
+        doc.apply(Op::AddClips { track: t.clone(), clips: vec![Clip::notes(0, TICKS * 4, vec![Note { id: 1, ..Note::new(TICKS * 6, TICKS, 40, 90) }])] });
+        let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
+        let mut cx = Cx::new(doc, player);
+        let map = cx.doc.map();
+        let mut r = Run { track: t.clone(), start: 0.0, from: 0.0, flow: 0.0, lin: 0.0, ..run(None) };
+        r.follow(6.0, 60_000_000);
+        // 1.8〜2.2 秒（3.6〜4.4 拍）と、2.5〜3.5 秒（5〜7 拍）
+        let v = r.hear(&[on(1.8, 60, 1), off(2.2, 60, 1), on(2.5, 61, 2), off(3.5, 61, 2)].map(|p| Played { to: p.to.map(|x| (t.clone(), x.1)), ..p }));
+        r.put(&mut cx, &map, v);
+        let song = cx.doc.song().clone();
+        let heard: Vec<u8> = song.track(&t).unwrap().clips.iter().flat_map(|c| c.as_notes().unwrap().played().map(|n| n.2.key).collect::<Vec<_>>()).collect();
+        assert_eq!(heard, [60, 61]);
     }
 
     /// 曲を流しながら弾いて、クリップができる。取り消しは 1 回。もう一度録ると、同じクリップに重なる

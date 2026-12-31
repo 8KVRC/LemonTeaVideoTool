@@ -6743,12 +6743,12 @@
   "MIDI キーボード: 選んでいる楽器のトラックを弾けます。クリックで設定": "MIDI keyboard: play the selected instrument track. Click for settings",
   "MIDI キーボードで鳴らすには、楽器のトラックを選んでください": "To play with a MIDI keyboard, select an instrument track",
   "弾いた音がなかったので、何も録っていません": "Nothing was recorded because no notes were played",
-  "{} 個の音符を録りました。始まりをそろえるには、ピアノロールで Q を押します": "Recorded {} notes. To align their starts, press Q in the piano roll",
+  "{} 個の音符を録りました。始まりをそろえるには、Q を押します (間隔は、ピアノロールの「合わせる」。自動なら 1/16)": "Recorded {} notes. To align their starts, press Q (to the \"Snap\" interval of the piano roll; 1/16 when it is automatic)",
   "MIDI キーボード": "MIDI keyboard",
   "USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。一度弾いてみてから録音のボタンを押すと、そのあと弾いたとおりに音符になります": "Play the selected instrument track with a MIDI keyboard or pads connected by USB or other means. After trying it once, press the record button and what you play becomes notes",
   "音声の出力・MIDI キーボード・テーマ・言語・MCP の設定は、動画編集と共通です": "Audio output, MIDI keyboard, theme, language and MCP settings are shared with video editing",
   "ステップ入力: 曲を止めたまま、MIDI キーボードで弾いた音符を、再生位置から 1 つずつ並べます。長さは、右の「合わせる」の間隔です (「自動」と「合わせない」のときは、最後に描いた音符の長さ)。\n同時に押した音は和音になり、離すと次へ進みます。ペダルを踏むと、休符の分だけ進みます": "Step input: with the song stopped, notes played on the MIDI keyboard are placed one by one from the playhead. Their length is the \"Snap\" interval on the right (with \"Auto\" or \"No snap\", the length of the last note you drew).\nKeys pressed together become a chord, and releasing them moves on. Press the pedal to skip one step as a rest",
-  "録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方": "Record (R): what you play on the MIDI keyboard becomes notes in \"{t}\". With the loop on, you can keep layering over that range. Right-click for the count-in",
+  "録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方と、マイクでの録音": "Record (R): what you play on the MIDI keyboard becomes notes in \"{t}\". With the loop on, you can keep layering over that range. Right-click for the count-in and for recording with a microphone",
   "先頭へ": "Go to start",
   "1 秒戻る": "Back 1 second",
   "1 秒進む": "Forward 1 second",
@@ -6804,5 +6804,7 @@
   "使うときは、{first} がアングル 1、その右隣がアングル 2、のように決まります。環境設定の「MIDI キーボード」で、いつでも変えられます": "If you use it, {first} becomes angle 1, the key to its right angle 2, and so on. You can change this anytime in \"MIDI keyboard\" in Preferences",
   "使わない鍵や、ボタンに割り当てられます。ボタンは、機器の側で、押している間だけオンになる設定にしておいてください": "You can assign these to unused keys or buttons. Set buttons on the device to be on only while pressed",
   "テンポが変わったので、録るのを止めました": "The tempo changed, so recording was stopped",
-  "再生が終わったところなので、切り替えていません": "Playback has just ended, so the angle was not switched"
+  "再生が終わったところなので、切り替えていません": "Playback has just ended, so the angle was not switched",
+  "再生位置が、開いているクリップより後ろです。クリップの中か、すぐ後ろに置いてください": "The playhead is past the open clip. Place it inside the clip or right after it",
+  "MIDI キーボードのつまみの値が、選んでいるトラックに効いています (曲には入っていません)。クリックすると、はじめの値に戻します": "Knob values from your MIDI keyboard are affecting the selected track (they are not part of the song). Click to return them to their initial values"
 }

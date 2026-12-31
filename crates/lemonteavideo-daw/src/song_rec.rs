@@ -419,7 +419,7 @@ impl SongRec {
         let on = self.recording() || playing;
         let tip = match midi {
             _ if on => tr!("録音を止める (R)").to_string(),
-            Some(t) => tf!("録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方"),
+            Some(t) => tf!("録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方と、マイクでの録音"),
             None => tr!("録音 (R): 再生位置から、曲を流しながら録ります。くり返しがオンなら、その範囲をくり返しながら録ります。右クリックで設定").to_string(),
         };
         let r = ui.add_enabled_ui(!matches!(self.state, State::Stopping(..)), |ui| icons::button(ui, if on { Icon::Stop } else { Icon::Record }, false, &tip)).inner;

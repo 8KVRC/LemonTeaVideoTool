@@ -109,7 +109,7 @@ impl Way {
     fn leave(&mut self, hands: &Hands) {
         let moved = std::mem::take(&mut self.moved);
         if let Some(t) = &self.to {
-            moved.into_keys().for_each(|id| hands.play(t, Kind::Rest(id)));
+            moved.into_iter().filter(|(_, w)| known(w)).for_each(|(id, _)| hands.play(t, Kind::Rest(id)));
         }
     }
 
@@ -247,6 +247,22 @@ impl MidiIn {
         devices.iter().any(|d| d.1 == State::On && w.known.contains(&d.0))
     }
 
+    /// 弾く先に手で送って、はじめの値と違うつまみ（画面の名前, 値）。曲に入っていないのに効いているので、下の行に出す
+    pub fn odd(&self) -> Vec<(&'static str, u8)> {
+        let of = |m: &What| {
+            let What::Cc { cc, value } = *m else { return None };
+            let l = crate::roll::LANES.iter().find(|l| cc != PEDAL && l.0 == format!("cc{cc}"))?;
+            (value as f64 != l.4).then_some((l.1, value))
+        };
+        self.route.state.lock().unwrap().moved.values().filter_map(of).collect()
+    }
+
+    /// 手で送った値を、はじめの値に戻す
+    pub fn calm(&self) {
+        let hands = self.route.hands.lock().unwrap().clone();
+        self.route.state.lock().unwrap().leave(&hands);
+    }
+
     pub fn settings(&self) -> Settings {
         self.hub.as_ref().map(Hub::settings).unwrap_or_default()
     }
@@ -316,6 +332,15 @@ fn goal(ctx: &egui::Context, cx: &Cx) -> Option<String> {
     let picked = cx.doc.track.clone().filter(|t| plays(song, t));
     let opened = cx.doc.opened().map(|o| o.0.id.clone()).filter(|t| plays(song, t));
     if cx.view.midi.stepping(cx.view.pane) { opened.or(picked) } else { picked.or(opened) }
+}
+
+/// はじめの値に戻してよいもの（音色などに割り当てて使うつまみは、はじめの値が分からない。戻すと、作った音が変わってしまう）
+fn known(w: &What) -> bool {
+    match *w {
+        What::Cc { cc, .. } => matches!(cc, 1 | 7 | 10 | 11 | 64 | 66 | 67 | 69 | 74),
+        What::Bend(_) | What::Pressure(_) => true,
+        _ => false,
+    }
 }
 
 fn part(v: u8) -> f32 {
@@ -419,6 +444,18 @@ mod tests {
         assert!(hushed(&cx, &t[1]));
         m.tick(&ctx, &mut cx, false);
         assert!(cx.view.midi.down.is_empty() && !cx.view.midi.pedal);
+    }
+
+    /// 下げたままの音量は、下の行に出て、戻せる。音色に割り当てたつまみは出さない
+    #[test]
+    fn lowered_knobs_are_shown() {
+        let (mut m, mut cx, _) = stage();
+        let ctx = egui::Context::default();
+        [What::Cc { cc: 7, value: 64 }, What::Cc { cc: 11, value: 127 }, What::Cc { cc: 21, value: 9 }, What::Cc { cc: PEDAL, value: 127 }].into_iter().for_each(|w| send(&m, w));
+        m.tick(&ctx, &mut cx, false);
+        assert_eq!(m.odd().iter().map(|o| o.1).collect::<Vec<_>>(), [64]);
+        m.calm();
+        assert!(m.odd().is_empty() && !known(&What::Cc { cc: 21, value: 9 }));
     }
 
     /// 試しの音を鳴らしたまま、止める・移る・別の曲を開いても、鳴り続けない

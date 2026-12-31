@@ -375,6 +375,8 @@ struct Heard {
 struct Shared {
     marks: Mutex<VecDeque<Mark>>,
     playing: AtomicBool,
+    /// 弾いて録っている間（溜める長さを、短いままにする）
+    taking: AtomicBool,
     /// 作るのに掛かった時間の割合（1000 分の 1）
     load: AtomicU32,
     info: Mutex<Info>,
@@ -646,6 +648,11 @@ impl Player {
         self.tx.send(Cmd::Seek(pos)).ok();
     }
 
+    /// 弾いて録っている間: 休んでいても、弾いてから聞こえるまでを短いままにする
+    pub fn keep_short(&self, on: bool) {
+        self.shared.taking.store(on, Relaxed);
+    }
+
     /// 止まっている間に、位置だけを移す（鳴っている音は、そのまま）
     pub fn place(&self, pos: i64) {
         self.tx.send(Cmd::Place(pos)).ok();
@@ -848,9 +855,9 @@ impl Maker {
         self.quiet = 0.0;
     }
 
-    /// 弾いている間か
+    /// 弾いている間か（弾いて録っている間は、休んでいても）
     fn live(&self) -> bool {
-        self.played.is_some_and(|t| t.elapsed().as_secs_f32() < LIVE)
+        self.shared.taking.load(Relaxed) || self.played.is_some_and(|t| t.elapsed().as_secs_f32() < LIVE)
     }
 
     /// 今、溜めておく長さ（ミリ秒）

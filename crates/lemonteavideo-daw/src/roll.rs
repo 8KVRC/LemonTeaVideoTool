@@ -189,7 +189,10 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
     let now = cx.now();
     // 弾いて録っている間は、クリップの終わりを越えても追いかけて、弾いた鍵が見えるようにする
     let taking = cx.view.rec.live.as_ref().is_some_and(|l| l.notes && l.track == track.id);
-    if taking {
+    // ステップ入力で進んだときも
+    let stepped = cx.view.nudged.is_some() && cx.view.nudged != cx.view.nudge_seen;
+    cx.view.nudge_seen = cx.view.nudged;
+    if taking || stepped {
         let x = cx.view.roll.x(now);
         if !(0.0..grid_r.width() * 0.96).contains(&x) {
             cx.view.roll.left = now - grid_r.width() as f64 * 0.04 * cx.view.roll.per();
@@ -384,7 +387,8 @@ pub fn quantize(cx: &mut Cx, map: &TimeMap, strength: f64, lengths: bool) {
         .iter()
         .map(|x| {
             let t = at + x.at;
-            let step = cx.view.roll_snap.step(&cx.view.roll, map, t);
+            // （「自動」の間隔は拡大で変わるので、そろえるときは 1/16 に決める）
+            let step = if cx.view.roll_snap == crate::view::Snap::Auto { TICKS / 4 } else { cx.view.roll_snap.step(&cx.view.roll, map, t) };
             let to = t as f64 + (snap(map, t as f64, step) - t) as f64 * strength;
             let len = if lengths { ((x.len as f64 / step as f64).round() as Tick).max(1) * step } else { x.len };
             NoteChange { id: x.id, at: Some((to.round() as Tick - at).max(0)), len: Some(len), ..Default::default() }
@@ -607,7 +611,9 @@ pub fn key_side(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, p: &Place, track: &
 pub fn grow(clip: &Clip, n: &NotesClip, len: Tick, map: &TimeMap, end: Tick) -> Option<Op> {
     (n.cycle.is_none() && end > len).then(|| {
         let (a, b) = map.bar_of(clip.at + end);
-        let to = if a == clip.at + end { a } else { b };
+        // （縮めて隠した音符が、また鳴り出さないように、その手前まで）
+        let hidden = n.list.iter().map(|x| x.at).filter(|at| *at >= n.len).min().map_or(Tick::MAX, |t| clip.at + t);
+        let to = if a == clip.at + end { a } else { b }.min(hidden.max(clip.at + end));
         Op::SetClips { clips: vec![ClipChange { id: clip.id.clone(), len: Some(to - clip.at), ..Default::default() }] }
     })
 }

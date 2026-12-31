@@ -823,6 +823,14 @@ impl App {
         if r.on_hover_text(tip).clicked() {
             self.prefs.open = true;
         }
+        let odd = self.midi.odd();
+        if !odd.is_empty() {
+            let text = odd.iter().map(|(n, v)| format!("{} {v}", lemonteavideo_i18n::tr(n))).collect::<Vec<_>>().join(" / ");
+            let r = ui.add(egui::Label::new(RichText::new(text).small().color(pal.warn())).sense(egui::Sense::click()));
+            if r.on_hover_text(tr!("MIDI キーボードのつまみの値が、選んでいるトラックに効いています (曲には入っていません)。クリックすると、はじめの値に戻します")).clicked() {
+                self.midi.calm();
+            }
+        }
         if last.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(210));
         }
@@ -1336,6 +1344,9 @@ impl eframe::App for App {
         self.midi.tick(ctx, &mut self.cx, self.midi_rec.on());
         self.cx.view.rec.hand = self.midi_track();
         self.midi_rec.tick(&mut self.cx);
+        if std::mem::take(&mut self.midi_rec.done) {
+            (self.focus, self.cx.view.pane) = (Focus::Roll, Pane::Roll);
+        }
         self.rec.tick(ctx, &mut self.cx);
         if self.checked.elapsed().as_secs_f32() > 1.0 {
             self.checked = Instant::now();
