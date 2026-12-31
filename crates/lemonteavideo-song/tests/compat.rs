@@ -207,7 +207,7 @@ fn every_struct() -> Value {
     let clips = json!([{
         "id": "c1", "at": 15360, "name": "A メロ", "color": "#ff8800", "mute": true, "made": { "style": "pop", "part": "chords", "seed": 7, "edited": true },
         "notes": {
-            "len": 61440, "cycle": 15360,
+            "len": 61440, "cycle": 15360, "top": 90,
             "list": [[1, 0, 1920, 60, 100], [2, 1920, 1920, 64, 80, { "lyric": "ら", "mute": true, "cents": 12.5 }]],
             "controls": { "cc1": [[0, 0.0], [1920, 64.0, "hold"], [3840, 127.0, 0.5]], "bend": [[0, -1.5]], "pressure": [[0, 10.0]] }
         }

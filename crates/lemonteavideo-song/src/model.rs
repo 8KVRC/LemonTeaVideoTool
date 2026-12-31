@@ -936,6 +936,13 @@ pub struct NotesClip {
     /// 値の動き: cc1〜cc119・bend（1 = 2 半音。もっと大きく曲げるなら、1 を超える値）・pressure（0〜127）
     #[serde(default, with = "arc_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub controls: BTreeMap<String, Arc<Vec<Point>>>,
+    /// これまでに付けた番号のうち、いちばん大きいもの（今ある音符のものより大きいときだけ）。消した音符の番号を、別の音符に使わないように
+    #[serde(default, skip_serializing_if = "none")]
+    pub top: u32,
+}
+
+fn none(n: &u32) -> bool {
+    *n == 0
 }
 
 /// 音符。保存は `[ID, 始まり, 長さ, 高さ, 強さ]` と、あれば最後に `{そのほか}`
@@ -1212,10 +1219,15 @@ impl Clip {
     }
 }
 
+/// いちばん大きい番号（なければ 0）
+fn last_id(list: &[Note]) -> u32 {
+    list.iter().map(|n| n.id).filter(|i| *i < crate::limits::TOP_ID).max().unwrap_or(0)
+}
+
 impl NotesClip {
     /// 音符を入れ替える（時刻の順に並べ、番号のないものに番号を付ける）
     pub fn set(&mut self, mut list: Vec<Note>) {
-        let mut next = list.iter().map(|n| n.id).filter(|i| *i < crate::limits::TOP_ID).max().unwrap_or(0) + 1;
+        let mut next = self.last_id().max(last_id(&list)) + 1;
         let mut seen = std::collections::HashSet::new();
         for n in &mut list {
             if n.id == 0 || n.id >= crate::limits::TOP_ID || !seen.insert(n.id) {
@@ -1228,7 +1240,13 @@ impl NotesClip {
             n.key = n.key.min(127);
         }
         list.sort_by_key(|n| (n.at, n.key, n.id));
+        self.top = if last_id(&list) < next - 1 { next - 1 } else { 0 };
         self.list = Arc::new(list);
+    }
+
+    /// これまでに付けた、いちばん大きい番号
+    pub fn last_id(&self) -> u32 {
+        self.top.max(last_id(&self.list))
     }
 
     /// くり返す長さと、回数（くり返さなければ、クリップの長さと 1）

@@ -736,9 +736,10 @@ impl Song {
                 let c = self.clip_mut(&clip)?;
                 by_hand(c);
                 let n = notes_of(c)?;
-                let mut list = Arc::unwrap_or_clone(std::mem::take(&mut n.list));
                 // 消した音符の番号は、新しい音符に使わない（前の番号で指したものが、別の音符にならないように）
-                let mut next = list.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+                n.top = n.last_id();
+                let mut next = n.top + 1;
+                let mut list = Arc::unwrap_or_clone(std::mem::take(&mut n.list));
                 for x in add.iter_mut().filter(|x| x.id == 0) {
                     x.id = next;
                     next += 1;
@@ -972,12 +973,19 @@ impl Song {
         let mut controls: std::collections::BTreeMap<String, Vec<Point>> = Default::default();
         // 鳴らさないクリップの音符は、鳴らさないまま残す（全部が鳴らさないものなら、つないだものも鳴らさない）
         let silent = clips.iter().all(|c| c.mute);
+        // 音符の番号は、もとが 1 つのクリップだったもの（番号が 1 つも重ならない）なら、そのまま。そうでなければ、うしろのクリップのものは付け直す
+        // （スライサーの映像の手直しは、番号で見分けるので、別の音符の番号になると、手直しがそちらに付いてしまう）
+        let mut used = std::collections::HashSet::new();
+        let mut top = 0;
         for c in &clips {
             let n = c.as_notes().ok_or(tr!("つなげるのは、音符のクリップだけです"))?;
             let off = c.at - start;
             let mute = c.mute && !silent;
-            // くり返しは、広げて音符にする。番号は、重ならなければそのまま（重なったら、先のものが元の番号。スライサーの映像の手直しは、番号で見分ける）
-            list.extend(n.unrolled().map(|(a, l, x)| Note { at: off + a, len: l, mute: x.mute || mute, ..x.clone() }));
+            let same = n.list.iter().any(|x| used.contains(&x.id));
+            used.extend(n.list.iter().map(|x| x.id));
+            top = n.last_id().max(top);
+            // くり返しは、広げて音符にする
+            list.extend(n.unrolled().map(|(a, l, x)| Note { id: if same { 0 } else { x.id }, at: off + a, len: l, mute: x.mute || mute, ..x.clone() }));
             len = len.max(off + n.len);
             for (k, p) in n.controls.iter().filter(|_| !mute) {
                 controls.entry(k.clone()).or_default().extend(n.moves(p).into_iter().map(|p| Point { at: p.at + off, ..p }));
@@ -989,7 +997,7 @@ impl Song {
         let edited = clips.iter().any(|c| c.made.as_ref().is_some_and(|m| m.edited));
         (first.mute, first.made) = (silent, made.map(|m| Made { edited, ..m }));
         let n = notes_of(&mut first)?;
-        (n.len, n.cycle) = (len, None);
+        (n.len, n.cycle, n.top) = (len, None, top);
         n.controls = controls.into_iter().map(|(k, mut v)| { v.sort_by_key(|p| p.at); (k, Arc::new(v)) }).collect();
         n.set(list);
         out.created.push(first.id.clone());
@@ -1494,6 +1502,24 @@ mod tests {
         assert_eq!(e.song().clip(&d).unwrap().as_notes().unwrap().flat().list.iter().map(|n| (n.at, n.id)).collect::<Vec<_>>(), [(0, 1), (50, 2), (100, 3), (150, 4)]);
         e.apply(Op::JoinClips { ids: vec![d, c.clone()] }).unwrap();
         assert_eq!(numbers(&e, &c), [(60, 1), (64, 2), (70, 3), (71, 4), (70, 5), (71, 6)]);
+        // 番号がいくつか空いていても、別のクリップの音符が、その番号にはならない
+        let add = |e: &mut Editor, at: Tick, n: i64| e.apply(op(json!({ "op": "add_clips", "track": t, "clips": [{ "id": "", "at": at, "notes": { "len": 400, "list": (0..n).map(|i| json!([0, i * 100, 50, 60 + i, 100])).collect::<Vec<_>>() } }] }))).unwrap().created[0].clone();
+        let (x, y) = (add(&mut e, 40000, 4), add(&mut e, 40400, 4));
+        e.apply(Op::EditNotes { clip: x.clone(), add: vec![], set: vec![], remove: vec![3] }).unwrap();
+        e.apply(Op::JoinClips { ids: vec![x.clone(), y] }).unwrap();
+        assert_eq!(numbers(&e, &x), [(60, 1), (61, 2), (63, 4), (60, 5), (61, 6), (62, 7), (63, 8)]);
+        // いちばん大きい番号の音符を消して、あとから足しても、同じ番号にはならない（分けても、保存して開いても）
+        e.apply(Op::EditNotes { clip: x.clone(), add: vec![], set: vec![], remove: vec![7, 8] }).unwrap();
+        assert_eq!(e.song().clip(&x).unwrap().as_notes().unwrap().top, 8);
+        let z = e.apply(Op::SplitClips { ids: vec![x.clone()], at: 40300 }).unwrap().created[0].clone();
+        let mut song = crate::io::from_str(&crate::io::to_string(e.song())).unwrap();
+        for (id, want) in [(&x, 9), (&z, 9)] {
+            let c = song.tracks.iter_mut().find_map(|t| Arc::make_mut(t).clips.iter_mut().find(|c| c.id == *id)).unwrap();
+            let Body::Notes(n) = &mut Arc::make_mut(c).body else { panic!() };
+            let list = n.list.iter().cloned().chain([Note { id: 0, at: 10, ..n.list[0].clone() }]).collect();
+            n.set(list);
+            assert_eq!(n.last_id(), want);
+        }
         // 音声: 120 bpm の 2 拍 = 1 秒。速さ 2 なら素材は 2 秒分
         let m = e.apply(op(json!({ "op": "add_media", "media": { "id": "", "path": "a.wav", "secs": 30.0, "rate": 48000 } }))).unwrap().created[0].clone();
         let x = e.apply(op(json!({ "op": "add_clips", "track": a, "clips": [{ "id": "", "at": 0, "audio": { "media": m, "from": 5.0, "secs": 10.0, "speed": 2.0, "fade_out": 1.0 } }] }))).unwrap().created[0].clone();
