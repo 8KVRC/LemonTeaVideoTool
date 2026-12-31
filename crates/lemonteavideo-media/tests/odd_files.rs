@@ -513,7 +513,7 @@ fn phone_pictures_stand_up() {
             }
         }
         if n == 0 {
-            for b in [Backend::Cpu, Backend::Nvenc { gpu: 0 }] {
+            for b in [Backend::Cpu, Backend::Nvenc { gpu: 0, steps: 0 }] {
                 let r = create_on(&lemonteavideo_media::ffmpeg_exe::find(), &p, &ProxySettings::default(), true, &b, &Default::default(), &mut |_| {}).unwrap();
                 let Created::Made(px) = r else { panic!("{r:?}") };
                 let v = probe(&px).unwrap().video.unwrap();
