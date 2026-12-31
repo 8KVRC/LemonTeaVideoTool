@@ -1066,12 +1066,13 @@ fn try_encoder(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fm
     if run("null").is_some() { Tried::Works } else { Tried::Fails }
 }
 
-/// GPU が対応していないかもしれない所を外した引数。外すものがなければ None
+/// GPU が対応していないかもしれない所を、1 段だけ外した引数。もう外すものがなければ None
 /// - AMF: 画質の段階を 1 つ下げる（high_quality → quality）。high_quality は新しい段階なので、古い ffmpeg は名前を知らず、
 ///   GPU やドライバーによっては断られることがある
 /// - QSV の VP9: QP を直接渡すのをやめる（`-qsv_params` のない古い ffmpeg など。画質は高く、大きめになる。`vp9_qsv_args`）
-/// - NVENC の H.265: B フレームと時間方向の適応量子化を外す（GTX 10 シリーズなど、H.265 では対応していない世代は、
-///   頼むと開けない。外さないと、GPU で作れるのに CPU の遅い作り方になる）
+/// - NVENC の H.265: B フレームと時間方向の適応量子化を外す（はじめの GTX 1650 など、前の世代の NVENC を積んだものは、H.265 では
+///   対応していなくて、頼むと開けない。外さないと、GPU で作れるのに CPU の遅い作り方になる）
+/// - NVENC: それでも駄目なら、いちばん上の段階（p7・p6）を p5 に
 fn step_down(args: &[String]) -> Option<Vec<String>> {
     let mut a = args.to_vec();
     if let Some(i) = args.windows(2).position(|w| w[0] == "-quality" && w[1] == "high_quality") {
@@ -1082,29 +1083,40 @@ fn step_down(args: &[String]) -> Option<Vec<String>> {
         a.drain(i..i + 2);
         return Some(a);
     }
-    if !args.iter().any(|x| x == "hevc_nvenc") {
-        return None;
-    }
-    for (k, off) in [("-bf", "0"), ("-bf:v", "0"), ("-temporal-aq", "0"), ("-temporal_aq", "0")] {
-        for i in 0..a.len().saturating_sub(1) {
-            if a[i] == k {
-                a[i + 1] = off.into();
+    if args.iter().any(|x| x == "hevc_nvenc") {
+        for (k, off) in [("-bf", "0"), ("-bf:v", "0"), ("-temporal-aq", "0"), ("-temporal_aq", "0")] {
+            for i in 0..a.len().saturating_sub(1) {
+                if a[i] == k {
+                    a[i + 1] = off.into();
+                }
             }
         }
+        // B フレームを参照に使う指定も
+        while let Some(i) = a.windows(2).position(|w| w[0] == "-b_ref_mode" && w[1] != "disabled") {
+            a[i + 1] = "disabled".into();
+        }
+        if a != args {
+            return Some(a);
+        }
     }
-    // B フレームを参照に使う指定も
-    while let Some(i) = a.windows(2).position(|w| w[0] == "-b_ref_mode" && w[1] != "disabled") {
-        a[i + 1] = "disabled".into();
-    }
-    (a != args).then_some(a)
+    let i = a.windows(2).position(|w| w[0] == "-preset" && matches!(w[1].as_str(), "p7" | "p6")).filter(|_| args.iter().any(|x| x.ends_with("_nvenc")))?;
+    a[i + 1] = "p5".into();
+    Some(a)
 }
 
-/// `works` で符号化できる引数。そのままで駄目なら、画質の段階を下げて試す（`step_down`）
+/// `works` で符号化できる引数と、外した段の数。そのままで駄目なら、GPU が対応していないかもしれない所を、1 段ずつ外して試す（`step_down`）
+pub fn working_steps(args: Vec<String>, works: impl Fn(&[String]) -> bool) -> Option<(Vec<String>, usize)> {
+    std::iter::successors(Some(args), |a| step_down(a)).zip(0..).find(|(a, _)| works(a))
+}
+
+/// `working_steps` の引数だけ
 pub fn working_args(args: Vec<String>, works: impl Fn(&[String]) -> bool) -> Option<Vec<String>> {
-    if works(&args) {
-        return Some(args);
-    }
-    step_down(&args).filter(|a| works(a))
+    working_steps(args, works).map(|x| x.0)
+}
+
+/// `n` 段外した引数
+pub fn stepped(args: Vec<String>, n: usize) -> Vec<String> {
+    (0..n).fold(args, |a, _| step_down(&a).unwrap_or(a))
 }
 
 /// Kvazaar に渡す前に、大きさを変えるフィルターを足した引数と、その大きさ。Kvazaar は幅と高さが 8 の倍数でないと開けないので、
@@ -1904,7 +1916,7 @@ mod tests {
         assert!(formats_have_chroma("    Supported pixel formats: rgb24 argb rgb555be pal8 gray", Yuv444));
     }
 
-    /// NVENC の H.265 が開けないときは、古い世代の GPU にない機能を外して試す
+    /// NVENC が開けないときは、古い世代の GPU にない機能を外して試す: H.265 の B フレーム、いちばん上の段階（p7）の順に
     #[test]
     fn nvenc_steps_down_without_b_frames() {
         let a = split_args("-c:v hevc_nvenc -preset p5 -bf 2 -b_ref_mode middle -temporal-aq 1 -spatial-aq 1 -cq 18 -c:a aac");
@@ -1913,6 +1925,14 @@ mod tests {
         assert_eq!(working_args(a.clone(), |_| true), Some(a));
         assert_eq!(step_down(&split_args("-c:v h264_nvenc -bf 2")), None);
         assert_eq!(step_down(&split_args("-c:v hevc_nvenc -cq 18")), None);
+        // p7 も断られるもの。H.264 の B フレームはそのまま
+        let low = |x: &[String]| !x.iter().any(|a| a == "p7") && (x[1] == "h264_nvenc" || !x.windows(2).any(|w| w[0] == "-bf" && w[1] != "0"));
+        for (codec, want, n) in [("hevc", "-preset p5 -tune hq -rc constqp -qp 14 -multipass fullres -rc-lookahead 29 -spatial-aq 1 -temporal-aq 0 -bf 0", 2), ("h264", "-preset p5 -tune hq -rc vbr -cq 14 -b:v 0 -multipass fullres -rc-lookahead 29 -spatial-aq 1 -temporal-aq 1 -bf 2", 1)] {
+            let a = video_args_for(codec, 14, Backend::Nvenc);
+            let (used, steps) = working_steps(a.clone(), low).unwrap();
+            assert_eq!((join_args(&used), steps, stepped(a.clone(), steps)), (format!("-c:v {codec}_nvenc {want}"), n, used));
+            assert_eq!(working_steps(a, |_| false), None);
+        }
     }
 
     /// Kvazaar は、幅と高さが 8 の倍数でない大きさでも、近い大きさにして書ける

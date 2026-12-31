@@ -73,9 +73,9 @@ pub struct Made {
     pub redone: u32,
 }
 
-/// 確かめたエンコーダー: (ffmpeg, 形式, 大きさ, 10 ビットか, 上限があるか) → 使えるものと、GPU の対応していない所を外したか
-/// (`presets::working_args`)。使えるものがなければ None
-type Found = HashMap<(PathBuf, String, (u32, u32), bool, bool), Option<(Encoder, bool)>>;
+/// 確かめたエンコーダー: (ffmpeg, 形式, 大きさ, 10 ビットか, 上限があるか) → 使えるものと、GPU の対応していない所を何段外したか
+/// (`presets::working_steps`)。使えるものがなければ None
+type Found = HashMap<(PathBuf, String, (u32, u32), bool, bool), Option<(Encoder, usize)>>;
 static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 
 /// 覚えるときの鍵 (引数を自分で書いたものは、別に確かめる)
@@ -83,8 +83,8 @@ fn key(exe: &Path, m: &Make) -> (PathBuf, String, (u32, u32), bool, bool) {
     (exe.to_path_buf(), format!("{}{} {}", m.codec.id(), if m.qsv { "+qsv" } else { "" }, m.own.unwrap_or_default()), m.size, m.deep, m.limit().is_some())
 }
 
-/// もう確かめてあれば、使えるエンコーダー (なければ Some(None)) と、外したか
-fn known(exe: &Path, m: &Make) -> Option<Option<(Encoder, bool)>> {
+/// もう確かめてあれば、使えるエンコーダー (なければ Some(None)) と、外した段の数
+fn known(exe: &Path, m: &Make) -> Option<Option<(Encoder, usize)>> {
     FOUND.lock().unwrap().get_or_insert_default().get(&key(exe, m)).copied()
 }
 
@@ -93,19 +93,14 @@ pub fn first(exe: &Path, m: &Make) -> Encoder {
     known(exe, m).flatten().map_or_else(|| m.likely_encoder(), |f| f.0)
 }
 
-/// エンコーダー `e` の引数。`down` なら、GPU の対応していない所を外したもの (GTX 10 シリーズの H.265 の B フレームなど)
-fn args_of(m: &Make, e: Encoder, down: bool) -> Option<Vec<String>> {
-    let v = m.video_args(e)?;
-    if down { presets::working_args(v.clone(), |a| a != v) } else { Some(v) }
+/// エンコーダー `e` の引数。GPU の対応していない所を `down` 段外したもの (はじめの GTX 1650 の、H.265 の B フレームなど)
+fn args_of(m: &Make, e: Encoder, down: usize) -> Option<Vec<String>> {
+    Some(presets::stepped(m.video_args(e)?, down))
 }
 
-/// `works` で符号化できる、はじめのエンコーダーと、外したか
-fn usable(m: &Make, works: impl Fn(Encoder, &[String]) -> bool) -> Option<(Encoder, bool)> {
-    Encoder::ORDER.into_iter().find_map(|e| {
-        let v = m.video_args(e)?;
-        let a = presets::working_args(v.clone(), |a| works(e, a))?;
-        Some((e, a != v))
-    })
+/// `works` で符号化できる、はじめのエンコーダーと、外した段の数
+fn usable(m: &Make, works: impl Fn(Encoder, &[String]) -> bool) -> Option<(Encoder, usize)> {
+    Encoder::ORDER.into_iter().find_map(|e| Some((e, presets::working_steps(m.video_args(e)?, |a| works(e, a))?.1)))
 }
 
 /// CPU だけで作るか (時間がかかる)。まだ確かめていなければ、はじめに試すもので
@@ -128,7 +123,7 @@ pub fn encoder_for(exe: &Path, m: &Make) -> Option<(Encoder, Vec<String>)> {
 
 /// 画面に出す・確かめるときの引数 (確かめてあれば、外したもの)
 fn likely_args(exe: &Path, m: &Make, e: Encoder) -> Vec<String> {
-    args_of(&m.for_encoder(e), e, known(exe, m).flatten() == Some((e, true))).unwrap_or_default()
+    args_of(&m.for_encoder(e), e, known(exe, m).flatten().filter(|f| f.0 == e).map_or(0, |f| f.1)).unwrap_or_default()
 }
 
 /// 画面に出すコマンド (エンコーダーをまだ確かめていなければ、はじめに試すもの)
@@ -801,7 +796,7 @@ mod tests {
         assert_eq!(copy_job(&v("-i in.mkv -map 0:0 -map 0:1 -c copy out.mkv"), &[0, 1], true), None);
     }
 
-    /// GPU の対応していない所を外したことも覚える (GTX 10 シリーズは、H.265 の B フレームに対応していない)。2 回目からも、外した引数で
+    /// GPU の対応していない所を外したことも覚える (はじめの GTX 1650 は、H.265 の B フレームに対応していない)。2 回目からも、外した引数で
     #[test]
     fn what_a_gpu_cannot_do_is_remembered() {
         use crate::look::{Look, Picture};
@@ -812,9 +807,9 @@ mod tests {
         let Kind::Make(m) = decide(&l, &l.first_choice(), Fix::AUTO, &w, crate::plan::AacEncoder::Ffmpeg).kind else { panic!() };
         let plain = |a: &[String]| !a.windows(2).any(|w| w[0] == "-bf" && w[1] != "0") && !a.windows(2).any(|w| w[0].starts_with("-temporal") && w[1] != "0");
         let old = |e: Encoder, a: &[String]| e == Encoder::Nvenc && plain(a);
-        assert_eq!(usable(&m, old), Some((Encoder::Nvenc, true)));
-        assert_eq!(usable(&m, |e, _| e == Encoder::Nvenc), Some((Encoder::Nvenc, false)));
-        let exe = Path::new("GTX 10 のまね");
+        assert_eq!(usable(&m, old), Some((Encoder::Nvenc, 1)));
+        assert_eq!(usable(&m, |e, _| e == Encoder::Nvenc), Some((Encoder::Nvenc, 0)));
+        let exe = Path::new("前の世代の NVENC のまね");
         FOUND.lock().unwrap().get_or_insert_default().insert(key(exe, &m), usable(&m, old));
         for _ in 0..2 {
             let (e, a) = encoder_for(exe, &m).unwrap();

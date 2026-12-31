@@ -29,6 +29,7 @@
 
 - Windows 11 (64 ビット)
 - GPU は NVIDIA・AMD・Intel のどれでも動きます (プレビューと書き出しの合成・映像のデコードに使います)。自動文字起こしは NVIDIA の対応する GPU では CUDA、ほかの GPU では Vulkan、どちらも使えなければ CPU (Intel の UHD / HD Graphics だけの PC では、CPU のほうが速いので CPU)
+- NVIDIA の GPU で映像を書き出すには、ドライバー 610 以降が必要です (GTX 10 シリーズまでの GPU には、この版のドライバーがありません)。使えないときは、CPU などのほかのエンコーダーで作ります
 - 自動文字起こしには AVX2 に対応した CPU が必要です (Intel は第 4 世代 Core 以降の多く、AMD は Ryzen 以降。GPU で文字起こしするときも必要)。ない CPU では、文字起こしを始めたときにお知らせが出ます (ほかの機能は使えます)
 - ダウンロード: [GitHub のリリース](https://github.com/8KVRC/LemonTeaVideoTool/releases)の `LemonTeaVideoTool-v<版>-win64.7z` (`.sha256` は SHA-256)。7z は Windows 11 のエクスプローラーで展開できます。展開したフォルダの `lemonteavideo.exe` を起動します (インストールは不要。中身は同じフォルダに置いたまま使う)
 - 名前に `nocuda` の付くものは、CUDA を入れていない小さい版です (自動文字起こしが Vulkan か CPU になるほかは同じ)
