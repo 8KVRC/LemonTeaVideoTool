@@ -146,6 +146,7 @@ impl Steps {
         use crate::view::Snap;
         let t = cx.view.cursor;
         let step = match cx.view.roll_snap {
+            _ if crate::drums::shown(cx) => crate::drums::step(cx, map, t as Tick),
             Snap::Off => return t.round() as Tick,
             Snap::Auto => TICKS / 4,
             s => s.step(&cx.view.roll, map, t as Tick),
