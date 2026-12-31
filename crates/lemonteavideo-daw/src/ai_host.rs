@@ -34,6 +34,7 @@ impl AiHost {
         let c = ctx.clone();
         let host = on.then(|| Host::start(Kind::Song, move || c.request_repaint()).ok()).flatten().map(|mut h| {
             h.set_enabled(allowed());
+            h.ask_first(allowed);
             h
         });
         AiHost { host, job: None, focused: false }
@@ -63,6 +64,10 @@ impl App {
         // 前面に来たら、接続先のファイルを更新する（AI は、最後に前面にあった画面につなぐ）
         let activated = focused && !self.ai.focused;
         self.ai.focused = focused;
+        // （動画編集の環境設定で変えたかもしれない）
+        if activated {
+            h.set_enabled(allowed());
+        }
         h.update(&self.cx.doc.title(), self.cx.doc.path.as_deref(), activated);
         if let Some((_, rx, _)) = &self.ai.job {
             let r = match rx.try_recv() {
@@ -80,7 +85,7 @@ impl App {
             return;
         }
         while self.ai.job.is_none() {
-            let Some(req) = self.ai.host.as_ref().and_then(|h| h.try_recv()) else { return };
+            let Some(req) = self.ai.host.as_mut().and_then(|h| h.try_recv()) else { return };
             match self.ai_run(&req.tool, &req.args) {
                 Work::Now(r) => req.reply(r.map(Value::String)),
                 Work::Later(f) => {
