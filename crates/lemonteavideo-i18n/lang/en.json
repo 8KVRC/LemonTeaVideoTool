@@ -4112,7 +4112,6 @@
   "済み: {} ({})": "Done: {} ({})",
   "元 ({}) より大きくなります": "Larger than the original ({})",
   "これより大きい映像だけを、ここまで小さくします (元より大きくはしません)": "Only video larger than this is reduced to this size (never enlarged)",
-  "しない": "Off",
   "ほかの大きさ (ドラッグか、クリックして入力)": "Other size (drag, or click to type)",
   "収まらないときは、解像度とコマの数を自動で下げます": "If it does not fit, the resolution and frame rate are lowered automatically",
   "画質": "Quality",

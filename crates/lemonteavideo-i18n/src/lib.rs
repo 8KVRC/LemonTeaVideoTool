@@ -273,6 +273,9 @@ mod tests {
     fn tables_have_the_same_keys() {
         let t: Vec<HashMap<String, String>> = FILES[1..EASY].iter().map(|f| serde_json::from_str(f).unwrap()).collect();
         for (i, a) in t.iter().enumerate() {
+            // 表は 1 行に 1 つ。同じ原文が 2 つあると、片方の訳は使われない
+            let lines = FILES[i + 1].lines().filter(|l| l.trim_start().starts_with('"')).count();
+            assert_eq!(lines, a.len(), "{}: 同じ原文が 2 つある", Lang::ALL[i + 1].code());
             for b in &t {
                 let missing: Vec<&String> = b.keys().filter(|k| !a.contains_key(*k)).take(5).collect();
                 assert!(missing.is_empty(), "{} に訳がない: {missing:?}", Lang::ALL[i + 1].code());
