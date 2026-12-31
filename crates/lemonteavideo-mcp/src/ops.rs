@@ -1356,9 +1356,10 @@ mod tests {
         // 画面で見る用に、グループを置いたタイムラインも作って保存する
         let tl = e.apply(Command::CreateTimeline { name: "編集".into(), settings: None }).unwrap().created[0].clone();
         let long = e.project.sequence_duration(&g);
-        for t in e.project.sequence(&tl).unwrap().tracks.clone() {
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            let track_id = e.apply(Command::AddTrack { timeline_id: tl.clone(), kind, name: "1".into() }).unwrap().created[0].clone();
             let (source, zero) = (ClipSource::Sequence { timeline_id: g.id.clone(), angle_id: None, audio_mode: Default::default() }, Rational::ZERO);
-            e.apply(Command::AddClip { timeline_id: tl.clone(), track_id: t.id, source, start: zero, source_in: zero, duration: long, link: Some("s".into()) }).unwrap();
+            e.apply(Command::AddClip { timeline_id: tl.clone(), track_id, source, start: zero, source_in: zero, duration: long, link: Some("s".into()) }).unwrap();
         }
         lemonteavideo_core::io::save(&mut e.project.clone(), &out.join("e2e.ltvproj")).unwrap();
     }

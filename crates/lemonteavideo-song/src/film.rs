@@ -12,7 +12,7 @@ use lemonteavideo_core::song_film::{NOTE, TRACK};
 use lemonteavideo_core::effects::{EffectKind, VideoEffect};
 use lemonteavideo_core::project::{ClipSource, Sequence, SequenceSettings, Transform};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 1 曲に並べる場面の数の上限（くり返しの多い曲で、タイムラインが重くなりすぎないように）
 pub const MOST: usize = 20_000;
@@ -238,10 +238,10 @@ pub fn cell(n: usize, i: usize) -> [f64; 4] {
     [(c as f64 + 0.5 - row as f64 / 2.0) / cols as f64, (r as f64 + 0.5) / rows as f64 - 0.5, 1.0 / cols as f64, 1.0 / rows as f64]
 }
 
-/// 1 つのトラックの並びを、動画編集のトラックに。`area` は、画面の中の場所（`cell`）。動画が見つからないもの（`picture` が None）は、
-/// 素材の ID を空にする
-fn track(r: &Reel, area: [f64; 4], settings: &SequenceSettings, picture: &dyn Fn(&str) -> Option<Picture>, id: &mut dyn FnMut(&str) -> String) -> core::Track {
-    let (w, h, rate) = (settings.width as f64, settings.height as f64, settings.frame_rate);
+/// 1 つのトラックの並びを、動画編集のトラックに。`area` は、画面の中の場所（`cell`）、`canvas` は、画面の広さと、位置・拡大に掛ける倍率
+/// （`song_film::canvas`）。動画が見つからないもの（`picture` が None）は、素材の ID を空にする
+fn track(r: &Reel, area: [f64; 4], canvas: (u32, u32, f64), rate: Rational, picture: &dyn Fn(&str) -> Option<Picture>, id: &mut dyn FnMut(&str) -> String) -> core::Track {
+    let (w, h, k) = (canvas.0 as f64 * canvas.2, canvas.1 as f64 * canvas.2, rate.as_f64());
     let [x, y, cw, ch] = area;
     let mut t = core::Track::new(id("t"), core::TrackKind::Video, r.name.clone());
     t.extra.insert(TRACK.into(), json!(r.track));
@@ -249,7 +249,7 @@ fn track(r: &Reel, area: [f64; 4], settings: &SequenceSettings, picture: &dyn Fn
     for s in &r.shots {
         let p = picture(&s.media).unwrap_or_else(|| none.clone());
         let scale = if p.width == 0 || p.height == 0 { 1.0 } else { (w * cw / p.width as f64).min(h * ch / p.height as f64) };
-        for (k, part) in s.parts(rate.as_f64()).into_iter().enumerate() {
+        for (i, part) in s.parts(k).into_iter().enumerate() {
             let start = Rational::from_frames(part.a, rate);
             let source = ClipSource::Media { media_id: p.id.clone(), stream_index: None };
             let mut c = core::Clip::new(id("c"), source, start, Rational::from_seconds_on_grid(part.from, rate), Rational::from_frames(part.b, rate) - start);
@@ -265,43 +265,64 @@ fn track(r: &Reel, area: [f64; 4], settings: &SequenceSettings, picture: &dyn Fn
                 e.set("rot_y", 180.0);
                 c.effects.push(e);
             }
-            c.extra.insert(NOTE.into(), s.mark(k));
+            c.extra.insert(NOTE.into(), s.mark(i));
             t.clips.push(c);
         }
     }
     t
 }
 
-/// 映像に使う動画のファイル（使う順に）
-pub fn files(song: &Song) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    for s in reels(song).iter().flat_map(|r| &r.shots) {
-        if let Some(m) = song.media(&s.media).filter(|m| !v.contains(&m.path)) {
-            v.push(m.path.clone());
-        }
+/// 動画編集の素材を、ファイルの場所から探すもの。区切りの書き方と、大文字・小文字の違いは見ない
+struct Shelf<'a> {
+    p: &'a core::Project,
+    by: HashMap<String, &'a core::Media>,
+}
+
+impl<'a> Shelf<'a> {
+    fn new(p: &'a core::Project) -> Shelf<'a> {
+        // 同じファイルがいくつもあれば、先にあるもの
+        Shelf { p, by: p.media.iter().rev().map(|m| (Shelf::form(&m.path), m)).collect() }
     }
-    v
+
+    fn form(path: &str) -> String {
+        std::path::absolute(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned()).to_ascii_lowercase()
+    }
+
+    /// 曲の側の動画 `path` に当たる素材。前に作ったときの対応 `known` があれば、それ（動画編集の側で、つなぎ直した・別のファイルに替えたものも、
+    /// そのまま使う）
+    fn find(&self, known: &BTreeMap<String, String>, path: &str) -> Option<&'a core::Media> {
+        known.get(path).and_then(|id| self.p.media(id)).or_else(|| self.by.get(&Shelf::form(path)).copied())
+    }
 }
 
-/// 同じファイルを指しているか（区切りの書き方と、大文字・小文字の違いは見ない）
-fn same_file(a: &str, b: &str) -> bool {
-    let full = |p: &str| std::path::absolute(p).map_or_else(|_| p.into(), |p| p.to_string_lossy().into_owned());
-    a.eq_ignore_ascii_case(b) || full(a).eq_ignore_ascii_case(&full(b))
+/// トラック `r` の映像を、グループ `g` に合わせるか（`on` は、曲の側で映しているか。`g` がなければ、これから作る）
+fn taken(r: &Reel, on: bool, g: Option<&Sequence>) -> bool {
+    g.map_or(on, |g| core::song_film::takes(g, &r.track, on))
 }
 
-/// 曲の側の動画 `path` に当たる、動画編集の素材。前に作ったときの対応があれば、それ（動画編集の側で、つなぎ直した・別のファイルに
-/// 替えたものも、そのまま使う）
-fn found<'a>(p: &'a core::Project, known: &BTreeMap<String, String>, path: &str) -> Option<&'a core::Media> {
-    known.get(path).and_then(|id| p.media(id)).or_else(|| p.media.iter().find(|m| same_file(&m.path, path)))
+/// `list` の場面で使う、曲の素材（使う順に、1 つずつ）
+fn used<'a>(song: &'a Song, list: impl Iterator<Item = &'a Reel>) -> Vec<&'a crate::model::Media> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    list.flat_map(|r| &r.shots).filter(|s| seen.insert(&s.media)).filter_map(|s| song.media(&s.media)).map(|m| m.as_ref()).collect()
 }
 
 /// 曲の素材 `media_id` の映像に使う動画のうち、動画編集のプロジェクト `p` に、まだないもの
 pub fn needs(song: &Song, p: &core::Project, media_id: &str) -> Vec<String> {
-    let mut known: Vec<BTreeMap<String, String>> = p.song_films(media_id).map(core::song_film::files).collect();
-    if known.is_empty() {
-        known.push(BTreeMap::new());
+    let (list, shelf) = (all(song), Shelf::new(p));
+    let mut groups: Vec<Option<&Sequence>> = p.song_films(media_id).map(Some).collect();
+    if groups.is_empty() {
+        groups.push(None);
     }
-    files(song).into_iter().filter(|f| known.iter().any(|k| found(p, k, f).is_none())).collect()
+    let mut out: Vec<String> = Vec::new();
+    for g in groups {
+        let known = g.map(core::song_film::files).unwrap_or_default();
+        for m in used(song, list.iter().filter(|r| taken(&r.0, r.1, g)).map(|r| &r.0)) {
+            if shelf.find(&known, &m.path).is_none() && !out.contains(&m.path) {
+                out.push(m.path.clone());
+            }
+        }
+    }
+    out
 }
 
 /// 動画編集のプロジェクトに、曲の映像のグループを作る（合わせる）仕事
@@ -329,26 +350,32 @@ pub fn plan(song: &Song, p: &core::Project, media_id: &str, name: &str, settings
     let list = all(song);
     let shown = list.iter().filter(|r| r.1).count();
     let split = song.settings.screen == Screen::Split;
+    let shelf = Shelf::new(p);
     let mut out = Plan::default();
     let mut make = |group: Option<&Sequence>| {
         let settings = group.map_or_else(|| inner(settings), |s| s.settings.clone());
+        let canvas = group.map_or((settings.width, settings.height, 1.0), core::song_film::canvas);
         let known = group.map(core::song_film::files).unwrap_or_default();
-        let mut used: BTreeMap<String, String> = BTreeMap::new();
-        for m in list.iter().flat_map(|r| &r.0.shots).filter_map(|s| song.media(&s.media)) {
-            match found(p, &known, &m.path) {
-                Some(x) => drop(used.insert(m.path.clone(), x.id.clone())),
-                None if !out.lost.contains(&m.name().to_string()) => out.lost.push(m.name().into()),
-                None => {}
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        // 曲の素材の ID → 絵
+        let mut pictures: HashMap<&str, Picture> = HashMap::new();
+        for m in used(song, list.iter().map(|r| &r.0)) {
+            if let Some(x) = shelf.find(&known, &m.path) {
+                files.insert(m.path.clone(), x.id.clone());
+                pictures.extend(x.stream_out(None).map(|v| (m.id.as_str(), Picture { id: x.id.clone(), width: v.width, height: v.height })));
             }
         }
-        let picture = |m: &str| {
-            let x = p.media(used.get(&song.media(m)?.path)?)?;
-            x.stream_out(None).map(|v| Picture { id: x.id.clone(), width: v.width, height: v.height })
-        };
+        // 知らせるのは、映すものと、もうグループにあるものだけ
+        for m in used(song, list.iter().filter(|r| taken(&r.0, r.1, group)).map(|r| &r.0)) {
+            if !files.contains_key(&m.path) && !out.lost.iter().any(|l| l == m.name()) {
+                out.lost.push(m.name().into());
+            }
+        }
+        let picture = |m: &str| pictures.get(m).cloned();
         let mut i = 0;
         let mut tracks: Vec<core::Track> = Vec::new();
         for (r, on) in &list {
-            let mut t = track(r, if split && *on { cell(shown, i) } else { [0.0, 0.0, 1.0, 1.0] }, &settings, &picture, &mut |k| k.into());
+            let mut t = track(r, if split && *on { cell(shown, i) } else { [0.0, 0.0, 1.0, 1.0] }, canvas, settings.frame_rate, &picture, &mut |k| k.into());
             t.muted = !on;
             i += *on as usize;
             if t.name.is_empty() {
@@ -365,7 +392,7 @@ pub fn plan(song: &Song, p: &core::Project, media_id: &str, name: &str, settings
             out.locked += g.tracks.iter().filter(|t| t.locked && t.extra.contains_key(TRACK)).count();
         }
         if group.is_some() || !tracks.is_empty() {
-            out.commands.push(core::Command::SetSongFilm { media_id: media_id.into(), timeline_id: group.map(|g| g.id.clone()), name: name.into(), settings: group.is_none().then_some(settings), files: used, tracks });
+            out.commands.push(core::Command::SetSongFilm { media_id: media_id.into(), timeline_id: group.map(|g| g.id.clone()), name: name.into(), settings: group.is_none().then_some(settings), files, tracks });
         }
     };
     let groups: Vec<&Sequence> = p.song_films(media_id).collect();
@@ -460,7 +487,7 @@ mod tests {
             n += 1;
             format!("{k}{n}")
         };
-        reels(s).iter().map(|r| track(r, [0.0, 0.0, 1.0, 1.0], &set, &|m| (m == "m1").then(|| Picture { id: "x1".into(), width: 1280, height: 720 }), &mut id)).collect()
+        reels(s).iter().map(|r| track(r, [0.0, 0.0, 1.0, 1.0], (set.width, set.height, 1.0), set.frame_rate, &|m| (m == "m1").then(|| Picture { id: "x1".into(), width: 1280, height: 720 }), &mut id)).collect()
     }
 
     /// クリップは隙間なく並び、スライスの外のコマは 1 つも映さない
@@ -560,7 +587,6 @@ mod tests {
     #[test]
     fn a_group_is_made_in_the_video_project() {
         let mut s = song(vec![(kit(), vec![Note::new(0, HALF, FIRST, 100), Note::new(TICKS, HALF, FIRST + 1, 100)])]);
-        assert_eq!(files(&s), ["a.mp4"]);
         let mut e = core::Editor::new(project());
         // 動画が、まだ素材になければ、作るものがない
         assert_eq!(run(&mut e, &s), Plan { lost: vec!["a.mp4".into()], ..Default::default() });
@@ -626,6 +652,46 @@ mod tests {
         e.project.media.retain(|m| m.id != "m8");
         assert_eq!(run(&mut e, &s).lost, ["a.mp4"]);
         assert_eq!(of(&e), b);
+    }
+
+    /// 映さないトラックの動画は、なくても知らせない。グループの縦横比を変えて埋めたら、曲を合わせても、新しい音符も、埋めたまま
+    #[test]
+    fn hidden_tracks_do_not_ask_for_their_film() {
+        let mut s = song(vec![(kit(), vec![Note::new(0, HALF, FIRST, 100)]), (Slicer::spread("m2", &[(1.0, 0.25)], FIRST), vec![Note::new(0, HALF, FIRST, 100)])]);
+        s.media.push(Arc::new(Media { id: "m2".into(), path: "b.mp4".into(), ..s.media[0].as_ref().clone() }));
+        Arc::make_mut(&mut s.tracks[1]).channel.mute = true;
+        let mut e = core::Editor::new(project());
+        e.project.media.push(media("m8", "a.mp4", film(1280, 720)));
+        assert!(needs(&s, &e.project, "m7").is_empty());
+        assert_eq!(run(&mut e, &s).lost, [""; 0]);
+        // 鳴らせば、要る
+        Arc::make_mut(&mut s.tracks[1]).channel.mute = false;
+        assert_eq!((needs(&s, &e.project, "m7"), run(&mut e, &s).lost), (vec!["b.mp4".to_string()], vec!["b.mp4".to_string()]));
+        // 全部隠れている曲では、何も作らず、何も言わない
+        s.tracks.iter_mut().for_each(|t| Arc::make_mut(t).channel.mute = true);
+        let mut e = core::Editor::new(project());
+        assert_eq!(run(&mut e, &s), Plan::default());
+
+        Arc::make_mut(&mut s.tracks[0]).channel.mute = false;
+        e.project.media.push(media("m8", "a.mp4", film(1280, 720)));
+        run(&mut e, &s);
+        let id = e.project.song_film("m7").unwrap().id.clone();
+        let scale = |e: &core::Editor| e.project.sequence(&id).unwrap().tracks[0].clips.iter().map(|c| c.transform.as_ref().unwrap().scale).collect::<Vec<_>>();
+        let set = |e: &mut core::Editor, width: u32, height: u32| {
+            let old = e.project.sequence(&id).unwrap().settings.clone();
+            e.apply(core::Command::SetTimelineSettings { timeline_id: id.clone(), settings: SequenceSettings { width, height, ..old }, adjust: Some(core::command::LayoutAdjust::Fill) }).unwrap();
+        };
+        set(&mut e, 1080, 1920);
+        let n = Arc::make_mut(&mut Arc::make_mut(&mut s.tracks[0]).clips[0]);
+        if let crate::Body::Notes(n) = &mut n.body {
+            n.set(vec![Note::new(0, HALF, FIRST, 100), Note { id: 9, ..Note::new(TICKS * 2, HALF, FIRST, 100) }]);
+        }
+        run(&mut e, &s);
+        let v = scale(&e);
+        assert!(v.len() == 4 && v.iter().all(|k| (k - 1.5 * 1920.0 / 1080.0).abs() < 1e-5), "{v:?}");
+        set(&mut e, 1920, 1080);
+        run(&mut e, &s);
+        assert!(scale(&e).iter().all(|k| (k - 1.5).abs() < 1e-5), "{:?}", scale(&e));
     }
 
     /// VR のタイムラインから作っても、中は平らな画面。タイムライン全体のエフェクトは写さない。複製したグループも、一緒に合わせる

@@ -951,6 +951,9 @@ fn adjust_layout(p: &mut Project, timeline_id: &str, from: (u32, u32), to: (u32,
         return;
     }
     let (from, to) = ([from.0, from.1], [to.0, to.1]);
+    if let Some(s) = p.sequences.iter_mut().find(|s| s.id == timeline_id) {
+        crate::song_film::resized_group(s, (from[0], from[1]), (to[0], to[1]), mode);
+    }
     let sizes: std::collections::HashMap<String, [u32; 2]> = p.sequences.iter().map(|s| (s.id.clone(), [s.settings.width, s.settings.height])).collect();
     // VR の空間に浮かべた画面は、枠に収めた大きさが 100% なので、拡大は変えない
     let floating: std::collections::HashSet<String> = p.sequence(timeline_id).filter(|s| s.settings.vr.is_vr()).into_iter().flat_map(|s| s.tracks.iter().flat_map(|t| &t.clips).filter(|c| p.floats(s, c))).map(|c| c.id.clone()).collect();
@@ -3880,7 +3883,7 @@ fn set_timeline_settings(p: &mut Project, timeline_id: &str, settings: &Sequence
 
 /// クリップの置く所・素材の範囲の頭・長さを変える (トリム)。逆再生のクリップのキーフレームはタイムラインの同じ時刻に残す
 /// (前向きの素材の時刻なので、範囲の頭が動くとずれる。前向きのクリップは素材の時刻のままで合う)
-fn set_range(c: &mut Clip, start: Rational, source_in: Rational, duration: Rational) {
+pub(crate) fn set_range(c: &mut Clip, start: Rational, source_in: Rational, duration: Rational) {
     if c.reverse && !c.freeze {
         // 両端を同じだけ動かした (境目をまとめて動かすとき。長さは同じで、残る所の絵もタイムラインの同じ時刻のまま) ときも同じ
         let (src, tl) = (source_in - c.source_in, (start - c.start) * c.speed);
