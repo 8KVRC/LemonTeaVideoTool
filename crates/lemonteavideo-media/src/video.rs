@@ -2243,7 +2243,7 @@ mod tests {
         let kinds = crate::hw::kinds_to_try();
         let Ok(mut d) = VideoDecoder::open_kinds(&p, 320, 180, OutFormat::Rgba, false, &kinds) else { return };
         let Some(kind) = d.hw_kind() else { return };
-        let quiet: Vec<String> = ["cmd", "/c", "rem"].iter().map(|s| s.to_string()).collect();
+        let quiet: Vec<String> = if cfg!(windows) { &["cmd", "/c", "rem"][..] } else { &["true"] }.iter().map(|s| s.to_string()).collect();
         d.vs = Some(crate::vapoursynth::VsSource { vspipe: Default::default(), script: Default::default(), fps: 60.0, origin: 0.0, frames: None, reader: None, next: 0, test_cmd: Some(quiet) });
         assert!(d.next_frame().unwrap().is_some() && d.vs.is_none());
         assert!(crate::hw::kinds_to_try().contains(&kind), "{} が GPU の失敗とされた", kind.label());

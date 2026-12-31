@@ -18,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: unix-${{ github.ref }}
+  # PR では新しい push で前の実行をやめる。main と作業用のブランチでは、どのコミットも最後まで確かめる
+  group: unix-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -76,4 +77,57 @@ jobs:
         env:
           LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
           LTV_TEST_REQUIRE: ffmpeg
-        run: cargo test --workspace --no-default-features --locked --no-fail-fast
+        # 試験の記録は、成果物 (logs-*) に残す
+        shell: bash
+        run: cargo test --workspace --no-default-features --locked --no-fail-fast 2>&1 | tee test.log
+      - name: 飛ばした試験の数
+        if: always()
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+        run: |
+          touch "$LTV_TEST_SKIP_LOG"
+          {
+            echo "### 飛ばした試験: $(grep -c . "$LTV_TEST_SKIP_LOG" || true) 件"
+            cut -f1 "$LTV_TEST_SKIP_LOG" | sort | uniq -c | sed 's/^ *\([0-9]*\) \(.*\)/- \2: \1 件/'
+            echo '<details><summary>一覧</summary>'; echo; echo '```'
+            sort -u "$LTV_TEST_SKIP_LOG"
+            echo '```'; echo '</details>'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # 各アプリを開いて、画面を画像に撮って閉じる (自己テスト)。設定は、この実行だけのフォルダに置く
+      - name: 画面の写真
+        if: always()
+        timeout-minutes: 15
+        run: |
+          mkdir -p shots
+          export APPDATA="$RUNNER_TEMP/app" LOCALAPPDATA="$RUNNER_TEMP/local"
+          bad=0
+          shot() {
+            local name=$1; shift
+            echo "::group::$name"
+            if [ "$RUNNER_OS" = Linux ]; then set -- xvfb-run -a -s '-screen 0 1920x1200x24' "$@"; fi
+            # macOS には timeout がないので、perl の alarm で止める
+            perl -e 'alarm 240; exec @ARGV or die "起動できない: $!"' "$@" 2>&1 | tail -60 || true
+            echo "::endgroup::"
+            ls "shots/$name"*.png > /dev/null 2>&1 || { echo "::warning::$name の画面を撮れません"; bad=1; }
+          }
+          shot launcher target/debug/lemonteavideo --autotest shots/launcher.png --autotest-launcher
+          shot editor target/debug/lemonteavideo testmedia/cam1.mov --autotest shots/editor.png --autotest-still
+          shot daw target/debug/lemonteavideo-daw --autotest shots/daw.png
+          shot convert target/debug/lemonteavideo-convert testmedia/cam1.mov --autotest shots/convert.png
+          shot fast target/debug/lemonteavideo-fast testmedia/cam1.mov --autotest shots/fast.png
+          ls -l shots
+          exit $bad
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.name }}
+          path: test.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-${{ matrix.name }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 14

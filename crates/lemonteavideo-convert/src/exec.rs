@@ -1513,9 +1513,9 @@ mod tests {
         assert!(names.iter().all(|n| dir.join(n).is_dir()) && cube.exists(), "新しいものは残す");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
         std::fs::File::options().write(true).open(&cube).unwrap().set_modified(old).unwrap();
+        #[cfg(windows)]
         for n in names {
             // フォルダの時刻を変えるには、フォルダを開く印が要る
-            #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(dir.join(n)).unwrap().set_modified(old).unwrap();
@@ -1578,6 +1578,7 @@ mod tests {
 
     /// 比べる相手の ffmpeg。変換と同じく、窓を作らずに起動する (作ると、その窓が閉じるのに巻き込まれて止められることがある)
     fn quiet(ff: &Path) -> std::process::Command {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut c = std::process::Command::new(ff);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW

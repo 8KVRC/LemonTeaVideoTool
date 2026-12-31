@@ -2619,7 +2619,13 @@ mod tests {
     #[test]
     fn cancel_stops_a_stuck_encoder() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let spawn = || Encoder(no_window(Command::new("cmd").args(["/c", "set /p x="]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())).spawn().unwrap());
+        let spawn = || {
+            let mut c = if cfg!(windows) { Command::new("cmd") } else { Command::new("cat") };
+            if cfg!(windows) {
+                c.args(["/c", "set /p x="]);
+            }
+            Encoder(no_window(c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())).spawn().unwrap())
+        };
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let mut c = spawn();
         let _k = KillOnCancel::watch(&c.0, Some(cancel.clone()));

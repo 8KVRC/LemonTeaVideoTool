@@ -87,6 +87,10 @@ $master = Join-Path $OutDir 'master.wav'
     -af "volume='0.1+0.9*abs(sin(t*1.7)*sin(t*0.31+0.5))':eval=frame" -c:a pcm_s16le $master
 if ($LASTEXITCODE -ne 0) { throw 'master.wav を作れません' }
 
+# 文字を描けない ffmpeg (Homebrew のものなど) では、文字なしで作る (文字は、人が見て確かめるためのもの)
+$canDraw = [bool]((& $Ffmpeg -hide_banner -filters 2>$null) -match ' drawtext ')
+if (-not $canDraw) { Write-Warning 'この ffmpeg には drawtext がないので、映像に時刻の文字を入れません' }
+
 $truth = [ordered]@{}
 # filtergraph 内でドライブ文字のエスケープを避けるため、フォントを作業フォルダに置いて相対指定する
 Copy-Item $(if ($win) { 'C:\Windows\Fonts\arial.ttf' } else { "$PSScriptRoot/../assets/fonts/NotoSansCJK-Regular.ttc" }) (Join-Path $OutDir 'font.ttf') -Force
@@ -104,6 +108,7 @@ try {
         $vf = "drawtext=fontfile=$($font):text='$label':x=w/20:y=h/20:fontsize=$($fs):fontcolor=white:box=1:boxcolor=black@0.6," +
               "drawtext=fontfile=$($font):text='master %{pts\:hms\:$off}':x=w/20:y=h/20+$([int]($fs*1.3)):fontsize=$($fs):fontcolor=yellow:box=1:boxcolor=black@0.6," +
               "drawtext=fontfile=$($font):text='frame %{eif\:n+$([int][math]::Round($off*$Fps))\:d}':x=w/20:y=h/20+$([int]($fs*2.6)):fontsize=$($fs):fontcolor=cyan:box=1:boxcolor=black@0.6"
+        if (-not $canDraw) { $vf = 'null' }
         $a = @('-hide_banner', '-loglevel', 'error', '-y',
             '-f', 'lavfi', '-i', "testsrc2=s=$($Width)x$($Height):r=$($Fps):d=$($Duration)",
             '-f', 'lavfi', '-i', "color=c=$($colors[$i]):s=$($Width)x$($Height):r=$($Fps):d=$($Duration)",

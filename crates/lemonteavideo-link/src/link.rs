@@ -423,11 +423,13 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let put = |name: &str, pid: u32, at: u64| std::fs::write(d.join(name), json!({"pid": pid, "port": 1, "token": "", "title": name, "active_at": at}).to_string()).unwrap();
         let (me, now) = (std::process::id(), now_ms());
-        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let mut child = if cfg!(windows) { std::process::Command::new("cmd").args(["/c", "exit"]).spawn() } else { std::process::Command::new("true").spawn() }.unwrap();
         child.wait().unwrap();
         let done = child.id();
         put(&format!("{me}.json"), me, now);
-        put("4.json", 4, now - 1); // System: 動いているが、普通の権限では調べられない
+        // 動いているが、普通の権限では調べられないもの（Windows の System、Linux・macOS の最初のプロセス）
+        let system = if cfg!(windows) { 4 } else { 1 };
+        put(&format!("{system}.json"), system, now - 1);
         put(&format!("{done}.json"), done, now);
         put("4294967280.json", 4_294_967_280, now); // ない番号
         put("other.json", 4_294_967_280, now); // 名前が番号と違うものは、出さないが消さない
@@ -438,8 +440,8 @@ mod tests {
             v
         };
         let pids: Vec<u64> = running_in(&d).iter().map(|i| i["pid"].as_u64().unwrap()).collect();
-        assert_eq!(pids, [me as u64, 4]);
-        let mut left = vec![format!("{me}.json"), "4.json".into(), "broken.json".into(), "other.json".into()];
+        assert_eq!(pids, [me as u64, system as u64]);
+        let mut left = vec![format!("{me}.json"), format!("{system}.json"), "broken.json".into(), "other.json".into()];
         left.sort();
         assert_eq!(names(), left);
         // 同じ番号でも、ファイルを書いたあとに始まったプロセスは別のもの

@@ -10,6 +10,9 @@
 //! - OpenFX: 「試験用の反転」（filter。値: 量 0〜1・色 RGB。8 ビットと float）
 //! - OpenFX（DLL には出さず、試験から登録するだけ）: 「試験用の色の管理」（Core の方式で直線の BT.2020 を頼み、明るさを掛ける）
 
+// ほかの OS では、Windows でだけ使う部品が余る (docs/PORTING.md)
+#![cfg_attr(not(windows), allow(dead_code))]
+
 #[path = "../../lemonteavideo-plugin/src/ara_abi.rs"]
 pub mod ara_abi;
 #[path = "../../lemonteavideo-plugin/src/clap_abi.rs"]

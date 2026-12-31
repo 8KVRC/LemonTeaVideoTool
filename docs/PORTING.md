@@ -1,0 +1,194 @@
+# Linux・macOS への移植の手引き
+
+LemonTea Video Tool は Windows 11 用のソフトです。Linux と macOS では、**組み立てられて、試験が走り、画面が開くところまで**を GitHub の自動の確かめ
+(`.github/workflows/unix.yml`) で見ています。ふだん使える状態ではありません。足りないものの一覧と、足すときに触るファイルをここにまとめます。
+
+作者の手元には Linux と Mac の環境がありません。実機での開発と確かめは、協力してくださる方にお願いしています。
+
+- はじめの 1 歩: 下の「組み立てて動かす」
+- 何をすればよいか: 下の「機能ごとの今の状態」。上から順に大事です
+- PR の決まり: [CONTRIBUTING.md](../CONTRIBUTING.md)。設計の全体: [ARCHITECTURE.md](ARCHITECTURE.md)
+
+## 組み立てて動かす
+
+自動の確かめと同じ環境は、Ubuntu 24.04 (x86_64) と macOS 15 (Apple シリコン) です。ほかの版でも動くかもしれませんが、確かめていません。
+
+### Linux
+
+```bash
+git clone https://github.com/8KVRC/LemonTeaVideoTool.git && cd LemonTeaVideoTool
+sudo apt-get install $(bash scripts/setup_unix.sh --packages)   # Ubuntu・Debian。Fedora・Arch の名前も出せる
+bash scripts/setup_unix.sh                                      # 足りないものの確認と、FFmpeg (deps/ffmpeg) の用意
+cargo build --workspace --no-default-features
+cargo run -p lemonteavideo-editor --no-default-features
+```
+
+### macOS
+
+```bash
+git clone https://github.com/8KVRC/LemonTeaVideoTool.git && cd LemonTeaVideoTool
+brew install $(bash scripts/setup_unix.sh --packages)
+bash scripts/setup_unix.sh
+cargo build --workspace --no-default-features
+cargo run -p lemonteavideo-editor --no-default-features
+```
+
+- Rust は [rustup](https://rustup.rs) で入れます。版は `rust-toolchain.toml` のものが使われます
+- `--no-default-features` は、文字起こしを CPU だけにする指定です (付けないと CUDA Toolkit と Vulkan SDK が要ります)
+- アプリは 5 つの実行ファイルに分かれています: `lemonteavideo` (動画編集と起動の画面)・`lemonteavideo-daw` (音声編集)・`lemonteavideo-convert` (変換)・
+  `lemonteavideo-fast` (高速編集)・`lemonteavideo-benchmark`。起動の画面のボタンは、同じフォルダの実行ファイルを開きます
+- 設定と作業用のデータの場所は `crates/lemonteavideo-core/src/dirs.rs` に書いてあります (Linux は `~/.config` と `~/.local/share`、macOS は
+  `~/Library/Application Support`)。環境変数 `APPDATA` と `LOCALAPPDATA` を設定すると、どの OS でもそちらを使うので、試すときに分けられます
+
+### 試験
+
+```bash
+pwsh scripts/gen_testmedia.ps1 -Small        # 試験用の動画を作る (なくても試験は走る。使うものは飛ばす)
+cargo test --workspace --no-default-features
+```
+
+- `scripts/gen_testmedia.ps1` は PowerShell (`pwsh`) で動きます。macOS は `brew install powershell`、Linux は Microsoft の案内のとおりに入れます
+- 画面の確かめは、各アプリの `--autotest <画像.png>` で行います (画面を開いて画像に撮り、閉じる)。例は `.github/workflows/unix.yml` の「画面の写真」
+- 音の試験で、使っている機器を鳴らしたくないときは、環境変数 `LEMONTEAVIDEO_AUDIO_DEVICE` に別の機器の名前を入れます
+
+## 決まっていること
+
+1. **Windows の動きを変えない。** 公開している版は Windows 用です。共通の部品を変えるときは、Windows の試験 (`ci.yml`) も通してください
+2. **OS に頼る実装は、機能ごとに 1 つのファイルか 1 つのモジュールにまとめる。** 外に見せるのは「使えるか」と「使う」だけにし、使う側に
+   `#[cfg(windows)]` を散らさない。見本は `crates/lemonteavideo-media/src/wmv_encoder/` (`windows.rs` と、何もしない `none.rs`)
+3. **ない OS での動きを決めておく。** ボタンを出さない・CPU で代わりに行う・理由を出して断る、のどれか。黙って失敗したり、代わりに危ないことをしたり
+   しない (たとえば、ごみ箱へ移せないときに、消してしまわない)
+4. **プロジェクトのファイルは、どの OS でも同じ。** 相対パスは `/` で書く。絶対パスは、保存した PC のもののまま書く (Windows の `C:\…` を
+   ほかの OS で開いたときの扱いは `crates/lemonteavideo-core/src/io.rs` の `from_windows_path`)。VST3 の ID のように、OS で並びの違うものは
+   Windows の形で書く。決まりは [PROJECT_FORMAT.md](PROJECT_FORMAT.md)
+5. **macOS では、FFmpeg の AAC を選べないようにする。** macOS には CoreAudio の AAC がいつもあり、そちらの音がよいため。選ぶ所は
+   `lemonteavideo_media::formats::AacEncoder` と `lemonteavideo_sound::export::aac_encoders`。macOS の FFmpeg なら `aac_at` で使える
+6. **配る FFmpeg は LGPL のもの。** Homebrew の ffmpeg は GPL なので、開発だけに使う
+7. **画面の文は日本語が元で、4 つの言語の訳を付ける。** 書き方は ARCHITECTURE.md の「画面の言語」。訳が足りないと試験が落ちます
+8. OS の機能を呼ぶための部品は、Windows は `windows-sys`・`windows`、Linux と macOS は `libc` を使っています。ほかの部品を足すときは、
+   使う OS だけの依存にし (`[target.'cfg(…)'.dependencies]`)、`crates/lemonteavideo-ui/src/credits.rs` の一覧にも足す
+
+## 機能ごとの今の状態
+
+記号: ○ 動く (自動の試験で確かめている) / △ 代わりの動き・一部だけ / × まだ / ― いらない
+
+「○」も、実機で人が使って確かめたものではありません。
+
+### 1. まず要るもの
+
+| 機能 | Linux | macOS | 触る所と、足すもの |
+|---|---|---|---|
+| 組み立て・試験・画面が開く | @L_BUILD@ | @M_BUILD@ | `.github/workflows/unix.yml` |
+| 動画の読み込み・CPU のデコード・CPU の書き出し | @L_CPU@ | @M_CPU@ | 共通の実装 (FFmpeg) |
+| GPU での合成・プレビュー | @L_GPU@ | @M_GPU@ | 共通の実装 (wgpu)。Linux は Vulkan、macOS は Metal |
+| 音声の出力 (共有モード) | △ | △ | `playback/src/output.rs`。cpal で鳴らす作りは共通だが、**実際の機器で鳴るかは確かめていない** (GitHub の環境には機器がない)。Linux は今 ALSA。PipeWire にするなら cpal の機能 `pipewire`。方式の名前の「WASAPI 共有モード」などの文も、OS に合わせて変える |
+| 録音と、伴奏を流しながらの録音 | × | × | `playback/src/input.rs` と `speaker.rs` の、それぞれの `mod wasapi` (Windows のほかは「まだ使えません」を返すだけ)。下の「録音」 |
+| GPU でのデコード | △ | × | `media/src/hw.rs` の `HwKind`。下の「GPU のデコード」 |
+| GPU での書き出し | △ | × | `media/src/presets.rs` の `Backend`。下の「GPU の書き出し」 |
+| 配布物 (パッケージ) | × | × | 下の「配るとき」 |
+
+### 2. 使い勝手
+
+| 機能 | Linux | macOS | 触る所と、足すもの |
+|---|---|---|---|
+| キーの割り当て | ○ | △ | 操作は Command キーで動く (egui の `Modifiers::command`)。画面の文は「Ctrl+S」のままなので、macOS では「⌘S」と出したい。`Modifiers::ctrl` を直に見ている所が数か所ある (`keyframe_ui.rs`・`timeline_ui.rs`・`transform_ui.rs`) |
+| 別窓 (ダイアログ・パネル) | △ | △ | `editor/src/dialog_win.rs`。Windows では、ダイアログの持ち主をメインの窓にして、いつも前に出している。ほかの OS では、後ろに隠れることがある。Wayland では、窓の位置を読むことも決めることもできない (覚えた位置に出す・窓から窓へ運ぶ操作が動かない) |
+| OS に聞くマウスの位置 | △ | △ | `ui/src/os_pointer.rs`。ほかのアプリからファイルを運んでくる間、窓にポインターの動きが届かないときに使う。ない OS では egui の位置で代わりにする |
+| ペン (筆圧) | × | × | winit が筆圧を渡すかどうかから確かめる。受ける側は `Event::Touch::force` (ARCHITECTURE.md の「ペン」)。`editor/src/draw/pen.rs` は Windows の合図を消すだけで、ほかの OS では要らない |
+| フォルダを開く・ファイルの場所を開く・ごみ箱へ移す | △ | △ | `ui/src/os_shell.rs`。書いてあるが、実機では確かめていない (`xdg-open`・`gio trash` / `open`・Finder) |
+| 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く |
+| スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit`、macOS は `caffeinate` |
+| 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
+| ログアウトのときの自動保存 | × | × | `editor/src/session_end.rs`。Linux は SIGTERM を受けて `write_now` を呼ぶ。macOS は winit が終わりの知らせをどう渡すかから |
+| 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
+| 子のプロセスを一緒に終わらせる | × | × | `media/src/child.rs` の `tie`。下の「子のプロセス」 |
+| 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
+
+### 3. 速さと、GPU の細かい所 (なくても使える)
+
+| 機能 | Linux | macOS | 触る所と、足すもの |
+|---|---|---|---|
+| デコードした映像を GPU の上のまま合成へ渡す | × | × | `media/src/gpu_share.rs` (渡す側) と `render/src/share.rs` (受ける側)。Windows は CUDA と DirectX 12。Linux の NVIDIA なら CUDA と Vulkan の外部メモリ。macOS は VideoToolbox の CVPixelBuffer と Metal のテクスチャ。ない間は CPU のメモリを通すだけで、結果は同じ |
+| GPU のメモリの空き | × | × | `media/src/vram.rs`。分からないときは、控えめに使う |
+| 8K より大きい書き出し (タイル) | △ | × | `render/src/tile_pipes.rs`。パイプは作ってある。使う NVENC が Linux で動くかは確かめていない |
+| CPU の構成 (コアの種類) の読み取り | × | × | `media/src/cpu.rs`。測るための機能で、既定では載せ分けをしない。スレッドの優先度 (`set_priority`) もここ |
+| HDD を速く読む・順番に読む | × | × | `media/src/bulk_io.rs`・`fast_io.rs`・`drive_queue.rs`。ない間は、ふつうの読み書き |
+| 文字起こしを GPU で | × | × | `crates/lemonteavideo-transcribe`。Linux の CUDA・Vulkan は `Cargo.toml` の機能がそのまま使えるはず (確かめていない)。macOS は whisper-rs の `metal` を足す |
+
+### 4. 特別な機能
+
+| 機能 | Linux | macOS | 触る所と、足すもの |
+|---|---|---|---|
+| プラグインの読み込みと音・映像の処理 (OpenFX・CLAP・VST3・LTV) | @L_PLUG@ | @M_PLUG@ | `plugin/src/dll.rs`・`scan.rs`・`vst3.rs`・`ofx.rs`。試験用のプラグインで確かめている。**市販のプラグインでは確かめていない** |
+| プラグインの画面 | × | × | `plugin/src/window.rs` (動画編集) と `plugin/src/live/pane.rs` (音声編集。ほかの OS は `pane_none.rs`)。下の「プラグインの画面」 |
+| CoreAudio の AAC | ― | × | macOS では FFmpeg の `aac_at` を使う。Windows の `media/src/coreaudio_aac.rs` は、DLL を直に呼ぶもの。上の「決まっていること」の 5 |
+| WMV・VC-1 の書き出し | ― | ― | `media/src/wmv_encoder/`。OS のエンコーダーを使うので Windows だけ。画面には出ない |
+| 排他モード (ビットパーフェクト) | × | × | `playback/src/output.rs` の `mod exclusive`。Linux は ALSA の `hw:`、macOS は CoreAudio の hog mode |
+| VapourSynth のスクリプト | × | × | `media/src/vapoursynth.rs` の `find_vspipe` (PATH からは探す) |
+| ベンチマークの、PC の情報 | × | × | `bench/src/pc.rs`。点の付け方は変えない |
+
+## 大きなものの進め方
+
+### 録音
+
+`Input::open` (`playback/src/input.rs`) は、望む形式 (`Want`) を受け取り、開いた形式 (`Info`) を返し、音のまとまり (`Packet`) を音声のスレッドから
+`Sink` に渡します。使う側 (音声編集) は、この 3 つだけを見ています。
+
+- `Packet::at` は、最初のフレームを録った時刻です (100 ナノ秒の単位)。伴奏と声をそろえるのに使うので、`speaker.rs` の `now` と**同じ時計**にします
+- Windows の「自動」は、機器の上限のビット深度と 48 kHz を排他モードで開きます。ほかの OS では、まず cpal の共有の入力だけでも十分です
+  (`Info::exclusive` を false にし、上限の形式で開けなければ `note` に理由を入れる)
+- 伴奏 (`Speaker`。`playback/src/speaker.rs`) は、「音の 0 フレーム目が鳴った時刻」を答える必要があります。cpal の `OutputCallbackInfo` の時刻が使えます
+- macOS では、マイクを使う許しを利用者に求める必要があります (アプリの `Info.plist` の `NSMicrophoneUsageDescription`)
+
+### GPU のデコード
+
+`media/src/hw.rs` は、装置を作る → デコードする → GPU の上で縮小する → 取り出す、を 1 つの流れ (`HwPipe`) にしています。経路は `HwKind` で、今は
+CUDA・DirectX 12・Vulkan の 3 つです。
+
+- Linux の NVIDIA は CUDA、ほかは Vulkan がそのまま動くはずですが、実機では確かめていません。`cargo run -p lemonteavideo-media --example hw_check` で、
+  それぞれの経路を試せます。VAAPI を足すなら、縮小は `scale_vaapi` です
+- macOS は VideoToolbox (`AV_HWDEVICE_TYPE_VIDEOTOOLBOX`) を足します。縮小は `scale_vt`
+- 足した経路は、`DecodePath` (設定)・`HwKind::order`・環境設定の画面 (editor の `main.rs`) にも出します。設定の値の名前は、一度公開したら変えられません
+
+### GPU の書き出し
+
+`media/src/presets.rs` の `Backend` が、NVENC・AMF・Quick Sync・CPU を表します。試しに 1 コマ書いて、使えるものだけを画面に出す作りです。
+
+- Linux の NVENC と Quick Sync は、FFmpeg のエンコーダーの名前が同じなので、そのまま使えるはずです (確かめていません)。AMD は VAAPI (`h264_vaapi` など) を足します
+- macOS は VideoToolbox (`h264_videotoolbox`・`hevc_videotoolbox`・`prores_videotoolbox`)
+- 画質の値の対応 (`cq` をそれぞれの指定に直す所) は、同じ絵で大きさと画質を測って決めています。測り方は ARCHITECTURE.md の「書き出し」
+
+### 子のプロセス
+
+ffmpeg などは、アプリが落ちたときに残さないようにしたいものです。Windows は、親が終わると中のプロセスも終わる「ジョブ」に入れています。
+
+- Linux の `prctl(PR_SET_PDEATHSIG)` は、親の**スレッド**が終わったときに効きます。作業用のスレッドから起動しているので、そのまま使うと、
+  途中で ffmpeg が止まります
+- 今は何もしていません。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わります。ファイルからファイルへ写すものだけが、最後まで動きます
+
+### プラグインの画面
+
+- CLAP と VST3 の画面は、窓に貼り付ける形です。Linux は X11 (`x11` / `X11EmbedWindowID`)、macOS は `NSView` です
+- Windows では、プラグインの「メインのスレッド」を専用に 1 本作っています (`plugin/src/live/desk.rs`)。**macOS の画面は、プロセスの最初のスレッドでしか
+  扱えません。** そこは winit が使っているので、`desk` の仕事を winit のスレッドで回す作りに変える必要があります
+- Linux の VST3 は、ホストが `IRunLoop` (ファイルの見張りとタイマー) を渡す必要があります
+- 画面がなくても、値はアプリの側の欄で変えられます
+
+### 配るとき
+
+まだ決めていません。始めるときに相談させてください。
+
+- 対象にする OS の版と CPU
+- パッケージの形 (Linux: AppImage・Flatpak・tar / macOS: `.app` を入れた dmg)。同梱するものは、`scripts/package.ps1` を見ると分かります
+  (FFmpeg・`fonts`・音色・ライセンスの文)
+- FFmpeg の LGPL ビルドの用意 (macOS は配られているものがないので、自分で作る。`--enable-gpl` と `--enable-nonfree` を付けない)
+- macOS の署名と公証 (Apple の開発者の登録が要る)
+
+## 組み立ての、細かい話
+
+- リンクのときに止まるものは、`cargo check` では見つかりません (`#[link(name = "kernel32")]` など)。`cfg(windows)` の中に置いてください
+- Linux の FFmpeg の `.so` は、組み立てのときに `target/debug` などへ写し、実行ファイルと同じフォルダを探すようにしています (`.cargo/config.toml` の rpath)。
+  Windows の DLL と同じ置き方です
+- whisper.cpp は CMake と Ninja で作ります (`.cargo/config.toml` の `CMAKE_GENERATOR`)
+- Windows でだけ使う部品が余って「使っていない」と言われるので、media・playback・plugin では、ほかの OS のときだけ、その警告を消しています
+  (`src/lib.rs` の先頭)

@@ -11280,7 +11280,8 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                 }
                                 ui.horizontal(|ui| {
                                     if ui.button(tr!("参照...")).clicked() {
-                                        if let Some(p) = rfd::FileDialog::new().add_filter("ffmpeg.exe", &["exe"]).pick_file() {
+                                        let d = rfd::FileDialog::new();
+                                        if let Some(p) = if cfg!(windows) { d.add_filter("ffmpeg.exe", &["exe"]) } else { d }.pick_file() {
                                             self.prefs.ffmpeg_path = p.display().to_string();
                                         }
                                     }
@@ -11288,7 +11289,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                         *self.ffmpeg_list.lock().unwrap() = None;
                                         self.ffmpeg_detecting = false;
                                     }
-                                    if !list.iter().any(|(_, i)| i.as_ref().is_some_and(|i| i.gpl)) {
+                                    if cfg!(windows) && !list.iter().any(|(_, i)| i.as_ref().is_some_and(|i| i.gpl)) {
                                         if ui
                                             .button(tf!("winget で GPL 版をインストール ({})...", lemonteavideo_media::ffmpeg_exe::WINGET_ID))
                                             .on_hover_text(tf!(

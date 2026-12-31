@@ -211,6 +211,7 @@ pub(crate) type PartFrame = (crate::bands::Win, Arc<dyn lemonteavideo_media::gpu
 
 /// `video_parts` の結果
 pub(crate) struct Parts {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) parts: Vec<PartFrame>,
     /// 素材の全体の大きさ
     pub(crate) size: (u32, u32),

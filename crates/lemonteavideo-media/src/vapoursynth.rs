@@ -69,7 +69,7 @@ pub fn find_vspipe() -> Option<PathBuf> {
     }
     if let Some(path) = std::env::var_os("PATH") {
         for d in std::env::split_paths(&path) {
-            let p = d.join("vspipe.exe");
+            let p = d.join(format!("vspipe{}", std::env::consts::EXE_SUFFIX));
             if p.is_file() {
                 return Some(p);
             }
@@ -632,10 +632,10 @@ mod tests {
         }
         crate::init();
         // 5 フレームを出してから、理由を書いて失敗で終わる
-        let line = format!("\"{}\" -hide_banner -loglevel error -f lavfi -i testsrc2=size=64x48:rate=50,format=yuv420p -frames:v 5 -f yuv4mpegpipe - & echo broken packet 1>&2 & exit /b 3", ff.display());
-        let bat = std::env::temp_dir().join(format!("ltv_y4m_crash_{}.bat", std::process::id()));
-        std::fs::write(&bat, format!("@echo off\r\n{}\r\n", line.replace(" & ", "\r\n"))).unwrap();
-        let args = vec!["cmd".to_string(), "/c".into(), bat.to_string_lossy().into_owned()];
+        let line = format!("\"{}\" -hide_banner -loglevel error -f lavfi -i testsrc2=size=64x48:rate=50,format=yuv420p -frames:v 5 -f yuv4mpegpipe - & echo broken packet 1>&2 & exit {}3", ff.display(), if cfg!(windows) { "/b " } else { "" });
+        let bat = std::env::temp_dir().join(format!("ltv_y4m_crash_{}.{}", std::process::id(), if cfg!(windows) { "bat" } else { "sh" }));
+        std::fs::write(&bat, if cfg!(windows) { format!("@echo off\r\n{}\r\n", line.replace(" & ", "\r\n")) } else { line.replace(" & ", "\n") }).unwrap();
+        let args = if cfg!(windows) { vec!["cmd".to_string(), "/c".into(), bat.to_string_lossy().into_owned()] } else { vec!["sh".to_string(), bat.to_string_lossy().into_owned()] };
         let mut src = VsSource { vspipe: PathBuf::new(), script: PathBuf::new(), fps: 50.0, origin: 0.0, frames: Some(100), reader: None, next: 0, test_cmd: Some(args) };
         let mut f = ff::frame::Video::empty();
         for n in 0..5 {
@@ -657,7 +657,7 @@ mod tests {
         src.seek(0.1);
         assert_eq!(src.next, 0);
         // 何も出さずに終わるプロセス: 終わりの近くなら終わり（GPU の失敗にもエラーにもしない。A46）、頭からなら失敗
-        let quiet: Vec<String> = ["cmd", "/c", "rem"].iter().map(|s| s.to_string()).collect();
+        let quiet: Vec<String> = if cfg!(windows) { &["cmd", "/c", "rem"][..] } else { &["true"] }.iter().map(|s| s.to_string()).collect();
         src.test_cmd = Some(quiet);
         let mut f = ff::frame::Video::empty();
         src.next = 119;

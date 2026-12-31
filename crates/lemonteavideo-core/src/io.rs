@@ -98,6 +98,9 @@ pub fn load_from_str(s: &str) -> Result<(Project, LoadReport), LoadError> {
     let max_id = max_id_number(&v);
     let mut p: Project = serde_json::from_value(v)?;
     check_values(&p)?;
+    if cfg!(not(windows)) {
+        each_path(&mut p, &mut |s| if let Some(u) = from_windows_path(s) { *s = u });
+    }
     fix_handles(&mut p);
     crate::animation::settle(&mut p);
     // 手書き・AI が作ったファイルで通し番号がない・小さいとき、もうある ID を新しいものに付けない
@@ -372,10 +375,78 @@ pub fn to_string(p: &Project) -> String {
     p.written_by = crate::written_by();
     p.app_version = APP_VERSION.to_string();
     p.min_app_version = APP_VERSION.to_string();
+    if cfg!(not(windows)) {
+        each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
+    }
     let mut v = serde_json::to_value(&p).expect("Project は常に JSON 化できる");
     // この版が読めずに外しておいた値を元の場所へ戻す（A95）
     crate::unknown::restore(&mut v);
     serde_json::to_string_pretty(&v).expect("Project は常に JSON 化できる") + "\n"
+}
+
+// ---------------------------------------------------------------------------
+// Linux・macOS で、Windows の絶対パスを扱う
+//
+// プロジェクトには素材の絶対パスも書いてある。Linux・macOS の `Path` は `\` を区切りと読まないので、`C:\素材\a.mov` は名前もフォルダも
+// 取り出せない（画面に出す名前、名前で探すとき）。そこで、読んだら区切りを `/` にして持ち、保存するときに元へ戻す（Windows に
+// 戻したときに、元と同じ文字になる）。Windows では何もしない。相対パスは、どの OS でも `/` で書いてある（`to_slash`）
+// ---------------------------------------------------------------------------
+
+/// Windows の絶対パス（`C:\…`・`\\サーバー\…`）なら、区切りを `/` にしたもの
+pub fn from_windows_path(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1..3] == *b":\\";
+    (drive || s.starts_with("\\\\")).then(|| s.replace('\\', "/"))
+}
+
+/// `from_windows_path` の逆（`C:/…`・`//サーバー/…` を `\` の区切りに）
+pub fn to_windows_path(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1..3] == *b":/";
+    (drive || s.starts_with("//")).then(|| s.replace('/', "\\"))
+}
+
+/// プロジェクトの中の、ファイルの絶対パスを順に（プラグインの値は、プラグインが読むものなので入らない）
+fn each_path(p: &mut Project, f: &mut dyn FnMut(&mut String)) {
+    for m in &mut p.media {
+        f(&mut m.path);
+        m.home_path.iter_mut().for_each(&mut *f);
+        if let Some(Value::Object(o)) = m.extra.get_mut(IMPORTED_FROM) {
+            for (k, v) in o.iter_mut() {
+                match (k.as_str(), v) {
+                    ("original" | "home_original", Value::String(s)) => f(s),
+                    ("files", Value::Array(a)) => a.iter_mut().for_each(|x| if let Value::String(s) = x { f(s) }),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(px) = &mut m.proxy {
+            f(&mut px.path);
+            px.home_path.iter_mut().for_each(&mut *f);
+        }
+    }
+    p.lut_paths_mut(f);
+    for l in &mut p.lut_files {
+        f(&mut l.path);
+        l.home_path.iter_mut().for_each(&mut *f);
+    }
+    // 渡した人の PC での場所（別の人から受け取っていたときの記録も）
+    let mut next = p.collaboration.as_mut();
+    while let Some(c) = next {
+        c.luts.iter_mut().for_each(&mut *f);
+        next = c.received.as_mut().map(|r| {
+            r.media.values_mut().chain(r.proxies.values_mut()).for_each(&mut *f);
+            r.luts = std::mem::take(&mut r.luts)
+                .into_iter()
+                .map(|(mut k, mut v)| {
+                    f(&mut k);
+                    f(&mut v);
+                    (k, v)
+                })
+                .collect();
+            &mut r.record
+        });
+    }
 }
 
 /// 絶対パス。"proj.ltvproj" のようにファイル名だけだと `parent()` が空になり、素材の相対パスを作れない
@@ -878,6 +949,42 @@ pub fn missing_luts(p: &Project) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows の絶対パスは、区切りだけを変えて持ち、元に戻せる。ほかのものは変えない
+    #[test]
+    fn windows_paths_turn_and_return() {
+        for (w, u, name) in [(r"C:\素材\a b.mov", "C:/素材/a b.mov", "a b.mov"), (r"\\NAS\v\a.mov", "//NAS/v/a.mov", "a.mov"), (r"d:\x", "d:/x", "x")] {
+            assert_eq!((from_windows_path(w).as_deref(), to_windows_path(u).as_deref()), (Some(u), Some(w)));
+            assert_eq!(Path::new(u).file_name().and_then(|n| n.to_str()), Some(name));
+        }
+        for s in ["/home/a/b.mov", "../素材/a.mov", r"a\b.mov", "C:", "", "日本語"] {
+            assert!(from_windows_path(s).is_none() && to_windows_path(s).is_none(), "{s}");
+        }
+    }
+
+    /// 1.1.0 の見本（パスのある項目を全部使っている）の中の Windows の絶対パスが、1 つ残らず変わり、元に戻る
+    #[test]
+    fn every_path_in_a_project_is_turned() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.1.0");
+        // ir.wav は、プラグインの値の見本
+        let left = |p: &Project| {
+            let s = serde_json::to_string(p).unwrap();
+            s.matches(r":\\").count() - s.matches("ir.wav").count()
+        };
+        let mut turned = 0;
+        for f in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "ltvproj")) {
+            let (first, _) = load_from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let mut p = first.clone();
+            each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
+            let windows = p.clone();
+            turned += left(&windows);
+            each_path(&mut p, &mut |s| if let Some(u) = from_windows_path(s) { *s = u });
+            assert_eq!(left(&p), 0, "{} に変わらないパスがある", f.display());
+            each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
+            assert!(p == windows, "{}", f.display());
+        }
+        assert!(turned > 10, "見本の中の Windows のパス {turned}");
+    }
 
     #[test]
     fn proxy_file_by_name_anywhere() {

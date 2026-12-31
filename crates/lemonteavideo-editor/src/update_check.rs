@@ -62,8 +62,12 @@ fn parse_release(json: &str) -> Option<(String, String)> {
 
 /// 問い合わせる (つながらない・リリースがない・読めないときは None)
 fn fetch() -> Option<(String, String)> {
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let mut cmd = std::process::Command::new(root.join("System32").join("curl.exe"));
+    // Windows は、OS に入っているものだけを使う（今のフォルダや PATH の別のものを動かさない）
+    let mut cmd = std::process::Command::new(if cfg!(windows) {
+        std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32").join("curl.exe")
+    } else {
+        PathBuf::from("curl")
+    });
     cmd.args(["-s", "-f", "-L", "-m", "8", "-H", "Accept: application/vnd.github+json", "-H"])
         .arg(format!("User-Agent: LemonTeaVideoTool/{APP_VERSION}"))
         .arg(API_URL)

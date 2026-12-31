@@ -23,10 +23,11 @@ fn planes_of(pix_fmt: &str) -> (Vec<(u32, u32)>, usize) {
     (vec![(1, 1), d, d], sb)
 }
 
-/// パイプの名前（このプロセス・この書き出しで重ならない）
+/// パイプの名前（このプロセス・この書き出しで重ならない）。Windows は `\\.\pipe\…`、ほかの OS は一時フォルダの中の FIFO
 pub fn pipe_names(n: usize) -> Vec<String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    (0..n).map(|k| format!(r"\\.\pipe\lemonteavideo-{}-{nanos}-tile{k}", std::process::id())).collect()
+    let name = |k| format!("lemonteavideo-{}-{nanos}-tile{k}", std::process::id());
+    if cfg!(windows) { (0..n).map(|k| format!(r"\\.\pipe\{}", name(k))).collect() } else { (0..n).map(|k| std::env::temp_dir().join(name(k)).to_string_lossy().into_owned()).collect() }
 }
 
 /// `ffmpeg_args`（色のタグを入れたあと）の映像の入力（標準入力の生の映像 1 本）を、タイルごとの名前付きパイプの入力にする。
@@ -199,9 +200,7 @@ impl Drop for TilePipes {
     fn drop(&mut self) {
         self.txs.clear();
         if !self.threads.is_empty() {
-            for n in &self.names {
-                let _ = std::fs::OpenOptions::new().read(true).open(n);
-            }
+            self.names.iter().for_each(|n| release(n));
         }
     }
 }
@@ -211,9 +210,7 @@ impl Drop for TilePipes {
 pub fn watch(pid: u32, names: Vec<String>) {
     std::thread::spawn(move || {
         wait_process(pid);
-        for n in &names {
-            let _ = std::fs::OpenOptions::new().read(true).open(n);
-        }
+        names.iter().for_each(|n| release(n));
     });
 }
 
@@ -245,6 +242,11 @@ mod sys {
         Ok(std::fs::File::from(h))
     }
 
+    /// つながれるのを待っているスレッドを、自分でつないで放す（待っていなければ、開けないだけ）
+    pub fn release(name: &str) {
+        let _ = std::fs::OpenOptions::new().read(true).open(name);
+    }
+
     pub fn wait_process(pid: u32) {
         // SAFETY: 開けなければ何もしない。開いたハンドルは OwnedHandle が閉じる
         unsafe {
@@ -259,18 +261,44 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 mod sys {
-    pub fn create_pipe(_name: &str) -> std::io::Result<()> {
-        Err(std::io::Error::other(tr!("タイルの書き出しは Windows だけ")))
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+
+    /// FIFO を作る（つなぐときに消す。つなぐ前に落ちると、大きさのないファイルが一時フォルダに残る）
+    pub fn create_pipe(name: &str) -> std::io::Result<PathBuf> {
+        let c = std::ffi::CString::new(name)?;
+        // SAFETY: c は 0 で終わる文字列
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(name.into())
     }
-    pub fn connect(_h: ()) -> std::io::Result<std::fs::File> {
-        Err(std::io::Error::other(tr!("タイルの書き出しは Windows だけ")))
+
+    /// 読む側（ffmpeg）が開くまで待つ。開いたあとは、名前は要らない
+    pub fn connect(p: PathBuf) -> std::io::Result<std::fs::File> {
+        let f = std::fs::OpenOptions::new().write(true).open(&p);
+        let _ = std::fs::remove_file(&p);
+        f
     }
-    pub fn wait_process(_pid: u32) {}
+
+    /// つながれるのを待っているスレッドを、自分でつないで放す（待っていなくても、止まらずに戻る）
+    pub fn release(name: &str) {
+        let _ = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(name);
+    }
+
+    /// 子のプロセスが終わるまで待つ（終わりは受け取らない。受け取るのは `Child::wait`）
+    pub fn wait_process(pid: u32) {
+        // SAFETY: info は書き込める siginfo_t
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            while libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+        }
+    }
 }
 
-use sys::{connect, create_pipe, wait_process};
+use sys::{connect, create_pipe, release, wait_process};
 
 #[cfg(test)]
 mod tests {
@@ -296,9 +324,7 @@ mod tests {
         let threads = std::mem::take(&mut p.threads);
         // Drop と同じことを、スレッドを手元に残して確かめる
         p.txs.clear();
-        for n in &p.names {
-            let _ = std::fs::OpenOptions::new().read(true).open(n);
-        }
+        p.names.iter().for_each(|n| release(n));
         let t0 = std::time::Instant::now();
         while !threads.iter().all(|t| t.is_finished()) {
             assert!(t0.elapsed().as_secs() < 10, "送るスレッドが残った");

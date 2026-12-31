@@ -5,6 +5,9 @@
 //! - 探す・調べる・一覧の保存は `scan`、使えるプラグインの一覧とエフェクトの実体を作るのは `registry`
 //! - FFmpeg・GPU・画面に依存しない（render・playback・editor から使う）
 
+// ほかの OS では、Windows でだけ使う部品が余る (docs/PORTING.md)
+#![cfg_attr(not(windows), allow(dead_code))]
+
 #[macro_use]
 extern crate lemonteavideo_i18n;
 
