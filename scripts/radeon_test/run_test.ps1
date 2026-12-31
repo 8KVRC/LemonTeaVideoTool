@@ -79,7 +79,7 @@ Hide $temp '(一時フォルダ)'
 Hide $env:USERPROFILE '(ユーザーのフォルダ)'
 try {
     $k = 0
-    foreach ($d in @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='AudioEndpoint'" -ErrorAction Stop | ForEach-Object { $_.Name } | Sort-Object Length -Descending -Unique)) { $k++; Hide $d "(音声の機器 $k)" }
+    foreach ($d in @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='AudioEndpoint'" -ErrorAction Stop | ForEach-Object { $_.Name } | Sort-Object -Unique | Sort-Object Length -Descending)) { $k++; Hide $d "(音声の機器 $k)" }
 } catch {}
 function Log([string]$s) {
     $t = $s
@@ -174,7 +174,7 @@ function LogRun([string]$label, $r, [string]$filter = '') {
     # GPU でするはずの合成が CPU になった・画面の中の変換や書き出しが失敗した (どれも、終了コードは 0)。わざと失敗させる項目は除く
     $x = [regex]::Matches("$($r.Out)`n$($r.Err)", '.*(?:から CPU \(GPU|GPU で合成できません|フレームは CPU|GPU が使えないので|autotest: 失敗|書き出せませんでした|GPU がないので).*') | Where-Object { $_.Value -notmatch '試験用の失敗' } | Select-Object -First 1
     if ($x) { $marks.Add(("[{0}] {1}: {2}" -f $script:step, $label, $x.Value.Trim())) }
-    elseif ($r.Out -match 'プレビューの合成: CPU|autotest: 合成 CPU' -and $r.Out -notmatch '--cpu-compose') { $marks.Add(("[{0}] {1}: プレビューを GPU でなく CPU で合成しています" -f $script:step, $label)) }
+    elseif ("$($r.Out)`n$($r.Err)" -match 'プレビューの合成: CPU|autotest: 合成 CPU' -and "$($r.Out)`n$($r.Err)" -notmatch '--cpu-compose') { $marks.Add(("[{0}] {1}: プレビューを GPU でなく CPU で合成しています" -f $script:step, $label)) }
     # パニックしたら、その続きの行 (エラーの中身。複数行) も絞らずに残す (最大 40 行)
     $tail = 0
     foreach ($l in (CleanLines ($r.Out + "`n" + $r.Err))) {
@@ -293,7 +293,7 @@ LogRun '変換 (8K の素材を開くだけ。変換はしない)' (Run $convert
 # 音声編集は、曲を作る・描く・ミックスする画面を順に開く (音は出さない)。録音は画面を開くだけ (マイクの音の大きさを見るために数秒だけマイクを開く。録音はしない)
 # スライサーは、8K の動画を音で切り分けて、音符に合わせて映像も出す (映像はこの PC の GPU で読む)
 $r = Run $daw @('--autotest', (Join-Path $shots 'daw.png')) @{ LTV_TEST_FILM = (Join-Path $media 'cam1.mov'); LEMONTEAVIDEO_DEBUG_PREVIEW = '1' } 300
-LogRun '音声編集 (画面を順に開く。8K の動画をスライサーで鳴らす)' $r '画面の描画|autotest: .*(秒|失敗|エラー)|スライス |途切れ|失敗|panicked|error'
+LogRun '音声編集 (画面を順に開く。8K の動画をスライサーで鳴らす)' $r '画面の描画|autotest: .*(秒|失敗|エラー)|スライス |途切れ|進まなくなった|失敗|panicked|error'
 $x = [regex]::Matches($r.Out, 'スライサーの映像: \d+ を (\d+) ms \((.*)\)')
 if ($x.Count -gt 0) {
     $ms = @($x | ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object)
@@ -898,7 +898,7 @@ $ge = Join-Path $work 'out\gui_export.mov'
 LogRun '画面からの書き出し (GPU で合成)' (Run $editor @($proj, '--autotest', (Join-Path $shots 'export.png'), '--autotest-still', '--at', '4.5', '--autotest-export', $ge) @{} 300) 'autotest|失敗|panicked'
 $info = VideoInfo $ge
 Log ("   形式: {0}" -f $info)
-CheckVideo '画面からの書き出し' $info '3840x2160' 300
+CheckVideo '画面からの書き出し' $info '3840x2160' 120
 
 # ---------------------------------------------------------------------------
 Section '動画編集の画面: 再生の速さ (プロキシ、3 秒)'

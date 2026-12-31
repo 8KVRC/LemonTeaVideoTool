@@ -608,7 +608,14 @@ impl Test {
                 self.stage = 90;
                 self.since = Instant::now();
             }
-            90 if t > 2.0 && app.cx.doc.selected().and_then(|t| t.slicer()).is_some_and(|p| !p.slices.is_empty()) || t > 20.0 => {
+            // 音の始まりがない動画なら、同じ長さに分ける
+            90 if t > 8.0 && app.cx.doc.selected().and_then(|t| t.slicer()).is_none_or(|p| p.slices.is_empty()) => {
+                println!("autotest: スライス 0 (音の始まりがないので、同じ長さに分けます)");
+                crate::slicer_ui::try_even(&mut app.cx, 12);
+                (self.stage, self.since) = (98, Instant::now());
+            }
+            90 | 98 if t > 2.0 && app.cx.doc.selected().and_then(|t| t.slicer()).is_some_and(|p| !p.slices.is_empty()) || t > 20.0 => {
+                self.stage = 90;
                 println!("autotest: スライス {}", app.cx.doc.selected().and_then(|t| t.slicer()).map_or(0, |p| p.slices.len()));
                 app.cx.view.slicer.snap = Some(self.shot_of("slicer"));
             }

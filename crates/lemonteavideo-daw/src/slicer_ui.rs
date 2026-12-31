@@ -304,6 +304,12 @@ pub fn inspect(ui: &mut egui::Ui, cx: &mut Cx, t: &Track, p: &Slicer) {
     });
 }
 
+/// 自己テスト: 音の始まりが見つからない素材を、同じ長さに切り分ける
+pub fn try_even(cx: &mut Cx, count: usize) {
+    let l = &mut cx.view.slicer;
+    (l.auto.how, l.auto.count, l.auto_now) = (How::Equal, count, true);
+}
+
 /// 自己テスト: 音符を並べて、`nth` 番目のスライスでメロディーを弾くトラックを作る
 pub fn try_notes(cx: &mut Cx, id: &str, nth: usize) {
     let Some(t) = cx.doc.song().track(id).cloned() else { return };
