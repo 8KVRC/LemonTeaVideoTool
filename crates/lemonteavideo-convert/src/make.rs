@@ -20,6 +20,7 @@ use lemonteavideo_media::letterbox::{self, Trim};
 /// 「小さくして保存」「どこでも再生」で選ぶ形式。書き出しの web・legacy と同じもの
 pub use lemonteavideo_media::formats::Combo as Preset;
 use lemonteavideo_media::presets::{self, Backend};
+use lemonteavideo_media::probe::DROP_STEREO;
 use lemonteavideo_media::sites::{self, Refusal};
 use lemonteavideo_media::source_fx;
 use lemonteavideo_media::still::Trc;
@@ -564,8 +565,8 @@ pub struct Make {
     audio: Vec<String>,
     /// 字幕も入れる
     pub subtitles: bool,
-    /// 入れ物に切り抜きの印がある (ffmpeg.exe に、印のとおりに切り抜かせない。大きさ・位置は、切り抜く前の絵で決めてある)
-    pub crop_mark: bool,
+    /// 元の映像 (入力の前に置く引数と、立体のメタデータの扱いを決める)
+    source: Picture,
     /// 音声の大きさの見込み (1 秒あたりのバイト)
     pub audio_rate: f64,
     /// マルチパス (`Want::multipass`)
@@ -721,16 +722,18 @@ impl Make {
             Decode::Gpu(k) => a.extend(s(&["-hwaccel", k])),
             Decode::Cpu => {}
         }
-        if self.crop_mark {
-            a.extend(s(&["-apply_cropping", "codec"]));
-        }
+        a.extend(self.source.input_args());
         a.extend(s(&["-i", IN]));
         for m in &self.maps {
             a.extend(["-map".to_string(), format!("0:{m}")]);
         }
         a.extend(self.pre.iter().cloned());
         a.push("-vf".into());
-        a.push(if decode == Decode::Cuda { self.work.cuda(self.size, self.deep) } else { self.work.cpu(self.size, if self.deep { "yuv420p10le" } else { "yuv420p" }, lut) });
+        let mut vf = if decode == Decode::Cuda { self.work.cuda(self.size, self.deep) } else { self.work.cpu(self.size, if self.deep { "yuv420p10le" } else { "yuv420p" }, lut) };
+        if video.windows(2).any(|w| w[0] == "-c:v" && self.source.drops_stereo(&w[1], self.ext)) {
+            vf = format!("{vf},{DROP_STEREO}");
+        }
+        a.push(vf);
         a.extend(video.iter().cloned());
         if self.site.is_none() {
             let (p, t, m) = self.work.tags();
@@ -1244,9 +1247,10 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
         let (pw, ph, _) = shape(v, &SourceFx { pixel_aspect: None, ..fx.clone() });
         chain.extend((size != (pw, ph) || v.rgb()).then(|| format!("scale=w={}:h={}:flags=lanczos{matrix}", size.0, size.1)));
         chain.extend(fx.pixel_aspect.is_some().then(|| "setsar=1".to_string()));
+        chain.extend(v.drops_stereo(enc, f.ext).then(|| DROP_STEREO.to_string()));
         for o in &mut p.outputs {
-            if let Some(i) = o.args.iter().position(|x| x == "-i").filter(|_| v.crop_mark) {
-                o.args.splice(i..i, ["-apply_cropping", "codec"].map(String::from));
+            if let Some(i) = o.args.iter().position(|x| x == "-i") {
+                o.args.splice(i..i, v.input_args());
             }
             let at = o.args.iter().position(|x| x == "-c").map_or(o.args.len() - 1, |i| i + 2);
             let mut a = if chain.is_empty() { vec![] } else { vec!["-vf".to_string(), chain.join(",")] };
@@ -1449,7 +1453,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
                 pre,
                 audio: args,
                 subtitles: look.streams.iter().zip(&kept).any(|(s, k)| *k && s.kind == StreamKind::Subtitle),
-                crop_mark: v.crop_mark,
+                source: v.clone(),
                 audio_rate: sound_kbps * 1000.0 / 8.0,
             };
             done(m, acts, String::new(), notes)
@@ -1539,7 +1543,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
                 maps: std::iter::once(v.stream).chain(audio.first().map(|a| a.index)).collect(),
                 pre: vec![],
                 subtitles: false,
-                crop_mark: v.crop_mark,
+                source: v.clone(),
                 // MOV の PCM には隙間を書けないので、抜けた所は無音で埋める (詰まると、そこから先がずっと早く鳴る)
                 audio: [if matches!(plan.audio, sites::Audio::Pcm(_)) && !audio.is_empty() { vec!["-af".to_string(), plan::FILL.into()] } else { vec![] }, if stereo { vec!["-ac".into(), "2".into()] } else { vec![] }].concat(),
                 audio_rate: plan.audio_bps as f64 / 8.0,

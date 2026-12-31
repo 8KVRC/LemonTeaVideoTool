@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  # PR では新しい push で前の実行をやめる。main と作業用のブランチでは、どのコミットも最後まで確かめる
+  # PR では新しい push で前の実行をやめる。main では、どのコミットも最後まで確かめる
   group: unix-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
@@ -62,14 +62,7 @@ jobs:
         run: brew install $(bash scripts/setup_unix.sh --packages)
       - name: FFmpeg と環境の確認
         run: bash scripts/setup_unix.sh
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: unix-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: unix-${{ runner.os }}-
+      # target は取っておかない: リポジトリのキャッシュは合わせて 10 GB までで、Windows の分 (ci.yml) を追い出してしまう
       - name: ビルド
         run: cargo build --workspace --no-default-features --locked
       - name: 試験の素材 (小さいもの)

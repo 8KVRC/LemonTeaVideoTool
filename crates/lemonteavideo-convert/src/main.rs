@@ -995,6 +995,10 @@ impl eframe::App for App {
         if let Some(m) = self.measuring.take() {
             m.close();
         }
+        if let Some(r) = self.running.as_ref().filter(|_| !self.close.closing()) {
+            r.cancel.store(true, Ordering::Relaxed);
+            lemonteavideo_ui::close_guard::settle(|| r.handle.as_ref().is_none_or(|h| h.is_finished()));
+        }
     }
 
     /// 最小化していても呼ばれる

@@ -80,3 +80,11 @@ impl CloseGuard {
         stop
     }
 }
+
+/// 閉じてよいかを聞けずに終わるとき（macOS の Cmd+Q など。`eframe::App::on_exit`）: 中止した作業が、途中のファイルを片付けるのを待つ
+pub fn settle(done: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !done() && t.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

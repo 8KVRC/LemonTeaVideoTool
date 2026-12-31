@@ -55,7 +55,11 @@ pub fn tie(child: &std::process::Child) {
 #[cfg(unix)]
 static KIDS: std::sync::Mutex<Vec<Killer>> = std::sync::Mutex::new(Vec::new());
 
-/// `tie` で入れた子を、今すべて止める（終わる合図で終わるときは、`atexit` が呼ばれないので、その前に）
+/// `tie` で入れた子を、今すべて止める。後始末 (`atexit`) を動かさずに終わるときに、その前に呼ぶ（終わる合図で終わるときと、
+/// `lemonteavideo_plugin::live::quit`）。Windows では、どう終わっても止まるので、何もしない
+#[cfg(windows)]
+pub fn end_all() {}
+
 #[cfg(unix)]
 pub fn end_all() {
     if let Ok(k) = KIDS.try_lock() {

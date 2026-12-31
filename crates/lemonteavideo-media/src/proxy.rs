@@ -784,8 +784,11 @@ pub fn build_args(
     }
     let main = main_video(input);
     // 入れ物の切り抜きの印のとおりに、ffmpeg に切り抜かせない（このアプリは、切り抜かずに読む）
-    if main.is_some_and(|m| m.crop_mark) {
+    if main.is_some_and(|m| m.flags.crop) {
         a.extend(["-apply_cropping", "codec"].map(String::from));
+    }
+    if let Some((m, f)) = main.and_then(|m| Some((m, m.flags.stereo_twice?))) {
+        a.extend([format!("-bsf:{}", m.stream), f.to_string()]);
     }
     // 回転の情報（スマートフォンの縦撮りなど）で ffmpeg に絵を回させない: このアプリは元素材を回さずに読むので、向きと大きさをそろえる
     a.push("-noautorotate".into());
@@ -856,12 +859,12 @@ pub fn build_args(
     a
 }
 
-/// プロキシにする映像: ストリームの番号・画素が RGB か・入れ物に切り抜きの印があるか
+/// プロキシにする映像: ストリームの番号・画素が RGB か・コンテナに書かれた見せ方
 #[derive(Clone, Copy)]
 struct MainVideo {
     stream: usize,
     rgb: bool,
-    crop_mark: bool,
+    flags: crate::probe::PictureFlags,
 }
 
 fn main_video(input: &Path) -> Option<MainVideo> {
@@ -870,7 +873,7 @@ fn main_video(input: &Path) -> Option<MainVideo> {
     let ictx = ffmpeg_next::format::input(input).ok()?;
     let stream = crate::video::pick_video(&ictx, want)?.index();
     let rgb = crate::probe::probe(input).ok().and_then(|i| i.video).is_some_and(|v| crate::probe::is_rgb(&v.pix_fmt));
-    Some(MainVideo { stream, rgb, crop_mark: crate::probe::picture_flags(input, stream).is_ok_and(|f| f.crop) })
+    Some(MainVideo { stream, rgb, flags: crate::probe::picture_flags(input, stream).unwrap_or_default() })
 }
 
 /// 映像の始まりが、ファイル全体の始まり（ふつうは音声の始まり）よりどれだけ遅いか（秒。分からなければ 0）

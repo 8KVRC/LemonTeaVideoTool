@@ -17,7 +17,9 @@ impl Dir {
     /// ffmpeg で `name` を作る
     fn make(&self, args: &str, name: &str) -> PathBuf {
         let out = self.0.join(name);
-        let o = std::process::Command::new(builder::find_ffmpeg()).args(["-v", "error", "-y"]).args(args.split_whitespace()).arg(&out).stdin(std::process::Stdio::null()).output().unwrap();
+        let mut c = std::process::Command::new(builder::find_ffmpeg());
+        lemonteavideo_media::ffmpeg_exe::avoid_kvazaar_crash(&mut c);
+        let o = c.args(["-v", "error", "-y"]).args(args.split_whitespace()).arg(&out).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
         out
     }
@@ -434,8 +436,10 @@ fn photo_chroma_stays_in_place() {
     let mut dec = video::VideoDecoder::open(&webp, 320, 64).unwrap();
     let f = dec.next_frame().unwrap().unwrap();
     let row = &f.data[32 * 320 * 4..][..320 * 4];
-    // 赤と青の量から、境目の位置を出す (ずれていれば 160 から離れる)
-    let (red, blue) = row.chunks(4).fold((0.0, 0.0), |s, p| (s.0 + p[0] as f64 / 255.0, s.1 + p[2] as f64 / 255.0));
+    // 赤と青の量から、境目の位置を出す (ずれていれば 160 から離れる)。平らな所の値は、丸めで 254 になることがある (Apple シリコン)
+    let full = (row[0] as f64, row[319 * 4 + 2] as f64);
+    assert!(full.0 >= 253.0 && full.1 >= 253.0, "{full:?}");
+    let (red, blue) = row.chunks(4).fold((0.0, 0.0), |s, p| (s.0 + p[0] as f64 / full.0, s.1 + p[2] as f64 / full.1));
     let at = (red - blue + 320.0) / 2.0;
     assert!((at - 160.0).abs() < 0.15, "境目が {at}");
 }
@@ -468,8 +472,9 @@ fn phone_pictures_stand_up() {
         let ok = std::process::Command::new(lemonteavideo_media::ffmpeg_exe::find()).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).arg(out).status().is_ok_and(|s| s.success());
         assert!(ok, "素材を作れません: {}", out.display());
     };
+    // 縦も横も 16 の倍数に: 比べる相手の ffmpeg は、ARM では、幅が 16 の倍数のときだけ別の計算で RGB にする
     let base = d.join("base.mp4");
-    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1", "-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-b:v", "8M", "-pix_fmt", "yuv420p"], &base);
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x352:r=30:d=1", "-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-b:v", "8M", "-pix_fmt", "yuv420p"], &base);
     // ffmpeg が (印のとおりに回して) 見せる 1 枚目
     let shown = |p: &Path, pix: &str, vf: &str| -> Vec<u8> {
         let mut c = std::process::Command::new(lemonteavideo_media::ffmpeg_exe::find());
@@ -488,7 +493,7 @@ fn phone_pictures_stand_up() {
         let turn = probe(&p).unwrap().video.unwrap().turn;
         assert!(!turn.is_none(), "{option}");
         let fx = Some(SourceFx { turn, ..Default::default() });
-        let size = turn.size((640, 360));
+        let size = turn.size((640, 352));
         for kinds in [&[][..], &[HwKind::Cuda], &[HwKind::D3d12], &[HwKind::Vulkan]] {
             for (fmt, pix) in [(OutFormat::Yuv420p, "yuv420p"), (OutFormat::Rgba, "rgba")] {
                 let what = format!("{option} {kinds:?} {pix}");
@@ -535,7 +540,7 @@ fn phone_pictures_stand_up() {
         let p = d.join(format!("exif{o}.jpg"));
         std::fs::write(&p, [&plain[..2], &[0xff, 0xe1], &(body.len() as u16 + 2).to_be_bytes(), &body, &plain[2..]].concat()).unwrap();
         let turn = probe(&p).unwrap().video.unwrap().turn;
-        let size = turn.size((640, 360));
+        let size = turn.size((640, 352));
         register(&p, Some(SourceFx { turn, ..Default::default() }));
         let want = shown(&p, "rgba", "null");
         let mut dec = VideoDecoder::open(&p, 4096, 4096).unwrap();
@@ -549,5 +554,81 @@ fn phone_pictures_stand_up() {
         let far = apart(&bytes, &want, "写真 (細かい絵)");
         assert!(far < 3.0, "向き {o}: {far}");
         register(&p, None);
+    }
+}
+
+/// `stream`（H.264 か H.265 の、開始コードで区切ったもの）の絵ごとに、「左右に並ぶ」の SEI を入れる
+fn with_stereo_sei(stream: &[u8], hevc: bool) -> Vec<u8> {
+    // フレームパッキングの配置 (45): 番号 0・左右 (3)・左が左目 (1)
+    let bits = format!("10{:07b}0{:06b}{}{}1", 3, 1, "0".repeat(30), if hevc { "10" } else { "0100" });
+    let body: Vec<u8> = bits.as_bytes().chunks(8).map(|c| c.iter().fold(0, |v, b| v * 2 + (b - b'0')) << (8 - c.len())).collect();
+    let mut sei = Vec::new();
+    for b in [if hevc { &[0x4e, 1][..] } else { &[6] }, &[45, body.len() as u8], &body, &[0x80]].concat() {
+        // 0 が 2 つ続いたら 3 をはさむ (開始コードと見分けるため)
+        if b <= 3 && sei.ends_with(&[0, 0]) {
+            sei.push(3);
+        }
+        sei.push(b);
+    }
+    let at: Vec<usize> = (0..stream.len() - 3).filter(|i| stream[*i..*i + 3] == [0, 0, 1]).collect();
+    let mut out = Vec::new();
+    for (k, i) in at.iter().enumerate() {
+        let mut nal = &stream[i + 3..at.get(k + 1).copied().unwrap_or(stream.len())];
+        while let [rest @ .., 0] = nal {
+            nal = rest;
+        }
+        // 絵の、最初の区切り
+        let first = if hevc { nal[0] >> 1 & 63 < 32 && nal[2] & 0x80 != 0 } else { matches!(nal[0] & 31, 1 | 5) && nal[1] & 0x80 != 0 };
+        for n in [Some(&sei[..]).filter(|_| first), Some(nal)].into_iter().flatten() {
+            out.extend([0, 0, 0, 1]);
+            out.extend(n);
+        }
+    }
+    out
+}
+
+/// 立体 (3D・VR) のメタデータが、コンテナと映像の中の両方にある動画 (3D 映画の MKV に多い) も、ffmpeg.exe で読めて、プロキシを作れる。
+/// 片方だけのものには、何もしない
+#[test]
+fn stereo_marks_in_two_places() {
+    use lemonteavideo_core::testsupport::encoder_here;
+    use lemonteavideo_media::proxy::{Backend, Created, ProxySettings, create_on};
+    let d = Dir::new("stereo");
+    let ff = builder::find_ffmpeg();
+    let src = "-f lavfi -i testsrc2=s=320x160:r=10:d=1 -pix_fmt yuv420p -c:v";
+    let boxed = |p: &Path, name: &str| d.make(&format!("-framerate 10 -i {} -c copy -metadata:s:v:0 stereo_mode=left_right", p.display()), name);
+    // 読めたコマの数と、エラー
+    let read = |p: &Path, own: Option<&str>| {
+        let o = std::process::Command::new(&ff).args(["-v", "error"]).args(own.iter().flat_map(|f| ["-bsf:0", f])).arg("-i").arg(p).args(["-fps_mode", "passthrough", "-f", "framecrc", "-"]).output().unwrap();
+        (String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).count(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let mut both = Vec::new();
+    for (codec, ext, hevc, filter) in [("libopenh264", "h264", false, "filter_units=remove_types=6"), ("libkvazaar", "hevc", true, "filter_units=remove_types=39-40")] {
+        // コンテナのない形で作る。B フレームがあると、コンテナに入れるときに時刻が決まらない
+        let codec = encoder_here(codec);
+        let own = if codec == "libkvazaar" { "-kvazaar-params gop=0" } else { "-bf 0" };
+        let raw = d.make(&format!("{src} {codec} {own}"), &format!("a.{ext}"));
+        let inside = d.0.join(format!("inside.{ext}"));
+        std::fs::write(&inside, with_stereo_sei(&std::fs::read(&raw).unwrap(), hevc)).unwrap();
+        // コンテナだけ・映像の中だけ
+        for (p, stereo) in [(boxed(&raw, &format!("box_{ext}.mkv")), true), (d.make(&format!("-framerate 10 -i {} -c copy", inside.display()), &format!("in_{ext}.mp4")), false)] {
+            let f = probe::picture_flags(&p, 0).unwrap();
+            assert_eq!((f.stereo, f.stereo_twice, read(&p, None)), (stereo, None, (10, String::new())), "{}", p.display());
+        }
+        both.push((boxed(&inside, &format!("both_{ext}.mkv")), filter));
+    }
+    // MPEG-2 のエンコーダーは、コンテナのものを映像の中にも書く
+    let p = d.0.join("box_h264.mkv");
+    both.push((d.make(&format!("-i {} -c:v mpeg2video -q:v 3", p.display()), "both_mpeg2.mkv"), "filter_units=remove_types=178"));
+    for (p, filter) in both {
+        let f = probe::picture_flags(&p, 0).unwrap();
+        assert_eq!((f.stereo, f.stereo_twice), (true, Some(filter)), "{}", p.display());
+        println!("{}: そのまま読むと {:?}", p.display(), read(&p, None));
+        assert_eq!(read(&p, Some(filter)), (10, String::new()), "{}", p.display());
+        for b in [Backend::Cpu, Backend::Nvenc { gpu: 0, steps: 0 }] {
+            let r = create_on(&ff, &p, &ProxySettings::default(), true, &b, &Default::default(), &mut |_| {}).unwrap();
+            let Created::Made(px) = r else { panic!("{r:?}") };
+            assert_eq!(probe::packet_sizes(&px, 0).unwrap().len(), 10, "{b:?}");
+        }
     }
 }

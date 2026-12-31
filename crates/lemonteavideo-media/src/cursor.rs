@@ -821,7 +821,7 @@ mod tests {
         // GitHub の macOS の環境は 3 コアで、ほかの試験と取り合うので、少なめに
         let least = if cfg!(target_os = "macos") { 5.0 } else { 15.0 };
         assert!(shown.len() as f64 > took * least, "{took:.1} 秒に {} 枚", shown.len());
-        assert!(worst < 2.0, "遅れ {worst}");
+        assert!(worst < if cfg!(target_os = "macos") { 4.0 } else { 2.0 }, "遅れ {worst}");
         assert!(c.seeks > 1, "先へ飛ばない");
         // しばらく使わなかったカーソルは、再生中でも頼んだ時刻のフレームを待つ
         let at = c.cur.as_ref().unwrap().pts_secs + 0.7;

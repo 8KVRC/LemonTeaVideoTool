@@ -770,7 +770,8 @@ mod tests {
             ("frame.mp4", format!("{} -vf pad=1280:720:160:90 {h264}", picture(960, 540)), bars(160, 160, 90, 90)),
             // 下だけ (タスクバーの分が黒くなったゲームの録画)
             ("taskbar.mp4", format!("{} -vf pad=1280:720:0:0 {h264}", picture(1280, 688)), bars(0, 0, 0, 32)),
-            ("blue.mp4", format!("{} -vf pad=1280:720:0:92:color=0x203080 {h264}", picture(1280, 536)), bars(0, 0, 92, 92)),
+            // (黒でない帯は、境目のはっきりしたコマが半分は要るので、にじまない画質で)
+            ("blue.mp4", format!("{} -vf pad=1280:720:0:92:color=0x203080 {}", picture(1280, 536), h264.replace("2M", "8M")), bars(0, 0, 92, 92)),
             // キーフレームが頭の 1 つだけ・画質の低いもの
             ("one_key.avi", format!("{} -vf pad=640:360:0:46 -t 8 -c:v mpeg4 -b:v 500k -g 1000 -pix_fmt yuv420p", picture(640, 268)), bars(0, 0, 46, 46)),
             ("deep.mkv", format!("{} -vf pad=640:360:80:0 -t 3 -c:v ffv1 -g 15 -pix_fmt yuv422p10le", picture(480, 360)), bars(80, 80, 0, 0)),

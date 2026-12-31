@@ -115,8 +115,14 @@ pub fn start() {
         }
     });
     for n in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-        // SAFETY: on_signal は、合図を受ける形の関数
-        unsafe { libc::signal(n, on_signal as *const () as libc::sighandler_t) };
+        // SAFETY: 今の受け方を読んで、替えるだけ。on_signal は、合図を受ける形の関数
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            // 起動した側が「無視する」と決めたもの (nohup など) は、そのままにする
+            if libc::sigaction(n, std::ptr::null(), &mut now) != 0 || now.sa_sigaction != libc::SIG_IGN {
+                libc::signal(n, on_signal as *const () as libc::sighandler_t);
+            }
+        }
     }
 }
 

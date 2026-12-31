@@ -622,7 +622,7 @@ mod tests {
         // 動画が、まだ素材になければ、作るものがない
         assert_eq!(run(&mut e, &s), Plan { lost: vec!["a.mp4".into()], ..Default::default() });
         assert_eq!(needs(&s, &e.project, "m7"), ["a.mp4"]);
-        e.project.media.push(media("m8", "A.MP4", film(1280, 720)));
+        e.project.media.push(media("m8", if core::io::CASELESS { "A.MP4" } else { "a.mp4" }, film(1280, 720)));
         assert!(needs(&s, &e.project, "m7").is_empty());
         let p = run(&mut e, &s);
         assert_eq!((p.commands.len(), p.again, p.lost.len(), p.locked), (1, false, 0, 0));

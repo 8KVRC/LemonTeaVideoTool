@@ -147,8 +147,10 @@ mod imp {
         let _ = tx.send((std::thread::current().id(), 0));
         loop {
             work();
-            crate::live::urgent();
-            crate::live::tick();
+            let _ = std::panic::catch_unwind(|| {
+                crate::live::urgent();
+                crate::live::tick();
+            });
             let g = BELL.0.lock().unwrap();
             let mut g = BELL.1.wait_timeout_while(g, Duration::from_millis(TICK as u64), |rung| !*rung).unwrap().0;
             *g = false;

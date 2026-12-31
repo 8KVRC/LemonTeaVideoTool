@@ -94,6 +94,7 @@ fn main() -> eframe::Result<()> {
             "--render" => {
                 let (Some(song), Some(out)) = (args.next(), args.next()) else { std::process::exit(2) };
                 let code = headless::render(Path::new(&song), Path::new(&out));
+                lemonteavideo_media::child::end_all();
                 lemonteavideo_plugin::live::quit(code, std::time::Duration::from_secs(10));
                 std::process::exit(code);
             }
@@ -140,6 +141,7 @@ fn main() -> eframe::Result<()> {
         }),
     );
     // プラグインを使っていれば、片付けてから、その場で終わる
+    lemonteavideo_media::child::end_all();
     lemonteavideo_plugin::live::quit(r.is_err() as i32, std::time::Duration::from_secs(5));
     r
 }

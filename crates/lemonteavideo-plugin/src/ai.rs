@@ -307,19 +307,21 @@ const DLL_HEADS: &[&[u8]] = if cfg!(windows) {
 
 /// DLL を `dir` に写す。前の DLL が使われていて上書きできなければ、別の名前で置く（前のものはあとで消す）
 fn place_binary(src: &Path, dir: &Path, name: &str) -> Result<String, String> {
-    let main = format!("{name}.ltvplugin");
-    let mut file = main.clone();
+    let is_dll = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvplugin"));
+    let mut file = format!("{name}.ltvplugin");
     let target = dir.join(&file);
-    // Windows のほかでは、使われているものにも上書きできてしまい、使っている側が落ちる。前のものがあれば、いつも別の名前にする
-    if !same_dir(src, &target) && (cfg!(not(windows)) && target.exists() || std::fs::copy(src, &target).is_err()) {
-        file = format!("{name}-{}.ltvplugin", now());
+    // Windows のほかでは、使われているものにも上書きできてしまい、使っている側が落ちる。一度使った名前に戻しても、読み込んだことのある
+    // アプリでは前の中身が動く。なので、置くのが 2 回目からなら、いつも新しい名前にする
+    let again = || cfg!(not(windows)) && (crate::dll::Library::loaded(&target) || std::fs::read_dir(dir).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| is_dll(&e.path())))));
+    if !same_dir(src, &target) && (again() || std::fs::copy(src, &target).is_err()) {
+        file = (now()..).map(|t| format!("{name}-{t}.ltvplugin")).find(|f| cfg!(windows) || !dir.join(f).exists()).unwrap();
         std::fs::copy(src, dir.join(&file)).map_err(|e| format!("{}: {e}", src.display()))?;
     }
     // 使わなくなった DLL は消してみる (読み込まれているものは消せないので、そのまま)
     if let Ok(rd) = std::fs::read_dir(dir) {
         for p in rd.flatten().map(|e| e.path()) {
             let n = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            if n != file && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ltvplugin")) {
+            if n != file && is_dll(&p) {
                 let _ = std::fs::remove_file(&p);
             }
         }

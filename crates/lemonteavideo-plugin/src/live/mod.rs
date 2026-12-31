@@ -656,7 +656,13 @@ pub fn quit(code: i32, wait: Duration) {
         let _ = std::io::stdout().flush();
         TerminateProcess(GetCurrentProcess(), code as u32);
     }
-    std::process::exit(code)
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: 後始末（atexit に登録されたもの。DLL のものも）を動かさずに、自分のプロセスを終えるだけ
+        unsafe { libc::_exit(code) }
+    }
 }
 
 /// 使う側の持つ手。最後の手を放すと、メインのスレッドで片付ける

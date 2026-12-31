@@ -114,7 +114,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 
 | 機能 | Linux | macOS | 触る所と、足すもの |
 |---|---|---|---|
-| 組み立て・試験・画面が開く | ○ | ○ | `.github/workflows/unix.yml`。どちらも 1,900 を超える試験が通る。5 つのアプリの画面の写真は、実行のページの Artifacts にある |
+| 組み立て・試験・画面が開く | ○ | ○ | `.github/workflows/unix.yml`。どちらも 1,900 を超える試験が通る。起動の画面と、動画編集・音声編集・変換・高速編集の画面の写真は、実行のページの Artifacts にある |
 | 動画の読み込み・CPU のデコード・CPU の書き出し | ○ | ○ | 共通の実装 (FFmpeg) |
 | GPU での合成・プレビュー | ○ | ○ | 共通の実装 (wgpu)。Linux は Vulkan (CI では、CPU で動く Mesa の lavapipe)、macOS は Metal (CI では、仮想の GPU)。CPU の合成と同じ絵になることを、50 あまりの試験で見ている |
 | 音声の出力 (共有モード) | △ | △ | `playback/src/output.rs`。cpal で鳴らす作りは共通だが、**実際の機器で鳴るかは確かめていない** (GitHub の環境には機器がない)。Linux は今 ALSA で、同じ機器がいくつもの名前で一覧に並ぶ。PipeWire にするなら cpal の機能 `pipewire`。方式の名前の「WASAPI 共有モード」などの文も、OS に合わせて変える |
@@ -136,7 +136,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit`、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
 | ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |
-| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
+| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換と高速編集は、作業を中止して、途中のファイルを片付けてから終わる。動画編集の書き出しの途中では、仮の名前 (`~` で始まる) のファイルが残る。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
 | 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
 | 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
@@ -162,7 +162,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | WMV・VC-1 の書き出し | ― | ― | `media/src/wmv_encoder/`。OS のエンコーダーを使うので Windows だけ。画面には出ない |
 | 排他モード (ビットパーフェクト) | × | × | `playback/src/output.rs` の `mod exclusive`。Linux は ALSA の `hw:`、macOS は CoreAudio の hog mode |
 | VapourSynth のスクリプト | × | × | `media/src/vapoursynth.rs` の `find_vspipe` (PATH からは探す) |
-| ベンチマークの、PC の情報 | × | × | `bench/src/pc.rs`。点の付け方は変えない |
+| ベンチマーク | × | × | 組み立てられるだけで、開くかは確かめていない。PC の情報の読み取りは `bench/src/pc.rs`。点の付け方は変えない |
 
 ## 大きなものの進め方
 

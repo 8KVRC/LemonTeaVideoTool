@@ -29,6 +29,11 @@ impl Library {
         Ok(l)
     }
 
+    /// `path` を、このプロセスで読み込んだことがあるか（ファイルを替えても、前の中身のまま動く）
+    pub fn loaded(path: &Path) -> bool {
+        LOADED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path))
+    }
+
     /// OS の持っている番号（Linux の VST3 の初期化に渡す）
     #[cfg(target_os = "linux")]
     pub fn handle(&self) -> *mut c_void {

@@ -43,6 +43,9 @@ pub struct Picture {
     pub full_range: bool,
     /// 入れ物に切り抜きのメタデータがある
     pub crop_mark: bool,
+    /// 立体 (3D・VR) のメタデータがある・それが映像の中にもあるときに掛けるフィルター (`PictureFlags::stereo_twice`)
+    pub stereo: bool,
+    pub stereo_twice: Option<&'static str>,
     /// インターレースか・画素の縦横比
     pub scan: Detection,
     /// 映像に焼き付いた帯 (回す前の向き)。調べるのに少しかかるので、`look` では調べず、あとで `bands` で調べて入れる
@@ -89,6 +92,25 @@ impl Picture {
     /// 画素が RGB か
     pub fn rgb(&self) -> bool {
         lemonteavideo_media::probe::is_rgb(&self.pix_fmt)
+    }
+
+    /// ffmpeg.exe に渡す、入力の前に置く引数
+    pub fn input_args(&self) -> Vec<String> {
+        let mut a = vec![];
+        // 切り抜きの印のとおりに切り抜かせない (大きさ・位置は、切り抜く前の絵で決める)
+        if self.crop_mark {
+            a.extend(["-apply_cropping", "codec"].map(String::from));
+        }
+        if let Some(f) = self.stereo_twice {
+            a.extend([format!("-bsf:{}", self.stream), f.to_string()]);
+        }
+        a
+    }
+
+    /// `encoder` で作って `ext` のファイルに書くとき、立体のメタデータをコマから外すか。映像の中とコンテナの 2 か所に書くと、できたファイルを
+    /// ffmpeg で読めなくなる。コンテナに書かれない形式では、映像の中のものだけが頼りなので残す (VR なら、いつもコンテナに書く)
+    pub fn drops_stereo(&self, encoder: &str, ext: &str) -> bool {
+        self.stereo && lemonteavideo_media::probe::writes_stereo(encoder) && (self.vr.is_vr() || matches!(ext, "mkv" | "webm" | "mov"))
     }
 
     /// 8 ビットの 4:2:0 か (いちばん広く再生できる)
@@ -152,6 +174,8 @@ pub fn look(path: &Path) -> Result<Look, String> {
             mirror: flags.mirror,
             full_range: flags.full_range,
             crop_mark: flags.crop,
+            stereo: flags.stereo,
+            stereo_twice: flags.stereo_twice,
             scan: scan.unwrap_or_default(),
             letterbox: None,
             // VR の動画の、絵のない所 (180 度の外など) を帯とみなして削ると、向きの決まりが崩れる

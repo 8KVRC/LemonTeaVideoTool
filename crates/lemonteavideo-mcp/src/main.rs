@@ -59,6 +59,7 @@ fn main() {
     }
     // 音声編集の外部のプラグインを使っていれば、片付けてから終える（DLL の後始末で落ちるものがある）
     drop(server);
+    lemonteavideo_media::child::end_all();
     lemonteavideo_plugin::live::quit(0, std::time::Duration::from_secs(5));
 }
 

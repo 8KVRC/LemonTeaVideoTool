@@ -256,10 +256,9 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = abs.parent() {
         each_path(&mut s, &mut |p, rel, _| {
-            // 見つからないもの（素材のない PC で開いているなど）は、前の相対パスを残す
-            if Path::new(p.as_str()).exists() {
-                *rel = lemonteavideo_core::io::relative_path(dir, Path::new(p.as_str())).map(|r| r.to_string_lossy().replace('\\', "/"));
-            }
+            // 開いたときに見つからなかったもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）
+            let at = rel.take().map_or_else(|| PathBuf::from(p.as_str()), |r| dir.join(r));
+            *rel = lemonteavideo_core::io::relative_path(dir, &at).map(|r| r.to_string_lossy().replace('\\', "/"));
         });
     }
     write_atomic(path, to_string(&s).as_bytes()).map_err(|e| tf!("{} に保存できません: {e}", path.display()))
@@ -296,20 +295,24 @@ fn each_path(s: &mut Song, f: OnPath) {
     }
 }
 
-fn resolve(path: &mut String, rel: &Option<String>, home: &mut Option<String>, dir: &Path) {
+/// 開いた曲の、ファイルの場所を決める。相対パスは、保存のたびに今の場所から数えるので、見つかれば持たない。
+/// 見つからなければ、あるはずの場所を絶対パスで持つ（どのフォルダに保存し直しても、正しく数えられるように）
+fn resolve(path: &mut String, rel: &mut Option<String>, home: &mut Option<String>, dir: &Path) {
+    let near = rel.take().map(|r| lemonteavideo_core::io::joined(dir, &r));
     // 元の場所 → 保存したときの場所 → 曲のファイルからの相対
     if let Some(h) = home.clone().filter(|h| Path::new(h).exists()) {
         *path = h;
         *home = None;
-        return;
-    }
-    if Path::new(path.as_str()).exists() {
-        return;
-    }
-    let near: Option<PathBuf> = rel.as_ref().map(|r| dir.join(r)).filter(|p| p.exists());
-    if let Some(p) = near {
-        let old = std::mem::replace(path, std::path::absolute(&p).unwrap_or(p).to_string_lossy().into_owned());
-        home.get_or_insert(old);
+    } else if !Path::new(path.as_str()).exists()
+        && let Some(p) = near
+    {
+        let at = p.to_string_lossy().into_owned();
+        if p.exists() {
+            let old = std::mem::replace(path, at);
+            home.get_or_insert(old);
+        } else {
+            *rel = Some(at);
+        }
     }
 }
 
@@ -351,11 +354,10 @@ mod tests {
         save(e.song(), &f).unwrap();
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(text.lines().any(|l| l.trim().starts_with("[2,960,900,61,100]")), "音符は 1 行に 1 つ\n{}", text.lines().take(60).collect::<Vec<_>>().join("\n"));
-        let back = load(&f).unwrap();
-        let mut want = e.song().as_ref().clone();
-        Arc::make_mut(&mut want.media[0]).relative_path = Some("素材/歌.wav".into());
-        want.cover.as_mut().unwrap().relative_path = Some("素材/表紙.png".into());
-        assert_eq!(back, want);
+        let want = e.song().as_ref().clone();
+        assert_eq!(load(&f).unwrap(), want);
+        let raw = from_str(&text).unwrap();
+        assert_eq!((raw.media[0].relative_path.as_deref(), raw.cover.unwrap().relative_path.as_deref()), (Some("素材/歌.wav"), Some("素材/表紙.png")));
         // 別の PC: フォルダごと写して、元の場所がない
         std::fs::copy(&f, b.join("曲.ltvsong")).unwrap();
         std::fs::rename(&wav, b.join("素材").join("歌.wav")).unwrap();
@@ -368,15 +370,70 @@ mod tests {
         std::fs::copy(b.join("曲.ltvsong"), &f).unwrap();
         let home = load(&f).unwrap();
         assert_eq!((home.media[0].path.as_str(), home.media[0].home_path.as_deref()), (want.media[0].path.as_str(), None));
-        // 曲のファイルだけを持っていって、素材のない所で保存しても、素材への相対の場所は変わらない
-        let alone = d.join("曲だけ");
-        std::fs::create_dir_all(&alone).unwrap();
-        let s = Song { media: vec![Arc::new(Media { path: d.join("もうない").join("歌.wav").to_string_lossy().into(), relative_path: Some("素材/歌.wav".into()), ..(*want.media[0]).clone() })], ..Default::default() };
-        save(&s, &alone.join("曲.ltvsong")).unwrap();
-        assert_eq!(load(&alone.join("曲.ltvsong")).unwrap().media[0].relative_path.as_deref(), Some("素材/歌.wav"));
         // 違うファイル・新しい版
         assert!(from_str("{}").is_err() && from_str("x").is_err());
         assert!(from_str(&text.replace("\"schema_version\": 1", "\"schema_version\": 99")).unwrap_err().contains("新しい版"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 素材が見つからない間に保存しても、曲のファイルから見た素材の場所の記録は、消えず、ずれない
+    #[test]
+    fn missing_files_keep_where_they_should_be() {
+        let d = std::env::temp_dir().join(format!("ltv-song-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let at = |dir: &str| {
+            let p = d.join(dir);
+            std::fs::create_dir_all(&p).unwrap();
+            p.join("曲.ltvsong")
+        };
+        let rel = |f: &Path| from_str(&std::fs::read_to_string(f).unwrap()).unwrap().media[0].relative_path.clone().unwrap_or_default();
+        let (a, wav) = (at("元"), d.join("元").join("素材").join("歌.wav"));
+        let put = || {
+            std::fs::create_dir_all(wav.parent().unwrap()).unwrap();
+            std::fs::write(&wav, "x").unwrap();
+        };
+        let gone = || std::fs::remove_file(&wav).unwrap();
+        put();
+        let new = Song { media: vec![Arc::new(Media { id: "m1".into(), path: wav.to_string_lossy().into_owned(), ..Default::default() })], ..Default::default() };
+        // この起動で足したもの: 見えなくなってから、もう 1 回保存しても
+        save(&new, &a).unwrap();
+        gone();
+        save(&new, &a).unwrap();
+        assert_eq!(rel(&a), "素材/歌.wav");
+        // 開いたあとで見えなくなって、別のフォルダに 2 回保存しても
+        put();
+        let s = load(&a).unwrap();
+        gone();
+        let b = at("新しい版");
+        for _ in 0..2 {
+            save(&s, &b).unwrap();
+            assert_eq!(rel(&b), "../元/素材/歌.wav");
+        }
+        // 曲のファイルだけを、素材のない所へ持っていって保存しても。そこから、さらに別のフォルダに保存しても
+        let (c, e) = (at("曲だけ"), at("曲だけ/中"));
+        std::fs::copy(&a, &c).unwrap();
+        let s = load(&c).unwrap();
+        for _ in 0..2 {
+            save(&s, &e).unwrap();
+            save(&s, &c).unwrap();
+            assert_eq!((rel(&c).as_str(), rel(&e).as_str()), ("素材/歌.wav", "../素材/歌.wav"));
+        }
+        assert_eq!(missing(&s), [wav.to_string_lossy()]);
+        // 自動保存（別のフォルダに書いたもの）から、素材が見えないまま戻して、元の所に保存しても
+        let auto = at("自動保存");
+        for s in [&s, &new] {
+            save(s, &auto).unwrap();
+            let to = if std::ptr::eq(s, &new) { &a } else { &c };
+            save(&load(&auto).unwrap(), to).unwrap();
+            assert_eq!(rel(to), "素材/歌.wav");
+        }
+        // あとから、記録の場所に素材を置けば見つかる
+        std::fs::create_dir_all(c.with_file_name("素材")).unwrap();
+        std::fs::write(c.with_file_name("素材").join("歌.wav"), "x").unwrap();
+        for f in [&c, &e] {
+            let s = load(f).unwrap();
+            assert!(missing(&s).is_empty() && s.media[0].path.contains("曲だけ") && s.media[0].home_path.as_deref() == Some(&*wav.to_string_lossy()), "{:?}", s.media[0]);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -37,7 +37,9 @@ fn system_dirs() -> Vec<(Format, PathBuf)> {
 #[cfg(not(windows))]
 fn system_dirs() -> Vec<(Format, PathBuf)> {
     let mac = cfg!(target_os = "macos");
-    let mut v: Vec<(Format, PathBuf)> = std::env::var_os("OFX_PLUGIN_PATH").iter().flat_map(std::env::split_paths).map(|d| (Format::Ofx, d)).collect();
+    // OpenFX の決まりでは、macOS は「;」で区切る（「:」で書かれることもある）
+    let own = std::env::var_os("OFX_PLUGIN_PATH").map(|p| if mac { p.to_string_lossy().replace(';', ":").into() } else { p });
+    let mut v: Vec<(Format, PathBuf)> = own.iter().flat_map(std::env::split_paths).filter(|d| !d.as_os_str().is_empty()).map(|d| (Format::Ofx, d)).collect();
     v.push((Format::Ofx, PathBuf::from(if mac { "/Library/OFX/Plugins" } else { "/usr/OFX/Plugins" })));
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for (format, up, low) in [(Format::Vst3, "VST3", "vst3"), (Format::Clap, "CLAP", "clap")] {

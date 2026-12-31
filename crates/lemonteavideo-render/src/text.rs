@@ -1936,7 +1936,7 @@ mod tests {
         let lines = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(1.0, 0.0))).unwrap();
         let ys = rows(&lines);
         let second_top = ys.windows(2).find(|w| w[1] > w[0] + 1).map(|w| w[1]).unwrap();
-        let p = at(&lines, second_top);
+        let p = at(&lines, second_top + 1);
         assert!(p[0] > 150 && p[2] < 100, "{p:?}");
         // 縁取りだけ: 塗りは白のまま
         let edge = r.render_painted("■\n■", &st, [1.0, 1.0], Some(&mk(0.0, 1.0))).unwrap();

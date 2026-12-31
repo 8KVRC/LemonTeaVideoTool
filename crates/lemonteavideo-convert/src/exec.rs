@@ -991,6 +991,10 @@ mod tests {
         let at = |e: &str| VIDEO_FORMATS.iter().position(|f| f.ext == e).unwrap();
         let remux = |e: &str, audio| Want { purpose: Purpose::Remux, container: at(e), audio, ..Default::default() };
         let make = |e: &str, video| Want { purpose: Purpose::Custom, keep: false, custom: Custom { container: at(e), video, audio: AudioMode::Convert(AudioFormat::Aac), ..Want::default().custom }, ..Default::default() };
+        // 立体のメタデータが、映像の中にもあるもの (ffmpeg に任せて作ると、そうなる。そのままでは ffmpeg で読めない)
+        let twice = dir.join("twice.mkv");
+        assert!(quiet(&ff).args(["-v", "error", "-y", "-i"]).arg(&marked).args(["-c:v", "mpeg2video", "-q:v", "3", "-c:a", "copy"]).arg(&twice).status().unwrap().success());
+        assert!(look(&twice).unwrap().video.unwrap().stereo_twice.is_some());
         let wants = [
             remux("mp4", AudioMode::Convert(AudioFormat::Aac)),
             remux("mov", AudioMode::Keep),
@@ -1000,9 +1004,15 @@ mod tests {
             Want { purpose: Purpose::Site, ..Default::default() },
             make("mkv", VideoMode::Make(Codec::Hevc)),
             make("mov", VideoMode::Raw("prores_ks")),
+            make("mkv", VideoMode::Make(Codec::H262)),
+            make("mkv", VideoMode::Raw("mpeg2video")),
         ];
         for (i, w) in wants.into_iter().enumerate() {
-            for (src, now) in [(&plain, Vr::Flat), (&marked, Vr::HalfLeftRight)] {
+            for (src, now) in [(&plain, Vr::Flat), (&marked, Vr::HalfLeftRight), (&twice, Vr::HalfLeftRight)] {
+                // MPEG-2 は、写せないコンテナがある
+                if src == &twice && w.purpose == Purpose::Remux {
+                    continue;
+                }
                 for vr in [None, Some(Vr::Full), Some(Vr::Flat)] {
                     let l = look(src).unwrap();
                     assert_eq!(l.video.as_ref().unwrap().vr, now);
@@ -1181,7 +1191,7 @@ mod tests {
             (VideoMode::Raw("libopenh264"), Some("-b:v 500k"), false),
         ]
         .into_iter()
-        .filter(|(m, ..)| !matches!(m, VideoMode::Raw(e) if !lemonteavideo_core::testsupport::has_codec(e)))
+        .filter(|(m, ..)| !matches!(m, VideoMode::Raw(e) if !lemonteavideo_core::testsupport::codec_or_skip(e)))
         {
             let go = |multipass: bool| {
                 let w = Want { multipass, ..custom(video, args) };
@@ -1422,8 +1432,8 @@ mod tests {
             let (mut shown, t) = (Vec::new(), std::time::Instant::now());
             let r = match make(&ff, None, &p(name), &out, m, &AtomicBool::new(false), &mut |x| shown.push(x)) {
                 Ok(r) => r,
-                // 同梱のものにはどのエンコーダーもある。Homebrew の ffmpeg にないもの (H.266/VVC など) は飛ばす
-                Err(e) if cfg!(target_os = "macos") && (e.contains("エンコーダーがありません") || e.contains("Unknown encoder")) => return lemonteavideo_core::testsupport::skip_optional(&what),
+                // Homebrew の ffmpeg には、H.266/VVC のエンコーダーがない
+                Err(_) if codec == Codec::Vvc && !lemonteavideo_core::testsupport::codec_or_skip("libvvenc") => return,
                 Err(e) => panic!("{what}: {e}"),
             };
             let took = t.elapsed().as_secs_f64();
@@ -1623,7 +1633,7 @@ mod tests {
         ];
         let list: Vec<PathBuf> = match &real {
             Some(r) => vec![r.clone()],
-            None => made.iter().filter(|(name, _)| *name != "vvc.mkv" || lemonteavideo_core::testsupport::has_codec("libvvenc")).map(|(name, a)| {
+            None => made.iter().filter(|(name, _)| *name != "vvc.mkv" || lemonteavideo_core::testsupport::codec_or_skip("libvvenc")).map(|(name, a)| {
                 let (src, mut args) = (dir.join(name), v(&format!("-v error -y {a}")));
                 args.push(src.to_string_lossy().into_owned());
                 assert!(quiet(&ff).args(&args).status().unwrap().success(), "{name}");

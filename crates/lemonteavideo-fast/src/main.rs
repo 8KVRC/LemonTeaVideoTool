@@ -1810,6 +1810,13 @@ impl eframe::App for App {
         lemonteavideo_ui::save_window(storage);
     }
 
+    fn on_exit(&mut self) {
+        if let Some(j) = self.export.as_ref().filter(|_| !self.close.closing()) {
+            j.cancel.store(true, Ordering::Relaxed);
+            lemonteavideo_ui::close_guard::settle(|| j.progress.lock().unwrap().result.is_some());
+        }
+    }
+
     /// 最小化していても呼ばれる
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_export();

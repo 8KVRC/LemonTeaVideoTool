@@ -571,8 +571,10 @@ mod tests {
         assert!(sync_project(&p));
         assert!(generation() > g1);
         assert!(!sync_project(&p));
-        assert_eq!(lookup(Path::new("c:\\x\\a.mov")).map(|f| f.deinterlace), Some(Deinterlace::Bob));
+        // 区切りの違い（と、大文字と小文字を区別しない OS では、その違い）があっても、同じ素材
+        let same = Path::new(if lemonteavideo_core::io::CASELESS { "c:\\x\\a.mov" } else { "C:\\x\\A.mov" });
+        assert_eq!(lookup(same).map(|f| f.deinterlace), Some(Deinterlace::Bob));
         sync_project(&Project::new("t", Default::default()));
-        assert_eq!(lookup(Path::new("c:\\x\\a.mov")), None);
+        assert_eq!(lookup(same), None);
     }
 }

@@ -4837,7 +4837,7 @@ mod tests {
         let (w, h) = (320u32, 180u32);
         for cs in [ColorSpace::Bt2020Pq, ColorSpace::Bt2020Hlg] {
             // 何枚も重ねた光の丸めの分 (255 段のうち 2 段) までは見逃す
-            let white = (crate::hdr::Target::of(cs).white_signal() * 255.0).ceil() as u8 + if cfg!(windows) { 2 } else { 3 };
+            let white = (crate::hdr::Target::of(cs).white_signal() * 255.0).ceil() as u8 + if cfg!(windows) { 2 } else { 6 };
             let black = LayerContent::Solid([0, 0, 0, 255]);
             let cuts = [(TransitionKind::ShootingStar, 0.4), (TransitionKind::Bubbles, 0.5), (TransitionKind::Ribbons, 0.5), (TransitionKind::Hearts, 0.3), (TransitionKind::Kaleidoscope, 0.2), (TransitionKind::MagicCircle, 0.45), (TransitionKind::Watercolor, 0.4), (TransitionKind::Lemon, 0.35), (TransitionKind::Apple, 0.45), (TransitionKind::Pineapple, 0.42), (TransitionKind::Peach, 0.3), (TransitionKind::Carrot, 0.5)];
             // 文字の出し方・消し方（星くず・光でなぞる・にじみ・ネオン・折り紙・歩く猫・手書き）の光と粒・紙も

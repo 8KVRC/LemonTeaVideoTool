@@ -103,15 +103,31 @@ pub fn ffmpeg_exe() -> Option<PathBuf> {
     }
 }
 
-/// 試験で使う ffmpeg (`LEMONTEAVIDEO_FFMPEG` か `deps/ffmpeg` のもの) に、エンコーダーかデコーダー `name` が入っているか
+/// 試験で使う ffmpeg (`LEMONTEAVIDEO_FFMPEG` か `deps/ffmpeg` のもの) に、エンコーダーかデコーダー `name` が入っているか。
+/// 同梱のものなら、いつも「ある」: 替えたときになくなったら、試験が落ちて気づけるように (macOS の `deps/ffmpeg` は、Homebrew のもの)
 pub fn has_codec(name: &str) -> bool {
-    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
-        let exe = std::env::var_os("LEMONTEAVIDEO_FFMPEG").map(PathBuf::from).unwrap_or_else(|| repo_root().join("deps/ffmpeg/bin").join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
+        let ours = repo_root().join("deps/ffmpeg/bin").join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        let exe = std::env::var_os("LEMONTEAVIDEO_FFMPEG").map_or(ours.clone(), PathBuf::from);
+        let same = |a: &PathBuf, b: &PathBuf| a.canonicalize().ok().is_some_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+        if cfg!(not(target_os = "macos")) && same(&exe, &ours) {
+            return None;
+        }
         let ask = |what: &str| std::process::Command::new(&exe).args(["-hide_banner", what]).stdin(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        ask("-encoders") + &ask("-decoders")
+        Some(ask("-encoders") + &ask("-decoders"))
     });
-    list.split_whitespace().any(|w| w == name)
+    list.as_ref().is_none_or(|l| l.split_whitespace().any(|w| w == name))
+}
+
+/// `has_codec` で、なければ飛ばしたことを残すもの
+#[track_caller]
+pub fn codec_or_skip(name: &str) -> bool {
+    let has = has_codec(name);
+    if !has {
+        skip_optional(name);
+    }
+    has
 }
 
 /// 試験の素材を作るエンコーダー: この ffmpeg に `name` がなければ、同じ形式の別のもの。同梱のもの (LGPL) には OpenH264 と Kvazaar があり、
