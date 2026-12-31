@@ -623,20 +623,30 @@ fn bits(v: &str) -> Option<f64> {
     v[..n].parse::<f64>().ok().map(|x| x * k)
 }
 
-/// 画質で決めた引数 `v` に、上限のビットレートを付ける。画質と上限を一緒に守れないものは、上限の少し下の、平均のビットレートで
-fn with_cap(v: Vec<String>, (max, buf): &(String, Option<String>)) -> Vec<String> {
+/// 画質で決めた引数 `v` に、上限のビットレートを付ける。画質と上限を一緒に守れないものは、上限の少し下（その大きさの映像に十分なビットレートの
+/// 2 倍まで）の、平均のビットレートで
+fn with_cap(v: Vec<String>, (max, buf): &(String, Option<String>), (w, h): (u32, u32)) -> Vec<String> {
     let mut a = v;
+    // 固定 QP では、上限が効かない
+    if let Some(i) = a.windows(2).position(|x| x == ["-rc", "constqp"]).filter(|_| a[1].ends_with("_nvenc"))
+        && let Some(q) = a.iter().position(|x| x == "-qp").and_then(|i| a.get(i + 1)).cloned()
+    {
+        a.splice(i..i + 4, ["-rc", "vbr", "-cq", &q, "-b:v", "0"].map(String::from));
+    }
     match a[1].clone().as_str() {
         "libaom-av1" | "libvpx-vp9" => match a.iter().position(|x| x == "-b:v") {
             Some(i) => a[i + 1].clone_from(max),
             None => a.extend(["-b:v".to_string(), max.clone()]),
         },
         e if e.ends_with("_nvenc") || matches!(e, "libx264" | "libx265" | "libsvtav1") => {
-            a.extend(["-maxrate".to_string(), max.clone()]);
-            a.extend(buf.iter().flat_map(|b| ["-bufsize".to_string(), b.clone()]));
+            // SVT-AV1 は、100 Mbps までしか受け取らない
+            let big = e == "libsvtav1" && bits(max).is_some_and(|b| b > 100e6);
+            a.extend(["-maxrate".to_string(), if big { "100M".into() } else { max.clone() }]);
+            a.extend(buf.iter().filter(|_| !big).flat_map(|b| ["-bufsize".to_string(), b.clone()]));
         }
         e => {
-            let mean = format!("{}k", (bits(max).unwrap_or(0.0) * 0.75 / 1000.0).round().max(1.0));
+            let most = crate::sites::enough_bps(w, h, 60.0) as f64 * 2.0;
+            let mean = format!("{}k", ((bits(max).unwrap_or(0.0) * 0.75).min(most) / 1000.0).round().max(1.0));
             a = rate_args(e, &(mean, Some(max.clone()), buf.clone()));
         }
     }
@@ -1191,8 +1201,8 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
             i += 1;
         } else if sound {
             rest.push(a.into());
-        } else if let (Some(v), "-vf" | "-filter:v" | "-s" | "-s:v" | "-r" | "-r:v" | "-g" | "-g:v" | "-force_key_frames" | "-force_key_frames:v") = (next, a) {
-            own.extend((!on_gpu(v)).then(|| [a.into(), v.clone()]));
+        } else if let (Some(v), "-vf" | "-filter:v" | "-s" | "-s:v" | "-r" | "-r:v" | "-g" | "-g:v" | "-force_key_frames" | "-force_key_frames:v" | "-pix_fmt" | "-pix_fmt:v" | "-tag:v" | "-movflags" | "-metadata" | "-f") = (next, a) {
+            own.extend((!on_gpu(v) && !["cuda", "qsv", "amf", "vulkan", "d3d11", "d3d12"].contains(&v.as_str())).then(|| [a.into(), v.clone()]));
             i += 1;
         }
         i += 1;
@@ -1208,10 +1218,10 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         "vp9" => {}
         _ => cands.push(s(&["-c:v", "libaom-av1", "-cpu-used", "6", "-row-mt", "1", "-crf", &cq.to_string(), "-b:v", "0"])),
     }
-    // CPU のエンコーダーを選んであれば、CPU のものから（GPU を避けたいのかもしれない）。10 ビットを受け取れないものは、あと
+    // CPU のエンコーダーを選んであれば、CPU のものから（GPU を避けたいのかもしれない）。ビット深度・色差が足りないものと、とても遅い libaom は、あと
     let gpu = |e: &str| ["_nvenc", "_amf", "_qsv", "_vulkan", "_vaapi", "_d3d12va", "_mf"].iter().any(|s| e.ends_with(s));
     if !gpu(&enc) {
-        cands.sort_by_key(|v| gpu(&v[1]) || !keeps_depth(ffmpeg, &v[1], pix_fmt));
+        cands.sort_by_key(|v| gpu(&v[1]) || v[1] == "libaom-av1" || !keeps_depth(ffmpeg, &v[1], pix_fmt) || !keeps_chroma(ffmpeg, &v[1], pix_fmt));
     }
     for v in cands {
         if v[1] == enc {
@@ -1219,7 +1229,7 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
         }
         let mut a = match (&rate, &cap) {
             (Some(r), _) => rate_args(&v[1], r),
-            (_, Some(c)) => with_cap(v.clone(), c),
+            (_, Some(c)) => with_cap(v.clone(), c, (w, h)),
             _ => v.clone(),
         };
         // H.264 は、何も言わないと、効率の低いプロファイルになるものがある
@@ -1780,9 +1790,16 @@ mod tests {
         assert_eq!((cap_of(&a("-c:v libaom-av1 -crf 30 -b:v 4M")).unwrap().0, cap_of(&a("-c:v av1_nvenc -cq 30 -b:v 0")), cap_of(&a("-c:v av1_nvenc -b:v 4M -maxrate 5M"))), ("4M".into(), None, None));
         let has = |v: &[String], x: [&str; 2]| v.windows(2).any(|w| w == x);
         for (enc, b) in [("av1_nvenc", Backend::Nvenc), ("libsvtav1", Backend::Cpu), ("libaom-av1", Backend::CpuAom), ("av1_qsv", Backend::Qsv), ("av1_amf", Backend::Amf)] {
-            let v = with_cap(video_args_for("av1", 30, b), &cap);
+            let v = with_cap(video_args_for("av1", 30, b), &cap, (3840, 2160));
             assert!(v[1] == enc && (has(&v, ["-maxrate", "50M"]) || has(&v, ["-b:v", "50M"])) && has(&v, ["-b:v", "37500k"]) == matches!(b, Backend::Qsv | Backend::Amf), "{v:?}");
         }
+        // 固定 QP の H.265 は、上限の効く形に。ゆとりのある上限なら、その大きさに十分なビットレートで。SVT-AV1 の上限は 100M まで
+        let v = with_cap(video_args_for("hevc", 20, Backend::Nvenc), &cap, (3840, 2160));
+        assert!(has(&v, ["-rc", "vbr"]) && has(&v, ["-cq", "20"]) && has(&v, ["-b:v", "0"]) && has(&v, ["-maxrate", "50M"]) && !v.iter().any(|x| x == "-qp"), "{v:?}");
+        let v = with_cap(video_args_for("h264", 21, Backend::Amf), &("60M".into(), None), (1920, 1080));
+        assert!(has(&v, ["-b:v", "24883k"]) && has(&v, ["-maxrate", "60M"]), "{v:?}");
+        let v = with_cap(video_args_for("av1", 24, Backend::Cpu), &("150M".into(), Some("300M".into())), (7680, 4320));
+        assert!(has(&v, ["-maxrate", "100M"]) && has(&v, ["-crf", "24"]) && !v.iter().any(|x| x == "-bufsize"), "{v:?}");
         assert!(has(&rate_args("libsvtav1", &("150M".into(), None, None)), ["-b:v", "100M"]) && has(&rate_args("hevc_nvenc", &("150M".into(), None, None)), ["-b:v", "150M"]));
         // 音声の指定を先に書いても、エンコーダーだけが替わる。CPU を選んであれば、CPU のもので（同梱の ffmpeg には x264・x265 がない）
         let (got, note) = ensure_encoder(&ff, &a("-c:a aac -b:a 192k -ar 48000 -c:v libx264 -crf 20 -preset slow -g 30"), 640, 368, "yuv420p");
@@ -1792,6 +1809,10 @@ mod tests {
         let (got, note) = ensure_encoder(&ff, &a("-an -c:v libx265 -crf 20 -g 15"), 640, 368, "yuv420p");
         if note.is_some() {
             assert!(got[1] == "libkvazaar" && got.iter().any(|x| x.ends_with(",gop=0,period=15")) && got.ends_with(&a("-g 15 -an")), "{got:?}");
+            // 4:4:4 を受け取れないので、GPU があれば GPU で。音声を先に書いても、コンテナの指定は残る
+            let (got, _) = ensure_encoder(&ff, &a("-c:a aac -c:v libx265 -crf 20 -pix_fmt yuv444p -movflags +faststart -f mp4"), 640, 368, "yuv444p");
+            let any = ["hevc_nvenc", "hevc_qsv", "hevc_amf"].iter().any(|e| encoder_works(&ff, &a(&format!("-c:v {e} -pix_fmt yuv444p")), 640, 368, "yuv444p") && keeps_chroma(&ff, e, "yuv444p"));
+            assert!((got[1] != "libkvazaar") == any && got.ends_with(&a("-pix_fmt yuv444p -movflags +faststart -f mp4 -c:a aac")), "{got:?}");
         }
         // CPU の H.265 (Kvazaar) は、8 の倍数の大きさしか受け取れない。自分で書いた大きさも合わせる
         for own in ["-vf scale=1000:562", "-s 1000x562"] {

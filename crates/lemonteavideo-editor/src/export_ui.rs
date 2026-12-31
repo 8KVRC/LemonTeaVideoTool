@@ -457,9 +457,15 @@ impl ExportUi {
         self.preset_ref().is_some_and(|p| p.combo == Some(Combo::Vp9))
     }
 
-    /// 今の形式で使う、映像のエンコーダーの種類
+    /// 今の形式で使う、映像のエンコーダーの種類。選んだものがこの形式で使えなければ、使えるもの（選んだことは変えない。AV1 を GPU で作れない PC で
+    /// web を見たあとも、master などは GPU のまま）
     fn encoder(&self) -> Backend {
-        if self.is_vp9() { self.vp9 } else { self.backend }
+        let chosen = if self.is_vp9() { self.vp9 } else { self.backend };
+        let avail = self.avail.lock().unwrap();
+        match avail.as_ref().and_then(|v| v.get(self.avail_index())).map(|v| v.as_slice()) {
+            Some([first, ..]) if !avail.as_ref().is_some_and(|v| v[self.avail_index()].contains(&chosen)) => *first,
+            _ => chosen,
+        }
     }
 
     fn set_encoder(&mut self, b: Backend) {
@@ -625,12 +631,12 @@ impl ExportUi {
         }
     }
 
-    /// 映像のエンコーダーを名前（libaom-av1 など）で選ぶ（自己テストの画面の確認用。今のプリセットで選べなければ変えない）
     /// 自己テスト用: 書き出しのフレームレート（"30"・"30000/1001"。タイムラインより高い値は画面で戻る）
     pub fn select_fps(&mut self, fps: &str) {
         self.frame_rate = fps.parse().ok();
     }
 
+    /// 映像のエンコーダーを名前（libaom-av1 など）で選ぶ（自己テストの画面の確認用。今のプリセットで選べなければ変えない）
     pub fn select_encoder(&mut self, enc: &str) {
         let Some(p) = self.preset_ref() else {
             self.select_custom(&format!(",{enc},"));
@@ -997,16 +1003,6 @@ impl ExportUi {
                 self.cf.ext = m.ext().to_string();
                 if self.is_custom() {
                     self.set_output_extension();
-                }
-            }
-        }
-        // 選んでいるエンコーダーが使えなければ、使えるものに切り替える（音声だけの形式では映像のエンコーダーを使わないので変えない。
-        // legacy の AVI・MPG は、いつも CPU で作る）
-        let on_cpu = self.preset_ref().and_then(presets::old_combo).is_some();
-        if let Some(av) = avail.as_ref().filter(|_| !self.is_custom() && !self.audio_only() && !on_cpu) {
-            if !av.contains(&self.encoder()) {
-                if let Some(b) = av.first() {
-                    self.set_encoder(*b);
                 }
             }
         }
@@ -1471,7 +1467,7 @@ impl ExportUi {
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new(RichText::new(tr!("詳細")).strong()).id_salt("export-detail").default_open(false).show(ui, |ui| {
                             egui::Grid::new("export-detail").num_columns(2).min_col_width(LABEL_W).spacing([12.0, 8.0]).show(ui, |ui| {
-                        if self.preset_ref().is_some_and(|p| p.split_encode) && self.own_master().is_none() && self.backend == Backend::Nvenc && !audio_only {
+                        if self.preset_ref().is_some_and(|p| p.split_encode) && self.own_master().is_none() && self.encoder() == Backend::Nvenc && !audio_only {
                             ui.label(tr!("分割エンコード"));
                             // GPU の NVENC の数を確かめてから、使える分割の数だけ出す (足りない数を指定してもドライバーが黙って減らすため)
                             let nv = self.nvenc.lock().unwrap().clone();
@@ -2916,6 +2912,27 @@ mod tests {
         u.preset = at("master");
         u.format_changed(prev);
         assert_eq!(u.size, Size::P360);
+    }
+
+    /// AV1 を GPU で作れない PC で web を見ても、ほかの形式で選んだエンコーダーは変わらない
+    #[test]
+    fn looking_at_web_does_not_change_the_other_formats() {
+        let mut u = ExportUi { backend: Backend::Nvenc, ..Default::default() };
+        let list = PRESETS.iter().map(|p| if p.id == "web" { vec![Backend::Cpu, Backend::CpuAom] } else { vec![Backend::Nvenc, Backend::Cpu] }).chain([vec![Backend::Cpu]]).collect();
+        *u.avail.lock().unwrap() = Some(list);
+        let video = |u: &ExportUi| u.setting_args(true).iter().skip_while(|a| *a != "-c:v").nth(1).cloned().unwrap();
+        u.select_preset("web");
+        assert_eq!((u.encoder(), video(&u).as_str()), (Backend::Cpu, "libsvtav1"));
+        u.select_preset("master");
+        assert_eq!((u.encoder(), video(&u).as_str()), (Backend::Nvenc, "hevc_nvenc"));
+        // 自分で選べば、どの形式でも、それ
+        u.set_encoder(Backend::Cpu);
+        u.select_preset("web");
+        u.select_preset("legacy");
+        assert_eq!((u.encoder(), u.backend), (Backend::Cpu, Backend::Cpu));
+        // 1 つも使えなければ、選んだもののまま（書き出しのときに知らせる）
+        *u.avail.lock().unwrap() = Some(PRESETS.iter().map(|_| vec![]).collect());
+        assert_eq!(u.encoder(), Backend::Cpu);
     }
 
     /// web の種類: はじめは AV1。VP9 で選んだエンコーダーは、ほかの形式に持ち越さない
