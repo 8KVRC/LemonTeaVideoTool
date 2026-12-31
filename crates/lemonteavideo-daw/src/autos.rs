@@ -1,144 +1,35 @@
 //! オートメーションの段: トラックのすぐ下に、音量・左右・エフェクトやシンセのつまみの動きを、点と線で描く。
 
 use crate::arrange::HEAD;
+use crate::curve::{self, Act, Look, Mode, Range};
 use crate::parts::{self, alpha, text_in};
-use crate::view::{Cx, snap};
-use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Shape as Paint, Stroke, UiBuilder, pos2, vec2};
+use crate::view::{Cx, Hand};
+use eframe::egui::{self, Color32, CursorIcon, Id, Rect, Sense, UiBuilder, pos2, vec2};
 use lemonteavideo_i18n::{tf, tr};
-use lemonteavideo_song::edit::MIN_DB;
-use lemonteavideo_song::model::{Fx, Lane, Shape, Source, Track, gain_at, value_at};
-use lemonteavideo_song::{Op, Point, Song, Tick, TimeMap};
+use lemonteavideo_song::model::{Fx, Lane, Source, Track, gain_at};
+use lemonteavideo_song::{Op, Point, Song, TimeMap};
 use lemonteavideo_plugin::live::{Rack, Unit};
-use lemonteavideo_sound::fx::{self, Param, Scale};
+use lemonteavideo_sound::fx;
 use lemonteavideo_sound::plug;
 use lemonteavideo_sound::synth;
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::Pal;
 use std::collections::HashMap;
 
-/// 1 段の高さ
-pub const TALL: f32 = 48.0;
-/// 点をつかめる距離
-const NEAR: f32 = 8.0;
+/// 1 段の高さ: はじめ・下限・上限
+pub const TALL: (f32, f32, f32) = (48.0, 34.0, 260.0);
 
-/// 画面の状態: トラックごとの、出している段（動かすものの名前）と、ドラッグ
-#[derive(Default)]
+/// 画面の状態: トラックごとの、出している段（動かすものの名前）と、段の高さ（どの段も同じ）
 pub struct Autos {
     open: HashMap<String, Vec<String>>,
-    drag: Option<Drag>,
+    pub h: f32,
     /// 動かすものを探す文字
     find: String,
 }
 
-/// 点のドラッグ: トラック・動かすもの・始めたときの点（動かす点は除く）・動かす点・つかんだ所とのずれ・動いたか
-struct Drag {
-    track: String,
-    param: String,
-    rest: Vec<Point>,
-    point: Point,
-    start: Pos2,
-    off: (f64, f32),
-    moved: bool,
-}
-
-/// 動かせるものの、値の範囲と見せ方
-#[derive(Clone, Copy)]
-enum Range {
-    Gain,
-    Pan,
-    Mute,
-    Knob(Param),
-    /// 外部のプラグインの値（下・上・段の数。なめらかなら 0）
-    Plug(f64, f64, u16),
-}
-
-impl Range {
-    /// 値 → 縦の位置（0〜1）と、その逆
-    fn place(&self, v: f64) -> f64 {
-        match self {
-            Range::Gain => parts::db_place(v),
-            Range::Pan => (v + 100.0) / 200.0,
-            Range::Mute => 1.0 - v,
-            Range::Knob(p) => parts::to_place(p, v),
-            Range::Plug(lo, hi, _) => (v - lo) / (hi - lo).max(1e-12),
-        }
-        .clamp(0.0, 1.0)
-    }
-
-    fn value(&self, t: f64) -> f64 {
-        let t = t.clamp(0.0, 1.0);
-        match self {
-            Range::Gain => {
-                // 0 dB の近くは、ぴったり 0 に
-                if (t - parts::db_place(0.0)).abs() < 0.02 { 0.0 } else { (parts::place_db(t) * 10.0).round() / 10.0 }
-            }
-            Range::Pan => {
-                let v = (t * 200.0 - 100.0).round();
-                if v.abs() < 4.0 { 0.0 } else { v }
-            }
-            Range::Mute => (t < 0.5) as u8 as f64,
-            Range::Knob(p) => {
-                let v = parts::from_place(p, t);
-                if self.stepped() { v.round() } else { v }
-            }
-            Range::Plug(lo, hi, n) => lo + (hi - lo) * if *n > 0 { (t * *n as f64).round() / *n as f64 } else { t },
-        }
-    }
-
-    /// 段になっているもの（間をつながない）
-    fn stepped(&self) -> bool {
-        match self {
-            Range::Mute => true,
-            Range::Knob(p) => matches!(p.scale, Scale::Choice(_) | Scale::Switch | Scale::Whole),
-            Range::Plug(_, _, n) => *n > 0,
-            _ => false,
-        }
-    }
-
-    fn text(&self, v: f64) -> String {
-        match self {
-            Range::Gain if v <= MIN_DB => "-∞ dB".into(),
-            Range::Gain => format!("{v:+.1} dB"),
-            Range::Pan => crate::mixer::pan_text(v),
-            Range::Mute => if v >= 0.5 { tr!("ミュート") } else { tr!("鳴らす") }.into(),
-            Range::Plug(..) => crate::plugs::short(v),
-            Range::Knob(p) => match p.scale {
-                Scale::Choice(l) => l.get(v.round().max(0.0) as usize).map_or(String::new(), |t| lemonteavideo_i18n::tr(t).to_string()),
-                Scale::Switch => if v >= 0.5 { tr!("オン") } else { tr!("オフ") }.into(),
-                Scale::Whole => format!("{v:.0} {}", lemonteavideo_i18n::tr(p.unit)).trim_end().into(),
-                _ => format!("{v:.*} {}", if v.abs() >= 100.0 { 0 } else if v.abs() >= 10.0 { 1 } else { 2 }, lemonteavideo_i18n::tr(p.unit)).trim_end().into(),
-            },
-        }
-    }
-
-    /// 打った文字 → 値（「-6 dB」「左 30」「1200 Hz」など）
-    fn parse(&self, s: &str) -> Option<f64> {
-        if let Range::Gain = self {
-            return parts::parse_db(s);
-        }
-        let back = matches!(self, Range::Pan) && s.contains(['左', 'L', 'l', '왼']);
-        let n: String = s.replace('−', "-").chars().skip_while(|c| !c.is_ascii_digit() && *c != '-' && *c != '.').take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.').collect();
-        n.parse::<f64>().ok().map(|v| if back { -v.abs() } else { v })
-    }
-
-    /// 打って決められる範囲と、1 画素動かしたときの幅
-    fn limits(&self) -> (f64, f64, f64) {
-        match self {
-            Range::Gain => (MIN_DB, 24.0, 0.1),
-            Range::Pan => (-100.0, 100.0, 1.0),
-            Range::Mute => (0.0, 1.0, 0.1),
-            Range::Knob(p) => (p.lo, p.hi, if self.stepped() { 0.1 } else { (p.hi - p.lo) / 500.0 }),
-            Range::Plug(lo, hi, _) => (*lo, *hi, (hi - lo) / 500.0),
-        }
-    }
-
-    /// 点の並びの、`t` での値
-    fn at(&self, points: &[Point], t: f64) -> Option<f64> {
-        match self {
-            Range::Gain => gain_at(points, t),
-            Range::Knob(p) => p.at(points, t),
-            _ => value_at(points, t),
-        }
+impl Default for Autos {
+    fn default() -> Self {
+        Autos { open: HashMap::new(), h: TALL.0, find: String::new() }
     }
 }
 
@@ -244,7 +135,7 @@ impl Autos {
     }
 
     pub fn tall(&self, track: &str) -> f32 {
-        self.of(track).len() as f32 * TALL
+        self.of(track).len() as f32 * self.h
     }
 
     /// 段を出す・しまう。出すのは、点のあるもの（なければ音量）
@@ -256,10 +147,6 @@ impl Autos {
             }
             self.open.insert(t.id.clone(), v);
         }
-    }
-
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
     }
 }
 
@@ -343,6 +230,13 @@ pub fn head(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, t: &Track, k: usize, r:
         let v = lane.filter(|l| l.on).and_then(|l| x.range.at(&l.points, now)).unwrap_or(x.now);
         text_in(&p, Rect::from_min_size(r.min + vec2(18.0, 26.0), vec2(130.0, 16.0)), &x.text(v), 11.0, pal.text_weak());
     }
+    // 下の端を引いて、段の高さを変える（細かく描けるように）
+    let edge = Rect::from_min_max(pos2(r.left(), r.bottom() - 4.0), r.max).intersect(area);
+    let s = ui.interact(edge, Id::unique(("auto-tall", &t.id, k)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeVertical);
+    if s.dragged() {
+        // この段までに並んでいる段の数だけ、1 画素で動く分を小さく（つかんだ端が、指に付いてくるように）
+        cx.view.autos.h = (cx.view.autos.h + s.drag_delta().y / (k + 1) as f32).clamp(TALL.1, TALL.2);
+    }
     if let Some(l) = lane.filter(|l| !l.points.is_empty()) {
         let b = Rect::from_min_size(pos2(r.right() - 48.0, r.top() + 26.0), vec2(40.0, 16.0));
         let s = ui.interact(b.intersect(area), Id::unique(("auto-on", &t.id, k)), Sense::click()).on_hover_text(tr!("この動きを使う。オフにすると、つまみで決めた値のまま"));
@@ -353,190 +247,47 @@ pub fn head(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, t: &Track, k: usize, r:
     }
 }
 
-/// 1 段の中身: 線と点を描いて、押す・動かす・消すを受ける
+/// 1 段の中身: 線と点を描いて、押す・動かす・なぞる・消すを受ける
 #[allow(clippy::too_many_arguments)]
 pub fn lane(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, t: &Track, k: usize, r: Rect, body: Rect, col: Color32) {
     let Some(param) = cx.view.autos.of(&t.id).get(k).cloned() else { return };
     let Some((_, x)) = find(song, t, &param, cx.player.bank().rack()) else { return };
-    let pal = Pal::of(ui);
-    let q = ui.painter_at(r.intersect(body));
-    let span = cx.view.span;
     let old: Option<&Lane> = t.lanes.iter().find(|l| l.param == param);
-    let points: &[Point] = old.map_or(&[], |l| &l.points);
-    let on = old.is_none_or(|l| l.on);
-    let (top, h) = (r.top() + 5.0, r.height() - 11.0);
-    let y = |v: f64| top + (1.0 - x.range.place(v)) as f32 * h;
-    let at_y = |y: f32| x.range.value((1.0 - (y - top) / h) as f64);
-    let px = |at: Tick| body.left() + span.x(at as f64);
     // ふつうの値（音量なら 0 dB、左右なら真ん中）の線
     let zero = match x.range { Range::Gain | Range::Pan => Some(0.0), Range::Knob(p) if p.lo < 0.0 && p.hi > 0.0 => Some(0.0), _ => None };
-    if let Some(z) = zero {
-        q.line_segment([pos2(r.left(), y(z)), pos2(r.right(), y(z))], Stroke::new(1.0, pal.veil(20)));
-    }
-    let ink = if on { pal.fg(col) } else { pal.gray(110) };
-    let seen = r.intersect(body).x_range();
-    if points.is_empty() {
-        // 点がないときは、決めた値の点線
-        q.extend(Paint::dashed_line(&[pos2(seen.min, y(x.now)), pos2(seen.max, y(x.now))], Stroke::new(1.0, pal.gray(120)), 4.0, 4.0));
-    } else {
-        // 曲がった線も、そのまま鳴る形に（数画素ごとに値を調べる）
-        let mut line = Vec::new();
-        let mut at = seen.min;
-        while at <= seen.max + 3.0 {
-            line.push(pos2(at, y(x.range.at(points, span.t(at - body.left())).unwrap_or(x.now))));
-            at += 3.0;
-        }
-        for p in points.iter().filter(|p| seen.contains(px(p.at))) {
-            let i = line.partition_point(|l| l.x < px(p.at));
-            // 段になる所は、縦の線に
-            let before = x.range.at(points, p.at as f64 - 0.5).unwrap_or(p.value);
-            line.insert(i, pos2(px(p.at), y(p.value)));
-            line.insert(i, pos2(px(p.at), y(before)));
-        }
-        let floor = r.bottom() - 4.0;
-        for w in line.windows(2) {
-            q.add(Paint::convex_polygon(vec![w[0], w[1], pos2(w[1].x, floor), pos2(w[0].x, floor)], alpha(ink, 34), Stroke::NONE));
-        }
-        q.add(Paint::line(line, Stroke::new(1.5, ink)));
-    }
-    let resp = ui.interact(r.intersect(body), Id::unique(("auto", &t.id, &param)), Sense::click_and_drag());
-    let hover = ui.ctx().pointer_hover_pos().filter(|p| resp.hovered() && r.contains(*p));
-    let near = |p: Pos2| points.iter().enumerate().map(|(i, a)| (i, pos2(px(a.at), y(a.value)).distance(p))).filter(|d| d.1 < NEAR).min_by(|a, b| a.1.total_cmp(&b.1)).map(|d| d.0);
-    let hot = hover.and_then(near);
-    for (i, p) in points.iter().enumerate() {
-        let c = pos2(px(p.at), y(p.value));
-        if seen.contains(c.x) {
-            q.circle_filled(c, if hot == Some(i) { 5.5 } else { 4.0 }, ink);
-            q.circle_stroke(c, if hot == Some(i) { 5.5 } else { 4.0 }, Stroke::new(1.0, pal.gray(20)));
-        }
-    }
+    let look = Look {
+        id: Id::unique(("auto", &t.id, &param)),
+        r,
+        body,
+        pad: (6.0, 5.0),
+        span: cx.view.span,
+        map,
+        from: 0,
+        end: None,
+        points: old.map_or(&[], |l| &l.points),
+        idle: x.now,
+        on: old.is_none_or(|l| l.on),
+        ink: col,
+        zero,
+        root: None,
+        mode: if cx.view.hand == Hand::Draw { Mode::Draw } else { Mode::Points },
+        snap: cx.view.snap,
+    };
+    let mut smooth = cx.view.smooth;
+    let acts = curve::edit(ui, &mut cx.view.grab, &mut smooth, &look, &x.range);
+    cx.view.set_smooth(smooth);
     let set = |points: Vec<Point>| Op::SetLane { track: t.id.clone(), param: param.clone(), points, on: true };
-    let (pressed, down, mods, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers, i.pointer.latest_pos()));
-    if hover.is_some() && cx.view.autos.drag.is_none() {
-        ui.ctx().set_cursor_icon(if hot.is_some() { CursorIcon::Grab } else { CursorIcon::Crosshair });
-    }
-    let step = if mods.command { 1 } else { cx.view.snap.step(&span, map, hover.or(pos).map_or(0, |p| span.t(p.x - body.left()) as Tick)) };
-    if resp.double_clicked()
-        && let Some(i) = hover.and_then(near)
-    {
-        let mut v = points.to_vec();
-        v.remove(i);
-        cx.doc.apply(set(v));
-        cx.view.autos.drag = None;
-        return;
-    }
-    if pressed
-        && resp.contains_pointer()
-        && let Some(p) = hover
-    {
-        cx.doc.track = Some(t.id.clone());
-        // Delete などが、前に選んだクリップに効かないように
-        cx.doc.clips.clear();
-        let (rest, point, off) = match near(p) {
-            Some(i) => {
-                let mut v = points.to_vec();
-                let a = v.remove(i);
-                (v, a, (a.at as f64 - span.t(p.x - body.left()), y(a.value) - p.y))
+    for a in acts {
+        match a {
+            Act::Press => {
+                cx.doc.track = Some(t.id.clone());
+                // Delete などが、前に選んだクリップに効かないように
+                cx.doc.clips.clear();
             }
-            None => {
-                let at = snap(map, span.t(p.x - body.left()), step);
-                (points.to_vec(), Point { at, value: at_y(p.y), shape: if x.range.stepped() { Shape::Hold } else { Shape::Line } }, (0.0, 0.0))
-            }
-        };
-        let fresh = near(p).is_none();
-        cx.view.autos.drag = Some(Drag { track: t.id.clone(), param: param.clone(), rest, point, start: p, off, moved: fresh });
-        if fresh && let Some(d) = &cx.view.autos.drag {
-            let ops = vec![set(merged(&d.rest, d.point))];
-            cx.doc.live("lane", ops);
+            Act::Live(p) => drop(cx.doc.live("lane", vec![set(p)])),
+            Act::Set(p) => drop(cx.doc.apply(set(p))),
+            Act::End => cx.doc.end_live(),
         }
-    }
-    if let Some(mut d) = cx.view.autos.drag.take_if(|d| d.track == t.id && d.param == param) {
-        if let Some(p) = pos.filter(|p| down && (d.moved || p.distance(d.start) > 3.0)) {
-            let first = !d.moved;
-            d.moved = true;
-            // Shift で、縦か横だけに
-            let (mut a, mut b) = (p.x, p.y);
-            if mods.shift {
-                if (a - d.start.x).abs() > (b - d.start.y).abs() { b = d.start.y } else { a = d.start.x }
-            }
-            let at = span.t(a - body.left()) + d.off.0;
-            let to = Point { at: if (a - d.start.x).abs() < 4.0 { d.point.at } else { snap(map, at.max(0.0), step) }, value: if b == d.start.y { d.point.value } else { at_y(b + d.off.1) }, ..d.point };
-            if to != d.point || first {
-                let ops = vec![set(merged(&d.rest, to))];
-                cx.doc.live("lane", ops);
-            }
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            let text = format!("{}  {}", map.label(to.at), x.range.text(to.value));
-            q.text(pos2(px(to.at) + 9.0, (y(to.value) - 14.0).clamp(r.top() + 1.0, r.bottom() - 15.0)), Align2::LEFT_TOP, text, FontId::proportional(11.0), pal.text());
-        }
-        if down {
-            cx.view.autos.drag = Some(d);
-        } else {
-            cx.doc.end_live();
-        }
-    } else if let (Some(i), Some(_)) = (hot, hover) {
-        let p = points[i];
-        q.text(pos2(px(p.at) + 9.0, (y(p.value) - 14.0).clamp(r.top() + 1.0, r.bottom() - 15.0)), Align2::LEFT_TOP, x.range.text(p.value), FontId::proportional(11.0), pal.text());
-    }
-    if resp.secondary_clicked() {
-        ui.data_mut(|m| m.insert_temp(Id::unique("auto-menu"), hot.map_or(usize::MAX, |i| i)));
-    }
-    resp.context_menu(|ui| {
-        let i = ui.data(|m| m.get_temp::<usize>(Id::unique("auto-menu"))).unwrap_or(usize::MAX);
-        menu(ui, cx, points, i, &x.range, &set);
-    });
-}
-
-/// 動かした点を、ほかの点に混ぜる（同じ時刻の点は、置きかえる）
-fn merged(rest: &[Point], p: Point) -> Vec<Point> {
-    let mut v: Vec<Point> = rest.iter().filter(|x| x.at != p.at).copied().collect();
-    let i = v.partition_point(|x| x.at < p.at);
-    v.insert(i, p);
-    v
-}
-
-fn menu(ui: &mut egui::Ui, cx: &mut Cx, points: &[Point], i: usize, range: &Range, set: &dyn Fn(Vec<Point>) -> Op) {
-    if let Some(p) = points.get(i) {
-        // 細かい値は、ここで打つ
-        let (lo, hi, speed) = range.limits();
-        let mut value = p.value;
-        ui.horizontal(|ui| {
-            ui.label(tr!("値"));
-            let r = *range;
-            let d = ui.add(egui::DragValue::new(&mut value).speed(speed).range(lo..=hi).custom_formatter(move |v, _| r.text(v)).custom_parser(move |s| r.parse(s)).update_while_editing(false));
-            if d.changed() && value != p.value {
-                let mut v = points.to_vec();
-                v[i].value = if range.stepped() { value.round() } else { value };
-                cx.doc.live("lane-value", vec![set(v)]);
-            }
-            if d.drag_stopped() || d.lost_focus() {
-                cx.doc.end_live();
-            }
-        });
-        if ui.button(tr!("この点を消す (ダブルクリック)")).clicked() {
-            let mut v = points.to_vec();
-            v.remove(i);
-            cx.doc.apply(set(v));
-            ui.close();
-        }
-        if !range.stepped() {
-            ui.separator();
-            ui.label(egui::RichText::new(tr!("次の点までの動き方")).small().weak());
-            for (s, t) in [(Shape::Line, tr!("まっすぐ")), (Shape::Hold, tr!("動かさずに、次の点で切り替える")), (Shape::Curve(0.6), tr!("はじめはゆっくり")), (Shape::Curve(-0.6), tr!("はじめに大きく"))] {
-                let same = match (s, p.shape) { (Shape::Curve(a), Shape::Curve(b)) => (a > 0.0) == (b > 0.0), (a, b) => a == b };
-                if ui.radio(same, t).clicked() {
-                    let mut v = points.to_vec();
-                    v[i].shape = s;
-                    cx.doc.apply(set(v));
-                    ui.close();
-                }
-            }
-        }
-        ui.separator();
-    }
-    if ui.add_enabled(!points.is_empty(), egui::Button::new(tr!("この段の点を全部消す"))).clicked() {
-        cx.doc.apply(set(vec![]));
-        ui.close();
     }
 }
 
@@ -546,7 +297,8 @@ mod tests {
     use crate::doc::Doc;
     use crate::player::{Ahead, Player};
     use crate::view::Snap;
-    use eframe::egui::{Event, Modifiers, PointerButton};
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2};
+    use lemonteavideo_song::edit::MIN_DB;
     use lemonteavideo_song::model::TrackKind;
     use lemonteavideo_song::TICKS;
 
@@ -585,7 +337,7 @@ mod tests {
         /// 段の中の、時刻 `t`（拍）・縦の位置 `v`（0〜1）
         fn at(&self, t: f64, v: f64) -> Pos2 {
             let top = self.body.top() + crate::arrange::HEIGHT.0;
-            pos2(self.body.left() + self.cx.view.span.x(t * TICKS as f64), top + 5.0 + (1.0 - v) as f32 * (TALL - 11.0))
+            pos2(self.body.left() + self.cx.view.span.x(t * TICKS as f64), top + 5.0 + (1.0 - v) as f32 * (TALL.0 - 11.0))
         }
 
         fn button(&mut self, pos: Pos2, pressed: bool) {
@@ -600,6 +352,21 @@ mod tests {
             self.button(b, false);
             self.frame(vec![], Modifiers::NONE);
             // ダブルクリックにならないように、間をあける
+            self.time += 1.0;
+        }
+
+        /// `way` をなぞる（1 回の更新に、動きが 3 つずつ届く）。`pen` なら、ペンの知らせも一緒に
+        fn trace(&mut self, way: &[Pos2], pen: bool, modifiers: Modifiers) {
+            let touch = |pos: Pos2, phase| pen.then_some(Event::Touch { device_id: egui::TouchDeviceId(3), id: egui::TouchId(1), phase, pos, force: Some(0.5) });
+            let press = |pos: Pos2, pressed: bool| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+            self.frame(vec![Event::PointerMoved(way[0])], modifiers);
+            self.frame(touch(way[0], egui::TouchPhase::Start).into_iter().chain([press(way[0], true)]).collect(), modifiers);
+            for w in way[1..].chunks(3) {
+                self.frame(w.iter().flat_map(|p| touch(*p, egui::TouchPhase::Move).into_iter().chain([Event::PointerMoved(*p)])).collect(), modifiers);
+            }
+            let end = way[way.len() - 1];
+            self.frame(touch(end, egui::TouchPhase::End).into_iter().chain([press(end, false)]).collect(), modifiers);
+            self.frame(vec![], Modifiers::NONE);
             self.time += 1.0;
         }
 
@@ -639,6 +406,42 @@ mod tests {
         s.frame(vec![], Modifiers::NONE);
         assert_eq!(s.points("gain").len(), 1);
         assert_eq!(s.points("gain")[0].0, 4.0);
+    }
+
+    /// 描く道具では（ペンなら、選ぶ道具でも）、なぞった形の曲線になる
+    #[test]
+    fn a_curve_is_traced_with_the_draw_tool_or_a_pen() {
+        for pen in [false, true] {
+            let mut s = Screen::new();
+            s.cx.view.smooth = 0.0;
+            s.cx.view.hand = if pen { Hand::Select } else { Hand::Draw };
+            let wave = |i: usize| 0.45 + 0.3 * (i as f64 / 60.0 * std::f64::consts::TAU).sin();
+            let way: Vec<Pos2> = (0..=60).map(|i| s.at(4.0 + i as f64 * 0.2, wave(i))).collect();
+            s.trace(&way, pen, Modifiers::NONE);
+            let v = s.points("gain");
+            assert!((6..40).contains(&v.len()) && (v[0].0 - 4.0).abs() < 0.05 && (v[v.len() - 1].0 - 16.0).abs() < 0.05, "ペン {pen}: {v:?}");
+            let lane = s.cx.doc.song().tracks[0].lanes[0].points.clone();
+            for i in (0..=60).step_by(5) {
+                let place = parts::db_place(gain_at(&lane, (4.0 + i as f64 * 0.2) * TICKS as f64).unwrap());
+                assert!((place - wave(i)).abs() < 0.05, "ペン {pen} {i}: {place} と {}", wave(i));
+            }
+            // 1 回の取り消しで、全部戻る
+            assert!(s.cx.doc.undo(false).is_some());
+            assert!(s.points("gain").is_empty());
+            // Shift は、まっすぐな線
+            s.trace(&way, pen, Modifiers::SHIFT);
+            assert_eq!(s.points("gain").len(), 2, "ペン {pen}: {:?}", s.points("gain"));
+            // 押すだけなら、合わせた所に点が 1 つ
+            s.trace(&[s.at(18.1, 0.2)], pen, Modifiers::NONE);
+            assert_eq!(s.points("gain").len(), 3);
+            assert_eq!(s.points("gain")[2].0, 18.0);
+        }
+        // 選ぶ道具のペンでも、点の上から始めれば、その点を動かす
+        let mut s = Screen::new();
+        s.drag(s.at(4.0, 0.5), s.at(4.0, 0.5), Modifiers::NONE);
+        s.trace(&[s.at(4.0, 0.5), s.at(6.0, 0.3), s.at(8.0, 0.2)], true, Modifiers::NONE);
+        assert_eq!(s.points("gain").len(), 1, "{:?}", s.points("gain"));
+        assert_eq!(s.points("gain")[0].0, 8.0);
     }
 
     /// どの値も、画面の位置と行き来できて、文字になる

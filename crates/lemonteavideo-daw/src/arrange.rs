@@ -74,7 +74,7 @@ fn rows(cx: &Cx, song: &Song, body: Rect) -> Rows {
         y += h;
         for k in 0..cx.view.autos.of(&t.id).len() {
             lanes.push((i, k, y));
-            y += autos::TALL;
+            y += cx.view.autos.h;
         }
     }
     Rows { list, lanes, end: y }
@@ -154,8 +154,9 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) -> Rect {
     }
     empty(ui, cx, &song, &map, &rows, body);
     clips(ui, cx, &song, &map, &rows, body);
-    for &(i, k, y) in rows.lanes.iter().filter(|l| l.2 < body.bottom() && l.2 + autos::TALL > body.top()) {
-        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), autos::TALL));
+    let tall = cx.view.autos.h;
+    for &(i, k, y) in rows.lanes.iter().filter(|l| l.2 < body.bottom() && l.2 + tall > body.top()) {
+        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), tall));
         let p = ui.painter_at(body);
         p.rect_filled(r, 0.0, alpha(Color32::BLACK, if pal.dark { 60 } else { 14 }));
         p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal.gray(20)));
@@ -179,7 +180,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) -> Rect {
         p.add(Shape::convex_polygon(vec![pos2(x - 6.0, time.top() + CYCLE), pos2(x + 6.0, time.top() + CYCLE), pos2(x, time.top() + CYCLE + 9.0)], c, Stroke::NONE));
     }
     // 再生位置が端を出たら、次の画面へ
-    if cx.view.follow && cx.player.playing() && matches!(cx.view.drag, Drag::None) && !cx.view.autos.dragging() && !(0.0..body.width() * 0.96).contains(&(x - body.left())) {
+    if cx.view.follow && cx.player.playing() && matches!(cx.view.drag, Drag::None) && cx.view.grab.is_none() && !(0.0..body.width() * 0.96).contains(&(x - body.left())) {
         cx.view.span.left = now - body.width() as f64 * 0.04 * span.per();
     }
     heads(ui, cx, &song, &rows, head, body);
@@ -1133,9 +1134,16 @@ fn heads(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, rows: &Rows, head: Re
     let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(corner.min + vec2(6.0, CYCLE + BARS + 4.0), vec2(HEAD - 60.0, 28.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     c.spacing_mut().item_spacing.x = 3.0;
     let cut = tr!("カットツール (C)\nクリックした所で分ける\nなぞった所を切り取る (残りは動きません)\nShift: 全部のトラックを一度に\nCtrl: 合わせる間隔に関係なく、好きな所で\n(V か Esc で、選ぶ道具に戻る)");
-    for (h, i, t, tip) in [(Hand::Select, Icon::Select, tr!("選ぶ"), tr!("選ぶ (V): クリップを選ぶ・動かす・長さや音量を変える")), (Hand::Cut, Icon::Razor, tr!("カット"), cut)] {
-        if icons::button_text(&mut c, i, t, cx.view.hand == h, tip).clicked() {
+    let draw = tr!("描く (B): オートメーションの段を、なぞった形の曲線にする\nShift: まっすぐな線\n押すだけ: 点を 1 つ\n右クリック: 手ぶれ補正の強さ\nペンなら、選ぶ道具のままでも描けます\n(V か Esc で、選ぶ道具に戻る)");
+    for (h, i, tip) in [(Hand::Select, Icon::Select, tr!("選ぶ (V): クリップを選ぶ・動かす・長さや音量を変える")), (Hand::Cut, Icon::Razor, cut), (Hand::Draw, Icon::Brush, draw)] {
+        let b = icons::button_narrow(&mut c, i, cx.view.hand == h, tip);
+        if b.clicked() {
             cx.view.hand = h;
+        }
+        if h == Hand::Draw {
+            let mut s = cx.view.smooth;
+            b.context_menu(|ui| crate::curve::steady_ui(ui, &mut s));
+            cx.view.set_smooth(s);
         }
     }
     for (i, t) in [tr!("場面"), tr!("コード")].into_iter().enumerate() {
@@ -1148,8 +1156,9 @@ fn heads(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, rows: &Rows, head: Re
         }
         track_head(ui, cx, song, i, r, area);
     }
-    for &(i, k, y) in rows.lanes.iter().filter(|l| l.2 < area.bottom() && l.2 + autos::TALL > area.top()) {
-        let r = Rect::from_min_size(pos2(head.left(), y), vec2(HEAD, autos::TALL));
+    let tall = cx.view.autos.h;
+    for &(i, k, y) in rows.lanes.iter().filter(|l| l.2 < area.bottom() && l.2 + tall > area.top()) {
+        let r = Rect::from_min_size(pos2(head.left(), y), vec2(HEAD, tall));
         autos::head(ui, cx, song, &song.tracks[i], k, r, area, track_color(&song.tracks[i], i));
     }
     // 足すボタン

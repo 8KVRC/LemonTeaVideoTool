@@ -6565,5 +6565,10 @@
   "マイクを選ぶ": "Choose Microphone",
   "いらない所を切り取る": "Cut Away a Part",
   "マイクを選べるのは、音声のトラックだけです": "A microphone can only be chosen for audio tracks",
-  "この PC の {e} は、{w}x{h} の動画を {rw}x{rh} にしてしまうので、{} で書き出しました": "{e} on this PC turns a {w}x{h} video into {rw}x{rh}, so it was exported with {} instead"
+  "この PC の {e} は、{w}x{h} の動画を {rw}x{rh} にしてしまうので、{} で書き出しました": "{e} on this PC turns a {w}x{h} video into {rw}x{rh}, so it was exported with {} instead",
+  "描く (B): オートメーションの段を、なぞった形の曲線にする\nShift: まっすぐな線\n押すだけ: 点を 1 つ\n右クリック: 手ぶれ補正の強さ\nペンなら、選ぶ道具のままでも描けます\n(V か Esc で、選ぶ道具に戻る)": "Draw (B): turn an automation lane into a curve by tracing it\nShift: straight line\nJust click: one point\nRight-click: stabilizer strength\nWith a pen, you can also draw while the Select tool is active\n(V or Esc returns to the Select tool)",
+  "なぞって描いた曲線の、手の震えをならす強さ。0 では、なぞったとおり": "How strongly to smooth hand jitter in traced curves. 0 keeps the curve exactly as traced",
+  "下の欄 (ベンドや CC): なぞって曲線を描く。Shift で、まっすぐな線。右クリックで、手ぶれ補正の強さ": "Lower lane (bend, CC): trace to draw a curve. Shift for a straight line. Right-click for the stabilizer strength",
+  "下の欄 (ベンドや CC): 点を打つ・動かす": "Lower lane (bend, CC): add and move points",
+  "下の欄 (ベンドや CC): なぞった所の点を消す": "Lower lane (bend, CC): erase the points you drag over"
 }

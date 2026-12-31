@@ -4,12 +4,13 @@
 //! - 音階（調）とコードの音は、背景の色で分かるようにする
 
 use crate::arrange::snap_picker;
+use crate::curve::{self, Act, Look, Midi, Mode, Range};
 use crate::parts::{self, alpha, mix, on_color, text_in, track_color};
 use crate::view::{Cx, RollDrag, Span, Tool, grid, snap, snap_down};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use lemonteavideo_i18n::{nt, tf, tr};
 use lemonteavideo_song::edit::{ClipChange, NoteChange};
-use lemonteavideo_song::model::{Clip, NotesClip, Shape as Bend, Track};
+use lemonteavideo_song::model::{Clip, NotesClip, Track};
 use lemonteavideo_song::{Note, Op, Point, Song, TICKS, Tick, TimeMap, theory, theory_names};
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::Pal;
@@ -186,7 +187,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
     cx.view.roll_top = cx.view.roll_top.clamp(shown.min(128.0), 128.0);
     // 再生位置を追いかける
     let now = cx.now();
-    if cx.view.follow && cx.player.playing() && matches!(cx.view.roll_drag, RollDrag::None) {
+    if cx.view.follow && cx.player.playing() && matches!(cx.view.roll_drag, RollDrag::None) && cx.view.grab.is_none() {
         let x = cx.view.roll.x(now);
         if !(0.0..grid_r.width() * 0.96).contains(&x) && (clip.at as f64..clip.end(&map) as f64).contains(&now) {
             cx.view.roll.left = now - grid_r.width() as f64 * 0.04 * cx.view.roll.per();
@@ -265,12 +266,12 @@ fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Cl
         if drums {
             crate::drums::tools(ui, cx, map, clip, n);
         }
-        for (t, i, tip) in [
-            (Tool::Draw, Icon::Brush, if cells { tr!("描く (B): マスを押すと音を置く。もう一度押すと消える。横になぞると続けて") } else { tr!("描く (B): 何もない所で音符を書く。音符はドラッグで動かし、端で長さを変える") }),
-            (Tool::Select, Icon::Select, tr!("選ぶ (V): 何もない所からドラッグすると、囲んで選ぶ")),
-            (Tool::Erase, Icon::Eraser, tr!("消す (E): なぞった音符を消す")),
+        for (t, i, lane, tip) in [
+            (Tool::Draw, Icon::Brush, tr!("下の欄 (ベンドや CC): なぞって曲線を描く。Shift で、まっすぐな線。右クリックで、手ぶれ補正の強さ"), if cells { tr!("描く (B): マスを押すと音を置く。もう一度押すと消える。横になぞると続けて") } else { tr!("描く (B): 何もない所で音符を書く。音符はドラッグで動かし、端で長さを変える") }),
+            (Tool::Select, Icon::Select, tr!("下の欄 (ベンドや CC): 点を打つ・動かす"), tr!("選ぶ (V): 何もない所からドラッグすると、囲んで選ぶ")),
+            (Tool::Erase, Icon::Eraser, tr!("下の欄 (ベンドや CC): なぞった所の点を消す"), tr!("消す (E): なぞった音符を消す")),
         ] {
-            if icons::button(ui, i, cx.view.tool == t, tip).clicked() {
+            if icons::button(ui, i, cx.view.tool == t, &format!("{tip}\n{lane}")).clicked() {
                 cx.view.tool = t;
             }
         }
@@ -740,7 +741,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
         _ => {}
     }
     if down {
-        if !matches!(drag, RollDrag::Velocity { .. } | RollDrag::Control { .. } | RollDrag::None) {
+        if !matches!(drag, RollDrag::Velocity { .. } | RollDrag::None) {
             // 端の外まで引っ張ったら、そちらへ動かす
             let dt = ui.input(|i| i.stable_dt.min(0.05));
             let x = (at.x - p.grid.right()).max(0.0) - (p.grid.left() - at.x).max(0.0);
@@ -902,9 +903,9 @@ fn lane_part(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, clip: &Clip, n: &Not
     let (lo, hi) = if l.0 == "bend" { (l.2 * most, l.3 * most) } else { (l.2, l.3) };
     let y = |v: f64| r.bottom() - 3.0 - ((v - lo) / (hi - lo)) as f32 * (r.height() - 8.0);
     let value = |y: f32| (lo + (r.bottom() - 3.0 - y) as f64 / (r.height() - 8.0) as f64 * (hi - lo)).clamp(lo, hi);
-    let resp = ui.interact(r, Id::unique("roll-lane-area"), Sense::click_and_drag());
-    let (pressed, down, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos()));
     if l.0 == "vel" {
+        let resp = ui.interact(r, Id::unique("roll-lane-area"), Sense::click_and_drag());
+        let (pressed, down, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos()));
         for x in n.list.iter() {
             let a = p.x((clip.at + x.at) as f64);
             if !r.x_range().contains(a) {
@@ -951,53 +952,44 @@ fn lane_part(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, clip: &Clip, n: &Not
         }
         return;
     }
-    // 値の動き
+    // 値の動き。くり返すクリップでは、もとの 1 回分を直す（くり返しの所は、薄く見せる）
     let points = n.controls.get(l.0).cloned().unwrap_or_default();
-    let zero = y(if l.0 == "bend" { 0.0 } else { l.2 });
-    q.line_segment([pos2(r.left(), zero), pos2(r.right(), zero)], Stroke::new(1.0, pal.gray(70)));
-    let mut line = Vec::new();
-    for (i, a) in points.iter().enumerate() {
-        let x = p.x((clip.at + a.at) as f64);
-        line.push(pos2(x, y(a.value)));
-        let to = points.get(i + 1).map_or(p.x((clip.at + n.len) as f64), |b| p.x((clip.at + b.at) as f64));
-        if a.shape == Bend::Hold || i + 1 == points.len() {
-            line.push(pos2(to, y(a.value)));
+    let kind = match l.0 { "bend" => Midi::Bend, "cc64" => Midi::Pedal, _ => Midi::Plain };
+    let root = if l.0 == "bend" { 0.0 } else { l.2 };
+    let end = n.cycle.map_or(n.len, |c| c.min(n.len));
+    let look = Look {
+        id: Id::unique(("roll-lane", &clip.id, l.0)),
+        r,
+        body: r,
+        pad: (3.0, 5.0),
+        span: p.span,
+        map,
+        from: clip.at,
+        end: Some(end),
+        points: &points,
+        idle: l.4,
+        on: true,
+        ink: col,
+        zero: Some(root),
+        root: Some(root),
+        mode: match cx.view.tool { Tool::Select => Mode::Points, Tool::Draw => Mode::Draw, Tool::Erase => Mode::Erase },
+        snap: cx.view.roll_snap,
+    };
+    let range = Range::Midi(lo, hi, kind);
+    if end < n.len && !points.is_empty() {
+        let line: Vec<Pos2> = n.moves(&points).iter().filter(|a| a.at >= end).map(|a| pos2(p.x((clip.at + a.at) as f64), y(a.value))).collect();
+        q.add(Shape::line(line, Stroke::new(1.0, alpha(pal.fg(col), 90))));
+    }
+    let mut smooth = cx.view.smooth;
+    let acts = curve::edit(ui, &mut cx.view.grab, &mut smooth, &look, &range);
+    cx.view.set_smooth(smooth);
+    let set = |points: Vec<Point>| Op::SetControl { clip: clip.id.clone(), control: l.0.into(), points };
+    for a in acts {
+        match a {
+            Act::Press => {}
+            Act::Live(p) => drop(cx.doc.live("control", vec![set(p)])),
+            Act::Set(p) => drop(cx.doc.apply(set(p))),
+            Act::End => cx.doc.end_live(),
         }
     }
-    for w in line.windows(2).filter(|w| w[1].x >= r.left() && w[0].x <= r.right()) {
-        q.add(Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, zero), pos2(w[0].x, zero)], alpha(col, 60), Stroke::NONE));
-    }
-    q.add(Shape::line(line, Stroke::new(1.5, pal.fg(col))));
-    if pressed && resp.hovered() {
-        cx.view.roll_drag = RollDrag::Control { last: None, list: points.to_vec() };
-    }
-    if let (RollDrag::Control { last, list }, Some(o)) = (cx.view.roll_drag.clone(), pos.filter(|_| down)) {
-        let step = TICKS / 16;
-        let v = value(o.y);
-        let v = if l.0 == "bend" { if v.abs() < 0.04 { 0.0 } else { v } } else if l.0 == "cc64" { if v >= 64.0 { 127.0 } else { 0.0 } } else { v.round() };
-        let t = ((p.t(o.x) - clip.at as f64).clamp(0.0, n.len as f64) / step as f64).floor() * step as f64;
-        let from = last.unwrap_or((t, v));
-        let (a, b) = if from.0 <= t { (from, (t, v)) } else { ((t, v), from) };
-        // 前の点から今の点までを、まっすぐ埋める
-        let mut list: Vec<Point> = list.into_iter().filter(|x| (x.at as f64) < a.0 || (x.at as f64) > b.0).collect();
-        let mut x = a.0;
-        while x <= b.0 {
-            let k = if b.0 > a.0 { (x - a.0) / (b.0 - a.0) } else { 1.0 };
-            list.push(Point { at: x as Tick, value: a.1 + (b.1 - a.1) * k, shape: Bend::Hold });
-            x += step as f64;
-        }
-        list.sort_by_key(|x| x.at);
-        // 同じ値が続く点は要らない
-        list.dedup_by(|b, a| b.value == a.value && a.shape == Bend::Hold && b.shape == Bend::Hold);
-        cx.doc.live("control", vec![Op::SetControl { clip: clip.id.clone(), control: l.0.into(), points: list.clone() }]);
-        cx.view.roll_drag = RollDrag::Control { last: Some((t, v)), list };
-        q.text(pos2(o.x + 10.0, r.top() + 4.0), Align2::LEFT_TOP, if l.0 == "bend" { format!("{v:+.2}") } else { format!("{v}") }, FontId::proportional(11.0), pal.text());
-    }
-    resp.context_menu(|ui| {
-        if ui.add_enabled(!points.is_empty(), egui::Button::new(tr!("この値の動きを全部消す"))).clicked() {
-            cx.doc.apply(Op::SetControl { clip: clip.id.clone(), control: l.0.into(), points: vec![] });
-            ui.close();
-        }
-    });
-    let _ = map;
 }

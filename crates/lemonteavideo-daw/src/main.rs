@@ -18,6 +18,7 @@ mod batch_ui;
 mod compose;
 mod corpus;
 mod corpus_ui;
+mod curve;
 mod delay;
 mod doc;
 mod drums;
@@ -634,7 +635,7 @@ impl App {
                 (Key::Escape, ..) => self.cx.view.hand = Hand::Select,
                 (Key::L, false, _) => self.cx.view.cycle_on = !self.cx.view.cycle_on,
                 (Key::K, false, _) => self.click(),
-                (Key::B, false, _) => self.cx.view.tool = Tool::Draw,
+                (Key::B, false, _) => (self.cx.view.tool, self.cx.view.hand) = (Tool::Draw, Hand::Draw),
                 (Key::V, false, _) => (self.cx.view.tool, self.cx.view.hand) = (Tool::Select, Hand::Select),
                 (Key::E, false, _) => self.cx.view.tool = Tool::Erase,
                 (Key::Q, false, _) if roll => {

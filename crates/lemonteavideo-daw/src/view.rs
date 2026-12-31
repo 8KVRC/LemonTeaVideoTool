@@ -179,6 +179,8 @@ pub enum Hand {
     Select,
     /// クリックで分ける・なぞった所を切り取る
     Cut,
+    /// オートメーションの段を、なぞって描く（クリップには、選ぶ道具と同じ）
+    Draw,
 }
 
 /// トラックの並びの上でのドラッグ
@@ -225,8 +227,6 @@ pub enum RollDrag {
     Cells(Cells),
     /// 強さの線。`note` がなければ、なぞった所の音符を、その高さに（`done` は、これまでになぞったもの）
     Velocity { from: Vec<Note>, note: Option<u32>, at: f32, done: std::collections::BTreeMap<u32, u8> },
-    /// 値の動きを描く（前の点と、ここまでに描いた全部）
-    Control { last: Option<(f64, f64)>, list: Vec<lemonteavideo_song::Point> },
     /// 音単位の編集: 選んだ音を動かす。つかんだ点・つかんだ音の高さ・動かした半音と秒・向き（横なら true）
     Voice { ids: Vec<u32>, grab: (f32, f32), lead: f64, keys: f64, secs: f64, side: Option<bool> },
     /// 音単位の編集: 長さ（もとの長さに対する割合）
@@ -286,6 +286,10 @@ pub struct View {
     pub hand: Hand,
     pub drag: Drag,
     pub roll_drag: RollDrag,
+    /// オートメーションの段・下の欄の曲線の、つかんでいる点や、描いている線
+    pub grab: Option<crate::curve::Grab>,
+    /// なぞって描くときの、手ぶれ補正の強さ（0〜100）
+    pub smooth: f32,
     /// ピアノロールのドラッグを始めたときの、クリップの長さ
     pub roll_len: Tick,
     /// 次に描く音符の長さと強さ（最後に触ったものに合わせる）
@@ -349,6 +353,19 @@ struct Strum {
     until: Instant,
 }
 
+/// 手ぶれ補正の強さの設定の名前
+const SMOOTH: &str = "daw_smooth";
+
+impl View {
+    /// 手ぶれ補正の強さを変えて、覚えておく
+    pub fn set_smooth(&mut self, v: f32) {
+        if v != self.smooth {
+            self.smooth = v;
+            lemonteavideo_media::ffmpeg_exe::write_setting(SMOOTH, (v as f64).into());
+        }
+    }
+}
+
 impl Default for View {
     fn default() -> Self {
         View {
@@ -372,6 +389,8 @@ impl Default for View {
             hand: Hand::Select,
             drag: Drag::None,
             roll_drag: RollDrag::None,
+            grab: None,
+            smooth: crate::setting(SMOOTH, |v| v.as_f64()).map_or(crate::curve::SMOOTH, |v| v.clamp(0.0, 100.0) as f32),
             roll_len: 0,
             last_len: TICKS,
             last_vel: 100,

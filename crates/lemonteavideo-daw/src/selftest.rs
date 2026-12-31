@@ -436,15 +436,28 @@ impl Test {
                     if let Some(i) = t.channel.inserts.iter().find(|i| matches!(&i.fx, Fx::Builtin { kind, .. } if kind == "eq")) {
                         ops.push(Op::SetLane { track: t.id.clone(), param: format!("fx:{}:cut_hi", i.id), points: vec![Point::new(0, 800.0), Point::new(bar * 4, 20000.0)], on: true });
                     }
+                    // 下の欄には、なぞって描いた MIDI CC の曲線
+                    if let Some(c) = t.clips.first() {
+                        let wave = |i: i64| (70.0 + 50.0 * (i as f64 / 7.0).sin() * (i as f64 / 32.0).min(1.0)).round();
+                        ops.push(Op::SetControl { clip: c.id.clone(), control: "cc11".into(), points: (0..=32).map(|i| Point::new(TICKS * i / 2 + TICKS, wave(i))).collect() });
+                    }
                     app.cx.doc.apply_all(ops);
                     let t = app.cx.doc.song().tracks[0].clone();
                     app.cx.view.autos.toggle(&t);
+                    app.cx.view.autos.h = 72.0;
+                    if let Some(c) = t.clips.first() {
+                        app.cx.doc.show_clip(&c.id);
+                    }
                 }
-                app.cx.view.pane = Pane::Mixer;
+                app.cx.view.hand = crate::view::Hand::Draw;
+                app.cx.view.lane = "cc11".into();
+                app.cx.view.pane = Pane::Roll;
                 self.next();
             }
             27 if t > 0.6 => self.shot(ctx, "autos"),
             28 if ready => {
+                app.cx.view.hand = crate::view::Hand::Select;
+                app.cx.view.lane = "vel".into();
                 // ジャケットの代わりに、アプリのアイコン
                 let (icon, to) = (lemonteavideo_ui::app_icon(), std::env::temp_dir().join(format!("ltv-daw-cover-{}.png", std::process::id())));
                 let _ = crate::plugs::save_shot(&lemonteavideo_plugin::live::Shot { width: icon.width, height: icon.height, rgba: icon.rgba.clone() }, &to);
