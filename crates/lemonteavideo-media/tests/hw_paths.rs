@@ -71,3 +71,37 @@ fn probe_and_decode_each_path() {
         }
     }
 }
+
+/// どの経路でも、どんな大きさでも、絵が伸びたりずれたりしない。同じ大きさなら、CPU と 1 つも違わない。
+/// (NVIDIA の Vulkan では、横 64・縦 16 の倍数でないと、伸びて端が切れていた)
+#[test]
+fn pictures_keep_their_place() {
+    let dir = std::env::temp_dir().join(format!("ltv_hw_place_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (sw, sh) in [(1920u32, 1080u32), (1440, 1080), (854, 480), (1280, 720)] {
+        // 右下へ、なだらかに明るくなる絵: 場所が少しずれただけで、明るさがずれる。縮め方の違いは出ない
+        let p = dir.join(format!("{sw}x{sh}.mp4"));
+        let picture = format!("nullsrc=s={sw}x{sh}:r=5:d=0.6,format=yuv420p,geq=lum='20+100*X/W+100*Y/H':cb='60+130*X/W':cr='60+130*Y/H'");
+        let mut ff = std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg());
+        let o = ff.args(["-v", "error", "-y", "-f", "lavfi", "-i", &picture, "-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-b:v", "20M"]).arg(&p).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        for (w, h) in [(sw, sh), (928, 522), (640, 360), (426, 240), (321, 181)] {
+            if w > sw {
+                continue;
+            }
+            let (_, cpu) = frame(&p, &[], w, h, 0.2);
+            for k in HwKind::ALL {
+                let (used, f) = frame(&p, &[k], w, h, 0.2);
+                if used != Some(k) {
+                    continue;
+                }
+                let worst = f.data.iter().zip(&cpu.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                let mean = mean_diff(&f.data, &cpu.data, cpu.data.len());
+                println!("{sw}x{sh} → {w}x{h} {}: 最大 {worst} 平均 {mean:.3}", k.label());
+                assert!((f.width, f.height, f.data.len()) == (cpu.width, cpu.height, cpu.data.len()));
+                assert!(if (w, h) == (sw, sh) { worst == 0 } else { worst <= 4 && mean < 0.6 }, "{sw}x{sh} → {w}x{h} {}: 最大 {worst} 平均 {mean}", k.label());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
