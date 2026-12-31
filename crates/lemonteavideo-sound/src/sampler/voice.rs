@@ -236,6 +236,8 @@ struct Voice {
     pedal: bool,
     /// 今、ペダルを踏んでいる
     foot: bool,
+    /// 音符の終わりの間際に、ペダルを踏んでいたので、頭へ戻った
+    over: bool,
     off_by: u32,
     age: u64,
     done: bool,
@@ -364,6 +366,13 @@ impl Voice {
         self.env.step(if first { 0.0 } else { dt });
         self.t += if first { 0.0 } else { STEP as f64 / rate };
         self.foot = h.cc[64] >= 0.5;
+        // 音符の終わりと一緒にペダルを上げた: 頭へ戻った分は、鳴らさない
+        if self.over && !self.foot {
+            if self.t < self.long as f64 + 2.0 * SLACK {
+                self.amp.choke(5e-4);
+            }
+            self.over = false;
+        }
         // 区切りの終わりでの音量へ、まっすぐ動かす
         let mut end = self.amp;
         end.step(dt);
@@ -468,6 +477,7 @@ impl Voice {
                     // 音符がちょうど終わる: 頭には戻らず、このまま終わりへ（ペダルで続くなら、くり返す）
                     self.looping = false;
                 } else if self.pos >= le as f64 {
+                    self.over = (self.t - self.long as f64).abs() < SLACK;
                     let len = (le - ls) as f64;
                     self.pos = ls as f64 + (self.pos - le as f64) % len;
                     self.wrapped = true;
@@ -621,6 +631,7 @@ impl Sampler {
                 held: !release,
                 pedal: false,
                 foot: false,
+                over: false,
                 off_by: if z.off_by != 0 { z.off_by } else { z.group },
                 age: self.age + 1,
                 done: false,

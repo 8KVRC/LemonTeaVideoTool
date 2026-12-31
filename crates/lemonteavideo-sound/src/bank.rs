@@ -1286,10 +1286,19 @@ pub(crate) mod tests {
         }
         // 1.2 秒の音符。ペダルは 4 秒まで
         kit.whole = false;
-        e.apply(Op::SetTrack { id: t.clone(), name: None, color: None, source: Some(kit.into_source()), fixed: None, index: None }).unwrap();
+        e.apply(Op::SetTrack { id: t.clone(), name: None, color: None, source: Some(kit.clone().into_source()), fixed: None, index: None }).unwrap();
         e.apply(Op::RemoveClips { ids: vec![id] }).unwrap();
-        e.apply(Op::AddClips { track: t, clips: vec![clip(TICKS * 12 / 5, Some(TICKS * 8)).as_ref().clone()] }).unwrap();
+        e.apply(Op::AddClips { track: t.clone(), clips: vec![clip(TICKS * 12 / 5, Some(TICKS * 8)).as_ref().clone()] }).unwrap();
         assert_eq!(peaks(&e, 48000, &[1.0, 1.6, 2.6, 3.8, 4.3]), [true, true, true, true, false]);
+        // 2 秒 (ちょうど 4 回) の音符と一緒にペダルを上げたら、もう 1 回は鳴らない
+        for whole in [false, true] {
+            kit.whole = whole;
+            e.apply(Op::SetTrack { id: t.clone(), name: None, color: None, source: Some(kit.clone().into_source()), fixed: None, index: None }).unwrap();
+            let old: Vec<String> = e.song().track(&t).unwrap().clips.iter().map(|c| c.id.clone()).collect();
+            e.apply(Op::RemoveClips { ids: old }).unwrap();
+            e.apply(Op::AddClips { track: t.clone(), clips: vec![clip(TICKS * 4, Some(TICKS * 4)).as_ref().clone()] }).unwrap();
+            assert_eq!(peaks(&e, 48000, &[1.9, 2.01, 2.2]), [true, false, false], "{whole}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
