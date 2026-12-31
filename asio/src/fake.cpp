@@ -247,7 +247,7 @@ public:
         if (c->channel < 0 || c->channel >= number("outs", 2)) return ASE_InvalidParameter;
         c->isActive = ASIOFalse;
         c->channelGroup = 0;
-        c->type = number("type", ASIOSTInt32LSB);
+        c->type = number(changed && options.count("type2") ? "type2" : "type", ASIOSTInt32LSB);
         sprintf_s(c->name, "Out %ld", c->channel + 1);
         return ASE_OK;
     }

@@ -323,6 +323,30 @@ fn starts_again_when_asked() {
     h.until(|l| l == "nopanel").unwrap();
 }
 
+/// 本体で大きさを選んでいても、ドライバーの設定画面で変えたら、変えた大きさに従う (変えていなければ、選んだまま)
+#[test]
+fn follows_the_size_set_in_the_panel() {
+    let mut h = Host::play("pref2=512", &["--buffer", "128"]);
+    assert_eq!(h.buffer, 128);
+    h.send("panel\n");
+    h.until(|l| l == "follow").unwrap();
+    h.until(|l| l.starts_with("open ")).unwrap();
+    assert_eq!((h.buffer, h.latency), (512, 1024));
+    let mut h = Host::play("pref2=256;reset=30", &["--buffer", "128"]);
+    let l = h.until(|l| l.starts_with("open ") || l == "follow").unwrap();
+    assert!(l.starts_with("open ") && h.buffer == 128, "{l}");
+}
+
+/// 使うビット数が変わったら、本体に開き直してもらう (録音の伴奏では、そのまま続ける)
+#[test]
+fn tells_when_the_format_changes() {
+    // 18 = ASIOSTInt32LSB、16 = ASIOSTInt16LSB
+    let mut h = Host::play("reset=30;type=18;type2=16", &[]);
+    assert_eq!(h.until(|l| l.starts_with("open ")).unwrap_err(), "error changed 48000");
+    let mut h = Host::play("reset=30;type=18;type2=16", &["--steady"]);
+    assert!(h.until(|l| l.starts_with("open ")).unwrap().contains("bits=16"));
+}
+
 /// 頼んでいない分まで送ってくる・音の数が合わない相手には、付き合わない
 #[test]
 fn refuses_a_broken_app() {

@@ -61,7 +61,8 @@ lemonteavideo-for-asio play  --driver <名前> [--rate 48000,44100] [--buffer 25
 | `started` | 鳴り始めた |
 | `need <フレーム>` | この分の音を作って送ってほしい |
 | `latency <フレーム>`・`gaps <回数>`・`overload <回数>`・`speed <Hz>`・`nopanel` | 遅れが変わった・間に合わずに途切れた・ドライバーが遅れを知らせた・言っているレートと本当の速さが違う・設定画面がない |
-| `error <言葉> <くわしいこと>` | できなかった。このあと、ドライバーを片付けて終わる (返ってこないドライバーもあるので、終わるのを待たずに伝える)。`unknown` 登録がない・`load` 読み込めない・`init` 始められない・`outputs` 出力がない・`format` 知らない形式・`rate`・`buffers`・`start`・`changed <Hz>` レートか出力の数が変わったので開き直してほしい・`stalled` 音を受け取らなくなった・`hung` 返ってこない・`nopanel`・`args` |
+| `follow` | ドライバーの設定画面でバッファの大きさを変えたので、`--buffer` ではなく、ドライバーの勧めるものを使うことにした |
+| `error <言葉> <くわしいこと>` | できなかった。このあと、ドライバーを片付けて終わる (返ってこないドライバーもあるので、終わるのを待たずに伝える)。`unknown` 登録がない・`load` 読み込めない・`init` 始められない・`outputs` 出力がない・`format` 知らない形式・`rate`・`buffers`・`start`・`changed <Hz>` レートか出力の数、使うビット数 (`--steady` なら除く) が変わったので開き直してほしい・`stalled` 音を受け取らなくなった・`hung` 返ってこない・`nopanel`・`args` |
 | `end` | `list`・`info`・`panel` が、最後までできた |
 
 送る行 (`play` の標準入力。`info`・`panel` は `quit` だけ):

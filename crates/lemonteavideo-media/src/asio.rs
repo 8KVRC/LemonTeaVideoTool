@@ -360,6 +360,9 @@ fn explain(why: &str) -> String {
             "mode" => tr!("今の状態ではできません"),
             "clock" => tr!("機器のクロック (同期の信号) が来ていません。同期の設定を確かめてください"),
             "memory" => tr!("メモリが足りません"),
+            "parameter" => tr!("ドライバーが受け付けない値です"),
+            "position" => tr!("機器が動いていません"),
+            "other" => tr!("理由は分かりません"),
             c => c,
         };
         if text.is_empty() { code.to_string() } else { format!("{code} ({text})") }
@@ -468,7 +471,7 @@ static ENDING: Mutex<Vec<(String, JoinHandle<()>)>> = Mutex::new(Vec::new());
 /// 前に開いたときのサンプリングレート
 static RATES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// 途中で止まった時刻
-static STOPPED: Mutex<Option<HashMap<String, Vec<Instant>>>> = Mutex::new(None);
+static STOPPED: Mutex<Option<HashMap<String, Vec<(Instant, u32)>>>> = Mutex::new(None);
 
 /// 閉じたばかりのものを止めて、機器が離れるまで待つ。ほかの方式や、ほかのドライバーで、同じ機器を開けるように（機器を占有するドライバーが多い）。
 /// `keep` は、止めずにおくドライバー（同じ形なら、続けて使える）。返ってこないドライバーでも、待つのは 3 秒まで
@@ -507,9 +510,9 @@ pub fn forgive(key: &str) {
     lock(&RATES).retain(|x| x.0 != key);
 }
 
-/// 1 分のうちに 3 回止まったドライバーは、開き直さない
+/// 1 分のうちに 3 回止まったドライバーは、開き直さない（レートや形式が変わっただけなら、6 回まで。ほかのアプリと、レートを取り合っていることがある）
 fn trusted(key: &str) -> bool {
-    lock(&STOPPED).get_or_insert_default().get(key).is_none_or(|v| v.iter().filter(|t| t.elapsed() < Duration::from_secs(60)).count() < 3)
+    lock(&STOPPED).get_or_insert_default().get(key).is_none_or(|v| v.iter().filter(|t| t.0.elapsed() < Duration::from_secs(60)).map(|t| t.1).sum::<u32>() < 3 * CRASH)
 }
 
 fn live(key: &str) -> Option<Arc<Shared>> {
@@ -603,7 +606,7 @@ impl Stream {
         // （ドライバーを読み込んでいる途中で消さない。向こうは、返ってきたら片付けて、返ってこなければ、しばらくして自分から終わる）
         let hung = |r: Running| {
             r.end();
-            stopped(key);
+            stopped(key, CRASH);
             Err(explain("hung"))
         };
         match rx.recv_timeout(PATIENCE) {
@@ -709,11 +712,14 @@ impl Running {
     }
 }
 
-fn stopped(key: &str) {
+/// 止まったことの重さ。レートや形式が変わっただけ（設定画面で変えたなど）なら 1
+const CRASH: u32 = 2;
+
+fn stopped(key: &str, weight: u32) {
     let mut all = lock(&STOPPED);
     let v = all.get_or_insert_default().entry(key.to_string()).or_default();
-    v.retain(|t| t.elapsed() < Duration::from_secs(60));
-    v.push(Instant::now());
+    v.retain(|t| t.0.elapsed() < Duration::from_secs(60));
+    v.push((Instant::now(), weight));
 }
 
 /// 頼まれた分の音を作って渡し、知らせを受け取る。相手が終わるまで続ける
@@ -721,7 +727,7 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
     pro_audio();
     let mut from = BufReader::new(from);
     let (mut line, mut sound, mut bytes) = (String::new(), Vec::<f32>::new(), Vec::<u8>::new());
-    let (mut facts, mut now, mut why, mut started) = (Facts::default(), Opened::default(), None, false);
+    let (mut facts, mut now, mut why, mut started, mut calm) = (Facts::default(), Opened::default(), None, false, false);
     loop {
         line.clear();
         if !matches!(from.read_line(&mut line), Ok(1..)) {
@@ -750,6 +756,8 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
                 s.buffer.store(number("buffer"), Relaxed);
                 s.latency.store(number("latency"), Relaxed);
                 s.bits.store(o.bits.into(), Relaxed);
+                // （本当の速さは、作り直すたびに測り直す）
+                s.speed.store(0, Relaxed);
                 s.rate.store(o.rate, Release);
                 *lock(&s.facts) = facts.clone();
                 know(key, Some(Ok(facts.clone())));
@@ -765,9 +773,20 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
             "latency" => s.latency.store(rest.parse().unwrap_or(0), Relaxed),
             "gaps" => s.gaps.store(rest.parse().unwrap_or(0), Relaxed),
             "speed" => s.speed.store(rest.parse().unwrap_or(0), Relaxed),
+            // ドライバーの設定画面で、バッファの大きさを変えた: 次からも、ドライバーのものを使う（音を待たせないように、裏で書く）
+            "follow" => {
+                let key = key.to_string();
+                std::thread::spawn(move || {
+                    let c = Choice::load(&key);
+                    if c.buffer != 0 {
+                        Choice { buffer: 0, ..c }.save(&key);
+                    }
+                });
+            }
             "nopanel" => *lock(&PANEL) = Some((key.to_string(), explain("nopanel"))),
             // （ドライバーの片付けに時間がかかることがあるので、終わるのは待たない）
             "error" => {
+                calm = rest.starts_with("changed");
                 why = Some(explain(rest));
                 break;
             }
@@ -782,7 +801,7 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
     if !quit() {
         s.dead.store(true, Release);
         if started {
-            stopped(key);
+            stopped(key, if calm { 1 } else { CRASH });
         }
     }
     let _ = tx.send(Err(why.unwrap_or_else(|| tr!("ドライバーが落ちました").into())));

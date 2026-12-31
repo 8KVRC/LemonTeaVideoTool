@@ -138,6 +138,7 @@ pub fn full_list(ui: &mut egui::Ui) {
 fn asio(ui: &mut egui::Ui) {
     if crate::asio::available() {
         ui.add_space(8.0);
+        ui.label(RichText::new(tr!("ASIO のドライバーで鳴らすプログラム (asio フォルダ) だけは、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。")).small().color(Pal::of(ui).gray(200)));
         crate::asio::mark(ui);
     }
 }

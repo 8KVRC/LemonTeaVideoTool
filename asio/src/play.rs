@@ -156,6 +156,8 @@ struct Running {
     frames: u32,
     /// 前もってもらっておく分 (フレーム)
     ahead: u32,
+    /// ドライバーの勧める、バッファの大きさ
+    preferred: i32,
     format: Format,
     on: bool,
 }
@@ -188,14 +190,19 @@ fn load(o: &Options, window: HWND) -> Result<Driver, Trouble> {
 }
 
 impl Running {
-    /// `ahead` は、今もらっておく分 (はじめは 0)
-    fn open(o: &Options, window: HWND, ahead: u32) -> Result<Running, Trouble> {
+    /// `ahead` は、今もらっておく分 (はじめは 0)。`had` は、前に開いたときに勧められた、バッファの大きさ
+    fn open(o: &mut Options, window: HWND, ahead: u32, had: Option<i32>) -> Result<Running, Trouble> {
         let driver = load(o, window)?;
         let all = driver.outputs()?;
         let channels = o.channels.min(all);
         let first = o.first.min(all - channels);
         let rate = driver.rate().ok_or_else(|| Trouble("rate", String::new()))?;
         let sizes = driver.buffer_sizes()?;
+        // 勧める大きさが変わった: 使っている人が、ドライバーの設定画面で変えた。本体で選んだ大きさより、あとから選んだものなので、そちらを使う
+        if o.buffer != 0 && had.is_some_and(|n| n != sizes.2) {
+            o.buffer = 0;
+            say("follow");
+        }
         let mut frames = proto::pick_buffer(o.buffer, sizes);
         let make = |n: i32| if n > 0 { driver.create_buffers(first, channels, n as u32) } else { Err(Trouble("buffers", format!("{sizes:?}"))) };
         // 選んだ大きさで作れなければ、勧められたもので
@@ -217,7 +224,7 @@ impl Running {
         let sound = UnsafeCell::new(vec![0.0; (frames * channels) as usize]);
         let live = Live { frames: frames as usize, channels: channels as usize, outs, sound, signal: driver.ready().then(|| driver.signal()), turns: 0.into() };
         LIVE.store(Box::into_raw(Box::new(live)), SeqCst);
-        Ok(Running { driver, rate, channels, first, frames, ahead: ahead.max(least), format, on: false })
+        Ok(Running { driver, rate, channels, first, frames, ahead: ahead.max(least), preferred: sizes.2, format, on: false })
     }
 
     fn start(&mut self) -> Result<(), Trouble> {
@@ -228,12 +235,13 @@ impl Running {
         Ok(())
     }
 
-    /// 作り直す。サンプリングレートか出力の数が変わったら、本体に開き直してもらう
-    fn again(self, o: &Options, window: HWND) -> Result<Running, Trouble> {
-        let (rate, channels, ahead) = (self.rate, self.channels, self.ahead);
+    /// 作り直す。サンプリングレートか出力の数、使うビット数が変わったら、本体に開き直してもらう
+    fn again(self, o: &mut Options, window: HWND) -> Result<Running, Trouble> {
+        let (rate, channels, ahead, had, bits) = (self.rate, self.channels, self.ahead, self.preferred, (self.format.bits, self.format.float));
         drop(self);
-        let mut r = Running::open(o, window, ahead)?;
-        if (r.rate, r.channels) != (rate, channels) {
+        let mut r = Running::open(o, window, ahead, Some(had))?;
+        // (録音の伴奏は、ビット数が変わっただけなら、止めずに続ける)
+        if (r.rate, r.channels) != (rate, channels) || !o.steady && (r.format.bits, r.format.float) != bits {
             return Err(Trouble("changed", r.rate.to_string()));
         }
         ASKED.fetch_add((r.ahead - ahead) as u64, Release);
@@ -301,7 +309,8 @@ fn quit() -> bool {
 
 /// 終わるように言われるまで鳴らす。鳴らしているものは `slot` に入れておく (`run` が、終わったわけを伝えてから片付ける)
 fn play(o: &Options, window: HWND, slot: &mut Option<Running>) -> Result<(), Trouble> {
-    let r = slot.insert(busy(|| Running::open(o, window, 0))?);
+    let o = &mut o.clone();
+    let r = slot.insert(busy(|| Running::open(o, window, 0, None))?);
     CHANNELS.store(r.channels, Release);
     // はじめは無音を溜めておく。切り替えのたびに、同じだけ頼む
     RING.push(&vec![0.0; (r.ahead * r.channels) as usize]);
@@ -470,7 +479,8 @@ fn read_in(side: bool) {
                 }
             }
             Ok(Some(Order::Start)) => START.store(true, Release),
-            Ok(Some(Order::Panel)) => PANEL.store(true, Release),
+            // (開いている間に、もう一度頼まれたら、閉じたあとでまた開かないように、捨てる)
+            Ok(Some(Order::Panel)) => PANEL.store(!IN_PANEL.load(Acquire), Release),
             Ok(None) if side => return,
             // 本体がなくなった (閉じた・落ちた) ときも、ドライバーを止めてから終わる
             Ok(Some(Order::Quit) | None) | Err(_) => QUIT.store(now(), Release),
