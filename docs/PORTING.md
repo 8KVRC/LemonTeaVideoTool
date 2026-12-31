@@ -139,7 +139,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit` (GNOME では `gnome-session-inhibit` も)、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
 | ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |
-| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換・高速編集・動画編集の書き出しは、中止して、途中のファイルを片付けてから終わる。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
+| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換・高速編集・動画編集の書き出しは、中止して、途中のファイルを片付けてから終わる (動画編集の、HTML・協力者に渡す・プロキシの途中のものは、仮の名前で残ることがある)。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
 | 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
 | 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
@@ -153,6 +153,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 8K より大きい書き出し (タイル) | △ | × | `render/src/tile_pipes.rs`。パイプは作ってある。使う NVENC が Linux で動くかは確かめていない |
 | CPU の構成 (コアの種類) の読み取り | × | × | `media/src/cpu.rs`。測るための機能で、既定では載せ分けをしない。スレッドの優先度 (`set_priority`) もここ |
 | HDD を速く読む・順番に読む | × | × | `media/src/bulk_io.rs`・`fast_io.rs`・`drive_queue.rs`。ない間は、ふつうの読み書き |
+| 大きな一時ファイルの置き場所 | △ | ○ | 書き出しの音声・長い曲の音・変換の途中のものを、`std::env::temp_dir()` に書く (`render/src/lib.rs`・`sound/src/far.rs`・`convert/src/exec.rs`)。Linux の `/tmp` は、メモリの上にあることが多い (Fedora・Debian 13 など)。何 GB にもなるものは `/var/tmp` にしたい |
 | 文字起こしを GPU で | × | × | `crates/lemonteavideo-transcribe`。Linux の CUDA・Vulkan は `Cargo.toml` の機能がそのまま使えるはず (確かめていない)。macOS は whisper-rs の `metal` を足す |
 
 ### 4. 特別な機能

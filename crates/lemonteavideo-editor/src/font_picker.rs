@@ -242,7 +242,7 @@ impl FontPicker {
                             let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
                             row_bg(ui, rect, &r, st.font.is_empty(), pal);
                             ui.painter().text(rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, lemonteavideo_i18n::tr(DEFAULT_LABEL), egui::FontId::proportional(14.0), pal.text());
-                            if r.on_hover_text(tr!("フォントを指定しない (どの PC でもある游ゴシック Bold → メイリオ Bold → … の順)")).clicked() {
+                            if r.on_hover_text(if cfg!(windows) { tr!("フォントを指定しない (どの PC でもある游ゴシック Bold → メイリオ Bold → … の順)") } else { tr!("フォントを指定しない (その PC の標準のフォント)") }).clicked() {
                                 pick = Some(String::new());
                             }
                         });

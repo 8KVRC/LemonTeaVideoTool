@@ -430,7 +430,7 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
             w.finish(progress)?;
             // 途中で切れたものを、できたことにしない
             if std::fs::metadata(&tmp)?.len() != src.size()? {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
+                return Err(std::io::Error::other(tr!("途中までしか写せませんでした")));
             }
             std::fs::rename(&tmp, &dst)
         })();
