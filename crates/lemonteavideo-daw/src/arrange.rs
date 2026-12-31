@@ -423,7 +423,7 @@ fn clip_input(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, r
         if e.hovered() || e.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        if e.drag_started() {
+        if e.drag_started_by(egui::PointerButton::Primary) {
             cx.doc.show_clip(id);
             cx.view.drag = Drag::Trim { clip: c.clone(), right };
         }
@@ -441,7 +441,7 @@ fn clip_input(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, r
             }
             let e = ui.interact(k, Id::unique(("clip-fade", id, out)), Sense::click_and_drag()).on_hover_text(if out { tr!("フェードアウト: ドラッグで長さを変える") } else { tr!("フェードイン: ドラッグで長さを変える") });
             ui.painter_at(body).circle(k.center(), 4.0, if e.hovered() || e.dragged() { Color32::WHITE } else { Color32::from_gray(210) }, Stroke::new(1.0, Color32::from_gray(40)));
-            if e.drag_started() {
+            if e.drag_started_by(egui::PointerButton::Primary) {
                 cx.view.drag = Drag::Fade { clip: c.clone(), out };
             }
         }
@@ -506,7 +506,7 @@ fn gain_handle(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, c: &Clip, a: &AudioC
         p.rect_filled(tag, 4.0, Color32::from_black_alpha(205));
         p.galley(tag.min + vec2(5.0, 2.0), g, Color32::WHITE);
     }
-    if e.drag_started()
+    if e.drag_started_by(egui::PointerButton::Primary)
         && let Some(at) = ui.input(|i| i.pointer.press_origin())
     {
         if !cx.doc.clips.contains(&c.id) {
@@ -754,8 +754,8 @@ fn drag(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, rows: &
             // 0 dB の近くでは止まりやすく。ほかは 0.1 dB ごと
             let g = place_gain(*place);
             let g = if g.abs() < 0.35 && !mods.shift { 0.0 } else if g <= MIN_DB { MIN_DB } else { (g * 10.0).round() / 10.0 };
-            // 音の出ない所から上げるときは、フェーダーの目盛りの始まりから数える
-            let by = g - from[0].1.max(-72.0);
+            // 音の出ない所から動かすときは、間の差が決められないので、一緒に選んだものは動かさない
+            let by = if from[0].1 <= -72.0 { 0.0 } else { g - from[0].1 };
             let clips = from.iter().enumerate().map(|(i, (id, old))| ClipChange { id: id.clone(), gain_db: Some(if i == 0 { g } else { (old + by).clamp(MIN_DB, MOST) }), ..Default::default() }).collect();
             cx.doc.live("clip-gain", vec![Op::SetClips { clips }]);
         }
@@ -958,6 +958,8 @@ fn wave_in(p: &egui::Painter, c: &Clip, a: &AudioClip, w: &lemonteavideo_media::
 fn fades(p: &egui::Painter, c: &Clip, a: &AudioClip, r: Rect, map: &TimeMap, s: &Span, body: Rect) {
     let (t0, t1) = (map.secs(c.at as f64), map.secs(c.end(map) as f64));
     for (secs, out) in [(a.fade_in, false), (a.fade_out, true)] {
+        // クリップより長いフェードは、クリップの長さに詰めて鳴る
+        let secs = secs.min(t1 - t0);
         // 1 画素に満たない多角形は、描くと上下に長く尖るので、分ける数を幅に合わせ、見えないほど短いフェードは描かない
         let wide = (s.x(map.tick(if out { t1 } else { t0 + secs })) - s.x(map.tick(if out { t1 - secs } else { t0 }))).abs();
         if secs <= 0.0 || wide < 1.5 {
