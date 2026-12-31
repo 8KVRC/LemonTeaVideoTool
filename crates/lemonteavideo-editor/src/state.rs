@@ -877,7 +877,17 @@ impl Doc {
 
     pub fn apply(&mut self, cmd: Command) -> Result<Outcome, String> {
         let cmd = self.bp_filter(cmd)?;
-        self.guarded(|e| e.apply(cmd).map_err(|e| e.to_string()))
+        let had = matches!(cmd, Command::SetTimelineSettings { .. }).then_some(self.editor.project.animations.len());
+        let r = self.guarded(|e| e.apply(cmd).map_err(|e| e.to_string()));
+        self.note_split(had);
+        r
+    }
+
+    /// タイムライン設定の縦横比を変えて、ほかのタイムラインのアニメーションが写しに分かれたら、知らせる（`had` は、変える前の数）
+    fn note_split(&mut self, had: Option<usize>) {
+        if had.is_some_and(|n| self.editor.project.animations.len() > n) {
+            self.last_notice = Some(tr!("ほかのタイムラインでも使っているアニメーションは、そちらの見た目が変わらないように、写しに分けました").into());
+        }
     }
 
     pub fn apply_merged(&mut self, cmd: Command, key: &str) -> Result<Outcome, String> {
@@ -890,7 +900,11 @@ impl Doc {
             return Ok(vec![]);
         }
         let cmds = cmds.into_iter().map(|c| self.bp_filter(c)).collect::<Result<Vec<_>, _>>()?;
-        self.guarded(|e| e.apply_batch(cmds).map_err(|e| e.to_string()))
+        // アニメーションを作る・足すコマンドと一緒なら、増えたのがどちらか分からないので、知らせない
+        let had = cmds.iter().all(|c| matches!(c, Command::SetTimelineSettings { .. } | Command::SetMediaFx { .. })).then_some(self.editor.project.animations.len());
+        let r = self.guarded(|e| e.apply_batch(cmds).map_err(|e| e.to_string()));
+        self.note_split(had);
+        r
     }
 
     /// `Editor::apply_batch_merged`

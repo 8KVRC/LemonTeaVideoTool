@@ -762,7 +762,7 @@ impl<'a> TimelineView<'a> {
             ClipSource::Animation { animation_id, play, snap_frames } => {
                 let a = self.project.animation(animation_id)?;
                 let size = |id: &str| self.project.media(id).and_then(|m| m.stream_out(None)).map(|v| (id.to_string(), (v.width, v.height)));
-                LayerContent::Animation { scene: std::sync::Arc::new(a.scene(a.clip_frame(local, *play, *snap_frames))), media: a.media_ids().into_iter().filter_map(size).collect() }
+                LayerContent::Animation { scene: std::sync::Arc::new(a.scene(a.clip_frame_until(local, c.source_end(), *play, *snap_frames))), media: a.media_ids().into_iter().filter_map(size).collect() }
             }
             ClipSource::Text { text, style } => LayerContent::Text { text: text.clone(), style: c.text_look_at(local.as_f64()).unwrap_or_else(|| style.clone()) },
         };

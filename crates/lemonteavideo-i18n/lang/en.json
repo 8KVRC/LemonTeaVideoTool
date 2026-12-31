@@ -6687,5 +6687,6 @@
   "ロックしたトラック {} 本は、変えていません": "{} locked tracks were left unchanged",
   "見つからない動画: {}": "Videos not found: {}",
   "先頭の「{}」は ARA2 専用なので、入れ替えられません。先に、それを消してください": "“{}” at the top works only with ARA2, so it cannot be swapped. Remove it first",
-  "スライサーの映像を、今の曲に合わせる": "Update the slicer video to the current song"
+  "スライサーの映像を、今の曲に合わせる": "Update the slicer video to the current song",
+  "ほかのタイムラインでも使っているアニメーションは、そちらの見た目が変わらないように、写しに分けました": "Animations also used in other timelines were split into copies, so that those timelines keep their look"
 }

@@ -811,6 +811,75 @@ fn a_synced_animation_looks_the_same_in_any_settings() {
         assert!(transform(&ed).is_none());
     }
     assert!(ed.project.sequence(&tl.0).unwrap().find_clip(&clip).is_some());
+    // 縦横比を変えて、戻しても（途中でもう 1 度変えても）、絵の大きさ・置いたものの大きさは元のまま
+    let first = of(&ed);
+    for (steps, adjust) in [(vec![(1080, 1920)], LayoutAdjust::Fill), (vec![(1080, 1920), (1080, 1080), (2160, 2160)], LayoutAdjust::Fill), (vec![(1920, 804), (1080, 1350)], LayoutAdjust::Fit), (vec![(1080, 1920)], LayoutAdjust::Width)] {
+        for (w, h) in &steps {
+            resize(&mut ed, &tl.0, *w, *h, 24, Some(adjust));
+            // 途中でも、いつも元の広さから決めた大きさ
+            assert!(transform(&ed).is_none(), "{:?}", transform(&ed));
+        }
+        resize(&mut ed, &tl.0, 1920, 1080, 24, Some(adjust));
+        let b = of(&ed);
+        for f in [0.0, 24.0, 70.0] {
+            let (old, new) = (marks(&first, f, [300.0, 200.0]), marks(&b, f, [300.0, 200.0]));
+            let far = old.0.iter().zip(&new.0).map(|(o, n)| (o[0] - n[0]).hypot(o[1] - n[1])).fold(0.0, f64::max);
+            assert!(far < 0.05, "{steps:?} {adjust:?} フレーム {f}: {far}");
+        }
+        assert!(transform(&ed).is_none() && b.extra.is_empty(), "{:?} {:?}", transform(&ed), b.extra);
+    }
+}
+
+/// 同期の相手の縦横比を変えても、ほかのタイムラインの見た目は変わらない（前の広さの写しを使う）。縦横比が同じなら、1 つのまま
+#[test]
+fn other_timelines_keep_their_picture_when_the_shape_changes() {
+    let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
+    let (a, b) = (timeline(&mut ed, 1920, 1080, 24), timeline(&mut ed, 1920, 1080, 24));
+    let x = lemon();
+    let id = ed.apply(Command::CreateAnimation { timeline_id: Some(a.0.clone()), name: "絵".into(), kind: None, width: Some(1920), height: Some(1080), frame_rate: Some(Rational::integer(24)), length: None, root: Some(x.root.clone()), symbols: x.symbols.clone() }).unwrap().created[0].clone();
+    put_clip(&mut ed, &a, &id);
+    put_clip(&mut ed, &b, &id);
+    let source = |ed: &Editor, s: &str| { let ClipSource::Animation { animation_id, .. } = ed.project.sequence(s).unwrap().tracks[0].clips[0].source.clone() else { panic!() }; animation_id };
+    resize(&mut ed, &a.0, 3840, 2160, 24, Some(crate::command::LayoutAdjust::Fill));
+    assert_eq!((ed.project.animations.len(), source(&ed, &b.0)), (1, id.clone()));
+    resize(&mut ed, &a.0, 1920, 1080, 24, Some(crate::command::LayoutAdjust::Fill));
+    let before = ed.project.clone();
+    resize(&mut ed, &a.0, 1080, 1920, 24, Some(crate::command::LayoutAdjust::Fill));
+    let copy = source(&ed, &b.0);
+    assert!(ed.project.animations.len() == 2 && copy != id && source(&ed, &a.0) == id);
+    let c = ed.project.animation(&copy).unwrap();
+    // 写しは、もう一方のタイムラインと同期する
+    assert_eq!((c.name.as_str(), c.width, c.height, c.follows(), &c.symbols), ("絵 (2)", 1920, 1080, Some(b.0.as_str()), &before.animation(&id).unwrap().symbols));
+    assert!(ed.project.sequence(&b.0).unwrap().tracks[0].clips[0].transform.is_none());
+    // 1 回で戻る（ID の番号だけは、使い回さないように進んだまま）
+    assert!(ed.undo());
+    assert!(Project { next_id: before.next_id, ..ed.project.clone() } == before);
+}
+
+/// 正しくない値は、落ちずに断る。フレームレートを変えて端数が出ても、くり返しの頭の絵が、終わりに一瞬出ない
+#[test]
+fn odd_rates_are_refused_or_rounded_quietly() {
+    let mut ed = Editor::new(Project::new("t", SequenceSettings::default()));
+    let tl = timeline(&mut ed, 1920, 1080, 24);
+    for bad in [json!({ "frame_rate": "0" }), json!({ "frame_rate": "-1" }), json!({ "width": 0 }), json!({ "height": 0 })] {
+        let mut v = json!({ "op": "create_animation", "name": "x", "timeline_id": tl.0 });
+        v.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(ed.apply(serde_json::from_value(v).unwrap()).is_err(), "{bad}");
+    }
+    let mut a = lemon();
+    let len = a.length() as f64;
+    for (from, to) in [((60000, 1001), (60, 1)), ((60, 1), (24, 1)), ((30, 1), (25, 1))] {
+        let (from, to) = (Rational::new(from.0, from.1), Rational::new(to.0, to.1));
+        a.frame_rate = from;
+        let mut b = a.clone();
+        let one = Rational::new(len as i64, 1) / from;
+        b.retime(to);
+        // 終わりの手前まで、頭の絵（0 番）には戻らない
+        let last = b.clip_frame_until(one - Rational::new(1, 100_000), one, ClipPlay::Loop, false).rem_euclid(b.length() as f64);
+        assert!(last > b.length() as f64 - 1.5, "{from} → {to}: {last} / {}", b.length());
+    }
+    // 途中で切ったものは、そのまま
+    assert_eq!(a.clip_frame_until(Rational::new(1, 2), Rational::integer(1), ClipPlay::Loop, false), a.clip_frame(Rational::new(1, 2), ClipPlay::Loop, false));
 }
 
 /// フレームを割り直しても、描いた絵はなくならず、部品の「何番目の絵で止める」は、同じ絵を指す

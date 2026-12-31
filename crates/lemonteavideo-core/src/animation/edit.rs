@@ -320,7 +320,7 @@ pub(crate) fn apply(p: &mut Project, cmd: &Command, out: &mut Outcome) -> CResul
         _ => return Ok(()),
     };
     if matches!(cmd, Command::CreateAnimation { .. } | Command::SetAnimation { .. }) {
-        sync::follow(p, &id, crate::command::LayoutAdjust::Fit, None);
+        sync::follow(p, &id, crate::command::LayoutAdjust::Fit, None, true);
     }
     let a = animation(p, &id)?;
     a.check().map_err(bad)?;

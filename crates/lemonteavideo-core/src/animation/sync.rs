@@ -4,7 +4,7 @@
 //! 縦横比が変わるときの倍率は、ほかのクリップの配置と同じ決め方（`LayoutAdjust`）
 
 use super::*;
-use crate::command::LayoutAdjust;
+use crate::command::{LayoutAdjust, same_aspect, same_aspect_ratio};
 use crate::keyframe::Param;
 use crate::project::{ClipSource, Project, Sequence, SequenceKind, TrackKind, Transform};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,10 @@ use std::collections::{HashMap, HashSet};
 fn tidy(v: f64, k: f64) -> f64 {
     (v * k).round() / k
 }
+
+/// 配置を合わせる前の広さと、そこから今までの倍率（`Animation::extra`。`[幅, 高さ, 倍率]`）。クリップの `LayoutBase` と同じく、いつも元の広さ
+/// からの倍率を決めるのに使う（1 段ごとに決めると、縦横比を変えて戻したときに、絵が元に戻らない）
+pub(super) const BASE: &str = "sync_base";
 
 /// 画像の素材の ID → その大きさ
 type Sizes = HashMap<String, [f64; 2]>;
@@ -174,12 +178,17 @@ impl Animation {
 }
 
 /// 同期するタイムラインがあれば、アニメーション `id` をそれに合わせる。`mode` は縦横比が変わるときの倍率の決め方、
-/// `keep` は、置いたクリップの拡大を直さないタイムライン（配置を合わせないで解像度を変えたタイムライン。画面いっぱいのものは、いっぱいのまま）
-pub(crate) fn follow(p: &mut Project, id: &str, mode: LayoutAdjust, keep: Option<&str>) {
+/// `keep` は、置いたクリップの拡大を直さないタイムライン（配置を合わせないで解像度を変えたタイムライン。画面いっぱいのものは、いっぱいのまま）。
+/// `fresh` なら、今の広さから決める（同期の相手を替えたとき）
+pub(crate) fn follow(p: &mut Project, id: &str, mode: LayoutAdjust, keep: Option<&str>, fresh: bool) {
     let Some(i) = p.animations.iter().position(|a| a.id == id) else { return };
     let a = &p.animations[i];
     let Some(s) = a.follows().and_then(|t| p.sequence(t)).map(|s| &s.settings) else { return };
     let (from, to, rate) = ((a.width, a.height), (s.width.min(MAX_SIZE), s.height.min(MAX_SIZE)), s.frame_rate);
+    // 正しくない値は、あとの `check` が断る
+    if a.width == 0 || a.height == 0 || a.frame_rate <= Rational::ZERO {
+        return;
+    }
     if a.frame_rate != rate {
         p.animations[i].retime(rate);
     }
@@ -187,17 +196,53 @@ pub(crate) fn follow(p: &mut Project, id: &str, mode: LayoutAdjust, keep: Option
         return;
     }
     let sizes: Sizes = p.animations[i].media_ids().into_iter().filter_map(|m| p.media(m)?.stream_out(None).map(|v| (m.to_string(), [v.width as f64, v.height as f64]))).collect();
-    let k = mode.ratio(from, to);
-    p.animations[i].resize(to, k, &sizes);
+    let a = &mut p.animations[i];
+    let fresh = fresh || keep.is_some();
+    let old = a.extra.shift_remove(BASE).and_then(|v| serde_json::from_value::<(u32, u32, f64)>(v).ok()).filter(|b| !fresh && b.0 > 0 && b.1 > 0 && b.2 > 0.0);
+    let (base, was) = old.map_or((from, 1.0), |b| ((b.0, b.1), b.2));
+    let total = if same_aspect(from, to) { same_aspect_ratio(mode, base, from, to, was) } else { mode.ratio(base, to) };
+    let k = total / was;
+    a.resize(to, k, &sizes);
+    if !fresh && (base, total) != (to, 1.0) {
+        a.extra.insert(BASE.into(), serde_json::json!([base.0, base.1, total]));
+    }
     rescale_clips(p, id, k, keep);
+}
+
+/// 縦横比が変わると、ステージの外に出た所は描かれない。同期の相手 `timeline_id` のほかのタイムライン（グループも）にも置いてあれば、
+/// 前の広さのままの写しを作って、そちらのクリップに使う（そちらの見た目が変わらないように）
+fn split_off(p: &mut Project, id: &str, timeline_id: &str) {
+    let (Some(at), Some(s)) = (p.animations.iter().position(|a| a.id == id), p.sequence(timeline_id)) else { return };
+    let a = &p.animations[at];
+    if same_aspect((a.width, a.height), (s.settings.width, s.settings.height)) {
+        return;
+    }
+    let others: Vec<String> = p.sequences.iter().filter(|s| s.id != timeline_id && a.placed_in(s)).map(|s| s.id.clone()).collect();
+    if others.is_empty() {
+        return;
+    }
+    let mut copy = a.clone();
+    copy.extra.shift_remove(BASE);
+    copy.name = (2..).map(|n| format!("{} ({n})", a.name)).find(|n| p.animations.iter().all(|a| a.name != *n)).unwrap_or_default();
+    copy.timeline_id = Some(partner(&p.sequences, &copy));
+    copy.id = p.alloc_id("an");
+    for c in p.sequences.iter_mut().filter(|s| others.contains(&s.id)).flat_map(|s| &mut s.tracks).flat_map(|t| &mut t.clips) {
+        if let ClipSource::Animation { animation_id, .. } = &mut c.source
+            && animation_id == id
+        {
+            animation_id.clone_from(&copy.id);
+        }
+    }
+    p.animations.insert(at + 1, copy);
 }
 
 /// アニメーションの中身を `k` 倍にした分だけ、置いたクリップの拡大を割って、見た目の大きさを保つ
 fn rescale_clips(p: &mut Project, id: &str, k: f64, keep: Option<&str>) {
-    let div = |t: &mut Option<Transform>| {
+    let set = |t: &mut Option<Transform>, f: &dyn Fn(f64) -> f64| {
         let mut v = t.take().unwrap_or(Transform { x: 0.0, y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
-        v.scale = tidy(v.scale / k, 1e6);
+        v.scale = f(v.scale);
         *t = Some(v).filter(|v| (v.x, v.y, v.scale, v.rotation_deg, v.opacity) != (0.0, 0.0, 1.0, 0.0, 1.0) || v.has_aspect());
+        t.as_ref().map_or(1.0, |v| v.scale)
     };
     // VR のタイムラインでは、枠に収めた大きさが 100% なので、変わらない
     for s in p.sequences.iter_mut().filter(|s| keep != Some(s.id.as_str()) && !s.settings.vr.is_vr()) {
@@ -205,9 +250,13 @@ fn rescale_clips(p: &mut Project, id: &str, k: f64, keep: Option<&str>) {
             if !matches!(&c.source, ClipSource::Animation { animation_id, .. } if animation_id == id) {
                 continue;
             }
-            div(&mut c.transform);
-            if let Some(b) = &mut c.layout_base {
-                div(&mut b.transform);
+            match &mut c.layout_base {
+                // 配置を合わせる前の値があれば、それから決め直す（丸めた値を割っていくと、ずれがたまる）
+                Some(b) => {
+                    let (base, by) = (set(&mut b.transform, &|v| v / k), b.ratio / b.group_ratio);
+                    set(&mut c.transform, &|_| tidy(base * by, 1e6));
+                }
+                None => _ = set(&mut c.transform, &|v| tidy(v / k, 1e6)),
             }
             for key in c.keyframes.get_mut(&Param::Scale).into_iter().flatten() {
                 key.value = Param::Scale.limit(key.value / k);
@@ -224,8 +273,9 @@ fn rescale_clips(p: &mut Project, id: &str, k: f64, keep: Option<&str>) {
 pub(crate) fn settings_changed(p: &mut Project, timeline_id: &str, adjust: Option<LayoutAdjust>) {
     let ids: Vec<String> = p.animations.iter().filter(|a| a.follows() == Some(timeline_id)).map(|a| a.id.clone()).collect();
     for id in ids {
+        split_off(p, &id, timeline_id);
         // 配置を合わせないときは、解像度の比（比率だけを変えたなら 1 倍）で
-        follow(p, &id, adjust.unwrap_or(LayoutAdjust::Frame), adjust.is_none().then_some(timeline_id));
+        follow(p, &id, adjust.unwrap_or(LayoutAdjust::Frame), adjust.is_none().then_some(timeline_id), false);
     }
 }
 

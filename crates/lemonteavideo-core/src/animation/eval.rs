@@ -709,6 +709,16 @@ impl Animation {
         Scene { width: self.width, height: self.height, nodes, key: key.done() }
     }
 
+    /// 素材の中の時刻 `end` で終わるクリップの、`local` に見せるフレーム。くり返しの終わりに、1 フレームに満たない端数があるときは、頭の絵に
+    /// 戻らず、最後の絵のまま（フレームレートを変えると、1 回分の長さで置いたクリップでも、端数が出る）
+    pub fn clip_frame_until(&self, local: Rational, end: Rational, play: ClipPlay, snap: bool) -> f64 {
+        let t = self.clip_frame(local, play, snap);
+        let (len, all) = (self.length() as f64, (end * self.frame_rate).as_f64());
+        let whole = ((all + 1e-6) / len).floor() * len;
+        let short = play == ClipPlay::Loop && whole > 0.0 && all - whole < 1.0 - 1e-6;
+        if short && t >= whole - 1e-6 && t <= all { whole - 1.0 } else { t }
+    }
+
     /// 置いたクリップの、素材の中の時刻 `local`（秒）に見せるフレーム（`scene` に渡す値）
     pub fn clip_frame(&self, local: Rational, play: ClipPlay, snap: bool) -> f64 {
         let t = (local * self.frame_rate).as_f64();

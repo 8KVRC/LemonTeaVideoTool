@@ -40,6 +40,7 @@ pub fn to_file(a: &Animation) -> Result<String, String> {
         o.shift_remove("id");
         o.shift_remove("kind");
         o.shift_remove("timeline_id");
+        o.shift_remove(super::sync::BASE);
         // 取り込んだ先のタイムラインと同期する
         if a.follows().is_some() {
             o.insert("sync".into(), true.into());

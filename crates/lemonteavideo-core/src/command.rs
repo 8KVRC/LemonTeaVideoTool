@@ -922,14 +922,14 @@ fn frame_len((w, h): (u32, u32)) -> f64 {
 }
 
 /// 縦横比が同じか
-fn same_aspect(a: (u32, u32), b: (u32, u32)) -> bool {
+pub(crate) fn same_aspect(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0 as u64 * b.1 as u64 == a.1 as u64 * b.0 as u64
 }
 
 /// 前の倍率 `prev`（`base` → `from`）から、縦横比の同じ `to` への倍率。`base` と `to` の縦横比も同じなら合わせ方の倍率
 /// （どの合わせ方でも同じ）、違えば前の倍率に解像度の比を掛ける（合わせ方を `base` から測り直すと、前に別の合わせ方で
 /// 決めた倍率と合わず、解像度だけ変えたのに大きさが変わる）
-fn same_aspect_ratio(mode: LayoutAdjust, base: (u32, u32), from: (u32, u32), to: (u32, u32), prev: f64) -> f64 {
+pub(crate) fn same_aspect_ratio(mode: LayoutAdjust, base: (u32, u32), from: (u32, u32), to: (u32, u32), prev: f64) -> f64 {
     if same_aspect(base, to) {
         return mode.ratio(base, to);
     }
@@ -1021,8 +1021,10 @@ fn adjust_layout(p: &mut Project, timeline_id: &str, from: (u32, u32), to: (u32,
                         }
                     }
                 }
-                // 元の解像度に戻った（倍率が 1）なら元の値そのものなので、覚えておく必要はない
-                c.layout_base = (!b.is_identity()).then_some(b);
+                // 元の解像度に戻ったなら元の値そのものなので、覚えておく必要はない（別の縦横比で倍率が 1 になっただけなら、覚えておく。
+                // 忘れると、そこから元の縦横比に戻したときに、元に戻らない）
+                let home = (!own || [b.width, b.height] == to) && (!in_group || b.group.is_none_or(|g| g == to));
+                c.layout_base = (!(home && b.is_identity())).then_some(b);
             }
         }
     }
