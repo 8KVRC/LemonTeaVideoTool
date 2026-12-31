@@ -180,6 +180,7 @@ fn unit(bank: &Bank, k: &Key, p: &PluginEffect, stop: &AtomicBool) -> Result<(Un
     r.wait(stop);
     match r.phase(k) {
         Some(Phase::Ready(u)) => Ok((u, Some(r))),
+        Some(Phase::Failed(e)) if e == lemonteavideo_plugin::live::only_ara() => Err("ARA2 専用のプラグインの値は、音声編集の画面につないでいて、その曲を開いているときだけ、読んだり決めたりできます".into()),
         Some(Phase::Failed(e)) => Err(e),
         _ => Err("中止しました".into()),
     }

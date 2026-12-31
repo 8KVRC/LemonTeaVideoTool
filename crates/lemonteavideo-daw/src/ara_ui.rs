@@ -9,7 +9,7 @@ use lemonteavideo_plugin::live::Key;
 use lemonteavideo_plugin::live::ara::{AraNews, Ask, Selection};
 use lemonteavideo_plugin::registry;
 use lemonteavideo_song::edit::AraChange;
-use lemonteavideo_song::model::{AudioClip, Insert, Track, TrackKind, ara_media};
+use lemonteavideo_song::model::{AudioClip, Fx, Insert, Track, TrackKind, ara_media};
 use lemonteavideo_song::{Clip, Note, Op, Song, Tick};
 use lemonteavideo_sound::ara;
 use lemonteavideo_sound::plug::{self, PluginEffect};
@@ -233,7 +233,10 @@ pub fn switch(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, k: &Key, p: &Plu
     let mut on = i.ara;
     // ARA2 専用のものは、オフにはできない
     let fixed = on && registry::find(&p.id).is_some_and(|x| x.ara_only());
-    let r = ui.add_enabled(!fixed, egui::Checkbox::new(&mut on, tr!("クリップをまるごと編集する (ARA2)"))).on_disabled_hover_text(lemonteavideo_plugin::live::only_ara()).on_hover_text(tr!("クリップの音声を先に全部渡して、クリップごとに編集できるようにします。トラックに 1 つだけ使えて、いつもエフェクトの先頭になります。オフにすると、流れてきた音に掛ける、ふつうのエフェクトとして使います"));
+    // 先頭の ARA2 専用のものは、ふつうのエフェクトにはできないので、入れ替えられない
+    let first = t.channel.inserts.iter().filter(|x| x.ara && x.id != i.id).find_map(|x| if let Fx::Plugin(p) = &x.fx { registry::find(&p.id).filter(|x| x.ara_only()) } else { None });
+    let why = first.as_ref().map_or_else(|| lemonteavideo_plugin::live::only_ara().to_string(), |x| tf!("先頭の「{}」は ARA2 専用なので、入れ替えられません。先に、それを消してください", x.name));
+    let r = ui.add_enabled(!fixed && first.is_none(), egui::Checkbox::new(&mut on, tr!("クリップをまるごと編集する (ARA2)"))).on_disabled_hover_text(why).on_hover_text(tr!("クリップの音声を先に全部渡して、クリップごとに編集できるようにします。トラックに 1 つだけ使えて、いつもエフェクトの先頭になります。オフにすると、流れてきた音に掛ける、ふつうのエフェクトとして使います"));
     if r.changed() {
         let inserts = t.channel.inserts.iter().map(|x| Insert { ara: if x.id == i.id { on } else { x.ara && !on }, ..x.clone() }).collect();
         cx.doc.apply(Op::SetInserts { track: t.id.clone(), inserts });
