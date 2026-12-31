@@ -6674,5 +6674,8 @@
   "なぞった範囲をスライスにする": "Make the dragged range a slice",
   "波形のダブルクリック": "Double-click the waveform",
   "両どなりの音の始まりの間を選ぶ": "Select between the sound starts on both sides",
-  "音の始まりなどに吸い付けずに動かす": "Move without snapping to sound starts and edges"
+  "音の始まりなどに吸い付けずに動かす": "Move without snapping to sound starts and edges",
+  "入力に選んだ機器が、つながっていません。つなぐか、ほかの入力を選んでください": "The device chosen as the input is not connected. Connect it, or choose another input",
+  "入力に選んだ「{}」が、つながっていません。つなぐか、ほかの入力を選んでください": "“{}”, chosen as the input, is not connected. Connect it, or choose another input",
+  "選んだ機器": "Chosen device"
 }

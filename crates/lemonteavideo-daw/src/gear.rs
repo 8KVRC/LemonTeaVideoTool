@@ -39,6 +39,8 @@ pub enum Mode {
 pub struct Set {
     /// 空なら、Windows の既定のデバイス
     pub device: String,
+    /// その名前（つながっていないときに出す。別の差し込み口につないだら、同じ名前のものを使う）
+    pub name: String,
     pub mode: Mode,
     /// 手動で選んだ形式
     pub format: Option<Format>,
@@ -77,6 +79,7 @@ impl Set {
         let f = &v["format"];
         Set {
             device: v["device"].as_str().unwrap_or_default().into(),
+            name: v["device_name"].as_str().unwrap_or_default().into(),
             mode: match v["mode"].as_str() {
                 Some("top") => Mode::Top,
                 Some("manual") => Mode::Manual,
@@ -104,7 +107,7 @@ impl Set {
         };
         let format = self.format.map(|f| serde_json::json!({"rate": f.rate, "channels": f.channels, "bits": f.bits, "float": f.float}));
         let delays: Vec<_> = self.delays.iter().map(|d| serde_json::json!({"input": d.input, "output": d.output, "shared": d.shared, "ms": d.ms})).collect();
-        write_setting(KEY, serde_json::json!({"device": self.device, "mode": mode, "format": format, "only": self.only, "file": self.kind.ext(), "dir": self.dir, "narrow": self.narrow, "output": self.output, "volume": self.volume, "delays": delays, "count": self.count}));
+        write_setting(KEY, serde_json::json!({"device": self.device, "device_name": self.name, "mode": mode, "format": format, "only": self.only, "file": self.kind.ext(), "dir": self.dir, "narrow": self.narrow, "output": self.output, "volume": self.volume, "delays": delays, "count": self.count}));
     }
 }
 
@@ -267,6 +270,11 @@ impl Gear {
     /// 設定を替えて、覚える
     pub fn keep(&mut self, set: Set) {
         self.set = set;
+        if self.set.device.is_empty() {
+            self.set.name.clear();
+        } else if let Some(d) = self.devices.iter().find(|d| d.id == self.set.device) {
+            self.set.name.clone_from(&d.name);
+        }
         if !self.test {
             self.set.save();
         }
@@ -312,19 +320,34 @@ impl Gear {
         self.scan = Some(behind(ctx, || (input::list_devices(), input::default_device_name().unwrap_or_default())));
     }
 
-    /// 裏で調べていた一覧を受け取る
-    pub fn poll(&mut self) {
-        if let Some((list, name)) = self.scan.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.found(list, name);
+    /// 裏で調べていた一覧を受け取る。受け取ったら true
+    pub fn poll(&mut self) -> bool {
+        let Some((list, name)) = self.scan.as_ref().and_then(|r| r.try_recv().ok()) else { return false };
+        self.found(list, name);
+        true
+    }
+
+    /// 調べた一覧にする。設定で選んだ機器は、つながっていなくても替えない（黙って、ほかのマイクで録らないように）
+    fn found(&mut self, list: Vec<DeviceInfo>, name: String) {
+        (self.devices, self.default_name, self.known, self.scan) = (list, name, true, None);
+        let chosen = Mic { id: self.set.device.clone(), name: self.set.name.clone(), only: None };
+        if let Some(d) = find(&self.devices, &chosen).filter(|d| (&d.id, &d.name) != (&chosen.id, &chosen.name)).cloned() {
+            self.keep(Set { device: d.id, name: d.name, ..self.set.clone() });
         }
     }
 
-    /// 調べた一覧にする。設定で選んだ機器がなくなっていたら、既定のものに戻す
-    fn found(&mut self, list: Vec<DeviceInfo>, name: String) {
-        (self.devices, self.default_name, self.known, self.scan) = (list, name, true, None);
-        if !self.set.device.is_empty() && !self.devices.iter().any(|d| d.id == self.set.device) {
-            self.set.device.clear();
+    /// 使う入力がつながっていなければ、その知らせ（一覧を調べたあとで）
+    pub fn missing(&self) -> Option<String> {
+        if self.there() {
+            return None;
         }
+        let name = self.own.as_ref().map_or(&self.set.name, |m| &m.name);
+        Some(if name.is_empty() { tr!("入力に選んだ機器が、つながっていません。つなぐか、ほかの入力を選んでください").into() } else { tf!("入力に選んだ「{}」が、つながっていません。つなぐか、ほかの入力を選んでください", name) })
+    }
+
+    /// 形式も音の大きさも、まだ調べていない（調べている途中でもない）
+    pub fn idle(&self) -> bool {
+        self.support.is_none() && self.probe.is_none() && self.watch.is_none() && self.opening.is_none()
     }
 
     /// 遅れを測る相手の出力の機器
@@ -406,9 +429,9 @@ impl Gear {
         changed
     }
 
-    /// トラックで選んだ、今はつながっていないマイクの名前
+    /// トラックか設定で選んだ、今はつながっていないマイクの名前
     pub fn lost_name(&self) -> String {
-        self.own.as_ref().filter(|m| !m.name.is_empty()).map(|m| tf!("{} (つながっていません)", m.name)).unwrap_or_default()
+        lost(self.own.as_ref().map_or(&self.set.name, |m| &m.name))
     }
 
     /// 機器の遅れの欄（値と「測る」）
@@ -452,6 +475,11 @@ impl Gear {
     /// 選んだデバイスの形式を調べて、音の大きさを見始める
     pub fn look(&mut self, ctx: &egui::Context) {
         (self.support, self.watch) = (None, None);
+        // つながっていないと分かっているものは、開きに行かない
+        if self.known && !self.there() {
+            (self.probe, self.opening) = (None, None);
+            return self.bars.clear();
+        }
         let d = self.device().to_string();
         self.probe = Some(behind(ctx, move || input::support(&d)));
         self.listen(ctx);
@@ -569,7 +597,7 @@ impl Gear {
             (Mode::Shared, tr!("Windows の設定に合わせる (ほかのアプリと同時に使う)"), None, windows.unwrap_or_default()),
         ];
         let text = |ui: &egui::Ui, m: &(Mode, &str, Option<Format>, String)| {
-            let f = m.2.map(|f| f.label()).or_else(|| (m.0 == Mode::Auto && support.is_none()).then(|| tr!("調べています...").to_string()));
+            let f = m.2.map(|f| f.label()).or_else(|| (m.0 == Mode::Auto && support.is_none() && self.there()).then(|| tr!("調べています...").to_string()));
             line(ui, m.1, &f.unwrap_or_default(), false, false)
         };
         ui.horizontal_wrapped(|ui| {
@@ -715,6 +743,11 @@ impl Gear {
     }
 }
 
+/// つながっていない機器の、画面に出す名前
+pub fn lost(name: &str) -> String {
+    tf!("{} (つながっていません)", if name.is_empty() { tr!("選んだ機器") } else { name })
+}
+
 /// トラックで選んだマイクに当たる機器。ID がなければ（別の PC や、別の差し込み口）、同じ名前のもの
 pub fn find<'a>(list: &'a [DeviceInfo], m: &Mic) -> Option<&'a DeviceInfo> {
     list.iter().find(|d| !m.id.is_empty() && d.id == m.id).or_else(|| list.iter().find(|d| !m.id.is_empty() && d.name == m.name))
@@ -741,6 +774,30 @@ mod tests {
         assert!(g.use_mic(Some(&Mic::default())) && g.device().is_empty() && g.there() && g.name() == "マイク" && g.only().is_none());
         assert!(g.use_mic(None) && g.device() == "{b}");
         assert_eq!(g.set.only, Some(0));
+    }
+
+    /// 設定で選んだ入力が外れていても、黙って既定のものに替えない。つなぎ直すと、そのまま使える
+    #[test]
+    fn a_chosen_input_is_never_swapped_silently() {
+        let list = |v: &[(&str, &str)]| v.iter().map(|(i, n)| DeviceInfo { id: (*i).into(), name: (*n).into() }).collect::<Vec<_>>();
+        let mut g = Gear::new(Set { device: "{b}".into(), only: Some(1), ..Default::default() }, true);
+        assert!(!g.there());
+        // 名前は、見つかったときに覚える
+        g.found(list(&[("{a}", "内蔵"), ("{b}", "インターフェース")]), "内蔵".into());
+        assert_eq!((g.there(), g.missing(), g.set.name.as_str()), (true, None, "インターフェース"));
+        g.found(list(&[("{a}", "内蔵")]), "内蔵".into());
+        assert_eq!((g.device(), g.only(), g.there(), g.name()), ("{b}", Some(1), false, ""));
+        assert!(g.missing().unwrap().contains("インターフェース") && g.lost_name().contains("インターフェース"));
+        // 別の差し込み口
+        g.found(list(&[("{a}", "内蔵"), ("{c}", "インターフェース")]), "内蔵".into());
+        assert_eq!((g.device(), g.there(), g.missing()), ("{c}", true, None));
+        // 既定のものを選べば、いつでもある
+        g.keep(Set { device: String::new(), ..g.set.clone() });
+        assert_eq!((g.set.name.as_str(), g.there(), g.name()), ("", true, "内蔵"));
+        // 名前を覚える前の設定
+        let mut g = Gear::new(Set { device: "{x}".into(), ..Default::default() }, true);
+        g.found(list(&[("{a}", "内蔵")]), "内蔵".into());
+        assert!(g.missing().is_some() && !g.lost_name().is_empty() && g.device() == "{x}");
     }
 
     /// 32-bit float で録るときは、FLAC を選んであっても WavPack にする。整数の形式に戻せば、FLAC に戻る

@@ -55,16 +55,15 @@ pub struct Mics {
     pub list: Vec<DeviceInfo>,
     /// OS の既定のデバイスの名前（マイクがなければ空）
     pub usual: String,
-    /// 録音の設定で選んだ機器の ID（空なら既定）
-    pub set: String,
+    /// 録音の設定で選んだ機器（ID が空なら既定）
+    pub set: Mic,
 }
 
 impl Mics {
     /// そのトラックに録るときのマイクの名前と、つながっているか
     fn name(&self, mic: Option<&Mic>) -> (String, bool) {
-        match mic {
-            Some(m) if !m.id.is_empty() => gear::find(&self.list, m).map_or_else(|| (m.name.clone(), false), |d| (d.name.clone(), true)),
-            None if self.list.iter().any(|d| d.id == self.set) => (self.list.iter().find(|d| d.id == self.set).map(|d| d.name.clone()).unwrap_or_default(), true),
+        match mic.unwrap_or(&self.set) {
+            m if !m.id.is_empty() => gear::find(&self.list, m).map_or_else(|| (gear::lost(&m.name), false), |d| (d.name.clone(), true)),
             _ if self.usual.is_empty() => (tr!("マイクがありません").into(), false),
             _ => (self.usual.clone(), true),
         }
@@ -180,6 +179,14 @@ impl SongRec {
         }
         (self.open, self.ready) = (false, true);
         self.save();
+        self.begin(ctx, cx);
+        // 始められなかったら、音の大きさを見ていたマイクも離す（選び直す窓を開いたときは、そのまま）
+        if !self.busy() && !self.open {
+            self.gear.close();
+        }
+    }
+
+    fn begin(&mut self, ctx: &egui::Context, cx: &mut Cx) {
         if cx.player.playing() {
             cx.play(false);
         }
@@ -192,6 +199,11 @@ impl SongRec {
         self.gear.use_mic(to.as_ref().and_then(|t| t.mic.as_ref()));
         if let Some((t, m)) = to.as_ref().and_then(|t| Some((t, t.mic.as_ref()?))).filter(|_| !self.gear.there()) {
             return cx.complain(tf!("「{}」に使うマイク「{}」が、つながっていません。トラックの見出しで、ほかのマイクを選んでください", crate::doc::track_name(t), m.name));
+        }
+        // 録音の設定で選んだものなら、選び直せるように、その窓を開く
+        if let Some(t) = self.gear.missing() {
+            self.show_window(ctx, cx);
+            return cx.complain(t);
         }
         // くり返しがオンなら、その範囲を、くり返しながら録る
         let cycle = cx.view.cycle.filter(|c| cx.view.cycle_on && c.1 > c.0);
@@ -285,10 +297,13 @@ impl SongRec {
             self.asked = true;
             self.gear.search(ctx);
         }
-        self.gear.poll();
+        // 小さな窓を開いている間に、つながっていると分かったら、音の大きさも見る
+        if self.gear.poll() && self.picking && self.gear.there() && self.gear.idle() {
+            self.gear.look(ctx);
+        }
         let g = &self.gear;
-        if g.known && cx.view.rec.mics.as_ref().is_none_or(|m| (&m.list, &m.usual, &m.set) != (&g.devices, &g.default_name, &g.set.device)) {
-            cx.view.rec.mics = Some(Mics { list: g.devices.clone(), usual: g.default_name.clone(), set: g.set.device.clone() });
+        if g.known && cx.view.rec.mics.as_ref().is_none_or(|m| (&m.list, &m.usual, &m.set.id, &m.set.name) != (&g.devices, &g.default_name, &g.set.device, &g.set.name)) {
+            cx.view.rec.mics = Some(Mics { list: g.devices.clone(), usual: g.default_name.clone(), set: Mic { id: g.set.device.clone(), name: g.set.name.clone(), only: None } });
         }
         if self.open || self.picking || self.busy() {
             self.gear.tick(ctx, peaks);
@@ -551,12 +566,14 @@ impl SongRec {
         egui::Popup::new(Id::unique("track-mic-menu"), ctx.clone(), at, egui::LayerId::background()).kind(egui::PopupKind::Menu).open_bool(&mut open).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(390.0);
             ui.add(egui::Label::new(RichText::new(tf!("「{}」に録るマイク", crate::doc::track_name(&track))).strong()).wrap());
+            // マイクを替えたら、チャンネルは選び直す
+            let same = |id: &str| (id.to_string(), only.filter(|_| device == id));
             if ui.radio(device.is_empty(), tf!("既定のデバイス ({})", self.gear.default_name)).clicked() {
-                to = Some((String::new(), None));
+                to = Some(same(""));
             }
             for d in &self.gear.devices {
                 if ui.radio(device == d.id, &d.name).clicked() {
-                    to = Some((d.id.clone(), None));
+                    to = Some(same(&d.id));
                 }
             }
             if self.gear.known && !self.gear.there() {
@@ -776,7 +793,7 @@ pub fn mic(ui: &mut egui::Ui, cx: &mut Cx, t: &Track, row: Rect, area: Rect) {
     icons::paint_at(&p, pos2(row.right() - 8.0, row.center().y), 8.0, Icon::ArrowDown, col);
     crate::parts::text_in(&p, Rect::from_min_max(pos2(row.left() + 18.0, row.top()), pos2(row.right() - 15.0, row.bottom())), &name, 10.5, col);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tf!("マイク: {}", name)));
-    let r = r.on_hover_text(if there { tf!("このトラックに録るときのマイク: {} (クリックで選ぶ)", name) } else if t.mic.is_some() { tf!("{} (つながっていません)", name) } else { name });
+    let r = r.on_hover_text(if there { tf!("このトラックに録るときのマイク: {} (クリックで選ぶ)", name) } else { name });
     if r.clicked() && cx.view.rec.live.is_none() {
         cx.view.rec.pick = if open { None } else { Some((t.id.clone(), row)) };
     }

@@ -134,6 +134,10 @@ impl RecApp {
         (self.play, self.trial, self.message) = (None, None, None);
         // ヘッドホンをつないだなどで、既定の機器が変わっていることがある（遅れは、機器ごと）
         self.gear.names();
+        if let Some(t) = self.gear.missing() {
+            self.message = Some(t);
+            return self.gear.look(ctx);
+        }
         let (want, quiet) = (self.gear.want(), self.gear.quiet());
         let from = self.back.as_ref().map(|b| b.path.clone());
         let mut with = self.back.as_ref().map(|b| With { sound: b.sound.clone(), output: b.output.clone(), volume: loudness(self.gear.set.volume), from: self.from, delay: self.gear.delay().unwrap_or(0.0) / 1000.0 });

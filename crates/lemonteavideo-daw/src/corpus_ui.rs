@@ -251,6 +251,10 @@ impl Corpus {
     /// 機器を開いて、収録の画面にする
     fn enter(&mut self, ctx: &egui::Context, gear: &mut Gear) {
         gear.names();
+        if let Some(t) = gear.missing() {
+            self.message = Some(t);
+            return gear.look(ctx);
+        }
         self.look(ctx, self.dir(gear));
         let r = self.set.part.range();
         self.at = r.clone().find(|i| !self.have.contains_key(i)).unwrap_or(r.start);
