@@ -614,7 +614,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
     }
     let id = clip.id.clone();
     let edit = |add: Vec<Note>, set: Vec<NoteChange>, remove: Vec<u32>| Op::EditNotes { clip: id.clone(), add, set, remove };
-    let next_id = n.list.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+    let next_id = n.last_id() + 1;
     if pressed && r.hovered() && r.contains_pointer() {
         let multi = mods.shift || mods.command;
         cx.view.roll_len = n.len;
@@ -667,7 +667,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
                 let end = from.iter().map(|x| x.at + d + x.len).max().unwrap_or(0);
                 let mut ops = Vec::new();
                 if *copy {
-                    let add: Vec<Note> = from.iter().enumerate().map(|(i, x)| Note { id: next_id_of(from, n) + i as u32, at: to(x).0, key: to(x).1, ..x.clone() }).collect();
+                    let add: Vec<Note> = from.iter().enumerate().map(|(i, x)| Note { id: next_id_of(n) + i as u32, at: to(x).0, key: to(x).1, ..x.clone() }).collect();
                     cx.doc.notes = add.iter().map(|x| x.id).collect();
                     ops.push(edit(add, vec![], vec![]));
                 } else {
@@ -715,7 +715,7 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
             let to = snap(map, t, step).max(*start + step);
             // 動かさずに放したら、前と同じ長さ
             let len = if t > (*start + step) as f64 + 3.0 * p.span.per() { to - *start } else if drums { step.max(TICKS / 8) } else { cx.view.last_len.max(1) };
-            let first = next_id_of(&[], n);
+            let first = next_id_of(n);
             let x = Note { id: first, ..Note::new((*start - clip.at).max(0), len, *key, cx.view.last_vel) };
             // 同じドラッグの中では、毎回同じ番号になる（始めたときの曲から作り直すので）
             let id = if cx.doc.notes.len() == 1 { *cx.doc.notes.first().unwrap() } else { x.id };
@@ -777,10 +777,9 @@ fn input(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, track: &Tra
     r.context_menu(|ui| menu(ui, cx, song, clip, n));
 }
 
-/// 新しい音符に付ける番号（ドラッグの間、変わらないように、始めたときの音符から数える）
-fn next_id_of(from: &[Note], n: &NotesClip) -> u32 {
-    let _ = from;
-    n.list.iter().map(|x| x.id).max().unwrap_or(0) + 1
+/// 新しい音符に付ける番号（消した音符の番号は使わない。`NotesClip::top`）
+fn next_id_of(n: &NotesClip) -> u32 {
+    n.last_id() + 1
 }
 
 fn menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, clip: &Clip, n: &NotesClip) {
@@ -808,7 +807,7 @@ fn menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, clip: &Clip, n: &NotesClip)
         let on = !v[0].mute;
         set(cx, &|_| NoteChange { mute: Some(on), ..Default::default() });
     } else if ui.button(tr!("半分に分ける")).clicked() {
-        let first = next_id_of(&[], n);
+        let first = next_id_of(n);
         let add: Vec<Note> = v.iter().enumerate().map(|(i, x)| Note { id: first + i as u32, at: x.at + x.len / 2, len: x.len - x.len / 2, ..x.clone() }).collect();
         let cut = v.iter().map(|x| NoteChange { id: x.id, len: Some((x.len / 2).max(1)), ..Default::default() }).collect();
         cx.doc.apply(Op::EditNotes { clip: clip.id.clone(), add, set: cut, remove: vec![] });
@@ -875,7 +874,7 @@ fn put(cx: &mut Cx, c: &Clip, n: &NotesClip, map: &TimeMap, at: Tick) {
     if cx.note_board.is_empty() {
         return;
     }
-    let first = next_id_of(&[], n);
+    let first = next_id_of(n);
     let add: Vec<Note> = cx.note_board.iter().enumerate().map(|(i, x)| Note { id: first + i as u32, at: x.at + at, ..x.clone() }).collect();
     let end = add.iter().map(|x| x.at + x.len).max().unwrap_or(0);
     let ids = add.iter().map(|x| x.id).collect();

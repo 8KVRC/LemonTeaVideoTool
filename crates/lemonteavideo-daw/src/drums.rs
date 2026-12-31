@@ -404,7 +404,7 @@ pub fn input(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, track: &Track, clip:
         }
         cx.view.roll_len = n.len;
         cx.doc.notes.clear();
-        cx.view.roll_drag = RollDrag::Cells(Cells { key, how, vel, x: at.x, from: c, first: n.list.iter().map(|x| x.id).max().unwrap_or(0) + 1, seen: vec![], add: vec![], set: vec![], gone: vec![] });
+        cx.view.roll_drag = RollDrag::Cells(Cells { key, how, vel, x: at.x, from: c, first: n.last_id() + 1, seen: vec![], add: vec![], set: vec![], gone: vec![] });
     }
     let RollDrag::Cells(mut d) = std::mem::take(&mut cx.view.roll_drag) else { return };
     // 速く動かしても抜けないように、前の所から今の所まで

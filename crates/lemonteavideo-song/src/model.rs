@@ -1244,9 +1244,10 @@ impl NotesClip {
         self.list = Arc::new(list);
     }
 
-    /// これまでに付けた、いちばん大きい番号
+    /// これまでに付けた、いちばん大きい番号。新しい音符の番号は、この次から（壊れたファイルの、大きすぎる値は見ない）
     pub fn last_id(&self) -> u32 {
-        self.top.max(last_id(&self.list))
+        let top = if self.top < crate::limits::TOP_ID / 2 { self.top } else { 0 };
+        top.max(last_id(&self.list))
     }
 
     /// くり返す長さと、回数（くり返さなければ、クリップの長さと 1）

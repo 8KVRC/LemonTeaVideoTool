@@ -609,7 +609,7 @@ fn write(editor: &mut Editor, a: &Value) -> Result<String> {
             if stop > c.end(&map) {
                 ops.push(Op::SetClips { clips: vec![ClipChange { id: c.id.clone(), len: Some(stop - c.at), ..Default::default() }] });
             }
-            let next = x.list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            let next = x.last_id() + 1;
             ops.push(Op::EditNotes { clip: c.id.clone(), add: list.into_iter().enumerate().map(|(i, m)| Note { id: next + i as u32, ..m }).collect(), set: vec![], remove: gone });
         }
         None => ops.push(Op::AddClips { track: id.into(), clips: vec![Clip::notes(base, stop - base, list)] }),
@@ -1532,6 +1532,13 @@ mod tests {
         assert!(now(&mut e, &b, "edit_song", json!({"commands": [{"op": "set_song", "name": "x"}, {"op": "remove_tracks", "ids": ["zz"]}]})).is_err());
         assert!(now(&mut e, &b, "write_notes", json!({"track_id": ids[0], "bar": 0, "notes": "C4"})).is_err());
         assert_eq!(*e.song(), before);
+        // 消した音符の番号は、あとから書いた音符に使わない（スライサーの映像の手直しは、番号で見分ける）
+        let clip = e.song().track(&ids[0]).unwrap().clips[0].clone();
+        let last = clip.as_notes().unwrap().last_id();
+        e.apply(Op::EditNotes { clip: clip.id.clone(), add: vec![], set: vec![], remove: vec![last] }).unwrap();
+        now(&mut e, &b, "write_notes", json!({"track_id": ids[0], "bar": 1, "beat": 4, "notes": "C3:0.5"})).unwrap();
+        let n = e.song().clip(&clip.id).unwrap().as_notes().unwrap().clone();
+        assert_eq!((n.list.iter().find(|x| x.key == 48).map(|x| x.id), n.list.iter().any(|x| x.id == last)), (Some(last + 1), false));
     }
 
     #[test]
