@@ -10,7 +10,7 @@
 # 元の場所のファイルが新しい版に替わると SHA-256 が合わなくなるので、このプロジェクトの GitHub のリリース (deps-gm-…) にも添付して、そちらを先に試す。
 param(
     [string]$File = "",
-    [string]$Dest = "$PSScriptRoot\..\deps\gm",
+    [string]$Dest = "$PSScriptRoot/../deps/gm",
     [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
