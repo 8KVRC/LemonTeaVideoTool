@@ -794,15 +794,13 @@ fn split_name(stem: &str) -> (&str, &str, &str) {
     (v.next().unwrap_or(""), id, round)
 }
 
-/// 前に作ったときの音符 `old` と、今の曲の音符 `new` を組にする。返すのは、`new` ごとの、前の名前。
+/// 前に作ったときの音符 `old`（まだ置いていない部分 `hidden` も）と、今の曲の音符 `new` を組にする。返すのは、音符（`stem`）の、今の名前 → 前の名前。
 /// 名前の同じものが先。名前の変わったもの（曲でクリップを分けた・つないだ・くり返しを広げた）は、トラックごとの残りどうしで:
 /// - 新しいクリップの音符は、番号も中身も半分より多く当たるクリップがあれば、そこから分けたもの（うしろへずらしてあっても・途中を抜いて詰めて
 ///   あっても、番号は同じ）
 /// - 並びが同じなら、その順に（1 つ 2 つだけで、時刻も違うなら、消して別のものを足したとみなす）
 /// - 違えば、同じ時刻に同じ中身のあるもの
-///
-/// `hidden` は、前からある、まだ置いていない音符
-fn pair<'a>(old: &'a Notes, hidden: &Notes, new: &[(String, Made, &Clip)]) -> Vec<Option<&'a str>> {
+fn pair<'a>(old: &'a Notes, hidden: &'a Notes, new: &'a [(String, Made, &Clip)]) -> HashMap<&'a str, &'a str> {
     // 音符（部分をまとめたもの）→ はじめの部分
     fn heads<'x>(list: impl Iterator<Item = (&'x str, &'x Made)>) -> BTreeMap<&'x str, &'x Made> {
         let mut v: BTreeMap<&str, &Made> = BTreeMap::new();
@@ -814,15 +812,14 @@ fn pair<'a>(old: &'a Notes, hidden: &Notes, new: &[(String, Made, &Clip)]) -> Ve
         }
         v
     }
-    let (was, now) = (heads(old.iter().map(|(k, m)| (k.as_str(), m))), heads(new.iter().map(|(k, m, _)| (k.as_str(), m))));
+    let (was, now) = (heads(old.iter().chain(hidden).map(|(k, m)| (k.as_str(), m))), heads(new.iter().map(|(k, m, _)| (k.as_str(), m))));
     let mut to: HashMap<&str, &str> = now.keys().filter_map(|k| Some((*k, *was.get_key_value(k)?.0))).collect();
-    let waiting: HashSet<&str> = hidden.keys().map(|k| stem(k)).collect();
     let clips: HashSet<&str> = was.keys().map(|k| split_name(k).0).collect();
     let mut left: BTreeMap<&str, [Vec<(&str, &Made)>; 2]> = BTreeMap::new();
     for (k, m) in was.iter().filter(|x| !now.contains_key(x.0)) {
         left.entry(&m.track).or_default()[0].push((k, m));
     }
-    for (k, m) in now.iter().filter(|x| !was.contains_key(x.0) && !waiting.contains(x.0)) {
+    for (k, m) in now.iter().filter(|x| !was.contains_key(x.0)) {
         left.entry(&m.track).or_default()[1].push((k, m));
     }
     // 素材の中の始まりは、コマに合わせた丸めの分だけ違うことがある。動画が見つからないもの（素材の ID が空）は、素材を見ない
@@ -868,7 +865,7 @@ fn pair<'a>(old: &'a Notes, hidden: &Notes, new: &[(String, Made, &Clip)]) -> Ve
         let at: HashMap<Rational, (&str, &Made)> = a.into_iter().map(|x| (x.1.at, x)).collect();
         to.extend(b.iter().filter_map(|y| Some((y.0, at.get(&y.1.at).filter(|x| like(x.1, y.1))?.0))));
     }
-    new.iter().map(|(k, ..)| old.get_key_value(&format!("{}{}", to.get(stem(k))?, &k[stem(k).len()..])).map(|x| x.0.as_str())).collect()
+    to
 }
 
 /// まわりの音符の、手でずらした分（曲の時刻の順）。`t` の近くの 4 つのうち 2 つ以上が同じだけずれていれば、それ。
@@ -911,7 +908,7 @@ impl Joints {
 
 /// 曲の映像のトラックの中身を、今の曲から作った `plan` に合わせる。曲のクリップは、どのトラックへ移してあっても、付いていかせる
 fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id: &mut dyn FnMut() -> String) {
-    let (made, gone, hidden, mut stash) = (std::mem::take(&mut g.made.0), std::mem::take(&mut g.gone), std::mem::take(&mut g.hidden.0), std::mem::take(&mut g.stash));
+    let (made, gone, hidden, stash) = (std::mem::take(&mut g.made.0), std::mem::take(&mut g.gone), std::mem::take(&mut g.hidden.0), std::mem::take(&mut g.stash));
     let clock = Clock::of(tracks, media_id, &made);
     // トラックごとの、何かが映っている所
     let busy: Vec<Vec<(Rational, Rational)>> = tracks.iter().map(|t| {
@@ -947,7 +944,15 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
     }
     let home: HashMap<String, usize> = tracks.iter().enumerate().filter(|(_, t)| film(t) && !t.locked).filter_map(|(i, t)| Some((owner(t)?.to_string(), i))).collect();
     let list: Vec<(String, Made, &Clip)> = plan.iter().flat_map(|t| t.clips.iter().filter_map(|c| Some((name(c)?, Made::of(owner(t).unwrap_or_default(), c), c)))).collect();
-    let mut olds = pair(&made, &hidden, &list);
+    let names = pair(&made, &hidden, &list);
+    // 今の曲の部分ごとの、前の名前
+    let mut olds: Vec<Option<&str>> = list.iter().map(|(k, ..)| made.get_key_value(&format!("{}{}", names.get(stem(k))?, &k[stem(k).len()..])).map(|x| x.0.as_str())).collect();
+    // 曲で名前の変わった音符は、まだ置いていない部分・消した部分の名前も
+    let renamed: HashMap<String, String> = names.iter().filter(|(n, o)| n != o).map(|(n, o)| (o.to_string(), n.to_string())).collect();
+    let rename = |k: &str| renamed.get(stem(k)).map_or_else(|| k.to_string(), |n| format!("{n}{}", &k[stem(k).len()..]));
+    let hidden: Notes = hidden.iter().map(|(k, m)| (rename(k), m.clone())).collect();
+    let mut stash: BTreeMap<String, (String, Clip)> = stash.into_iter().map(|(k, c)| (rename(&k), c)).collect();
+    let away: HashSet<String> = gone.iter().map(|k| rename(k)).collect();
     // 曲のトラック → 音符の時刻と、手でずらした分（音符ごとに 1 つ）
     let mut near: HashMap<&str, Vec<(Rational, Rational)>> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1177,7 +1182,7 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
             continue;
         }
         let note = base(clip).unwrap_or_default();
-        if alive.get(&note) == Some(&false) || gone.contains(key) {
+        if alive.get(&note) == Some(&false) || away.contains(key) {
             // 同じ音符の、ほかの部分が全部消してある: これも、消したことにする。前に手で消した部分が、また出てきたときも
             g.gone.insert(key.clone());
             g.made.0.insert(key.clone(), new.clone());
@@ -1266,7 +1271,7 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
     }
     // 手で消した部分が、曲で今は出ていないだけなら（テンポを上げてなくなった、止まった絵など）、消したことを覚えておく
     let (stems, now): (HashSet<&str>, HashSet<&str>) = if removed.is_empty() { Default::default() } else { list.iter().map(|x| (stem(&x.0), x.0.as_str())).unzip() };
-    g.gone.extend(removed.into_iter().filter(|k| stems.contains(stem(k)) && !now.contains(k.as_str())));
+    g.gone.extend(removed.iter().map(|k| rename(k)).filter(|k| stems.contains(stem(k)) && !now.contains(k.as_str())));
     // なくなった音符も、ロックしたトラックにあるうちは
     for k in fixed {
         if let Some(m) = made.get(&k) {
@@ -2181,6 +2186,28 @@ mod tests {
                 assert_eq!(rows(v), left, "{what} {cycle}");
             }
         }
+    }
+
+    /// ほかのものに隠れて置けない部分・消した部分のある音符も、曲で名前が変わっても、同じ音符のまま
+    #[test]
+    fn waiting_parts_follow_a_new_name() {
+        let mut e = long_project();
+        let n = beats(8, 1.0, |i| i % 2);
+        let g = go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+        let v = &mut e.project.sequence_mut(&g).unwrap().tracks[0].clips;
+        // 5 番の動く所を自分のクリップで隠し、止まった絵に印。6 番は、止まった絵を消す
+        let k = v.iter().position(|c| name(c).unwrap() == "[\"c\",5,0,0]").unwrap();
+        v[k].extra.shift_remove(NOTE);
+        v[k + 1].gain_db = 5.0;
+        v.retain(|c| name(c).is_none_or(|k| k != "[\"c\",6,0,1]"));
+        go(&mut e, vec![track("t1", plan("c", &n, 119.0))]);
+        let mut p = plan("c", &n, 118.0);
+        p.iter_mut().filter(|c| c.extra[NOTE][1].as_i64().unwrap() >= 5).for_each(|c| c.extra[NOTE][0] = json!("d"));
+        go(&mut e, vec![track("t1", p)]);
+        sane(&e, "名前");
+        let v = &e.project.sequence(&g).unwrap().tracks[0].clips;
+        assert_eq!(v.iter().find(|c| name(c).is_some_and(|k| k == "[\"d\",5,0,1]")).map(|c| c.gain_db), Some(5.0));
+        assert!(v.iter().all(|c| name(c).is_none_or(|k| k != "[\"d\",6,0,1]" && !k.starts_with("[\"c\",5"))), "{}", short(&rows(v)));
     }
 
     /// 映像と音の `from` 秒から `to` 秒までを分けて、そこのクリップの ID を
