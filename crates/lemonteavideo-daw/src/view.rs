@@ -311,6 +311,8 @@ pub struct View {
     pub roll_fit: Option<String>,
     /// 試しに鳴らしている音（トラック, 高さ）
     pub touch: Option<(String, u8, Instant)>,
+    /// 音を切らずに進めた先（`Cx::nudge`）
+    pub nudged: Option<f64>,
     /// 1 音ずつに分けるように頼んだクリップ
     pub sing_ask: Option<String>,
     pub compose: crate::compose::Compose,
@@ -408,6 +410,7 @@ impl Default for View {
             fit: true,
             roll_fit: None,
             touch: None,
+            nudged: None,
             sing_ask: None,
             compose: Default::default(),
             transpose: Default::default(),
@@ -613,9 +616,16 @@ impl Cx {
             return;
         }
         self.still();
-        self.view.cursor = t.max(0.0);
+        (self.view.cursor, self.view.nudged) = (t.max(0.0), None);
         let map = self.doc.map();
         self.player.seek(self.sample(&map, self.view.cursor));
+    }
+
+    /// 止まっている間に、位置だけを進める（鳴らしている音は切らない。並べたコードや、ステップ入力の音符の次へ）
+    pub fn nudge(&mut self, t: f64) {
+        (self.view.cursor, self.view.nudged) = (t.max(0.0), Some(t.max(0.0)));
+        let map = self.doc.map();
+        self.player.place(self.sample(&map, self.view.cursor));
     }
 
     /// 試しに鳴らしている音（画面の鍵盤・スライス・和音）を全部止める

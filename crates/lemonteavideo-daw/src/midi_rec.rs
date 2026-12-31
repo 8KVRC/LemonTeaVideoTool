@@ -78,6 +78,8 @@ pub struct MidiRec {
 struct Steps {
     held: BTreeSet<u32>,
     at: Tick,
+    /// ペダルを踏んでいる（踏み込みを細かく送るペダルでも、休符は 1 つ）
+    down: bool,
 }
 
 impl Steps {
@@ -105,9 +107,12 @@ impl Steps {
                     if first { cx.doc.apply_all(ops) } else { cx.doc.amend(ops) };
                 }
                 What::Off { .. } if self.held.remove(&note) && self.held.is_empty() => self.next(cx, &map),
-                What::Cc { cc: 64, value: 64.. } if self.held.is_empty() => {
-                    self.at = cx.view.cursor.round() as Tick;
-                    self.next(cx, &map);
+                What::Cc { cc: 64, value } => {
+                    let was = std::mem::replace(&mut self.down, value >= 64);
+                    if self.down && !was && self.held.is_empty() {
+                        self.at = cx.view.cursor.round() as Tick;
+                        self.next(cx, &map);
+                    }
                 }
                 _ => {}
             }
@@ -117,7 +122,7 @@ impl Steps {
     fn next(&self, cx: &mut Cx, map: &TimeMap) {
         // （止まっているので、位置だけを動かす。`seek` では、離しても最後まで鳴るスライスが切れる）
         let len = Steps::len(cx, map, self.at);
-        cx.view.cursor = (self.at + len) as f64;
+        cx.nudge((self.at + len) as f64);
     }
 
     /// 1 つ分の長さ: ピアノロールの「合わせる」の間隔。自動か、合わせないなら、最後に描いた音符の長さ
@@ -192,7 +197,7 @@ impl MidiRec {
             if cx.view.midi.stepping(cx.view.pane) && !cx.player.playing() {
                 self.steps.tick(cx);
             } else {
-                self.steps.held.clear();
+                self.steps = Steps { down: cx.view.midi.pedal, ..Default::default() };
             }
             return;
         };
@@ -706,7 +711,10 @@ mod tests {
         send(&mut cx, vec![on(0.0, 60, 1), on(0.0, 64, 2)]);
         send(&mut cx, vec![off(0.0, 60, 1)]);
         send(&mut cx, vec![on(0.0, 67, 3), off(0.0, 64, 2), off(0.0, 67, 3)]);
-        send(&mut cx, vec![played(0.0, What::Cc { cc: 64, value: 127 }, 0), played(0.0, What::Cc { cc: 64, value: 0 }, 0)]);
+        // 踏み込みを細かく送るペダルでも、休符は 1 つ
+        for v in [[30, 70], [100, 127], [90, 0]] {
+            send(&mut cx, v.map(|value| played(0.0, What::Cc { cc: 64, value }, 0)).into());
+        }
         send(&mut cx, vec![on(0.0, 72, 4), off(0.0, 72, 4)]);
         for i in 0..2 {
             send(&mut cx, vec![on(0.0, 50 + i, 5), off(0.0, 50 + i, 5)]);
@@ -714,7 +722,7 @@ mod tests {
         let list = |cx: &Cx| cx.doc.song().clip(&clip).unwrap().as_notes().unwrap().list.iter().map(|n| (n.at / (TICKS / 2), n.key)).collect::<Vec<_>>();
         assert_eq!(list(&cx), [(4, 60), (4, 64), (4, 67), (6, 72), (7, 50), (8, 51)]);
         assert_eq!((cx.view.cursor as Tick, cx.doc.song().clip(&clip).unwrap().as_notes().unwrap().len), (TICKS * 4 + TICKS / 2 * 9, TICKS * 8));
-        assert!(cx.view.touch.is_some());
+        assert!(cx.view.touch.is_some() && cx.view.nudged == Some(cx.view.cursor));
         // 和音は、1 回で取り消せる
         (0..4).for_each(|_| _ = cx.doc.undo(false));
         assert!(list(&cx).is_empty());

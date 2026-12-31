@@ -189,8 +189,8 @@ impl Film {
         let tick = cx.now();
         let t = cx.doc.map().secs(tick);
         let playing = cx.player.playing();
-        // 止めたまま動かしたら、曲のその所を出す
-        if !playing && (t - self.last).abs() > 1e-6 {
+        // 止めたまま動かしたら、曲のその所を出す（ステップ入力で進んだだけなら、弾いた映像を続ける）
+        if !playing && (t - self.last).abs() > 1e-6 && cx.view.nudged != Some(tick) {
             self.moved = ticks();
         }
         self.last = t;

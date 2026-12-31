@@ -1025,6 +1025,13 @@ impl<S: Float> Core<S> {
         self.nodes.iter_mut().for_each(Node::hush_hand);
     }
 
+    /// 止まっている間に、位置だけを移す（鳴っている音は、そのまま。オートメーションの値は、移った先のもの）
+    pub fn place(&mut self, pos: i64) {
+        if !self.playing {
+            self.pos = pos;
+        }
+    }
+
     /// くり返しの頭に戻るときの `seek`。手で鳴らした音は、そのまま
     fn jump(&mut self, pos: i64) {
         self.pos = pos;
@@ -1245,6 +1252,10 @@ impl Engine {
 
     pub fn seek(&mut self, pos: i64) {
         each!(self, e => e.seek(pos))
+    }
+
+    pub fn place(&mut self, pos: i64) {
+        each!(self, e => e.place(pos))
     }
 
     pub fn play(&mut self, on: bool) {
@@ -1697,6 +1708,24 @@ pub(crate) mod tests {
         assert!((at(&play(&mut x, 0.1)[0], 0.05) - 0.4).abs() < 1e-9);
         x.send(&id[0], Kind::Off { note: a, key: 40 });
         assert_eq!(at(&play(&mut x, 0.1)[0], 0.05), 0.0);
+    }
+
+    /// 止まっている間に位置だけを移しても、手で鳴らしている音は続く。オートメーションの値は、移った先のもの
+    #[test]
+    fn placing_keeps_what_is_ringing() {
+        let (mut e, id) = song(vec![track("0", &[])]);
+        let hold = |at: i64, value: f64| Point { at, value, shape: Shape::Hold };
+        e.apply(Op::SetLane { track: id[0].clone(), param: "gain".into(), points: vec![hold(0, 0.0), hold(TICKS * 2, -20.0)], on: true }).unwrap();
+        let mut x = engine(&e);
+        x.play(false);
+        x.send(&id[0], Kind::press(HAND + 1, 50, 1.0));
+        assert!((at(&play(&mut x, 0.1)[0], 0.09) - 0.5).abs() < 1e-6);
+        x.place(48000);
+        assert!((at(&play(&mut x, 0.1)[0], 0.09) - 0.05).abs() < 1e-6 && x.pos() == 48000);
+        // 流している間は、何もしない
+        x.play(true);
+        x.place(0);
+        assert_eq!(x.pos(), 48000);
     }
 
     /// 途中から鳴らしても、音は 1 つずつ。鳴っている間に高さを変えた音も、止まる

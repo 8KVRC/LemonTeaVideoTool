@@ -347,6 +347,7 @@ enum Cmd {
     Play(bool, Option<i64>),
     Roll(Roll),
     Seek(i64),
+    Place(i64),
     Cycle(Option<(i64, i64)>),
     Send(String, Kind),
     /// MIDI の鍵盤などで弾いたもの（`Send` と同じように鳴らして、しばらくの間、溜める長さを短くする）
@@ -636,6 +637,11 @@ impl Player {
         self.tx.send(Cmd::Seek(pos)).ok();
     }
 
+    /// 止まっている間に、位置だけを移す（鳴っている音は、そのまま）
+    pub fn place(&self, pos: i64) {
+        self.tx.send(Cmd::Place(pos)).ok();
+    }
+
     pub fn cycle(&self, c: Option<(i64, i64)>) {
         self.tx.send(Cmd::Cycle(c)).ok();
     }
@@ -919,6 +925,11 @@ impl Maker {
             Cmd::Seek(p) => {
                 self.engine.seek(p.max(0));
                 self.flush();
+            }
+            Cmd::Place(p) => {
+                self.engine.place(p.max(0));
+                // 休んでいても、新しい位置を知らせる（静かにしていたことは、忘れない。次に鳴らすとき、溜めた無音を捨てて、すぐ鳴らせるように）
+                self.quiet = self.quiet.min(2.0);
             }
             Cmd::Cycle(c) => self.engine.set_cycle(c),
             Cmd::Send(t, k) => self.strike(&t, k),
