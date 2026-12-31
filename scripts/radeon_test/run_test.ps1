@@ -292,7 +292,13 @@ LogRun '高速編集 (4K HEVC 10 ビットを開いて、無劣化の切り出�
 LogRun '変換 (8K の素材を開くだけ。変換はしない)' (Run $convert @((Join-Path $media 'cam1.mov'), '--autotest', (Join-Path $shots 'convert.png')) @{} 120) '画面の描画|autotest|失敗|panicked|error'
 # 音声編集は、曲を作る・描く・ミックスする画面を順に開く (音は出さない)。録音は画面を開くだけ (マイクの音の大きさを見るために数秒だけマイクを開く。録音はしない)
 # スライサーは、8K の動画を音で切り分けて、音符に合わせて映像も出す (映像はこの PC の GPU で読む)
-LogRun '音声編集 (画面を順に開く。8K の動画をスライサーで鳴らす)' (Run $daw @('--autotest', (Join-Path $shots 'daw.png')) @{ LTV_TEST_FILM = (Join-Path $media 'cam1.mov') } 300) '画面の描画|autotest: .*(秒|失敗|エラー)|スライ|途切れ|失敗|panicked|error'
+$r = Run $daw @('--autotest', (Join-Path $shots 'daw.png')) @{ LTV_TEST_FILM = (Join-Path $media 'cam1.mov'); LEMONTEAVIDEO_DEBUG_PREVIEW = '1' } 300
+LogRun '音声編集 (画面を順に開く。8K の動画をスライサーで鳴らす)' $r '画面の描画|autotest: .*(秒|失敗|エラー)|スライス |途切れ|失敗|panicked|error'
+$x = [regex]::Matches($r.Out, 'スライサーの映像: \d+ を (\d+) ms \((.*)\)')
+if ($x.Count -gt 0) {
+    $ms = @($x | ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object)
+    Log ("   スライサーの映像: {0} 回読んで、1 回に {1} ms (真ん中)・{2} ms (最大)。読み方 {3}" -f $ms.Count, $ms[[Math]::Floor($ms.Count / 2)], $ms[-1], (($x | ForEach-Object { $_.Groups[2].Value } | Sort-Object -Unique) -join '、'))
+} else { Mark '音声編集' 'スライサーの映像を読んでいません' }
 LogRun '録音 (画面だけ)' (Run $daw @('--record', '--autotest', (Join-Path $shots 'record.png')) @{} 120) '画面の描画|失敗|panicked|error'
 foreach ($f in @('launcher.png', 'fast.png', 'convert.png', 'daw.png', 'daw_slicer.png', 'daw_film.png', 'record.png')) {
     if (-not (Test-Path (Join-Path $shots $f))) { Mark '画面の画像' "できていません: $f" }
