@@ -255,7 +255,12 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
     let mut s = song.clone();
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = abs.parent() {
-        each_path(&mut s, &mut |p, rel, _| *rel = lemonteavideo_core::io::relative_path(dir, Path::new(p.as_str())).map(|r| r.to_string_lossy().replace('\\', "/")));
+        each_path(&mut s, &mut |p, rel, _| {
+            // 見つからないもの（素材のない PC で開いているなど）は、前の相対パスを残す
+            if Path::new(p.as_str()).exists() {
+                *rel = lemonteavideo_core::io::relative_path(dir, Path::new(p.as_str())).map(|r| r.to_string_lossy().replace('\\', "/"));
+            }
+        });
     }
     write_atomic(path, to_string(&s).as_bytes()).map_err(|e| tf!("{} に保存できません: {e}", path.display()))
 }
@@ -363,6 +368,12 @@ mod tests {
         std::fs::copy(b.join("曲.ltvsong"), &f).unwrap();
         let home = load(&f).unwrap();
         assert_eq!((home.media[0].path.as_str(), home.media[0].home_path.as_deref()), (want.media[0].path.as_str(), None));
+        // 曲のファイルだけを持っていって、素材のない所で保存しても、素材への相対の場所は変わらない
+        let alone = d.join("曲だけ");
+        std::fs::create_dir_all(&alone).unwrap();
+        let s = Song { media: vec![Arc::new(Media { path: d.join("もうない").join("歌.wav").to_string_lossy().into(), relative_path: Some("素材/歌.wav".into()), ..(*want.media[0]).clone() })], ..Default::default() };
+        save(&s, &alone.join("曲.ltvsong")).unwrap();
+        assert_eq!(load(&alone.join("曲.ltvsong")).unwrap().media[0].relative_path.as_deref(), Some("素材/歌.wav"));
         // 違うファイル・新しい版
         assert!(from_str("{}").is_err() && from_str("x").is_err());
         assert!(from_str(&text.replace("\"schema_version\": 1", "\"schema_version\": 99")).unwrap_err().contains("新しい版"));

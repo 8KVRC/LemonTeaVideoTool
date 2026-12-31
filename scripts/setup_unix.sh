@@ -8,7 +8,8 @@
 #
 # FFmpeg は、Windows と同じ 9.1 の系列 (libavcodec 63) を使う。違う系列では、組み立てられないか、動きが変わる。
 # - Linux: BtbN/FFmpeg-Builds の LGPL の共有ビルド。月の終わりのものは長く残るので、それを固定で使う
-# - macOS: Homebrew の ffmpeg へのリンク。GPL 版 (x264・x265 入り) なので、開発だけに使う。配るときは LGPL で作り直す (docs/PORTING.md)
+# - macOS: Homebrew の ffmpeg-full へのリンク (ふつうの ffmpeg には、色の変換の zscale などがない)。GPL 版 (x264・x265 入り) なので、
+#   開発だけに使う。配るときは LGPL で作り直す (docs/PORTING.md)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,7 +32,7 @@ Linux)
     else
         PACKAGES=$APT INSTALL="(パッケージの名前は Ubuntu のもの)"
     fi ;;
-Darwin) PACKAGES="ffmpeg cmake ninja" INSTALL="brew install" ;;
+Darwin) PACKAGES="ffmpeg-full cmake ninja" INSTALL="brew install" ;;
 *) echo "この OS では使えません: $OS (Windows は scripts/setup_dev.ps1)" >&2; exit 1 ;;
 esac
 if [ "${1:-}" = --packages ]; then echo "$PACKAGES"; exit 0; fi
@@ -46,6 +47,11 @@ if [ "$OS" = Linux ]; then
     fi
 else
     need brew
+fi
+# C の可変長引数の関数 (OpenFX) に、1.99 からの書き方を使っている
+if command -v rustc > /dev/null; then
+    minor=$(rustc --version | sed -n 's/^rustc 1\.\([0-9]*\).*/\1/p')
+    [ "${minor:-99}" -ge 99 ] || missing+=("Rust 1.99 以降 (今は $(rustc --version | cut -d' ' -f2)。rustup update stable で上がる)")
 fi
 if [ ${#missing[@]} -gt 0 ]; then
     printf '足りないもの: %s\n' "${missing[@]}" >&2
@@ -74,8 +80,8 @@ if [ ! -e "$D/include/libavcodec/version_major.h" ]; then
         tar -xJf "$work/ffmpeg.tar.xz" -C "$work"
         mv "$work/$name" "$D"
     else
-        p=$(brew --prefix ffmpeg)
-        [ -e "$p/include/libavcodec/version_major.h" ] || { echo "Homebrew の ffmpeg がありません: brew install ffmpeg" >&2; exit 1; }
+        p=$(brew --prefix ffmpeg-full)
+        [ -e "$p/include/libavcodec/version_major.h" ] || { echo "Homebrew の ffmpeg-full がありません: brew install ffmpeg-full" >&2; exit 1; }
         ln -s "$p" "$D"
     fi
 fi

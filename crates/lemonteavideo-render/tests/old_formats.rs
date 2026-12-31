@@ -259,7 +259,7 @@ fn makes_hdr_and_surround_fit() {
             _ => tone::apply(&tone::primaries_matrix(lemonteavideo_media::still::Primaries::Bt2020, lemonteavideo_media::still::Primaries::Bt709), c.map(|v| v.powf(2.4))).map(|v| v.max(0.0).powf(1.0 / 2.4)),
         });
         // legacy の MP4 (試験では、どの PC でも使えるエンコーダーで)
-        let (out, o, ..) = run("a.mp4", "-c:v libopenh264 -b:v 8M -c:a aac -b:a 320k", true, true);
+        let (out, o, ..) = run("a.mp4", &lemonteavideo_core::testsupport::args_here("-c:v libopenh264 -b:v 8M -c:a aac -b:a 320k"), true, true);
         assert_eq!((o.color_space, o.pix_fmt.as_str()), (Some(ColorSpace::Bt709), "yuv420p"));
         let off = colors(&out, "bt709", (1280, 720), want);
         println!("  legacy の色のずれ {off:+.1?}");

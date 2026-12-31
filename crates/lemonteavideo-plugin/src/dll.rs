@@ -122,9 +122,17 @@ pub fn binary(p: &Path) -> PathBuf {
         } else {
             (format!("{}-linux", std::env::consts::ARCH), name.with_extension("so"))
         };
-        let inner = p.join("Contents").join(arch).join(name);
+        let dir = p.join("Contents").join(arch);
+        let inner = dir.join(name);
         if inner.is_file() {
             return inner;
+        }
+        // macOS では、フォルダと違う名前のこともある（Info.plist で決まる）。1 つだけなら、それ
+        if cfg!(target_os = "macos") {
+            let mut all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.is_file());
+            if let (Some(one), None) = (all.next(), all.next()) {
+                return one;
+            }
         }
     }
     p.to_path_buf()
@@ -135,6 +143,8 @@ pub(crate) const OFX_ARCH: &str = if cfg!(windows) {
     "Win64"
 } else if cfg!(target_os = "macos") {
     "MacOS"
+} else if cfg!(target_arch = "aarch64") {
+    "Linux-aarch64"
 } else {
     "Linux-x86-64"
 };

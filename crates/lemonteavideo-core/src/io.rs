@@ -425,6 +425,18 @@ fn each_path(p: &mut Project, f: &mut dyn FnMut(&mut String)) {
             px.home_path.iter_mut().for_each(&mut *f);
         }
     }
+    // スライサーの映像のグループの、曲の側の動画の場所 → 素材（`song_film::files`）
+    for s in &mut p.sequences {
+        if let Some(Value::Object(files)) = s.extra.get_mut(crate::song_film::GROUP).and_then(|g| g.get_mut("files")) {
+            *files = std::mem::take(files)
+                .into_iter()
+                .map(|(mut k, v)| {
+                    f(&mut k);
+                    (k, v)
+                })
+                .collect();
+        }
+    }
     p.lut_paths_mut(f);
     for l in &mut p.lut_files {
         f(&mut l.path);
@@ -452,6 +464,15 @@ fn each_path(p: &mut Project, f: &mut dyn FnMut(&mut String)) {
 /// 絶対パス。"proj.ltvproj" のようにファイル名だけだと `parent()` が空になり、素材の相対パスを作れない
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 大文字と小文字だけが違う名前を、同じファイルとして扱う置き方か（Windows と macOS の、ふつうの設定）
+pub const CASELESS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// 2 つのパス（や、その一部）が、文字の上で同じか。大文字と小文字の違いは、`CASELESS` の OS でだけ見逃す
+pub fn same_name(a: impl AsRef<std::ffi::OsStr>, b: impl AsRef<std::ffi::OsStr>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    if CASELESS { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
 /// ロックのファイルを開く（なければ作る）。持っている間は、ほかのプロセスも、このプロセスの別の所も開けない。使っているプロセスが
@@ -741,7 +762,7 @@ pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
     let target = std::path::absolute(target).ok()?;
     let b: Vec<Component> = base.components().collect();
     let t: Vec<Component> = target.components().collect();
-    let eq = |a: &Component, b: &Component| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    let eq = |a: &Component, b: &Component| same_name(a, b);
     if b.is_empty() || t.is_empty() || !eq(&b[0], &t[0]) {
         return None;
     }
@@ -999,8 +1020,11 @@ mod tests {
         };
         let mut turned = 0;
         for f in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "ltvproj")) {
-            let (first, _) = load_from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
-            let mut p = first.clone();
+            let (mut p, _) = load_from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            // 1.1.0 の見本にない項目（1.1.1 から）
+            if let Some(s) = p.sequences.first_mut() {
+                s.extra.insert(crate::song_film::GROUP.into(), serde_json::json!({ "media": "m1", "files": { (r"C:\v\a.mp4"): "m1", (r"C:\v\b.mp4"): "m2" } }));
+            }
             each_path(&mut p, &mut |s| if let Some(w) = to_windows_path(s) { *s = w });
             let windows = p.clone();
             turned += left(&windows);

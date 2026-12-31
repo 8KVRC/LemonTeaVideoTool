@@ -13,9 +13,18 @@ pub fn gone(pid: u32) -> bool {
     }
 }
 
-/// プロセス `pid` の始まった時刻 (FILETIME)。同じ番号の、別のプロセスを見分けるのに使う
+/// プロセス `pid` の始まった時刻 (FILETIME)
 pub fn started(pid: u32) -> Option<u64> {
     sys::started(pid)
+}
+
+/// 同じ番号の、別のプロセスと見分けるための値。動いている間は変わらない (Windows と macOS では始まった時刻。Linux の時刻は、
+/// 時計を合わせ直すと変わるので、別のものから作る)
+pub fn mark(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return sys::mark(pid);
+    #[cfg(not(target_os = "linux"))]
+    started(pid)
 }
 
 /// FILETIME (1601 年から 100 ナノ秒ごと) を 1970 年からのミリ秒にする
@@ -91,12 +100,25 @@ mod sys {
         (ms + super::EPOCH_MS) * 10_000
     }
 
-    /// `/proc/<pid>/stat` の 22 番目 (起動からの刻みの数) と、`/proc/stat` の btime (起動した時刻の秒) から
+    /// 始まったのが、OS の起動から何刻み目か (`/proc/<pid>/stat` の 22 番目)
     #[cfg(target_os = "linux")]
-    pub fn started(pid: u32) -> Option<u64> {
+    fn ticks(pid: u32) -> Option<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // 2 番目はかっこの付いた名前で、空白も入る。最後のかっこのあとから数える (次が 3 番目)
-        let ticks: u64 = stat.rsplit_once(')')?.1.split_ascii_whitespace().nth(22 - 3)?.parse().ok()?;
+        stat.rsplit_once(')')?.1.split_ascii_whitespace().nth(22 - 3)?.parse().ok()
+    }
+
+    /// 刻みと、OS を起動するごとに変わる番号を混ぜたもの (FNV-1a)
+    #[cfg(target_os = "linux")]
+    pub fn mark(pid: u32) -> Option<u64> {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(boot.trim().bytes().chain(ticks(pid)?.to_le_bytes()).fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+    }
+
+    /// 刻みと、`/proc/stat` の btime (OS を起動した時刻の秒) から
+    #[cfg(target_os = "linux")]
+    pub fn started(pid: u32) -> Option<u64> {
+        let ticks = ticks(pid)?;
         let boot: u64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
         // SAFETY: 設定を読むだけ
         let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|h| *h > 0)?;
@@ -131,7 +153,15 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
         let at = filetime_to_ms(started(me).unwrap()) as i64;
         assert!((now - at).abs() < 10 * 60 * 1000, "始まった時刻 {at}、今 {now}");
-        assert_eq!(started(me), started(me));
+        assert!(mark(me).is_some() && mark(me) == mark(me));
+        // 別のプロセスとは違う (同時に始まったものでなければ)
+        let mut c = if cfg!(windows) { std::process::Command::new("findstr") } else { std::process::Command::new("cat") };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut c = c.args(if cfg!(windows) { &["x"][..] } else { &[] }).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let other = mark(c.id());
+        let _ = c.kill();
+        c.wait().unwrap();
+        assert!(other.is_some() && other != mark(me));
     }
 
     #[test]

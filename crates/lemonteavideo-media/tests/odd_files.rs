@@ -469,7 +469,7 @@ fn phone_pictures_stand_up() {
         assert!(ok, "素材を作れません: {}", out.display());
     };
     let base = d.join("base.mp4");
-    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1", "-c:v", "libopenh264", "-b:v", "8M", "-pix_fmt", "yuv420p"], &base);
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1", "-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-b:v", "8M", "-pix_fmt", "yuv420p"], &base);
     // ffmpeg が (印のとおりに回して) 見せる 1 枚目
     let shown = |p: &Path, pix: &str, vf: &str| -> Vec<u8> {
         let mut c = std::process::Command::new(lemonteavideo_media::ffmpeg_exe::find());

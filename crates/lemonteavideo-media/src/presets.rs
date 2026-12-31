@@ -1827,7 +1827,7 @@ mod tests {
             assert!((got[1] != "libkvazaar") == any && got.ends_with(&a("-pix_fmt yuv444p -movflags +faststart -f mp4 -c:a aac")), "{got:?}");
         }
         // CPU の H.265 (Kvazaar) は、8 の倍数の大きさしか受け取れない。自分で書いた大きさも合わせる
-        for own in ["-vf scale=1000:562", "-s 1000x562"] {
+        for own in ["-vf scale=1000:562", "-s 1000x562"].into_iter().filter(|_| lemonteavideo_core::testsupport::has_codec("libkvazaar")) {
             let mut args = a("-c:v libkvazaar -kvazaar-params preset=ultrafast,qp=30");
             args.extend(a(own));
             assert!(!encoder_works(&ff, &args, 640, 368, "yuv420p"), "{own}: そのままで使えるなら、合わせなくてよい");

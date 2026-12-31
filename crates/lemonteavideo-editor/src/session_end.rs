@@ -2,7 +2,7 @@
 //!
 //! winit も eframe もセッションの終わり (WM_ENDSESSION) を扱わないので、そのままでは確認も自動保存もなく終わる。
 //! 別のスレッドに見えない窓を 1 つ作って知らせを受ける (画面のスレッドが書き出しの準備などで忙しくても書けるように)。
-//! Linux・macOS では、終わる合図 (SIGTERM) を受ける。
+//! Linux・macOS では、終わる合図 (SIGTERM。端末を閉じたときの SIGHUP、Ctrl+C の SIGINT も) を受ける。
 //! 書く中身は、編集のたびに `update` で預けておく。終わらせるのを止めはしない: 次に起動したとき、自動保存から復元できる。
 
 use lemonteavideo_core::Project;
@@ -94,25 +94,30 @@ pub fn start() {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static TO: AtomicI32 = AtomicI32::new(-1);
-    extern "C" fn on_signal(_: libc::c_int) {
+    extern "C" fn on_signal(n: libc::c_int) {
+        let b = n as u8;
         // SAFETY: write は、合図の中で呼んでよい関数。パイプは閉じない
-        unsafe { libc::write(TO.load(Ordering::Relaxed), b"x".as_ptr().cast(), 1) };
+        unsafe { libc::write(TO.load(Ordering::Relaxed), (&raw const b).cast(), 1) };
     }
 
     let Ok((mut from, to)) = std::io::pipe() else { return };
     TO.store(to.into_raw_fd(), Ordering::Relaxed);
     let _ = std::thread::Builder::new().name("session-end".into()).spawn(move || {
-        if from.read(&mut [0]).is_ok_and(|n| n > 0) {
+        let mut b = [0u8];
+        if from.read(&mut b).is_ok_and(|n| n > 0) {
             let _ = std::panic::catch_unwind(write_now);
+            lemonteavideo_media::child::end_all();
             // SAFETY: 合図の受け方を元に戻して、自分に送り直すだけ
             unsafe {
-                libc::signal(libc::SIGTERM, libc::SIG_DFL);
-                libc::kill(libc::getpid(), libc::SIGTERM);
+                libc::signal(b[0].into(), libc::SIG_DFL);
+                libc::kill(libc::getpid(), b[0].into());
             }
         }
     });
-    // SAFETY: on_signal は、合図を受ける形の関数
-    unsafe { libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t) };
+    for n in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: on_signal は、合図を受ける形の関数
+        unsafe { libc::signal(n, on_signal as *const () as libc::sighandler_t) };
+    }
 }
 
 #[cfg(test)]

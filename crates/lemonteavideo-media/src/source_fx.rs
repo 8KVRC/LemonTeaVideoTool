@@ -26,7 +26,8 @@ static REG: RwLock<Option<HashMap<String, SourceFx>>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn key(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+    let s = path.to_string_lossy().replace('/', "\\");
+    if lemonteavideo_core::io::CASELESS { s.to_lowercase() } else { s }
 }
 
 /// プロジェクトの素材の処理の表（素材の場所 → 処理）。全体の登録（`sync_project`）と、書き出しが始めたときに写して持つ表

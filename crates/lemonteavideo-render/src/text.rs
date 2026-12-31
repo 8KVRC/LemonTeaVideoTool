@@ -1990,7 +1990,8 @@ mod tests {
         assert!(band.iter().any(|p| p == &vec![0, 0, 0, 255]), "2 行目の上の縁取りは黒: {band:?}");
         assert!(band.iter().any(|p| p == &vec![0, 0, 255, 255]), "1 行目の下の縁取りは青: {band:?}");
         let first_blue = band.iter().position(|p| p == &vec![0, 0, 255, 255]).unwrap();
-        assert!(band[..first_blue].iter().all(|p| p[2] < 128), "黒の帯の中に青が混じらない: {band:?}");
+        // (塗りとの境の画素は、灰色のことがある)
+        assert!(band[..first_blue].iter().all(|p| p[2].saturating_sub(p[0]) < 128), "黒の帯の中に青が混じらない: {band:?}");
     }
 
     /// 色送りの始まり: 進みが少しだけなら、行の頭の字の外側の縁取りはまだ元の色 (境は縁取りの外から動き出す)

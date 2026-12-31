@@ -107,9 +107,10 @@ jobs:
           shot() {
             local name=$1; shift
             echo "::group::$name"
+            # macOS には timeout がないので、perl の alarm で止める (アプリのすぐ外側に付ける。xvfb-run に付けても、アプリは止まらない)
+            set -- perl -e 'alarm 240; exec @ARGV or die "起動できない: $!"' "$@"
             if [ "$RUNNER_OS" = Linux ]; then set -- xvfb-run -a -s '-screen 0 1920x1200x24' "$@"; fi
-            # macOS には timeout がないので、perl の alarm で止める
-            perl -e 'alarm 240; exec @ARGV or die "起動できない: $!"' "$@" 2>&1 | tail -60 || true
+            "$@" 2>&1 | tail -60 || true
             echo "::endgroup::"
             ls "shots/$name"*.png > /dev/null 2>&1 || { echo "::warning::$name の画面を撮れません"; bad=1; }
           }

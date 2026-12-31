@@ -711,7 +711,7 @@ impl Board {
         let mut ops = Vec::new();
         // 貼り先の曲での、素材の番号（なければ足す）
         let bring = |e: &mut Editor, ops: &mut Vec<Op>, m: &Arc<Media>| -> Result<String, String> {
-            if let Some(x) = e.song().media.iter().find(|x| x.path.eq_ignore_ascii_case(&m.path)) {
+            if let Some(x) = e.song().media.iter().find(|x| lemonteavideo_core::io::same_name(&x.path, &m.path)) {
                 return Ok(x.id.clone());
             }
             let op = Op::AddMedia { media: (**m).clone() };

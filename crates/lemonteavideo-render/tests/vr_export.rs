@@ -38,7 +38,7 @@ fn marks_exports() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("a.mov");
     let o = std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg())
-        .args("-v error -y -f lavfi -i testsrc2=s=640x320:r=30:d=1 -f lavfi -i sine=440:r=48000:d=1 -c:v libopenh264 -pix_fmt yuv420p -c:a pcm_s16le".split(' '))
+        .args(lemonteavideo_core::testsupport::args_here("-v error -y -f lavfi -i testsrc2=s=640x320:r=30:d=1 -f lavfi -i sine=440:r=48000:d=1 -c:v libopenh264 -pix_fmt yuv420p -c:a pcm_s16le").split(' '))
         .arg(&src)
         .stdin(std::process::Stdio::null())
         .output()
@@ -66,7 +66,7 @@ fn marks_exports() {
     assert_eq!(p, ed.project);
     assert!(io::to_string(&ed.project).contains("\"vr\": \"180_lr\""));
 
-    let h264 = "-c:v libopenh264 -b:v 2M";
+    let h264 = &lemonteavideo_core::testsupport::args_here("-c:v libopenh264 -b:v 2M");
     for (name, args) in [("o.mp4", format!("{h264} -c:a aac -movflags +faststart")), ("o.mov", format!("{h264} -c:a pcm_s16le")), ("o.mkv", format!("{h264} -c:a flac"))] {
         let out = dir.join(name);
         let r = lemonteavideo_render::export(&ed.project, &spec(&s, out.clone(), &args), |_| {}).unwrap();

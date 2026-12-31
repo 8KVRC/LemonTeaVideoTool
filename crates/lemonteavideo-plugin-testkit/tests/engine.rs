@@ -1,5 +1,8 @@
 //! 音声編集のエンジンで、外部のプラグイン（試験用の音源とエフェクト）を使う: 遅れの補正・オートメーション・聞きながらの設定の変更・書き出し
 
+// 窓の試験だけが使うものもある
+#![cfg_attr(not(windows), allow(unused_imports, dead_code))]
+
 use lemonteavideo_core::PluginEffect;
 use lemonteavideo_plugin::{clap, registry, vst3};
 use lemonteavideo_plugin_testkit::tone::{AHEAD, VOLUME, WRONG};
@@ -234,7 +237,8 @@ fn a_missing_plugin_stops_the_export() {
 }
 
 /// オートメーションで動いている途中の値は、曲に入らない（動かしていないときの値を付けて書き戻す）。設定を入れ直しても、動いている値のまま鳴り、
-/// オートメーションをやめると、動かしていないときの値に戻る
+/// オートメーションをやめると、動かしていないときの値に戻る（プラグインの窓を開くので、Windows だけ）
+#[cfg(windows)]
 #[test]
 fn moving_knobs_stay_out_of_the_song() {
     let [a, b, _] = plugins();

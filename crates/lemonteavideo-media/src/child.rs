@@ -38,13 +38,9 @@ pub fn tie(child: &std::process::Child) {
 /// このアプリが落ちたときは止まらない（docs/PORTING.md の「子のプロセス」）
 #[cfg(unix)]
 pub fn tie(child: &std::process::Child) {
-    use std::sync::{Mutex, Once};
-    static KIDS: Mutex<Vec<Killer>> = Mutex::new(Vec::new());
-    static AT_EXIT: Once = Once::new();
+    static AT_EXIT: std::sync::Once = std::sync::Once::new();
     extern "C" fn end() {
-        if let Ok(k) = KIDS.try_lock() {
-            k.iter().for_each(Killer::kill);
-        }
+        end_all();
     }
     AT_EXIT.call_once(|| {
         // SAFETY: end は、引数のない C の関数で、パニックしない
@@ -54,6 +50,17 @@ pub fn tie(child: &std::process::Child) {
     // 終わりを受け取ったものは外す
     k.retain(Killer::ours);
     k.extend(Killer::new(child));
+}
+
+#[cfg(unix)]
+static KIDS: std::sync::Mutex<Vec<Killer>> = std::sync::Mutex::new(Vec::new());
+
+/// `tie` で入れた子を、今すべて止める（終わる合図で終わるときは、`atexit` が呼ばれないので、その前に）
+#[cfg(unix)]
+pub fn end_all() {
+    if let Ok(k) = KIDS.try_lock() {
+        k.iter().for_each(Killer::kill);
+    }
 }
 
 /// 起動した子のプロセスを、別のスレッドから止めるためのもの（`Child` を持っているスレッドが、書き込みや待ちで止まっていても効く）

@@ -93,7 +93,7 @@ fn same_bytes_as_ffmpeg() {
         ("b_frames.mp4", vec!["-c:v", "mpeg4", "-g", "15", "-bf", "2", "-sc_threshold", "1000000000"], vec!["-c:a", "aac"], &["mkv", "mov", "mp4"]),
         ("no_b.mov", vec!["-c:v", "mpeg4", "-g", "15", "-r", "29.97"], vec!["-c:a", "pcm_s24le", "-ac", "2"], &["mkv", "mov"]),
         ("hevc.mov", vec!["-c:v", "hevc_nvenc", "-g", "30", "-tag:v", "hvc1"], vec!["-c:a", "aac", "-ac", "2"], &["mkv", "mov", "mp4"]),
-        ("h264.mkv", vec!["-c:v", "libopenh264", "-g", "30"], vec!["-c:a", "flac"], &["mkv", "mp4"]),
+        ("h264.mkv", vec!["-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-g", "30"], vec!["-c:a", "flac"], &["mkv", "mp4"]),
         ("nvenc_b.mp4", vec!["-c:v", "h264_nvenc", "-g", "30", "-bf", "3"], vec!["-c:a", "aac"], &["mkv", "mov", "mp4"]),
         ("nvenc_b.mkv", vec!["-c:v", "hevc_nvenc", "-g", "30", "-bf", "3", "-profile:v", "main10", "-pix_fmt", "p010le", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"], vec!["-c:a", "libopus"], &["mkv", "mp4"]),
         ("av1.mkv", vec!["-c:v", "libsvtav1", "-g", "30"], vec!["-c:a", "libopus"], &["mkv", "mp4"]),

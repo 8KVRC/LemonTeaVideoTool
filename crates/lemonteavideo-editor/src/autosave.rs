@@ -62,12 +62,14 @@ impl Entry {
     }
 }
 
-/// 自動保存のファイルの中の情報: (元のプロジェクト, 書いたプロセスの番号, そのプロセスの始まった時刻 (なければ 0))
+/// 自動保存のファイルの中の情報: (元のプロジェクト, 書いたプロセスの番号, そのプロセスを見分ける値 (`process::mark`。なければ 0))
 fn read_meta(file: &Path) -> Option<(Option<PathBuf>, u32, u64)> {
     let s = std::fs::read_to_string(file).ok()?;
     let v: serde_json::Value = serde_json::from_str(&s).ok()?;
     let m = v.get(KEY)?;
-    let source = m.get("source").and_then(|s| s.as_str()).map(PathBuf::from);
+    // Windows で書いたものを、フォルダごと Linux・macOS へ持ってきたとき（`io::from_windows_path`）
+    let here = |s: &str| io::from_windows_path(s).filter(|_| cfg!(not(windows))).unwrap_or_else(|| s.into());
+    let source = m.get("source").and_then(|s| s.as_str()).map(|s| PathBuf::from(here(s)));
     let pid = m.get("pid").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
     let started = m.get("started").and_then(|p| p.as_u64()).unwrap_or(0);
     Some((source, pid, started))
@@ -86,7 +88,7 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Entry> {
             }
             let Some((source, pid, started)) = read_meta(&p) else { continue };
             // Windows は番号を使い回すので、始まった時刻も同じときだけ、書いた動画編集がまだ動いているとみなす
-            if pid != 0 && process::alive(pid) && (started == 0 || process::started(pid) == Some(started)) {
+            if pid != 0 && process::alive(pid) && (started == 0 || process::mark(pid) == Some(started)) {
                 continue;
             }
             let source = source.map(|s| moved_source(&s, d).unwrap_or(s));
@@ -370,7 +372,7 @@ impl AutoSaver {
             };
             let file = dir.join(format!("{name}.ltvproj"));
             // 同じプロジェクトを開いている、ほかの動画編集が書いているなら、別の名前で (互いに上書き・削除しないように)
-            let taken = read_meta(&file).is_some_and(|(_, pid, started)| pid != 0 && pid != std::process::id() && process::alive(pid) && (started == 0 || process::started(pid) == Some(started)));
+            let taken = read_meta(&file).is_some_and(|(_, pid, started)| pid != 0 && pid != std::process::id() && process::alive(pid) && (started == 0 || process::mark(pid) == Some(started)));
             Some(if taken { dir.join(format!("{name} {}.ltvproj", std::process::id())) } else { file })
         })
     }
@@ -394,7 +396,7 @@ pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> st
     let mut p = project.clone();
     p.extra.insert(
         KEY.into(),
-        serde_json::json!({ "source": source.map(|s| s.to_string_lossy().into_owned()), "pid": std::process::id(), "started": process::started(std::process::id()).unwrap_or(0) }),
+        serde_json::json!({ "source": source.map(|s| s.to_string_lossy().into_owned()), "pid": std::process::id(), "started": process::mark(std::process::id()).unwrap_or(0) }),
     );
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
@@ -437,7 +439,7 @@ mod tests {
         let s = std::fs::read_to_string(&file).unwrap().replace("\"pid\": 0", &format!("\"pid\": {}", std::process::id()));
         std::fs::write(&file, &s).unwrap();
         assert!(list(&[dir.join(DIR_NAME)]).is_empty(), "自分が書いたもの");
-        let started = process::started(std::process::id()).unwrap();
+        let started = process::mark(std::process::id()).unwrap();
         std::fs::write(&file, s.replace(&started.to_string(), "12345")).unwrap();
         assert_eq!(list(&[dir.join(DIR_NAME)]).len(), 1);
         // フォルダの場所が変わった: 移した先のプロジェクトのものとして出る

@@ -1095,7 +1095,7 @@ pub fn create_on(ffmpeg: &Path, input: &Path, s: &ProxySettings, force: bool, ba
 /// `first` のドライブの空きが足りなかったもの（`err`）を、環境設定のフォルダに作る。そこも同じドライブなら作らない
 #[allow(clippy::too_many_arguments)]
 fn create_spare(ffmpeg: &Path, input: &Path, s: &ProxySettings, first: &Path, backend: &Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(f64), err: String) -> std::result::Result<Created, String> {
-    let drive = |p: &Path| std::path::absolute(p).unwrap_or(p.to_path_buf()).components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    let drive = crate::folders::volume;
     match output_place(input, true) {
         Ok(out) if drive(&out) != drive(first) => {
             let (_making, made) = Making::begin(&out);
@@ -1966,7 +1966,7 @@ mod tests {
     /// 区切る位置が 1 ミリ秒ずれていても、キーフレームの実際の時刻に合わせる
     #[test]
     fn cuts_snap_to_real_keyframes() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testmedia/cam1.mov");
+        let Some(src) = lemonteavideo_core::testsupport::testmedia("cam1.mov") else { return };
         let kf = *keyframes_by_seek(&src, &[10.0]).last().unwrap();
         assert!(kf > 1.0, "{kf}");
         for d in [-0.001, 0.0, 0.001] {

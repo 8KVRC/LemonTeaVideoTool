@@ -290,19 +290,28 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// DLL（Windows の PE）か（先頭が MZ）
+/// この OS の DLL か（先頭の文字で。Windows の PE は MZ、Linux の ELF、macOS の Mach-O は、1 つの CPU 用と、いくつもの CPU 用）
 fn looks_like_dll(p: &Path) -> bool {
     use std::io::Read;
-    let mut b = [0u8; 2];
-    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"MZ"
+    let mut b = Vec::new();
+    std::fs::File::open(p).and_then(|f| f.take(4).read_to_end(&mut b)).is_ok() && DLL_HEADS.iter().any(|h| b.starts_with(h))
 }
+
+const DLL_HEADS: &[&[u8]] = if cfg!(windows) {
+    &[b"MZ"]
+} else if cfg!(target_os = "macos") {
+    &[&[0xcf, 0xfa, 0xed, 0xfe], &[0xca, 0xfe, 0xba, 0xbe]]
+} else {
+    &[b"\x7fELF"]
+};
 
 /// DLL を `dir` に写す。前の DLL が使われていて上書きできなければ、別の名前で置く（前のものはあとで消す）
 fn place_binary(src: &Path, dir: &Path, name: &str) -> Result<String, String> {
     let main = format!("{name}.ltvplugin");
     let mut file = main.clone();
     let target = dir.join(&file);
-    if !same_dir(src, &target) && std::fs::copy(src, &target).is_err() {
+    // Windows のほかでは、使われているものにも上書きできてしまい、使っている側が落ちる。前のものがあれば、いつも別の名前にする
+    if !same_dir(src, &target) && (cfg!(not(windows)) && target.exists() || std::fs::copy(src, &target).is_err()) {
         file = format!("{name}-{}.ltvplugin", now());
         std::fs::copy(src, dir.join(&file)).map_err(|e| format!("{}: {e}", src.display()))?;
     }
@@ -672,7 +681,7 @@ mod tests {
     }
 
     fn fake_dll(p: &Path, body: &[u8]) {
-        let mut b = b"MZ".to_vec();
+        let mut b = DLL_HEADS[0].to_vec();
         b.extend_from_slice(body);
         std::fs::write(p, b).unwrap();
     }

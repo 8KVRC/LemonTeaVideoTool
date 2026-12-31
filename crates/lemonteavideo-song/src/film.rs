@@ -288,7 +288,8 @@ impl<'a> Shelf<'a> {
     }
 
     fn form(path: &str) -> String {
-        std::path::absolute(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned()).to_ascii_lowercase()
+        let s = std::path::absolute(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
+        if core::io::CASELESS { s.to_ascii_lowercase() } else { s }
     }
 
     /// 曲の側の動画 `path` に当たる素材。前に作ったときの対応 `known` があれば、それ（動画編集の側で、つなぎ直した・別のファイルに替えたものも、

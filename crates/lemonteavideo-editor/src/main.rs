@@ -1116,7 +1116,7 @@ fn main() -> eframe::Result<()> {
     if autotest.is_none() {
         session_end::write_on_panic();
     }
-    eframe::run_native(
+    let ended = eframe::run_native(
         "lemonteavideo",
         options,
         Box::new(move |cc| {
@@ -1311,7 +1311,13 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // 画面の管理とのつながりが、終わる合図より先に切れると (Linux のログアウトなど)、失敗して戻ってくる
+    #[cfg(not(windows))]
+    if ended.is_err() {
+        session_end::write_now();
+    }
+    ended
 }
 
 /// タイムライン `id` と、その中で使うグループ・マルチカメラ (入れ子も) の ID
@@ -12139,6 +12145,15 @@ impl eframe::App for App {
     /// 最小化しているときの窓の大きさを覚えない
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         lemonteavideo_ui::save_window(storage);
+    }
+
+    /// macOS の Cmd+Q・Dock の「終了」・ログアウトは、閉じてよいかを聞かずにここへ来る。保存していない編集を、自動保存に書いてから終わる
+    #[cfg(not(windows))]
+    fn on_exit(&mut self) {
+        if self.autotest.is_none() && !self.allow_close && self.closing.is_none() {
+            self.autosaver.arm_session_end(self.doc.as_ref());
+            session_end::write_now();
+        }
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {

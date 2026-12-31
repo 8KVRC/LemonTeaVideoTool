@@ -90,6 +90,7 @@ fn sjis(b: &[u8]) -> Option<String> {
 
 /// C の標準ライブラリーの iconv で
 #[cfg(unix)]
+#[allow(deprecated)] // libc クレートは 1.0 で iconv の定義をやめる予定（関数そのものは、OS にずっとある）
 fn sjis(b: &[u8]) -> Option<String> {
     // SAFETY: 名前は 0 で終わる。渡す長さは、それぞれの場所の大きさ。開いたものは閉じる
     unsafe {

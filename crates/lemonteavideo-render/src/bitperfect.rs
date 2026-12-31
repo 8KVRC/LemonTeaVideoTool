@@ -1091,7 +1091,9 @@ pub(crate) mod tests {
         let nonzero = v.iter().filter(|x| **x != 0.0).count();
         let mean = v.iter().sum::<f64>() / v.len() as f64;
         assert!(nonzero > v.len() / 4, "ディザが掛かっていない: 0 でない値 {nonzero} / {}", v.len());
-        assert!((mean - 77.0 / 256.0).abs() < 0.05, "平均 {mean}");
+        // ARM の ffmpeg は、16-bit にするときに切り捨てるので、平均が半分 (0.5 LSB) 低くなる（-96 dB より小さい、いつも同じ値のずれ。docs/PORTING.md）
+        let low = if cfg!(target_arch = "aarch64") { 0.5 } else { 0.0 };
+        assert!((mean + low - 77.0 / 256.0).abs() < 0.05, "平均 {mean}");
         assert!(v.iter().all(|x| x.abs() <= 2.0), "ノイズが大きすぎる");
         // 24 ビットには掛けない
         let out24 = d.join("s24.mkv");

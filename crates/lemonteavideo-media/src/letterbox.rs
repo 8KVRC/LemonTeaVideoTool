@@ -750,6 +750,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ltv-letterbox-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let make = |name: &str, args: &str| {
+            let args = lemonteavideo_core::testsupport::args_here(args);
             let out = dir.join(name);
             let mut c = std::process::Command::new(&ff);
             c.stdin(std::process::Stdio::null()).args(["-v", "error", "-y"]).args(args.split(' ')).arg(&out);

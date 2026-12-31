@@ -103,6 +103,32 @@ pub fn ffmpeg_exe() -> Option<PathBuf> {
     }
 }
 
+/// 試験で使う ffmpeg (`LEMONTEAVIDEO_FFMPEG` か `deps/ffmpeg` のもの) に、エンコーダーかデコーダー `name` が入っているか
+pub fn has_codec(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let exe = std::env::var_os("LEMONTEAVIDEO_FFMPEG").map(PathBuf::from).unwrap_or_else(|| repo_root().join("deps/ffmpeg/bin").join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
+        let ask = |what: &str| std::process::Command::new(&exe).args(["-hide_banner", what]).stdin(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        ask("-encoders") + &ask("-decoders")
+    });
+    list.split_whitespace().any(|w| w == name)
+}
+
+/// 試験の素材を作るエンコーダー: この ffmpeg に `name` がなければ、同じ形式の別のもの。同梱のもの (LGPL) には OpenH264 と Kvazaar があり、
+/// macOS の開発で使う Homebrew のもの (GPL) には、代わりに x264 と x265 がある
+pub fn encoder_here(name: &'static str) -> &'static str {
+    match name {
+        "libopenh264" if !has_codec(name) => "libx264",
+        "libkvazaar" if !has_codec(name) => "libx265",
+        n => n,
+    }
+}
+
+/// ffmpeg の引数の中の OpenH264 と Kvazaar を、`encoder_here` のものに
+pub fn args_here(args: &str) -> String {
+    ["libopenh264", "libkvazaar"].iter().fold(args.to_string(), |a, n| a.replace(n, encoder_here(n)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

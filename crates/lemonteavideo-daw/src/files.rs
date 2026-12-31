@@ -210,6 +210,16 @@ impl AutoSave {
         });
     }
 
+    /// 閉じてよいかを聞けずに終わるとき: 保存していなければ、次に開いたときに戻せるように、今すぐ書く
+    #[cfg(not(windows))]
+    pub fn last(&mut self, doc: &Doc) {
+        let Some(b) = self.base.clone().filter(|_| doc.dirty()) else { return self.close() };
+        // 裏で書いている途中のものがあっても、あとから書いたほうが残る
+        if io::save(doc.song(), &b.with_extension(io::EXT)).is_ok() {
+            let _ = std::fs::write(b.with_extension("json"), json!({ "name": doc.title(), "path": doc.path }).to_string());
+        }
+    }
+
     /// 保存した・何もせずに閉じるときは、もう要らない
     pub fn clear(&mut self) {
         self.round.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

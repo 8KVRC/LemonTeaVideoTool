@@ -1,6 +1,9 @@
 //! ARA2 のホスト（`live::ara`）: 試験用のプラグイン（VST3 と CLAP）で、クリップの音声と曲の情報を渡し、クリップごとの編集を受け取って、
 //! 取り消し・分ける・書き出し（別の置き場）でも同じ音になることを確かめる
 
+// 窓の試験だけが使うものもある
+#![cfg_attr(not(windows), allow(unused_imports, dead_code))]
+
 use lemonteavideo_core::{AraData, AraEdit, PluginEffect};
 use lemonteavideo_plugin::live::ara::*;
 use lemonteavideo_plugin::live::{Key, Place, Rack, Unit};
@@ -255,6 +258,8 @@ fn clips_are_edited_saved_and_undone() {
     }
 }
 
+/// プラグインの窓を開くので、Windows だけ
+#[cfg(windows)]
 #[test]
 fn the_window_asks_and_follows_the_selection() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());

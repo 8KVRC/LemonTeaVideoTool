@@ -1173,6 +1173,14 @@ impl eframe::App for App {
         lemonteavideo_ui::save_window(storage);
     }
 
+    /// macOS の Cmd+Q・Dock の「終了」・ログアウトは、閉じてよいかを聞かずにここへ来る
+    #[cfg(not(windows))]
+    fn on_exit(&mut self) {
+        if self.test.is_none() && !self.leave {
+            self.autosave.last(&self.cx.doc);
+        }
+    }
+
     fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(t) = &mut self.test {
             t.input(raw);

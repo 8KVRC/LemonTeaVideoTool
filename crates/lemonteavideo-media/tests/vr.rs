@@ -30,6 +30,7 @@ impl Drop for Dir {
 
 fn ffmpeg(args: &str, files: &[&Path]) -> String {
     let mut n = files.iter();
+    let args = lemonteavideo_core::testsupport::args_here(args);
     let args: Vec<String> = args.split(' ').map(|a| if a == "@" { n.next().unwrap().to_string_lossy().into_owned() } else { a.to_string() }).collect();
     let mut c = Command::new(lemonteavideo_media::builder::find_ffmpeg());
     lemonteavideo_media::ffmpeg_exe::avoid_kvazaar_crash(&mut c);

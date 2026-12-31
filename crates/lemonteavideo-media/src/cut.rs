@@ -732,14 +732,11 @@ impl Drop for WorkDir {
     }
 }
 
-/// 大文字と小文字を区別しないファイルの置き方か (Windows と macOS のふつうの設定)
-pub const CASELESS: bool = cfg!(any(windows, target_os = "macos"));
-
 /// 同じファイルを指すか (大文字小文字・`.` や短い名前の違いも見る。どちらかがなければ文字で比べる)
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
-        _ if CASELESS => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        _ if lemonteavideo_core::io::CASELESS => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
         _ => a == b,
     }
 }
@@ -823,7 +820,7 @@ mod tests {
         assert!(!gone.exists());
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        assert_eq!(same_file(&mine, &dir.join("TRIP_CUT_part001.MOV")), CASELESS);
+        assert_eq!(same_file(&mine, &dir.join("TRIP_CUT_part001.MOV")), lemonteavideo_core::io::CASELESS);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -33,7 +33,7 @@ cargo build --workspace --no-default-features
 cargo run -p lemonteavideo-editor --no-default-features
 ```
 
-- Rust は [rustup](https://rustup.rs) で入れます。版は `rust-toolchain.toml` のものが使われます
+- Rust は [rustup](https://rustup.rs) で入れます。`rust-toolchain.toml` の指定で、入っている stable が使われます。1.99 以降が要るので、古ければ `rustup update stable`
 - `--no-default-features` は、文字起こしを CPU だけにする指定です (付けないと CUDA Toolkit と Vulkan SDK が要ります)
 - アプリは 5 つの実行ファイルに分かれています: `lemonteavideo` (動画編集と起動の画面)・`lemonteavideo-daw` (音声編集)・`lemonteavideo-convert` (変換)・
   `lemonteavideo-fast` (高速編集)・`lemonteavideo-benchmark`。起動の画面のボタンは、同じフォルダの実行ファイルを開きます
@@ -45,12 +45,13 @@ cargo run -p lemonteavideo-editor --no-default-features
 ### 試験
 
 ```bash
-pwsh scripts/gen_testmedia.ps1 -Small        # 試験用の動画を作る (なくても試験は走る。使うものは飛ばす)
+pwsh scripts/gen_testmedia.ps1 -Small        # 試験用の動画を作る (なければ、使う試験は飛ばす)
 cargo test --workspace --no-default-features
 ```
 
 - `scripts/gen_testmedia.ps1` は PowerShell (`pwsh`) で動きます。macOS は `brew install powershell`、Linux は Microsoft の案内のとおりに入れます
 - 画面の確かめは、各アプリの `--autotest <画像.png>` で行います (画面を開いて画像に撮り、閉じる)。例は `.github/workflows/unix.yml` の「画面の写真」
+- GPU での合成の試験は、GPU がなければ飛ばします。CPU で動く Vulkan (Mesa の lavapipe) で走らせるには、環境変数 `LEMONTEAVIDEO_SOFTWARE_GPU` に `1` を入れます
 - 音の試験で、使っている機器を鳴らしたくないときは、環境変数 `LEMONTEAVIDEO_AUDIO_DEVICE` に別の機器の名前を入れます
 
 ### 実機で、最初に確かめてほしいこと
@@ -78,7 +79,7 @@ GitHub の環境には、画面・音の機器・GPU がない (か、代わり�
    Windows の形で書く。決まりは [PROJECT_FORMAT.md](PROJECT_FORMAT.md)
 5. **macOS では、FFmpeg の AAC を選べないようにする。** macOS には CoreAudio の AAC がいつもあり、そちらの音がよいため。選ぶ所は
    `lemonteavideo_media::formats::AacEncoder` と `lemonteavideo_sound::export::aac_encoders`。macOS の FFmpeg なら `aac_at` で使える
-6. **配る FFmpeg は LGPL のもの。** Homebrew の ffmpeg は GPL なので、開発だけに使う
+6. **配る FFmpeg は LGPL のもの。** Homebrew の ffmpeg-full は GPL なので、開発だけに使う
 7. **画面の文は日本語が元で、4 つの言語の訳を付ける。** 書き方は ARCHITECTURE.md の「画面の言語」。訳が足りないと試験が落ちます
 8. OS の機能を呼ぶための部品は、Windows は `windows-sys`・`windows`、Linux と macOS は `libc` を使っています。ほかの部品を足すときは、
    使う OS だけの依存にし (`[target.'cfg(…)'.dependencies]`)、`crates/lemonteavideo-ui/src/credits.rs` の一覧にも足す
@@ -133,7 +134,8 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く |
 | スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit`、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
-| ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM) を受けて書く。macOS のログアウトは、合図の前に、アプリを終わらせる頼み (Apple イベント) が来るので、winit がそれをどう渡すかを確かめる |
+| ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |
+| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
 | 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
 | 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
@@ -182,7 +184,7 @@ CUDA・DirectX 12・Vulkan の 3 つです。
 - Linux の NVIDIA は CUDA、ほかは Vulkan がそのまま動くはずですが、実機では確かめていません。`cargo run -p lemonteavideo-media --example hw_check` で、
   それぞれの経路を試せます。VAAPI を足すなら、縮小は `scale_vaapi` です
 - macOS は VideoToolbox (`AV_HWDEVICE_TYPE_VIDEOTOOLBOX`) を足します。縮小は `scale_vt`
-- 足した経路は、`DecodePath` (設定)・`HwKind::order`・環境設定の画面 (editor の `main.rs`) にも出します。設定の値の名前は、一度公開したら変えられません
+- 足した経路は、`DecodePath` (設定。試す順は `order`)・環境設定の画面 (editor の `main.rs`) にも出します。設定の値の名前は、一度公開したら変えられません
 
 ### GPU の書き出し
 
@@ -190,14 +192,15 @@ CUDA・DirectX 12・Vulkan の 3 つです。
 
 - Linux の NVENC と Quick Sync は、FFmpeg のエンコーダーの名前が同じなので、そのまま使えるはずです (確かめていません)。AMD は VAAPI (`h264_vaapi` など) を足します
 - macOS は VideoToolbox (`h264_videotoolbox`・`hevc_videotoolbox`・`prores_videotoolbox`)
-- 画質の値の対応 (`cq` をそれぞれの指定に直す所) は、同じ絵で大きさと画質を測って決めています。測り方は ARCHITECTURE.md の「書き出し」
+- 画質の値の対応 (`cq` を、それぞれのエンコーダーの指定に直す所) は、同じ絵で大きさと画質を測って決めています。`presets.rs` のそれぞれの値の説明に、
+  測った結果があります。エンコーダーが設定を受け付けないときに、どれから外すかは `step_down` です
 
 ### 子のプロセス
 
 ffmpeg などは、アプリが終わったあとに残さないようにします。Windows は、親が終わると中のプロセスも終わる「ジョブ」に入れています。Linux と macOS は、
 アプリが終わるときに (`atexit`) 止めます。
 
-- アプリが**落ちた**ときは、まだ残ります。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わるので、最後まで動くのは、ファイルから
+- アプリが**落ちた**・強制終了されたときは、まだ残ります。標準入力で受け取る ffmpeg は、パイプが閉じて自分で終わるので、最後まで動くのは、ファイルから
   ファイルへ写すものだけです
 - Linux の `prctl(PR_SET_PDEATHSIG)` は、親の**スレッド**が終わったときに効きます。作業用のスレッドから起動しているので、そのまま使うと、
   途中で ffmpeg が止まります
@@ -218,7 +221,10 @@ ffmpeg などは、アプリが終わったあとに残さないようにしま�
 - 対象にする OS の版と CPU
 - パッケージの形 (Linux: AppImage・Flatpak・tar / macOS: `.app` を入れた dmg)。同梱するものは、`scripts/package.ps1` を見ると分かります
   (FFmpeg・`fonts`・音色・ライセンスの文)
-- FFmpeg の LGPL ビルドの用意 (macOS は配られているものがないので、自分で作る。`--enable-gpl` と `--enable-nonfree` を付けない)
+- FFmpeg の LGPL ビルドの用意 (macOS は配られているものがないので、自分で作る。`--enable-gpl` と `--enable-nonfree` を付けない)。
+  入れておきたい外の部品: zimg (HDR の変換 `zscale`)・librsvg (SVG の画像)・OpenH264・Kvazaar・SVT-AV1・libaom・libvpx・libvvenc・dav1d・libwebp・libjxl・
+  Opus・Vorbis・Theora・LAME・TwoLAME・freetype と harfbuzz (`drawtext`)。VideoToolbox と AudioToolbox は、macOS では付けなくても入る。
+  Windows で使っているものの設定は、`deps/ffmpeg/bin/ffmpeg -version` の `configuration` で見られる
 - 同梱するライセンスの文 (`scripts/make_licenses.py` は、今は Windows の依存だけを集める。`TARGET`)
 - macOS の署名と公証 (Apple の開発者の登録が要る)
 
@@ -227,6 +233,12 @@ ffmpeg などは、アプリが終わったあとに残さないようにしま�
 - リンクのときに止まるものは、`cargo check` では見つかりません (`#[link(name = "kernel32")]` など)。`cfg(windows)` の中に置いてください
 - Linux の FFmpeg の `.so` は、組み立てのときに `target/debug` などへ写し、実行ファイルと同じフォルダを探すようにしています (`.cargo/config.toml` の rpath)。
   Windows の DLL と同じ置き方です
+- 試験の素材を作るときのエンコーダーは、`lemonteavideo_core::testsupport::encoder_here`・`args_here` で選びます (LGPL の OpenH264・Kvazaar がない ffmpeg では、x264・x265)
+- Apple シリコンでは、音声を 16-bit にするときの平均が、半分の目盛りだけ低くなります (FFmpeg の ARM の変換が切り捨てるため。-96 dB より小さい、いつも同じずれ)。
+  気になるときは、変換を自前で行います
 - whisper.cpp は CMake と Ninja で作ります (`.cargo/config.toml` の `CMAKE_GENERATOR`)
+- 「開いているファイルは、消せない・上書きできない」のは Windows だけです。それに頼った排他や、使っているかの確かめを書かないでください (`io::lock_file` を使う)
+- ファイル名の大文字と小文字: Windows と macOS のふつうの設定では区別せず、Linux では区別します。パスどうしを比べるときは `lemonteavideo_core::io::same_name` を使います
+- macOS のファイル名は、濁点が分かれた形 (NFD) のことがあります。Windows から来た名前と比べて一致しないときは、これを疑ってください (まだ何もしていません)
 - Windows でだけ使う部品が余って「使っていない」と言われるので、media・playback・plugin では、ほかの OS のときだけ、その警告を消しています
   (`src/lib.rs` の先頭)

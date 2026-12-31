@@ -37,14 +37,16 @@ fn system_dirs() -> Vec<(Format, PathBuf)> {
 #[cfg(not(windows))]
 fn system_dirs() -> Vec<(Format, PathBuf)> {
     let mac = cfg!(target_os = "macos");
-    let mut v = vec![(Format::Ofx, PathBuf::from(if mac { "/Library/OFX/Plugins" } else { "/usr/OFX/Plugins" }))];
+    let mut v: Vec<(Format, PathBuf)> = std::env::var_os("OFX_PLUGIN_PATH").iter().flat_map(std::env::split_paths).map(|d| (Format::Ofx, d)).collect();
+    v.push((Format::Ofx, PathBuf::from(if mac { "/Library/OFX/Plugins" } else { "/usr/OFX/Plugins" })));
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for (format, up, low) in [(Format::Vst3, "VST3", "vst3"), (Format::Clap, "CLAP", "clap")] {
         if mac {
             v.extend(home.iter().map(|h| h.join("Library")).chain([PathBuf::from("/Library")]).map(|l| (format, l.join("Audio/Plug-Ins").join(up))));
         } else {
             v.extend(home.iter().map(|h| (format, h.join(format!(".{low}")))));
-            v.extend(["/usr/lib", "/usr/local/lib"].map(|l| (format, Path::new(l).join(low))));
+            // lib64 は Fedora など
+            v.extend(["/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64"].map(|l| (format, Path::new(l).join(low))));
         }
     }
     v

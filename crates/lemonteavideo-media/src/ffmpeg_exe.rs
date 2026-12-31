@@ -98,7 +98,8 @@ pub fn bundled() -> Option<PathBuf> {
     let depth = if cfg!(debug_assertions) { 8 } else { 4 };
     for anc in exe.ancestors().skip(1).take(depth) {
         for cand in [anc.join(EXE), anc.join("deps").join("ffmpeg").join("bin").join(EXE)] {
-            if cand.exists() {
+            // 名前に拡張子のない OS では、同じ名前のフォルダもある
+            if cand.is_file() {
                 return Some(cand);
             }
         }
@@ -115,7 +116,7 @@ pub fn on_path() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for d in dirs {
         let c = d.join(EXE);
-        if c.exists() && !out.iter().any(|o| o == &c) {
+        if c.is_file() && !out.iter().any(|o| o == &c) {
             out.push(c);
         }
     }
@@ -224,7 +225,8 @@ pub fn winget_install() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// 同梱（開発時は deps/ffmpeg）の ffmpeg.exe は LGPL 版
+    /// 同梱（開発時は deps/ffmpeg）の ffmpeg.exe は LGPL 版（macOS の開発では、Homebrew の GPL 版を使う）
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn bundled_is_lgpl() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deps/ffmpeg/bin").join(crate::ffmpeg_exe::EXE);

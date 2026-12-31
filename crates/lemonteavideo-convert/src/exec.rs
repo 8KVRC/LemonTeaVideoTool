@@ -983,7 +983,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // 録画ソフトの MKV (H.264 + PCM。メタデータなし) と、それにメタデータを付けた MOV
         let plain = dir.join("plain.mkv");
-        let mut a = v("-v error -y -f lavfi -i testsrc2=s=640x320:r=30:d=2 -f lavfi -i sine=440:r=48000:d=2 -c:v libopenh264 -g 15 -pix_fmt yuv420p -c:a pcm_s16le");
+        let mut a = v(&lemonteavideo_core::testsupport::args_here("-v error -y -f lavfi -i testsrc2=s=640x320:r=30:d=2 -f lavfi -i sine=440:r=48000:d=2 -c:v libopenh264 -g 15 -pix_fmt yuv420p -c:a pcm_s16le"));
         a.push(plain.to_string_lossy().into_owned());
         assert!(quiet(&ff).args(&a).status().unwrap().success());
         let marked = dir.join("marked.mov");
@@ -1179,7 +1179,10 @@ mod tests {
             (VideoMode::Raw("mpeg4"), Some("-b:v 500k"), true),
             (VideoMode::Raw("mpeg4"), Some("-q:v 5"), false),
             (VideoMode::Raw("libopenh264"), Some("-b:v 500k"), false),
-        ] {
+        ]
+        .into_iter()
+        .filter(|(m, ..)| !matches!(m, VideoMode::Raw(e) if !lemonteavideo_core::testsupport::has_codec(e)))
+        {
             let go = |multipass: bool| {
                 let w = Want { multipass, ..custom(video, args) };
                 let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::Ffmpeg);
@@ -1301,7 +1304,7 @@ mod tests {
             let src = dir.join(name);
             assert!(quiet(&ff).args(v(&format!("-v error -y {args}"))).arg(&src).status().unwrap().success(), "{name}");
             let l = look(&src).unwrap();
-            let raw = VideoMode::Raw("libopenh264");
+            let raw = VideoMode::Raw(lemonteavideo_core::testsupport::encoder_here("libopenh264"));
             for (k, w) in [Want { purpose: Purpose::Any, keep: false, ..Default::default() }, Want { purpose: Purpose::Custom, custom: Custom { video: VideoMode::Make(Codec::Mpeg4), ..Want::default().custom }, ..Default::default() }, Want { purpose: Purpose::Custom, custom: Custom { video: raw, ..Want::default().custom }, ..Default::default() }].into_iter().enumerate() {
                 let d = decide(&l, &[true], Fix::AUTO, &w, AacEncoder::Ffmpeg);
                 let out = dir.join(format!("{name}-{k}.mp4"));
@@ -1417,7 +1420,12 @@ mod tests {
             let Kind::Make(m) = &d.kind else { panic!("{what}: {:?} {:?}", d.kind, d.plan.refused) };
             let out = p(&format!("{i}.{ext}"));
             let (mut shown, t) = (Vec::new(), std::time::Instant::now());
-            let r = make(&ff, None, &p(name), &out, m, &AtomicBool::new(false), &mut |x| shown.push(x)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let r = match make(&ff, None, &p(name), &out, m, &AtomicBool::new(false), &mut |x| shown.push(x)) {
+                Ok(r) => r,
+                // 同梱のものにはどのエンコーダーもある。Homebrew の ffmpeg にないもの (H.266/VVC など) は飛ばす
+                Err(e) if cfg!(target_os = "macos") && (e.contains("エンコーダーがありません") || e.contains("Unknown encoder")) => return lemonteavideo_core::testsupport::skip_optional(&what),
+                Err(e) => panic!("{what}: {e}"),
+            };
             let took = t.elapsed().as_secs_f64();
             let o = lemonteavideo_media::probe::probe(&out).unwrap().video.unwrap();
             let bytes = std::fs::metadata(&out).unwrap().len();
@@ -1615,7 +1623,7 @@ mod tests {
         ];
         let list: Vec<PathBuf> = match &real {
             Some(r) => vec![r.clone()],
-            None => made.iter().map(|(name, a)| {
+            None => made.iter().filter(|(name, _)| *name != "vvc.mkv" || lemonteavideo_core::testsupport::has_codec("libvvenc")).map(|(name, a)| {
                 let (src, mut args) = (dir.join(name), v(&format!("-v error -y {a}")));
                 args.push(src.to_string_lossy().into_owned());
                 assert!(quiet(&ff).args(&args).status().unwrap().success(), "{name}");
@@ -1667,7 +1675,7 @@ mod tests {
         let go = AtomicBool::new(false);
         let mut bad = Vec::new();
         for (name, a) in made {
-            let (src, mut args) = (dir.join(name), v(&format!("-v error -y {a}")));
+            let (src, mut args) = (dir.join(name), v(&lemonteavideo_core::testsupport::args_here(&format!("-v error -y {a}"))));
             args.push(src.to_string_lossy().into_owned());
             assert!(quiet(&ff).args(&args).status().unwrap().success(), "{name}");
             let (want, from) = loud(&src);

@@ -90,12 +90,31 @@ pub fn free_space(path: &Path) -> Option<u64> {
 pub fn free_space(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // macOS の statvfs は、ブロックの数が 32 ビットで、大きなドライブ（16 TB から）では足りない
+    // SAFETY: c は 0 で終わる文字列、s は書き込める statfs
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        (libc::statfs(c.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_bsize as u64)
+    }
     // SAFETY: c は 0 で終わる文字列、s は書き込める statvfs
-    let s = unsafe {
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
         let mut s: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(c.as_ptr(), &mut s) == 0).then_some(s)?
-    };
-    Some(s.f_bavail as u64 * s.f_frsize as u64)
+        (libc::statvfs(c.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+}
+
+/// `path` のあるドライブを見分けるもの（2 つの場所が同じドライブかを比べる）。まだないファイルは、あるフォルダまで上がって調べる
+pub fn volume(path: &Path) -> Option<std::ffi::OsString> {
+    let p = std::path::absolute(path).unwrap_or(path.to_path_buf());
+    #[cfg(windows)]
+    return p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        p.ancestors().find_map(|d| std::fs::metadata(d).ok()).map(|m| m.dev().to_string().into())
+    }
 }
 
 /// ファイルの名前に使う、今の日時（2026-12-29 18-30-05）
@@ -122,6 +141,12 @@ mod tests {
         let n = free_space(&std::env::temp_dir()).unwrap();
         assert!(n > 1 << 20, "{n}");
         assert_eq!(free_space(Path::new("この名前のフォルダはない/x")), None);
+    }
+
+    #[test]
+    fn a_file_is_on_the_volume_of_its_folder() {
+        let t = std::env::temp_dir();
+        assert!(volume(&t).is_some() && volume(&t) == volume(&t.join("ないフォルダ").join("a.mov")));
     }
 
     #[cfg(windows)]

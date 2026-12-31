@@ -152,7 +152,8 @@ mod tests {
         assert!(len == MOST && lanes >= 1 && lanes as u64 * len * frame_bytes((1920, 1080)) <= MEMORY);
         assert_eq!(shape(36_000, (7680, 4320)).1, 1);
         // 短い動画は、同時に作る数に合わせて短く
-        assert!(shape(60, (320, 240)).0 == LEAST);
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        assert!(shape(60, (320, 240)).0 == LEAST || cores < 4, "{:?}", shape(60, (320, 240)));
         assert!(speedup(5, (320, 240)) == 1.0 && speedup(36_000, (320, 240)) >= speedup(100, (320, 240)));
     }
 }

@@ -396,8 +396,8 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
     let finished: BTreeSet<String> = match std::fs::read_to_string(&mark) {
         Ok(s) => s.lines().map(str::to_string).collect(),
         Err(_) => {
-            // Windows が自動で作るものは数えない (USB メモリーの一番上など)
-            let own = ["desktop.ini", "thumbs.db", "system volume information", "$recycle.bin"];
+            // OS が自動で作るものは数えない (USB メモリーの一番上など)
+            let own = ["desktop.ini", "thumbs.db", "system volume information", "$recycle.bin", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd", ".directory", "lost+found"];
             let other = std::fs::read_dir(dir).map_err(|e| io_err(dir, e))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| !own.contains(&n.to_lowercase().as_str()));
             if let Some(n) = other {
                 return Err(tf!("フォルダが空ではありません ({n} など): {}。同じ名前のファイルを置き換えないように、空のフォルダを選んでください", dir.display()));
