@@ -1522,7 +1522,7 @@ mod tests {
         s.key(Key::Space, Modifiers::NONE);
         assert!(s.cx.player.listening().is_none());
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// 選んだ音でメロディーを弾くトラックができ、もとの順に鳴る音符も置ける
@@ -1547,7 +1547,7 @@ mod tests {
         }
         s.frame(vec![]);
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// ファイルを足してトラックを作るのは、取り消しの 1 段。もうあるファイルなら、素材の段は増えない
@@ -1563,7 +1563,7 @@ mod tests {
         assert!(s.cx.doc.undo(false).is_some() && s.cx.doc.undo(false).is_some());
         assert!(s.cx.doc.song().media.is_empty() && s.cx.doc.song().tracks.is_empty());
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// 選んだだけ・押さえただけでは、何も変わらない。取り消しは、押した数だけ戻る
@@ -1603,7 +1603,16 @@ mod tests {
         s.drag(p, p);
         assert_eq!(s.cx.view.slicer.pick.len(), 1);
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
+    }
+
+    /// 試験のファイルを消す（裏で読んでいるスレッドが離すまで、少し待つ）
+    fn remove(file: &std::path::Path) {
+        let t = Instant::now();
+        while let Err(e) = std::fs::remove_file(file) {
+            assert!(t.elapsed().as_secs() < 10, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// とても短い素材も開いて、拡大できる
@@ -1620,7 +1629,7 @@ mod tests {
         p.zoom(10.0, 3.0, 2560.0, 0.001);
         assert!(p.px.is_finite() && p.left == 0.0);
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// パッドの音は、別のトラックを開いたあとでも止められる。「聞く」は、窓を替えると止まる
@@ -1663,7 +1672,7 @@ mod tests {
         s.cx.swap(Doc::new(Song::default(), None));
         assert!(s.cx.player.listening().is_none());
         drop(s);
-        std::fs::remove_file(&file).unwrap();
+        remove(&file);
     }
 
     /// 同じ名前のスライスがあっても、欄に触れただけでは、鍵は変わらない
