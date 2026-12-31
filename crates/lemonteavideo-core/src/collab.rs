@@ -428,6 +428,10 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
             w.open(&tmp, f.same_hdd)?;
             w.copy(&mut src, &mut |_| {}, progress)?;
             w.finish(progress)?;
+            // 途中で切れたものを、できたことにしない
+            if std::fs::metadata(&tmp)?.len() != src.size()? {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             std::fs::rename(&tmp, &dst)
         })();
         if let Err(e) = r {

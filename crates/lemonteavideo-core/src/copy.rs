@@ -92,7 +92,8 @@ impl Source {
     /// できれば OS のキャッシュを通さない（通すと、書いている間も OS が先を読み続ける。別のドライブへ写すときも、大きく読めるので速い）
     pub fn open(path: &Path) -> io::Result<Source> {
         match open_direct(path, OpenOptions::new().read(true)) {
-            Ok(file) => Ok(Source { file, direct: true, done: false }),
+            // （キャッシュを通さないのは Windows だけ。ほかの OS では、終わりでなくても、頼んだより短く返ることがある）
+            Ok(file) => Ok(Source { file, direct: cfg!(windows), done: false }),
             Err(_) => Ok(Source { file: File::open(path)?, direct: false, done: false }),
         }
     }
