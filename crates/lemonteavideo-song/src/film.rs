@@ -161,10 +161,13 @@ struct Part {
     /// 素材の中の始まり（秒。`Clip::source_in`）
     from: f64,
     freeze: bool,
+    /// 音符の何番目の部分か（`song_film::NOTE`）: k 回目の動く所は 2k、そのうしろのつなぎのコマは 2k + 3、終わりの止まった絵は 1。
+    /// つなぎのコマは、テンポで出たり消えたりするので、並びの順では、隣の回と取り違える
+    id: usize,
 }
 
 impl Shot {
-    /// もとの音符の名前（`song_film::NOTE`）。`part` は、くり返し・静止の何番目か
+    /// もとの音符の名前（`song_film::NOTE`）。`part` は `Part::id`
     fn mark(&self, part: usize) -> serde_json::Value {
         json!([self.clip, self.note, self.round, part])
     }
@@ -204,17 +207,17 @@ impl Shot {
             let n = (b - at) as f64;
             let from = if self.reverse { (self.from + self.secs - into - n * step).max(self.from) } else { self.from + into };
             last = if self.reverse { from } else { from + (n - 1.0) * step };
-            v.push(Part { a: at, b, from, freeze: false });
+            v.push(Part { a: at, b, from, freeze: false, id: 2 * k });
             at = b;
             // くり返しの継ぎ目に空いたコマは、今の最後のコマで埋める
             let next = if self.repeat { frame(self.start + (k + 1) as f64 * once).min(f1) } else { at };
             if next > at && self.start + (k + 1) as f64 * once < stop - 1e-6 {
-                v.push(Part { a: at, b: next, from: last, freeze: true });
+                v.push(Part { a: at, b: next, from: last, freeze: true, id: 2 * k + 3 });
                 at = next;
             }
         }
         if at < f1 {
-            v.push(Part { a: at, b: f1, from: last, freeze: true });
+            v.push(Part { a: at, b: f1, from: last, freeze: true, id: 1 });
         }
         v
     }
@@ -249,7 +252,7 @@ fn track(r: &Reel, area: [f64; 4], canvas: (u32, u32, f64), rate: Rational, pict
     for s in &r.shots {
         let p = picture(&s.media).unwrap_or_else(|| none.clone());
         let scale = if p.width == 0 || p.height == 0 { 1.0 } else { (w * cw / p.width as f64).min(h * ch / p.height as f64) };
-        for (i, part) in s.parts(k).into_iter().enumerate() {
+        for part in s.parts(k) {
             let start = Rational::from_frames(part.a, rate);
             let source = ClipSource::Media { media_id: p.id.clone(), stream_index: None };
             let mut c = core::Clip::new(id("c"), source, start, Rational::from_seconds_on_grid(part.from, rate), Rational::from_frames(part.b, rate) - start);
@@ -265,7 +268,7 @@ fn track(r: &Reel, area: [f64; 4], canvas: (u32, u32, f64), rate: Rational, pict
                 e.set("rot_y", 180.0);
                 c.effects.push(e);
             }
-            c.extra.insert(NOTE.into(), s.mark(i));
+            c.extra.insert(NOTE.into(), s.mark(part.id));
             t.clips.push(c);
         }
     }
@@ -466,6 +469,31 @@ mod tests {
         let mut m = s.clone();
         Arc::make_mut(&mut m.media[0]).video = None;
         assert!(!any(&m) && reels(&m).is_empty());
+    }
+
+    /// くり返すスライスの、何回目かの名前は、テンポを変えても同じ（回の間に、つなぎのコマが入っても・なくなっても）
+    #[test]
+    fn repeats_keep_their_names_at_any_tempo() {
+        let p = Slicer { long: Long::Repeat, ..Slicer::spread("m1", &[(1.0, 0.25)], FIRST) };
+        let mut gaps = 0;
+        for bpm in 100..160 {
+            let mut s = song(vec![(p.clone(), vec![Note::new(TICKS * 3, TICKS * 3, FIRST, 100), Note::new(TICKS * 7, TICKS, FIRST, 100)])]);
+            s.tempo[0].bpm = bpm as f64;
+            let x = &reels(&s)[0].shots[0];
+            let v = x.parts(60.0);
+            let ids: std::collections::HashSet<usize> = v.iter().map(|p| p.id).collect();
+            assert_eq!(ids.len(), v.len(), "{bpm}");
+            for p in &v {
+                // その部分の始まりが、何回目の、どこか
+                let k = ((p.a as f64 + 0.5) / 60.0 - x.start) / 0.25;
+                match p.id {
+                    1 => assert!(p.freeze && p.b == v.last().unwrap().b, "{bpm} {p:?}"),
+                    i if i % 2 == 0 => assert!(!p.freeze && k as usize == i / 2, "{bpm} {p:?} {k}"),
+                    _ => gaps += (p.freeze && p.b == p.a + 1) as usize,
+                }
+            }
+        }
+        assert!(gaps > 20, "{gaps}");
     }
 
     #[test]
