@@ -14,7 +14,7 @@ use lemonteavideo_core::project::{is_newer_app_version, parse_app_version};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const FORMAT: &str = "lemonteavideo.song";
@@ -256,8 +256,9 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = abs.parent() {
         each_path(&mut s, &mut |p, rel, _| {
-            // 開いたときから見つからないもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）
-            let near = rel.take().map(|r| dir.join(r)).filter(|_| !Path::new(p.as_str()).exists());
+            // 開いたときから見つからないもの（素材のない PC で開いているなど）は、あるはずの場所から数える（`resolve`）。あとで見つかったかは、
+            // 次に開くときに見る（つながらない NAS の素材があると、見に行くたびに、画面が何十秒も止まる）
+            let near = rel.take().map(|r| if to_windows_path(&r).is_some() { PathBuf::from(r) } else { dir.join(r) });
             let at = near.as_deref().unwrap_or(Path::new(p.as_str()));
             // (絶対パスでないものと、Linux・macOS で見た Windows の場所からは、数えられない)
             let here = at.is_absolute() && (cfg!(windows) || to_windows_path(&at.to_string_lossy()).is_none());
@@ -438,18 +439,29 @@ mod tests {
             save(&media("R:\\曲\\素材\\歌.wav", Some("Q:\\work\\素材\\歌.wav")), &auto).unwrap();
             assert_eq!(rel(&auto), "Q:/work/素材/歌.wav");
             assert_eq!(load(&auto).unwrap().media[0].relative_path.as_deref(), Some("Q:\\work\\素材\\歌.wav"));
+            // つながらない NAS の素材を、見に行かない（どこにもないことが決まっている番号。見に行くと 20 秒ほど待つ）
+            let t = std::time::Instant::now();
+            save(&media("\\\\192.0.2.1\\share\\歌.wav", Some("素材/歌.wav")), &auto).unwrap();
+            assert!(t.elapsed().as_secs_f64() < 2.0 && rel(&auto) == "素材/歌.wav", "{:?}", t.elapsed());
         } else {
             for p in ["C:/素材/歌.wav", "//nas/素材/歌.wav"] {
                 save(&media(p, None), &auto).unwrap();
                 assert_eq!(rel(&auto), "", "{p}");
+                // Windows で、相対にできずに書いた場所は、どのフォルダに保存し直しても、そのまま
+                save(&media("R:/曲/歌.wav", Some(p)), &auto).unwrap();
+                save(&load(&auto).unwrap(), &e).unwrap();
+                assert_eq!((rel(&auto).as_str(), rel(&e).as_str()), (p, p));
             }
+            save(&s, &e).unwrap();
         }
-        // 開いたあとで、元の場所に素材が戻れば、そこから数える
+        // 開いたあとで、元の場所に素材が戻れば、次に開いて保存したときに、そこから数える
         let back = at("戻る");
         std::fs::copy(&c, &back).unwrap();
         let s = load(&back).unwrap();
         put();
         save(&s, &back).unwrap();
+        assert_eq!(rel(&back), "素材/歌.wav");
+        save(&load(&back).unwrap(), &back).unwrap();
         assert_eq!(rel(&back), "../元/素材/歌.wav");
         gone();
         // あとから、記録の場所に素材を置けば見つかる
