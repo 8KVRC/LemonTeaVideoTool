@@ -189,8 +189,8 @@ fn unclaim(out: &std::path::Path) {
 }
 
 enum Work {
-    /// ffmpeg の引数のとおりに（出力ごと）
-    Args(Vec<(PathBuf, Vec<String>)>),
+    /// ffmpeg の引数のとおりに（出力ごと）。カスタムで選んだエンコーダーで作るときは、その引数 (`-c:v` から) と大きさも
+    Args(Vec<(PathBuf, Vec<String>)>, Option<(Vec<String>, (u32, u32))>),
     /// 映像を作り直す
     Make(Box<Make>, PathBuf),
 }
@@ -794,16 +794,17 @@ impl App {
                 let o = path("", &ext);
                 // {出力}.拡張子 の拡張子は output_path が付けるので、{出力} だけを置き換える
                 let args: Vec<String> = args.iter().map(|a| a.replace(&format!("{}.{ext}", plan::OUT), plan::OUT).replace(&format!("{}.{}", plan::OUT, ext.to_uppercase()), plan::OUT)).collect();
-                Work::Args(vec![(o.clone(), plan::fill(&args, &it.path, &o))])
+                Work::Args(vec![(o.clone(), plan::fill(&args, &it.path, &o))], None)
             } else {
                 let Some(d) = self.decide(it) else { continue };
                 vr = d.vr;
+                let chosen = d.chosen();
                 match d.kind {
                     Kind::Make(m) => Work::Make(m, path(&d.plan.outputs[0].suffix, &d.plan.outputs[0].ext)),
                     _ => Work::Args(d.plan.outputs.iter().map(|o| {
                         let p = path(&o.suffix, &o.ext);
                         (p.clone(), plan::fill(&o.args, &it.path, &p))
-                    }).collect()),
+                    }).collect(), chosen),
                 }
             };
             out.push(Job { item: i, work, seconds, vr });
@@ -863,8 +864,10 @@ impl App {
                             err = Some(e);
                         }
                     } }
-                    Work::Args(outs) => {
+                    Work::Args(outs, chosen) => {
                         let n = outs.len() as f64;
+                        err = chosen.and_then(|(a, size)| exec::wrong_size(&ffmpeg, &a, size));
+                        let outs = if err.is_some() { Vec::new() } else { outs };
                         for (k, (out, mut args)) in outs.into_iter().enumerate() {
                             let out = claim(out, Some(&mut args));
                             match exec::run_marked(&ffmpeg, fdk.as_deref(), input, &out, &args, j.seconds, j.vr, &c, &mut |v| *p.lock().unwrap() = (i, (k as f64 + v) / n)).and_then(|_| exec::finish_vr(&out, j.vr, &c)) {

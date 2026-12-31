@@ -285,7 +285,7 @@ fn split_coreaudio(args: &[String]) -> Option<(Vec<String>, Vec<String>)> {
 /// `progress` には、作り直した回数を足した進み具合を渡す (1.3 = 2 回目の 30%。`round_of`)
 pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Make, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<Made, String> {
     let mut m = m.clone();
-    let (enc, mut video) = encoder_for(exe, &m).ok_or_else(|| tf!("この PC で使える {} のエンコーダーがありません", m.codec.label()))?;
+    let (mut enc, mut video) = encoder_for(exe, &m).ok_or_else(|| tf!("この PC で使える {} のエンコーダーがありません", m.codec.label()))?;
     m = m.for_encoder(enc);
     video = with_passes(&m, video);
     let lut = m.work.tone.map(Lut::new).transpose().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
@@ -327,9 +327,16 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
             Some(limit) if bytes > limit && redone < 2 => {
                 eprintln!("{bytes} バイトは上限 {limit} を超えたので、ビットレートを下げて作り直します");
                 m.shrink(bytes);
-                // 小さくした大きさも、エンコーダーが開ける大きさに (Kvazaar は 8 の倍数)
+                // 小さくした大きさで、同じエンコーダーを使えるかも確かめ直す (大きさによっては、違う大きさで作るものがある)
+                if let Some((e, v)) = encoder_for(exe, &m) {
+                    if e != enc {
+                        decodes = m.decodes(e);
+                    }
+                    (enc, video) = (e, v);
+                }
+                // エンコーダーが開ける大きさに (Kvazaar は 8 の倍数)
                 m = m.for_encoder(enc);
-                video = m.video_args(enc).map_or(video, |v| with_passes(&m, v));
+                video = with_passes(&m, m.video_args(enc).unwrap_or(video));
             }
             Some(limit) if bytes > limit => {
                 let _ = std::fs::remove_file(output);
@@ -398,6 +405,12 @@ pub fn finish_vr(output: &Path, vr: Option<Vr>, cancel: &AtomicBool) -> Result<(
 /// 1 つの出力を作る。`args` は `{入力}` / `{出力}` を埋めたもの。`fdk` は libfdk_aac が入っているときの、使う ffmpeg
 pub fn run(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, args: &[String], total: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     run_marked(exe, fdk, input, output, args, total, None, cancel, progress)
+}
+
+/// カスタムで選んだエンコーダー (引数 `video`。`-c:v` から) が、頼んだ大きさでは作れず、違う大きさにしてしまうなら、そのことを知らせる文
+pub fn wrong_size(exe: &Path, video: &[String], (w, h): (u32, u32)) -> Option<String> {
+    let ((w, h), (rw, rh)) = presets::wrong_size(exe, video, w, h)?;
+    Some(tf!("この PC の {} は、{w}x{h} の動画を {rw}x{rh} にしてしまいます。大きさを変えるか、ほかのエンコーダーを選んでください", video[1]))
 }
 
 /// `run` で、VR の動画のメタデータを `vr` にするもの (None なら元のまま)。アプリの中で写すときは、写しながら付ける

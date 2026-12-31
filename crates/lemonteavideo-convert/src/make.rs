@@ -1015,6 +1015,17 @@ fn avi_rate(mut p: FilePlan, v: Option<&Picture>) -> FilePlan {
     p
 }
 
+impl Decision {
+    /// カスタムで選んだエンコーダーの引数 (`-c:v` から、自分で書いたものまで) と、頼む大きさ
+    pub fn chosen(&self) -> Option<(Vec<String>, (u32, u32))> {
+        let Kind::Raw(enc, size) = self.kind else { return None };
+        let a = &self.plan.outputs.first()?.args;
+        let from = a.windows(2).position(|x| x[0] == "-c:v" && x[1] == enc)?;
+        let to = a[from..].iter().position(|x| x == "-strict").map_or(a.len(), |n| from + n);
+        Some((a[from..to].to_vec(), size))
+    }
+}
+
 /// カスタムの映像の、エンコーダーの名前と標準の引数。`look` は例にするファイル (なければ 2K の 60 fps)、`first` は使えるエンコーダーを選ぶもの
 pub fn standard_video(look: Option<&Look>, w: &Want, first: impl Fn(&Make) -> Encoder) -> Option<(String, String)> {
     let video = Picture { mates: vec![], codec: "none".into(), width: 1920, height: 1080, fps: Rational::integer(60), pix_fmt: "yuv420p".into(), color: Some(ColorSpace::Bt709), bands_known: true, ..Default::default() };
@@ -2351,6 +2362,11 @@ mod tests {
         assert_eq!(d.kind, Kind::Raw("ffv1", (854, 480)));
         let vf = d.plan.outputs[0].args.windows(2).find(|x| x[0] == "-vf").unwrap()[1].clone();
         assert!(vf.contains("scale=w=854:h=480") && vf.ends_with("setsar=1"), "{vf}");
+        // 始める前に、選んだエンコーダーでその大きさに作れるかを確かめる引数: 自分で書いたものまで
+        let w = Want { custom: Custom { video: VideoMode::Raw("av1_amf"), video_args: Some("-qp_p 90 -s 640x360"), ..w.custom }, multipass: true, ..w };
+        let (a, size) = go(&l, w).chosen().unwrap();
+        assert_eq!((a.join(" ").as_str(), size), ("-c:v av1_amf -qp_p 90 -s 640x360", (854, 480)));
+        assert!(go(&l, Want::default()).chosen().is_none());
     }
 
     /// 大きさを決めても、余裕があれば VR の 8192x4096・正方形の録画は縮めない。余裕がなければ下げる
