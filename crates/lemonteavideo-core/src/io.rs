@@ -607,7 +607,7 @@ fn resolve_one(abs: &mut String, home: &mut Option<String>, rel: Option<&str>, d
         let fits = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size);
         let usual = home.as_deref().filter(|h| Path::new(h).exists()).or(Some(abs.as_str()).filter(|a| Path::new(a).exists())).map(PathBuf::from);
         let name = Path::new(abs.as_str()).file_name().map(|n| n.to_os_string());
-        let near = [Some(PathBuf::from(abs.as_str())), rel.map(|r| dir.join(r)), name.map(|n| dir.join(n))];
+        let near = [Some(PathBuf::from(abs.as_str())), rel.map(|r| joined(dir, r)), name.map(|n| dir.join(n))];
         // ふつうの順の最初のもの (元の場所か、相対パスか、プロジェクトのフォルダ)
         let first = usual.or_else(|| near.iter().flatten().find(|p| p.exists()).cloned());
         if let Some(other) = first.filter(|f| !fits(f)).and_then(|_| near.iter().flatten().find(|p| fits(p))) {
@@ -630,7 +630,7 @@ fn resolve_one(abs: &mut String, home: &mut Option<String>, rel: Option<&str>, d
     let name = Path::new(abs.as_str()).file_name().map(|n| n.to_os_string());
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Some(rel) = rel {
-        cands.push(dir.join(rel));
+        cands.push(joined(dir, rel));
     }
     cands.extend(extra);
     if let Some(n) = &name {
@@ -669,6 +669,24 @@ pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
         out.push(c.as_os_str());
     }
     Some(out)
+}
+
+/// `relative_path` の逆: `dir` から数えた相対パス `rel` の、絶対パス。途中の `..` は、どの OS でもまとめる
+/// （Linux と macOS の `std::path::absolute` は残すので、同じファイルが別の名前になってしまう）
+pub fn joined(dir: &Path, rel: &str) -> PathBuf {
+    let p = absolute(&dir.join(rel));
+    if cfg!(windows) {
+        return p;
+    }
+    let short = p.components().fold(PathBuf::new(), |mut out, c| {
+        match c {
+            Component::ParentDir => drop(out.pop()),
+            c => out.push(c),
+        }
+        out
+    });
+    // フォルダがシンボリックリンクのときは、文字の上でまとめると、違う所を指すことがある
+    if short.exists() || !p.exists() { short } else { p }
 }
 
 /// 規約上のプロキシパス（映像の処理のないものを新しく作る場所）: `<元ファイルのフォルダ>/Proxies/<拡張子なしの名前>_Proxy.mkv`。
@@ -909,6 +927,10 @@ mod tests {
         assert_eq!(dir, std::env::current_dir().unwrap());
         let here = dir.join("Cargo.toml");
         assert_eq!(relative_path(&dir, &here).map(to_slash).as_deref(), Some("Cargo.toml"));
+        // 相対パスから元に戻すと、同じ場所の、同じ書き方になる
+        let (a, b) = (dir.join("a").join("b"), dir.join("c").join("x.mov"));
+        let rel = relative_path(&a, &b).map(to_slash).unwrap();
+        assert_eq!((rel.as_str(), joined(&a, &rel)), ("../../c/x.mov", b));
     }
 
     /// 手書き・AI が作ったファイル: 通し番号がなくても、もうある ID を使わない。計算できない値は開くときに断る
