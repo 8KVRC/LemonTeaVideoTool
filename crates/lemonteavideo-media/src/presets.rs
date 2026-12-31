@@ -582,7 +582,8 @@ fn quality_of(args: &[String]) -> Option<u32> {
     };
     // AV1 の固定 QP は、NVENC・rav1e・Vulkan では 0〜255 の目盛り
     let qp = || of("-qp").map(|q| if matches!(enc, "av1_nvenc" | "librav1e" | "av1_vulkan") { q / 4.0 } else { q });
-    own.or_else(|| of("-cq")).or_else(qp).map(|q| (q.round() as u32).min(if enc.contains("av1") { 63 } else { 51 }))
+    // -cq 0 は「自動」 (はじめの値)。画質を決めたことにはならない
+    own.or_else(|| of("-cq").filter(|q| *q > 0.0)).or_else(qp).map(|q| (q.round() as u32).min(if enc.contains("av1") { 63 } else { 51 }))
 }
 
 /// 映像の引数で、画質でなくビットレートを決めてあれば: (平均, 上限, バッファー)
@@ -1665,6 +1666,8 @@ mod tests {
         let rate = |s: &str| rate_of(&a(s)).map(|r| (r.0, r.1.unwrap_or_default(), r.2.unwrap_or_default()));
         assert_eq!(rate("-c:v av1_amf -rc vbr_peak -b:v 8M -maxrate 12M"), Some(("8M".into(), "12M".into(), String::new())));
         assert_eq!(["-c:v hevc_nvenc -cq 20 -b:v 0", "-c:v libaom-av1 -crf 30 -b:v 4M", "-c:v av1_nvenc", "-c:v h264_nvenc -b:v 0k"].map(rate), [None, None, None, None]);
+        // -cq 0 は「自動」
+        assert_eq!((rate("-c:v hevc_nvenc -rc vbr -cq 0 -b:v 6M").map(|r| r.0), cq_from(&a("-c:v hevc_nvenc -cq 0"))), (Some("6M".into()), 23));
         let ff = crate::builder::find_ffmpeg();
         if !ff.exists() {
             return;
@@ -1685,7 +1688,7 @@ mod tests {
             assert!(note.is_some() && got[1] != enc && rate_of(&got).is_some_and(|r| r.0 == "3M") && !got.iter().any(|x| x == "-crf" || x == "-cq"), "{got:?}");
             assert!(got.ends_with(&a("-g 48 -force_key_frames 0,1 -an")), "{got:?}");
         }
-        for enc in ["hevc_nvenc", "av1_nvenc", "h264_nvenc", "libsvtav1", "libaom-av1", "libkvazaar", "libvpx-vp9", "libopenh264"] {
+        for enc in ["hevc_nvenc", "av1_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", "av1_qsv", "vp9_qsv", "hevc_amf", "h264_amf", "av1_amf", "libsvtav1", "libaom-av1", "libkvazaar", "libvpx-vp9", "libopenh264"] {
             let r = rate_args(enc, &("2M".into(), Some("3M".into()), Some("4M".into())));
             if one_frame_works(&ff, &device_args(&ff, enc), enc) {
                 assert!(encoder_works(&ff, &r, 640, 368, "yuv420p"), "{r:?}");
