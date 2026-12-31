@@ -39,6 +39,9 @@ lemonteavideo-plugin (新しいクレート。core・serde だけに依存。FFm
 | CLAP | `%CommonProgramFiles%\CLAP`、`%LOCALAPPDATA%\Programs\Common\CLAP`、環境変数 `CLAP_PATH` | `*.clap` |
 | LTV | `%LOCALAPPDATA%\lemonteavideo\plugins`、exe の隣の `plugins` | `*.ltvplugin` (中身は DLL) |
 
+上は Windows の場所。Linux・macOS の場所と、バンドルの中のフォルダの名前は、`crates/lemonteavideo-plugin/src/scan.rs` の `system_dirs` と `dll.rs` の `binary` に
+あります (移植の状態は [PORTING.md](PORTING.md))。
+
 利用者が足したフォルダ (利用者の設定 `%APPDATA%\lemonteavideo\plugins.json` の `folders`) も、上の 4 種類のファイルを探す。
 
 ### 調べ方 (落ちる・固まるプラグインからアプリを守る)

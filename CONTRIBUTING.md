@@ -23,6 +23,7 @@ cargo test --workspace --no-default-features --exclude lemonteavideo-mcp
 ```
 
 配布と同じビルド (CUDA・Vulkan の文字起こし付き) と試験の素材の作り方は [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+Linux と macOS での作り方と、移植で足りないものは [docs/PORTING.md](docs/PORTING.md)。
 PR の前に、変えたクレートの試験を流してください。共通のクレート (core・media・render・playback・plugin・ui) を変えたら全体の試験を流してください。
 
 ## ライセンスへの同意
@@ -45,8 +46,10 @@ PR の前に、変えたクレートの試験を流してください。共通�
 - プロジェクトファイル (`.ltvproj`) は 1.0.0 から、作曲プロジェクト (`.ltvsong`) は 1.1.0 から、この先の版でも読めるようにする。形式を変えるときは [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md) の「互換性のルール」に従い、
   `crates/lemonteavideo-core/tests/compat_v1.rs` と、`lemonteavideo-song`・`lemonteavideo-sound` の `tests/compat.rs` の試験が通ることを確かめる
 - 新しい依存を足したら `crates/lemonteavideo-ui/src/credits.rs` にも足す
+- OS に頼る処理は、機能ごとに 1 つのファイルかモジュールにまとめる。設定の場所・フォルダを開く・今の日時・子のプロセスを止めるなどは、もうある共通の部品を使う
+  ([docs/PORTING.md](docs/PORTING.md) の「決まっていること」と「もうある部品」)
 
 ## issue
 
-- 不具合: 版 (起動時の選択画面か `lemonteavideo-cli --version`)、Windows の版、GPU、再現の手順を書いてください
+- 不具合: 版 (起動時の選択画面か `lemonteavideo-cli --version`)、OS の版、GPU、再現の手順を書いてください
 - 脆弱性は issue に書かず、[SECURITY.md](SECURITY.md) の方法で知らせてください
