@@ -73,8 +73,9 @@ pub struct Made {
     pub redone: u32,
 }
 
-/// 確かめたエンコーダー: (ffmpeg, 形式, 大きさ, 10 ビットか, 上限があるか) → 使えるもの (なければ None)
-type Found = HashMap<(PathBuf, String, (u32, u32), bool, bool), Option<Encoder>>;
+/// 確かめたエンコーダー: (ffmpeg, 形式, 大きさ, 10 ビットか, 上限があるか) → 使えるものと、GPU の対応していない所を外したか
+/// (`presets::working_args`)。使えるものがなければ None
+type Found = HashMap<(PathBuf, String, (u32, u32), bool, bool), Option<(Encoder, bool)>>;
 static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 
 /// 覚えるときの鍵 (引数を自分で書いたものは、別に確かめる)
@@ -82,14 +83,29 @@ fn key(exe: &Path, m: &Make) -> (PathBuf, String, (u32, u32), bool, bool) {
     (exe.to_path_buf(), format!("{}{} {}", m.codec.id(), if m.qsv { "+qsv" } else { "" }, m.own.unwrap_or_default()), m.size, m.deep, m.limit().is_some())
 }
 
-/// もう確かめてあれば、使えるエンコーダー (なければ Some(None))
-fn known(exe: &Path, m: &Make) -> Option<Option<Encoder>> {
+/// もう確かめてあれば、使えるエンコーダー (なければ Some(None)) と、外したか
+fn known(exe: &Path, m: &Make) -> Option<Option<(Encoder, bool)>> {
     FOUND.lock().unwrap().get_or_insert_default().get(&key(exe, m)).copied()
 }
 
 /// 使えると分かっているエンコーダー (まだ確かめていなければ、はじめに試すもの)
 pub fn first(exe: &Path, m: &Make) -> Encoder {
-    known(exe, m).flatten().unwrap_or(m.likely_encoder())
+    known(exe, m).flatten().map_or_else(|| m.likely_encoder(), |f| f.0)
+}
+
+/// エンコーダー `e` の引数。`down` なら、GPU の対応していない所を外したもの (GTX 10 シリーズの H.265 の B フレームなど)
+fn args_of(m: &Make, e: Encoder, down: bool) -> Option<Vec<String>> {
+    let v = m.video_args(e)?;
+    if down { presets::working_args(v.clone(), |a| a != v) } else { Some(v) }
+}
+
+/// `works` で符号化できる、はじめのエンコーダーと、外したか
+fn usable(m: &Make, works: impl Fn(Encoder, &[String]) -> bool) -> Option<(Encoder, bool)> {
+    Encoder::ORDER.into_iter().find_map(|e| {
+        let v = m.video_args(e)?;
+        let a = presets::working_args(v.clone(), |a| works(e, a))?;
+        Some((e, a != v))
+    })
 }
 
 /// CPU だけで作るか (時間がかかる)。まだ確かめていなければ、はじめに試すもので
@@ -99,22 +115,28 @@ pub fn by_cpu(exe: &Path, m: &Make) -> bool {
 
 /// この PC で `m` に使えるエンコーダーと、その引数 (実際の大きさで 2 コマ符号化して確かめる。1 度確かめたら覚える)
 pub fn encoder_for(exe: &Path, m: &Make) -> Option<(Encoder, Vec<String>)> {
-    if let Some(e) = known(exe, m) {
-        return e.and_then(|e| Some((e, presets::working_args(m.video_args(e)?, |_| true)?)));
-    }
-    let found = Encoder::ORDER.into_iter().find_map(|e| {
-        let (w, h) = m.for_encoder(e).size;
-        Some((e, presets::working_args(m.video_args(e)?, |a| own_video::works(a, (w, h), m.rate).unwrap_or_else(|| presets::encoder_works(exe, a, w, h, m.pix_fmt())))?))
+    let found = known(exe, m).unwrap_or_else(|| {
+        let f = usable(m, |e, a| {
+            let (w, h) = m.for_encoder(e).size;
+            own_video::works(a, (w, h), m.rate).unwrap_or_else(|| presets::encoder_works(exe, a, w, h, m.pix_fmt()))
+        });
+        FOUND.lock().unwrap().get_or_insert_default().insert(key(exe, m), f);
+        f
     });
-    FOUND.lock().unwrap().get_or_insert_default().insert(key(exe, m), found.as_ref().map(|f| f.0));
-    found
+    found.and_then(|(e, down)| Some((e, args_of(m, e, down)?)))
+}
+
+/// 画面に出す・確かめるときの引数 (確かめてあれば、外したもの)
+fn likely_args(exe: &Path, m: &Make, e: Encoder) -> Vec<String> {
+    args_of(&m.for_encoder(e), e, known(exe, m).flatten() == Some((e, true))).unwrap_or_default()
 }
 
 /// 画面に出すコマンド (エンコーダーをまだ確かめていなければ、はじめに試すもの)
 pub fn command(exe: &Path, m: &Make) -> Vec<String> {
     let e = first(exe, m);
+    let video = likely_args(exe, m, e);
     let m = m.for_encoder(e);
-    m.args(&with_passes(&m, m.video_args(e).unwrap_or_default()), m.decodes(e)[0], m.work.tone.map(|_| Path::new("hdr.cube")))
+    m.args(&with_passes(&m, video), m.decodes(e)[0], m.work.tone.map(|_| Path::new("hdr.cube")))
 }
 
 impl Make {
@@ -134,8 +156,7 @@ fn with_passes(m: &Make, mut video: Vec<String>) -> Vec<String> {
 
 /// `m` で使うエンコーダーと設定で、マルチパスができるか (まだ確かめていなければ、はじめに試すエンコーダーで)
 pub fn passes_fit(exe: &Path, m: &Make) -> passes::Fit {
-    let e = first(exe, m);
-    passes::fit(&m.for_encoder(e).video_args(e).unwrap_or_default())
+    passes::fit(&likely_args(exe, m, first(exe, m)))
 }
 
 /// 途中のファイルを置く、一時フォルダの中の名前 (うしろにプロセスの番号が付く)
@@ -286,6 +307,14 @@ fn split_coreaudio(args: &[String]) -> Option<(Vec<String>, Vec<String>)> {
 pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Make, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<Made, String> {
     let mut m = m.clone();
     let (mut enc, mut video) = encoder_for(exe, &m).ok_or_else(|| tf!("この PC で使える {} のエンコーダーがありません", m.codec.label()))?;
+    // 引数を自分で書いたとき: 書いた相手のエンコーダーが、この大きさでは作れないなら、別のものに替えずに知らせる (引数の意味が変わる)
+    if m.own.is_some() {
+        for e in Encoder::ORDER.into_iter().take_while(|e| *e != enc) {
+            if let Some(t) = m.video_args(e).and_then(|v| wrong_size(exe, &v, m.size)) {
+                return Err(t);
+            }
+        }
+    }
     m = m.for_encoder(enc);
     video = with_passes(&m, video);
     let lut = m.work.tone.map(Lut::new).transpose().map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
@@ -332,11 +361,10 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
                     if e != enc {
                         decodes = m.decodes(e);
                     }
-                    (enc, video) = (e, v);
+                    (enc, video) = (e, with_passes(&m, v));
                 }
                 // エンコーダーが開ける大きさに (Kvazaar は 8 の倍数)
                 m = m.for_encoder(enc);
-                video = with_passes(&m, m.video_args(enc).unwrap_or(video));
             }
             Some(limit) if bytes > limit => {
                 let _ = std::fs::remove_file(output);
@@ -771,6 +799,29 @@ mod tests {
         assert_eq!(copy_job(&odd, &[0], false).unwrap().rest, Some(v("-i in.mkv -map 0:1 -c copy -metadata title=x out.mkv")));
         // 映像が 2 本あるもの
         assert_eq!(copy_job(&v("-i in.mkv -map 0:0 -map 0:1 -c copy out.mkv"), &[0, 1], true), None);
+    }
+
+    /// GPU の対応していない所を外したことも覚える (GTX 10 シリーズは、H.265 の B フレームに対応していない)。2 回目からも、外した引数で
+    #[test]
+    fn what_a_gpu_cannot_do_is_remembered() {
+        use crate::look::{Look, Picture};
+        use crate::make::{Codec, Custom, Fix, Kind, Purpose, VideoMode, Want, decide};
+        let v = Picture { codec: "h264".into(), width: 1920, height: 1080, fps: lemonteavideo_core::Rational::integer(30), pix_fmt: "yuv420p".into(), bands_known: true, ..Default::default() };
+        let l = Look { streams: vec![cut::StreamInfo { kind: StreamKind::Video, codec: "h264".into(), ..Default::default() }], seconds: 60.0, bytes: 100_000_000, ext: "mp4".into(), video: Some(v) };
+        let w = Want { purpose: Purpose::Custom, custom: Custom { video: VideoMode::Make(Codec::Hevc), ..Want::default().custom }, ..Default::default() };
+        let Kind::Make(m) = decide(&l, &l.first_choice(), Fix::AUTO, &w, crate::plan::AacEncoder::Ffmpeg).kind else { panic!() };
+        let plain = |a: &[String]| !a.windows(2).any(|w| w[0] == "-bf" && w[1] != "0") && !a.windows(2).any(|w| w[0].starts_with("-temporal") && w[1] != "0");
+        let old = |e: Encoder, a: &[String]| e == Encoder::Nvenc && plain(a);
+        assert_eq!(usable(&m, old), Some((Encoder::Nvenc, true)));
+        assert_eq!(usable(&m, |e, _| e == Encoder::Nvenc), Some((Encoder::Nvenc, false)));
+        let exe = Path::new("GTX 10 のまね");
+        FOUND.lock().unwrap().get_or_insert_default().insert(key(exe, &m), usable(&m, old));
+        for _ in 0..2 {
+            let (e, a) = encoder_for(exe, &m).unwrap();
+            assert!(e == Encoder::Nvenc && plain(&a) && a[1] == "hevc_nvenc", "{a:?}");
+        }
+        assert!(first(exe, &m) == Encoder::Nvenc && plain(&likely_args(exe, &m, Encoder::Nvenc)) && plain(&command(exe, &m)), "{:?}", command(exe, &m));
+        assert!(!plain(&m.video_args(Encoder::Nvenc).unwrap()));
     }
 
     /// 用途ごとに、実際に変換する: 大きさ・形式・長さ・音声・目次の場所。縦撮り・インターレース・比率・HDR の色・大きさの上限も
