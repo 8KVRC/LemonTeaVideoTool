@@ -239,11 +239,11 @@ pub struct Grab {
 }
 
 enum What {
-    /// 点: 始めたときの、ほかの点・動かす点とその番号・つかんだ所・つかんだ所とのずれ・最後に置いた所（動かすまでは None）
-    Point { rest: Vec<Point>, point: Point, i: usize, start: Pos2, off: (f64, f32), last: Option<Point> },
+    /// 点: 始めたときの、ほかの点・動かす点とその番号（今作ったものは None）・つかんだ所・つかんだ所とのずれ・最後に置いた所（動かすまでは None）
+    Point { rest: Vec<Point>, point: Point, i: Option<usize>, start: Pos2, off: (f64, f32), last: Option<Point> },
     Trace(Trace),
-    /// 消す: 始めたときの点と、なぞった範囲
-    Erase { old: Vec<Point>, from: f64, to: f64 },
+    /// 消す: 始めたときの点と、なぞった範囲・点を置ける範囲の中を通ったか
+    Erase { old: Vec<Point>, from: f64, to: f64, inside: bool },
 }
 
 /// 編集の結果。`Live` は途中（`End` まで、取り消しの 1 段になる）
@@ -445,7 +445,9 @@ fn join(old: &[Point], new: Vec<Point>, end: Tick, range: &Range, tall: f64) -> 
         } else {
             w[0].value = value;
         }
-        if near(w[0].value, b.value) && (range.stepped() || w.len() > 1 && w[0].shape == Shape::Line) {
+        // 段になっているものは、隣の値が近くに見えても、別の値
+        let same = if range.stepped() { w[0].value == b.value } else { near(w[0].value, b.value) && w.len() > 1 && w[0].shape == Shape::Line };
+        if same {
             w.remove(0);
         }
         v.extend(w.into_iter().map(|p| Point { at: p.at + end, ..p }));
@@ -461,11 +463,10 @@ fn merged(rest: &[Point], p: Point) -> Vec<Point> {
     v
 }
 
-/// 点 `from`（`rest` に戻すと `i` 番目）を `to` へ動かしたもの。上下だけなら、同じ時刻のほかの点（段差の反対側）は残す
-fn put(rest: &[Point], i: usize, from: &Point, to: Point) -> Vec<Point> {
-    if to.at != from.at {
-        return merged(rest, to);
-    }
+/// 点 `from`（`rest` に戻すと `i` 番目）を `to` へ動かしたもの。上下だけなら、同じ時刻のほかの点（段差の反対側）は残す。
+/// 今作った点（`i` が None）は、いつも、同じ時刻の点と置きかえる（離れたら、その点は戻る）
+fn put(rest: &[Point], i: Option<usize>, from: &Point, to: Point) -> Vec<Point> {
+    let Some(i) = i.filter(|_| to.at == from.at) else { return merged(rest, to) };
     let mut v = rest.to_vec();
     v.insert(i.min(v.len()), to);
     v
@@ -500,17 +501,16 @@ pub fn edit(ui: &mut egui::Ui, grab: &mut Option<Grab>, smooth: &mut f32, l: &Lo
         let what = match (l.mode, near(p)) {
             // クリップの外（くり返しの 2 回目からも）では、点を足さない
             (Mode::Points, None) if !pen && !l.inside(p.x) => return acts,
-            (Mode::Erase, _) => What::Erase { old: l.points.to_vec(), from: l.t(p.x), to: l.t(p.x) },
+            (Mode::Erase, _) => What::Erase { old: l.points.to_vec(), from: l.t(p.x), to: l.t(p.x), inside: l.inside(p.x) },
             (Mode::Points, Some(i)) => {
                 let mut rest = l.points.to_vec();
                 let a = rest.remove(i);
-                What::Point { rest, point: a, i, start: p, off: (a.at as f64 - l.t(p.x), l.y(range.place(a.value)) - p.y), last: None }
+                What::Point { rest, point: a, i: Some(i), start: p, off: (a.at as f64 - l.t(p.x), l.y(range.place(a.value)) - p.y), last: None }
             }
             (Mode::Points, None) if !pen => {
                 let point = range.point(l.snapped(l.t(p.x), mods.command), range.value(l.place(p.y)));
-                let rest: Vec<Point> = l.points.iter().filter(|x| x.at != point.at).copied().collect();
-                acts.push(Act::Live(merged(&rest, point)));
-                What::Point { i: rest.partition_point(|x| x.at < point.at), rest, point, start: p, off: (0.0, 0.0), last: Some(point) }
+                acts.push(Act::Live(merged(l.points, point)));
+                What::Point { rest: l.points.to_vec(), point, i: None, start: p, off: (0.0, 0.0), last: Some(point) }
             }
             _ => What::Trace(Trace { inside: l.inside(p.x), ..Trace::new(l.points, p, l.spot(p)) }),
         };
@@ -570,14 +570,15 @@ pub fn edit(ui: &mut egui::Ui, grab: &mut Option<Grab>, smooth: &mut f32, l: &Lo
                 acts.push(Act::Live(merged(&t.old, range.point(step(at), range.value(place)))));
             }
         }
-        What::Erase { old, from, to } => {
+        What::Erase { old, from, to, inside } => {
             if let Some(p) = pos {
                 let x = l.t(p.x);
-                (*from, *to) = (from.min(x), to.max(x));
+                (*from, *to, *inside) = (from.min(x), to.max(x), *inside || l.inside(p.x));
             }
             let edge = 3.0 * l.span.per();
             let v: Vec<Point> = old.iter().filter(|p| !(*from - edge..=*to + edge).contains(&(p.at as f64))).copied().collect();
-            if v.len() != l.points.len() {
+            // クリップの外だけなら、頭や終わりの点を消さない
+            if *inside && v.len() != l.points.len() {
                 acts.push(Act::Live(v));
             }
         }
@@ -809,6 +810,9 @@ mod tests {
         // 点の上を、反対の値で: なぞり終わりから先は、前のまま
         let v = join(&old, vec![hold(4_000, 0.0)], 12_000, &Range::Mute, T);
         assert_eq!([5_000.0, 8_500.0, 11_999.0, 12_000.0, 17_000.0].map(|t| on(&v, t)), [false, false, false, true, false], "{:?}", plain(&v));
+        // 段の多いものは、隣の値に見えるほど近くても、なぞり終わりから先は、前の値
+        let v = join(&[hold(0, 5.0), hold(16_000, 9.0)], vec![hold(4_000, 6.0)], 8_000, &Range::Plug(0.0, 100.0, 100), 48.0);
+        assert_eq!([3_000.0, 5_000.0, 8_000.0, 15_000.0, 17_000.0].map(|t| value_at(&v, t).unwrap()), [5.0, 6.0, 5.0, 5.0, 9.0], "{:?}", plain(&v));
         // 合わせる間隔より短くなぞったら、点 1 つ
         assert_eq!(plain(&join(&old, vec![hold(8_000, 0.0)], 8_000, &Range::Mute, T)), [(8_000, 0.0), (16_000, 0.0)]);
     }
@@ -819,9 +823,9 @@ mod tests {
         let old = [Point::new(0, 10.0), Point::new(100, 20.0), Point::new(100, 90.0), Point::new(200, 50.0)];
         let mut rest = old.to_vec();
         let p = rest.remove(1);
-        assert_eq!(plain(&put(&rest, 1, &p, Point { value: 40.0, ..p })), [(0, 10.0), (100, 40.0), (100, 90.0), (200, 50.0)]);
-        assert_eq!(put(&rest, 1, &p, p), old);
-        assert_eq!(plain(&put(&rest, 1, &p, Point { at: 200, ..p })), [(0, 10.0), (100, 90.0), (200, 20.0)]);
+        assert_eq!(plain(&put(&rest, Some(1), &p, Point { value: 40.0, ..p })), [(0, 10.0), (100, 40.0), (100, 90.0), (200, 50.0)]);
+        assert_eq!(put(&rest, Some(1), &p, p), old);
+        assert_eq!(plain(&put(&rest, Some(1), &p, Point { at: 200, ..p })), [(0, 10.0), (100, 90.0), (200, 20.0)]);
     }
 
     /// 戻ってなぞると、上書きになる
@@ -907,6 +911,18 @@ mod tests {
         assert_eq!(plain(&points), [(TICKS, 64.0)]);
         stroke(Mode::Draw, at(9.0, 1.0), at(6.0, 1.0), &mut points);
         assert_eq!((points[0].at, points.last().map(|p| (p.at, p.value))), (TICKS, Some((8 * TICKS, 127.0))));
+        // 消す道具も、外では何もしない。外から中へなぞれば、頭の点も消える
+        points = vec![Point::new(0, 10.0), Point::new(4 * TICKS, 20.0), Point::new(8 * TICKS, 30.0)];
+        let all = plain(&points);
+        stroke(Mode::Erase, at(-1.0, 0.5), at(-1.0, 0.5), &mut points);
+        stroke(Mode::Erase, at(9.0, 0.5), at(10.0, 0.5), &mut points);
+        assert_eq!(plain(&points), all);
+        stroke(Mode::Erase, at(-1.0, 0.5), at(1.0, 0.5), &mut points);
+        assert_eq!(plain(&points), all[1..]);
+        // 点のない所を押して、横へ動かす: 押した時刻にあった点は、離れると戻る
+        stroke(Mode::Points, at(4.2, 0.9), at(6.0, 0.9), &mut points);
+        assert_eq!(points.iter().map(|p| p.at).collect::<Vec<_>>(), [4 * TICKS, 6 * TICKS, 8 * TICKS]);
+        assert_eq!(points[0].value, 20.0);
         // 点をつかんで、動かして、元の高さに戻す
         points = vec![Point::new(2 * TICKS, 64.0), Point::new(6 * TICKS, 64.0)];
         let (a, b) = (at(2.0, 64.0 / 127.0), at(2.0, 1.0));
