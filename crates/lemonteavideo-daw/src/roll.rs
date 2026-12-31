@@ -902,8 +902,18 @@ fn lane_part(ui: &mut egui::Ui, cx: &mut Cx, map: &TimeMap, clip: &Clip, n: &Not
     let sq = ui.painter_at(side);
     sq.rect_filled(side, 0.0, pal.gray(33));
     text_in(&sq, Rect::from_min_size(side.min + vec2(5.0, 2.0), vec2(side.width() - 6.0, 14.0)), lemonteavideo_i18n::tr(l.1), 10.0, pal.text_weak());
-    // ピッチベンドは、2 半音より大きく曲げた曲では、その幅まで見せる
-    let most = if l.0 == "bend" { n.controls.get(l.0).map_or(1.0, |p| p.iter().map(|p| p.value.abs()).fold(1.0, f64::max)) } else { 1.0 };
+    // ピッチベンドは、2 半音より大きく曲げた曲では、その幅まで見せる。つかんでいる間は、始めたときの幅のまま
+    // （いちばん大きい点を下げると、幅も縮んで、同じ高さの値がどんどん小さくなってしまう）
+    let key = Id::unique(("roll-lane-most", &clip.id));
+    let most = match ui.data(|d| d.get_temp::<f64>(key)).filter(|_| l.0 == "bend" && cx.view.grab.is_some()) {
+        Some(m) => m,
+        None if l.0 == "bend" => {
+            let m = n.controls.get(l.0).map_or(1.0, |p| p.iter().map(|p| p.value.abs()).fold(1.0, f64::max));
+            ui.data_mut(|d| d.insert_temp(key, m));
+            m
+        }
+        None => 1.0,
+    };
     let (lo, hi) = if l.0 == "bend" { (l.2 * most, l.3 * most) } else { (l.2, l.3) };
     let y = |v: f64| r.bottom() - 3.0 - ((v - lo) / (hi - lo)) as f32 * (r.height() - 8.0);
     let value = |y: f32| (lo + (r.bottom() - 3.0 - y) as f64 / (r.height() - 8.0) as f64 * (hi - lo)).clamp(lo, hi);

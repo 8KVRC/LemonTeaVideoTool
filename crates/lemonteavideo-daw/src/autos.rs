@@ -234,8 +234,9 @@ pub fn head(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, t: &Track, k: usize, r:
     let edge = Rect::from_min_max(pos2(r.left(), r.bottom() - 4.0), r.max).intersect(area);
     let s = ui.interact(edge, Id::unique(("auto-tall", &t.id, k)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeVertical);
     if s.dragged() {
-        // この段までに並んでいる段の数だけ、1 画素で動く分を小さく（つかんだ端が、指に付いてくるように）
-        cx.view.autos.h = (cx.view.autos.h + s.drag_delta().y / (k + 1) as f32).clamp(TALL.1, TALL.2);
+        // この段までに並んでいる段（上のトラックのものも）の数だけ、1 画素で動く分を小さく（つかんだ端が、指に付いてくるように）
+        let above: usize = song.tracks.iter().take_while(|x| x.id != t.id).map(|x| cx.view.autos.of(&x.id).len()).sum();
+        cx.view.autos.h = (cx.view.autos.h + s.drag_delta().y / (above + k + 1) as f32).clamp(TALL.1, TALL.2);
     }
     if let Some(l) = lane.filter(|l| !l.points.is_empty()) {
         let b = Rect::from_min_size(pos2(r.right() - 48.0, r.top() + 26.0), vec2(40.0, 16.0));
