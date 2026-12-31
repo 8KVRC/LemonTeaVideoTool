@@ -30,6 +30,15 @@ fn start(mut c: Command) {
 /// フォルダを開く
 pub fn open_folder(dir: &Path) {
     let mut c = Command::new(OPENER);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // エクスプローラーは、引用符の外の「,」で引数を分ける (別のフォルダが開く)。Rust は空白のない引数を囲まないので、自分で囲む
+        // (「\」で終わるものは、引用符が閉じなくなるので、そのまま)
+        let s = dir.display().to_string();
+        if s.ends_with('\\') { c.arg(dir) } else { c.raw_arg(format!("\"{s}\"")) };
+    }
+    #[cfg(not(windows))]
     c.arg(dir);
     start(c);
 }
@@ -59,7 +68,7 @@ pub fn show_file(file: &Path) {
 #[cfg(windows)]
 pub fn trash(file: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW};
     // 絶対パスでないと、ごみ箱に入らずに消える
     if !file.is_absolute() || !file.is_file() {
         return false;
@@ -69,7 +78,8 @@ pub fn trash(file: &Path) -> bool {
     let (r, stopped) = unsafe {
         let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
         (op.wFunc, op.pFrom) = (FO_DELETE, from.as_ptr());
-        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as _;
+        // (ごみ箱のない場所では、完全に消してよいかを、OS が聞く)
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as _;
         (SHFileOperationW(&mut op), op.fAnyOperationsAborted != 0)
     };
     r == 0 && !stopped
