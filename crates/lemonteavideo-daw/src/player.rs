@@ -398,6 +398,8 @@ pub struct Player {
     tx: Sender<Cmd>,
     /// 次の `set_song` は、別の曲
     fresh: bool,
+    /// 音源を全部作り直した回数（別の曲を開いた・サンプリングレートなどを変えた）
+    renewed: u64,
     shared: Arc<Shared>,
     link: Arc<Link>,
     output: Option<Output>,
@@ -436,7 +438,7 @@ impl Player {
         std::thread::Builder::new().name("sound-engine".into()).spawn(move || work(rx, s, b, l, first, ahead)).expect("thread");
         let guard = bank.guard();
         let second = Second::new(if mute { Default::default() } else { second::Set::load() }, link.clone());
-        let mut p = Player { tx, fresh: false, shared, link, output: None, timed: None, timed_name: String::new(), silent: None, bank, _guard: guard, gm, volume, ahead, song: song.clone(), mute, settings: OutputSettings::load(), shut: false, looked: Instant::now(), second, window: 0 };
+        let mut p = Player { tx, fresh: false, renewed: 0, shared, link, output: None, timed: None, timed_name: String::new(), silent: None, bank, _guard: guard, gm, volume, ahead, song: song.clone(), mute, settings: OutputSettings::load(), shut: false, looked: Instant::now(), second, window: 0 };
         p.open();
         p
     }
@@ -623,19 +625,25 @@ impl Player {
         self.output.as_ref().map(|o| format!("{} / {}", o.device_name, o.format)).or_else(timed)
     }
 
-    /// 曲を渡す（変わるたびに）
     /// 別の曲を開く（前の曲の音源や、手で動かした値を引き継がない）
     pub fn open_song(&mut self, song: &Arc<Song>) {
         self.fresh = true;
+        self.renewed += 1;
         self.set_song(song);
     }
 
+    pub fn renewed(&self) -> u64 {
+        self.renewed
+    }
+
+    /// 曲を渡す（変わるたびに）
     pub fn set_song(&mut self, song: &Arc<Song>) {
         let (a, b) = (&self.song.settings, &song.settings);
         let other = a.sample_rate != b.sample_rate || a.audio_processing != b.audio_processing;
         let rate = a.sample_rate != b.sample_rate;
         self.song = song.clone();
         if other {
+            self.renewed += 1;
             self.bank = Bank::new(b.sample_rate, b.audio_processing, self.gm.clone());
             self._guard = self.bank.guard();
             self.tx.send(Cmd::Bank(self.bank.clone())).ok();

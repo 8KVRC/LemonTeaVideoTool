@@ -236,7 +236,7 @@ impl MidiUi {
             return;
         }
         let (seen, a, b, c) = (self.seen.clone(), ctx.clone(), ctx.clone(), ctx.clone());
-        self.sign = Some(Sign::keys());
+        self.sign = Some(Sign::editor());
         // （自己テストの画面は、見えない所にあって、前に出ない）
         let (before, test, d) = (Mutex::<Before>::default(), self.test, ctx.clone());
         self.hub = Some(Hub::new(

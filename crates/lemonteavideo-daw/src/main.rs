@@ -547,6 +547,17 @@ impl App {
         }
     }
 
+    /// 閉じる前に、弾いて録っているものを終える
+    fn end_take(&mut self) {
+        if self.midi_rec.on() {
+            // 窓をしまっている間は描かれないので、その間に弾いたものを受け取ってから
+            let ctx = self.midi.ctx();
+            self.midi.tick(&ctx, &mut self.cx, true);
+            self.midi_rec.tick(&mut self.cx);
+        }
+        self.midi_rec.stop(&mut self.cx);
+    }
+
     fn undo(&mut self, redo: bool) {
         // 弾いて録っていれば、止めてから（取り消すのは、録ったもの。まだ何も弾いていなければ、止めるだけ）
         if self.midi_rec.on() && !self.midi_rec.stop(&mut self.cx) {
@@ -811,6 +822,15 @@ impl App {
 
     /// 下の行の、つながっている MIDI の機器。届くと光り、押すと環境設定が開く
     fn midi_label(&mut self, ui: &mut egui::Ui) {
+        // （機器を抜いても、効いたまま）
+        let odd = self.midi.odd();
+        if !odd.is_empty() {
+            let text = odd.iter().map(|(n, v)| format!("{} {v}", lemonteavideo_i18n::tr(n))).collect::<Vec<_>>().join(" / ");
+            let r = ui.add(egui::Label::new(RichText::new(text).small().color(Pal::of(ui).warn())).sense(egui::Sense::click()));
+            if r.on_hover_text(tr!("MIDI キーボードのつまみの値が、選んでいるトラックに効いています (曲には入っていません)。クリックすると、はじめの値に戻します")).clicked() {
+                self.midi.calm();
+            }
+        }
         let list: Vec<_> = self.midi.devices().into_iter().filter(|d| d.1 != State::Off).collect();
         let Some((name, _)) = list.first() else { return };
         let last = self.midi.last.as_ref().filter(|l| l.1.elapsed().as_secs_f32() < 0.2).map(|l| l.0.as_str());
@@ -824,14 +844,6 @@ impl App {
         let tip = bad.unwrap_or_else(|| tr!("MIDI キーボード: 選んでいる楽器のトラックを弾けます。クリックで設定").to_string());
         if r.on_hover_text(tip).clicked() {
             self.prefs.open = true;
-        }
-        let odd = self.midi.odd();
-        if !odd.is_empty() {
-            let text = odd.iter().map(|(n, v)| format!("{} {v}", lemonteavideo_i18n::tr(n))).collect::<Vec<_>>().join(" / ");
-            let r = ui.add(egui::Label::new(RichText::new(text).small().color(pal.warn())).sense(egui::Sense::click()));
-            if r.on_hover_text(tr!("MIDI キーボードのつまみの値が、選んでいるトラックに効いています (曲には入っていません)。クリックすると、はじめの値に戻します")).clicked() {
-                self.midi.calm();
-            }
         }
         if last.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(210));
@@ -1261,7 +1273,7 @@ impl eframe::App for App {
     #[cfg(not(windows))]
     fn on_exit(&mut self) {
         if self.test.is_none() && !self.leave {
-            self.midi_rec.stop(&mut self.cx);
+            self.end_take();
             self.autosave.last(&self.cx.doc);
         }
     }
@@ -1297,18 +1309,12 @@ impl eframe::App for App {
             self.reels.refresh();
         }
         self.focused = focused;
-        // （本体をしまって、映像の窓やプラグインの画面だけを出しているなら、まだ使っている）
-        self.midi.hide(ctx.input(|i| i.viewport().minimized) == Some(true) && !self.cx.player.playing() && lemonteavideo_ui::midi::front(ctx) != lemonteavideo_ui::midi::Front::Me);
+        self.midi.hide(ctx.input(|i| i.viewport().minimized) == Some(true) && !self.cx.player.playing());
         if self.test.is_none() {
             self.close.logic(ctx, self.export.busy());
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.leave && self.test.is_none() && !self.export.busy() {
-            if self.midi_rec.on() {
-                // 窓をしまっている間は描かれないので、その間に弾いたものを受け取ってから
-                self.midi.tick(ctx, &mut self.cx, true);
-                self.midi_rec.tick(&mut self.cx);
-            }
-            self.midi_rec.stop(&mut self.cx);
+            self.end_take();
             plugs::settle(&mut self.cx);
             if ctx.input(|i| i.viewport().minimized) == Some(true) && (self.rec.busy() || self.cx.doc.dirty()) {
                 // 確認の窓が見えるように
