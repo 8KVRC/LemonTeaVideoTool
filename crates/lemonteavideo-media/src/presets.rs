@@ -453,11 +453,12 @@ fn vp9_qsv_args(crf: u32) -> Vec<String> {
 
 /// QSV で作る VP9 に、色の情報 (行列と範囲) を書き足す。QSV は映像の中に書かない (不明になる) ので、入れ物 (WebM) に正しく書いてあっても、
 /// 再生ソフトや ffmpeg が BT.601 と見なして、赤がピンクに寄ることがある。色は、引数の `-colorspace`・`-color_range` に合わせる (なければ BT.709)。
-/// ほかのエンコーダーと、もう `-bsf` があるものは変えない
+/// ほかのエンコーダーと、もう `-bsf` があるもの (入力の側のものは数えない) は変えない
 pub fn tag_vp9(args: &mut Vec<String>) {
     let of = |keys: &[&str]| args.windows(2).rev().find(|w| keys.contains(&w[0].as_str())).map(|w| w[1].clone());
     let Some(at) = args.windows(2).position(|w| w[0] == "-c:v" && w[1] == "vp9_qsv") else { return };
-    if args.iter().any(|a| a.starts_with("-bsf")) {
+    let output = args.iter().rposition(|a| a == "-i").unwrap_or(0);
+    if args[output..].iter().any(|a| a.starts_with("-bsf")) {
         return;
     }
     let space = match of(&["-colorspace", "-colorspace:v"]).as_deref() {
@@ -1445,7 +1446,10 @@ mod tests {
             assert_eq!(tagged(&format!("-c:v vp9_qsv -q:v 51 -colorspace {matrix} -color_range {range}")), format!("-c:v vp9_qsv -bsf:v vp9_metadata=color_space={want} -q:v 51 -colorspace {matrix} -color_range {range}"));
         }
         assert_eq!(tagged("-c:v vp9_qsv -g 250"), "-c:v vp9_qsv -bsf:v vp9_metadata=color_space=bt709:color_range=tv -g 250");
-        for same in ["-c:v libvpx-vp9 -crf 25", "-c:v av1_qsv -g 250", "-c:v vp9_qsv -bsf:v null", "-vn -c:a libopus"] {
+        // 入力の側の -bsf (立体のメタデータを外す。`probe::PictureFlags::input_args`) があっても
+        let input = "-bsf:0 filter_units=remove_types=6 -i in.mkv";
+        assert_eq!(tagged(&format!("{input} -c:v vp9_qsv -g 250")), format!("{input} -c:v vp9_qsv -bsf:v vp9_metadata=color_space=bt709:color_range=tv -g 250"));
+        for same in ["-c:v libvpx-vp9 -crf 25", "-c:v av1_qsv -g 250", "-c:v vp9_qsv -bsf:v null", "-bsf:v null -c:v vp9_qsv", "-i in.mkv -bsf:v null -c:v vp9_qsv", "-vn -c:a libopus"] {
             assert_eq!(tagged(same), same);
         }
     }

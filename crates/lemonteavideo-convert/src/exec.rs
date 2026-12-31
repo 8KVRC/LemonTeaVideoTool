@@ -405,7 +405,9 @@ fn make_once(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Ma
     let work = cut::WorkDir::beside(output).map_err(|e| tf!("途中のファイルを置けません: {e}"))?;
     let mid = work.file(&format!("video.{}", m.mid_ext()));
     ffmpeg(exe, &plan::fill(&first, input, &mid), m.seconds, cancel, &mut |p| progress(p * REST))?;
-    run(exe, fdk, &mid, output, &plan::fill(&second, &mid, output), m.seconds, cancel, &mut |p| progress(REST + p * (1.0 - REST)))
+    let (args, mut on) = (plan::fill(&second, &mid, output), |p: f64| progress(REST + p * (1.0 - REST)));
+    // 立体のメタデータがコンテナだけにある MOV (`make::one_stereo`) は、アプリの中で写すと、メタデータが消える
+    if m.stereo && m.ext == "mov" { run_exe(exe, fdk, &mid, output, &args, m.seconds, cancel, &mut on) } else { run(exe, fdk, &mid, output, &args, m.seconds, cancel, &mut on) }
 }
 
 /// 引数の中で、`-c:a` / `-c:a:N` の値が `codec` の出力音声の番号（`-c:a` なら全部 = None）
@@ -463,6 +465,12 @@ pub fn run_marked(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, a
             r => return r,
         }
     }
+    run_exe(exe, fdk, input, output, args, total, cancel, progress)
+}
+
+/// `run` の、ffmpeg.exe (と CoreAudio AAC) で作る方
+#[allow(clippy::too_many_arguments)]
+fn run_exe(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, args: &[String], total: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     let exe = if audio_codec_slots(args, "libfdk_aac").is_empty() { exe } else { fdk.ok_or(tr!("使っている ffmpeg に libfdk_aac が入っていません"))? };
     let r = if audio_codec_slots(args, "aac_at").is_empty() { ffmpeg(exe, args, total, cancel, progress) } else { run_coreaudio(exe, input, output, args, total, cancel, progress) };
     if r.is_err() {
@@ -1055,7 +1063,7 @@ mod tests {
     fn flat_3d_keeps_one_mark() {
         use crate::look::look;
         use crate::make::{decide, Codec, Custom, Fix, Kind, Purpose, VideoMode, Want};
-        use crate::plan::{AacEncoder, AudioMode, VIDEO_FORMATS};
+        use crate::plan::{AacEncoder, AudioFormat, AudioMode, VIDEO_FORMATS};
         let ff = lemonteavideo_media::builder::find_ffmpeg();
         let dir = std::env::temp_dir().join(format!("ltv-convert-3d-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1080,6 +1088,17 @@ mod tests {
             wants.extend(["mkv", "mov", "mp4"].map(|e| custom(e, VideoMode::Raw("libx264"))));
         }
         for src in [&boxed, &twice, &inside] {
+            // 途中のファイルを通って、音声をあとから付けるもの (HDD に作るときは、付け方が違う。それも試すときは、TEMP を HDD に)
+            for ext in ["mkv", "mov"].into_iter().filter(|_| ca::available()) {
+                let mut w = custom(ext, VideoMode::Make(Codec::H264));
+                w.custom.audio = AudioMode::Convert(AudioFormat::Aac);
+                let l = look(src).unwrap();
+                let Kind::Make(m) = decide(&l, &l.first_choice(), Fix::AUTO, &w, AacEncoder::CoreAudio).kind else { panic!("{ext}") };
+                let (out, go) = (dir.join(format!("out.{ext}")), AtomicBool::new(false));
+                make_once(&ff, None, src, &out, &m, &v("-c:v mpeg2video -q:v 3"), Decode::Cpu, None, &go, &mut |_| {}).unwrap();
+                let f = flags(&out);
+                assert_eq!((f.stereo, f.stereo_twice), (true, None), "{} → {ext}", src.display());
+            }
             for w in &wants {
                 for vr in [None, Some(Vr::HalfLeftRight)] {
                     let w = Want { vr, ..*w };
