@@ -967,7 +967,7 @@ impl Maker {
             let want = (self.ahead.ms() / 1000.0 * self.link.rate as f64) as u64;
             let have = self.link.waiting();
             // 止まっていて、しばらく静かなら作らない（プラグインの画面が開いていれば、画面の鍵盤や試しの音が鳴るように、続ける）
-            let rest = self.quiet > 3.0 && !self.bank.rack().is_some_and(|r| r.any_open());
+            let rest = self.quiet > 3.0 && self.heard.is_empty() && !self.bank.rack().is_some_and(|r| r.any_open());
             if have < want.max(STEP as u64) && !rest {
                 self.make();
                 continue;

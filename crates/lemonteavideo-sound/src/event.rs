@@ -14,8 +14,9 @@ pub struct Event {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    /// 鳴らし始める。`note` は、止めるときに指す番号
-    On { note: u32, key: u8, vel: f32, cents: f32 },
+    /// 鳴らし始める。`note` は、止めるときに指す番号。`long` は音符の長さ（弾いている間など、まだ分からなければ無限大）、
+    /// `past` は音符の途中から鳴らすときの、もう過ぎた分（どちらも秒。スライサーが使う）
+    On { note: u32, key: u8, vel: f32, cents: f32, long: f32, past: f32 },
     Off { note: u32, key: u8 },
     /// コントロールチェンジ（値は 0〜1）
     Cc { cc: u8, value: f32 },
@@ -27,8 +28,8 @@ pub enum Kind {
     Param { key: u32, value: f64 },
     /// 送った値（`control` の番号）を、音源のはじめの値に戻す
     Rest(u8),
-    /// 離しても鳴り続ける音も、すぐに消す（スライサーの、再生を止めたとき・試し弾きを離したとき）
-    Hush,
+    /// 離しても鳴り続ける音も、すぐに消す。番号があれば、その音だけ（スライサーの、再生を止めたとき・試し弾きを離したとき）
+    Hush(Option<u32>),
 }
 
 /// ピッチベンドとプレッシャーの番号（コントロールチェンジは、その番号のまま）
@@ -36,6 +37,11 @@ const BEND: u8 = 200;
 const PRESSURE: u8 = 201;
 
 impl Kind {
+    /// 今、鍵を押した（離すまで、長さは分からない）
+    pub fn press(note: u32, key: u8, vel: f32) -> Kind {
+        Kind::On { note, key, vel, cents: 0.0, long: f32::INFINITY, past: 0.0 }
+    }
+
     /// 送ったあと、次に送るまで効き続ける値の番号
     pub fn control(&self) -> Option<u8> {
         match self {

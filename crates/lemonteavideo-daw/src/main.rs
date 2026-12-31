@@ -118,6 +118,9 @@ fn main() -> eframe::Result<()> {
             lemonteavideo_ui::install_ui_font(&cc.egui_ctx);
             lemonteavideo_ui::theme::load(&cc.egui_ctx);
             lemonteavideo_ui::scroll::install(&cc.egui_ctx);
+            // 文字や数字を打っている途中でほかの所を押したら、押したときに決める（離したときだと、ドラッグでは打ったままになり、
+            // パッドなどでは、次に選んだものに入る）
+            cc.egui_ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses);
             if let Some(rs) = &cc.wgpu_render_state {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("音声編集"));
                 let info = rs.adapter.get_info();

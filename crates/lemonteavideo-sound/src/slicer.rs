@@ -13,7 +13,7 @@ use crate::sampler::{Inst, LoopMode, Sample, Zone};
 use crate::sing::{self, STEP, Study};
 use crate::{Result, stretch};
 use lemonteavideo_song::model::Stretch;
-use lemonteavideo_song::slicer::{FULL, Long, SECS, Slice, Slicer};
+use lemonteavideo_song::slicer::{FULL, Long, SECS, SLACK, Slice, Slicer};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -68,19 +68,19 @@ struct Part {
     /// この波形の高さそのものの鍵
     center: u8,
     sample: Arc<Sample>,
-    /// 伸ばすときに、くり返す範囲（サンプル）
-    hold: Option<(usize, usize)>,
+    /// 音符の方が長いときの、伸ばせる形にした波形と、その中のくり返す範囲（サンプル）
+    held: Option<(Arc<Sample>, (usize, usize))>,
 }
 
 impl Piece {
     /// 使っているメモリー（バイト）
     pub fn bytes(&self) -> usize {
-        self.parts.iter().map(|p| p.sample.data.iter().map(|d| d.len() * 4).sum::<usize>()).sum()
+        self.parts.iter().flat_map(|p| [Some(&p.sample), p.held.as_ref().map(|h| &h.0)]).flatten().flat_map(|s| &s.data).map(|d| d.len() * 4).sum()
     }
 
     /// 音を伸ばせる所が見つかったか
     pub fn holds(&self) -> bool {
-        self.parts.iter().all(|p| p.hold.is_some())
+        self.parts.iter().all(|p| p.held.is_some())
     }
 }
 
@@ -112,25 +112,25 @@ pub fn make(pcm: &Pcm, k: &Spec, stop: &AtomicBool) -> Result<Piece> {
     if k.reverse {
         x.iter_mut().for_each(|c| c.reverse());
     }
-    let mut study = if k.hold || k.mode.is_some() { Study::new(&mono(&x), pcm.rate, stop)? } else { Study::default() };
-    let mut hold = None;
-    if k.hold
-        && let Some((y, l)) = sustain(&x, &study, rate)
-    {
-        (x, hold) = (y, Some(l));
-        if k.mode.is_some() {
-            study = Study::new(&mono(&x), pcm.rate, stop)?;
-        }
-    }
-    let part = |first: u8, last: u8, center: u8, mut y: Vec<Vec<f32>>, hold| {
+    let study = if k.hold || k.mode.is_some() { Study::new(&mono(&x), pcm.rate, stop)? } else { Study::default() };
+    let long = if k.hold { sustain(&x, &study, rate) } else { None };
+    let sample = |mut y: Vec<Vec<f32>>| {
         edges(&mut y, rate);
-        Part { first, last, center, sample: Arc::new(Sample::new("", rate, y)), hold }
+        Arc::new(Sample::new("", rate, y))
     };
-    let Some(mode) = k.mode else { return Ok(Piece { parts: vec![part(0, 0, 0, x, hold)] }) };
+    let Some(mode) = k.mode else {
+        let held = long.map(|(y, l)| (sample(y), l));
+        return Ok(Piece { parts: vec![Part { first: 0, last: 0, center: 0, sample: sample(x), held }] });
+    };
     // 声の高さが分からないもの（打楽器・物音・いくつもの音の和音）は、声のやり方では高さが変わらない
     let mode = if mode == Stretch::Voice as u8 && !sung(&study, &x, rate) { Stretch::Music as u8 } else { mode };
-    let on = if mode == Stretch::Voice as u8 { Vec::new() } else { onsets_of(&x, pcm.rate, mode) };
-    let step = (x[0].len() * x.len() * 4 * k.count as usize).div_ceil(ROOM).clamp(1, 12);
+    let hits = |x: &[Vec<f32>]| if mode == Stretch::Voice as u8 { Vec::new() } else { onsets_of(x, pcm.rate, mode) };
+    let longer = match long {
+        Some((y, l)) => Some((Study::new(&mono(&y), pcm.rate, stop)?, hits(&y), y, l)),
+        None => None,
+    };
+    let on = hits(&x);
+    let step = spacing(x[0].len() + longer.as_ref().map_or(0, |l| l.2[0].len()), x.len(), k.count);
     let low = f64::from_bits(k.low);
     let parts = (0..k.count)
         .step_by(step)
@@ -139,13 +139,45 @@ pub fn make(pcm: &Pcm, k: &Spec, stop: &AtomicBool) -> Result<Piece> {
         .map(|first| {
             let last = (first as usize + step - 1).min(k.count as usize - 1) as u8;
             let center = (first + last) / 2;
-            let mut y = shift(&x, &study, low + center as f64, mode, &on, rate, stop)?;
-            // 高さを変えると、くり返しの継ぎ目がずれるので、合わせ直す
-            let hold = hold.map(|l| if low + center as f64 == 0.0 { l } else { seam(&mut y, l, rate) });
-            Ok(part(first, last, center, y, hold))
+            let semis = low + center as f64;
+            let turn = |x: &[Vec<f32>], study: &Study, on: &[usize]| shift(x, study, semis, mode, on, rate, stop);
+            let held = match &longer {
+                Some((study, on, y, l)) => {
+                    let mut y = turn(y, study, on)?;
+                    // 高さを変えると、くり返しの継ぎ目がずれるので、合わせ直す
+                    let l = if semis == 0.0 { *l } else { seam(&mut y, *l, rate) };
+                    Some((sample(y), l))
+                }
+                None => None,
+            };
+            Ok(Part { first, last, center, sample: sample(turn(&x, &study, &on)?), held })
         })
         .collect::<Result<Vec<Part>>>()?;
     Ok(Piece { parts })
+}
+
+/// 波形を作る鍵の間隔（1 = 鍵ごと）。`frames` は、鍵 1 つ分の長さ
+fn spacing(frames: usize, channels: usize, count: u8) -> usize {
+    (frames * channels * 4 * count as usize).div_ceil(ROOM).clamp(1, 12)
+}
+
+impl Spec {
+    /// 鍵 1 つ分の長さの見込み（サンプル）
+    fn frames(&self, rate: u32) -> usize {
+        let n = (f64::from_bits(self.secs) * rate as f64) as usize;
+        if self.hold { n * 2 + rate as usize } else { n }
+    }
+
+    /// 使うメモリーの見込み（バイト）
+    pub fn weight(&self, rate: u32, channels: usize) -> u64 {
+        let (n, ch) = (self.frames(rate), channels.clamp(1, 2));
+        (n * ch * 4) as u64 * (self.count as usize).div_ceil(spacing(n, ch, self.count)) as u64
+    }
+
+    /// 長すぎて、となりの鍵と同じ波形を使うか（鍵によって、長さが少し変わる）
+    pub fn shares(&self, rate: u32, channels: usize) -> bool {
+        spacing(self.frames(rate), channels.clamp(1, 2), self.count) > 1
+    }
 }
 
 /// 1 度に見る長さと、打つ音の探し方
@@ -210,7 +242,7 @@ fn edges(x: &mut [Vec<f32>], rate: f64) {
 fn sustain(x: &[Vec<f32>], study: &Study, rate: f64) -> Option<(Vec<Vec<f32>>, (usize, usize))> {
     let one = mono(x);
     match study.marks_in(0.0, one.len() as f64).filter(|m| m.len() >= 6 && m[m.len() - 1] - m[0] > 0.03 * rate) {
-        Some(m) if sung(study, x, rate) => Some(sustain_voice(x, &one, &m, rate)),
+        Some(m) if sung(study, x, rate) => sustain_voice(x, &one, &m, rate).or_else(|| sustain_any(x, &one, rate)),
         _ => sustain_any(x, &one, rate),
     }
 }
@@ -227,20 +259,29 @@ fn spread(v: &[f64]) -> f64 {
 }
 
 /// 声: 1 周期ごとの波を、行ったり来たりしながら並べる。`m` は周期の目印
-fn sustain_voice(x: &[Vec<f32>], one: &[f32], m: &[f64], rate: f64) -> (Vec<Vec<f32>>, (usize, usize)) {
+fn sustain_voice(x: &[Vec<f32>], one: &[f32], m: &[f64], rate: f64) -> Option<(Vec<Vec<f32>>, (usize, usize))> {
     // 高さと大きさの、いちばん動かない所を探す
     let loud: Vec<f64> = m.windows(2).map(|w| 20.0 * (rms(one, w[0], w[1]) + 1e-6).log10()).collect();
     let high: Vec<f64> = m.windows(2).map(|w| -12.0 * (w[1] - w[0]).max(1.0).log2()).collect();
     let top = loud.iter().copied().fold(f64::MIN, f64::max);
     let want = ((m[m.len() - 1] - m[0]) * 0.45).clamp(0.03 * rate, 0.35 * rate);
-    let (mut i, mut j, mut best) = (0, m.len() - 1, f64::MAX);
+    // 1 周期の波は、目印の両側を読む。スライスの外と、端のフェードが、くり返す範囲に入らない所だけから選ぶ（1 周ごとに「プツッ」と鳴る）
+    let (head, tail) = (EDGE[0] * rate, one.len() as f64 - EDGE[1] * rate - 1.0);
+    let inside = |a: usize, b: usize| m[a] - (m[a + 1] - m[a]) >= head && m[b] + (m[b] - m[b - 1]) <= tail;
+    let (mut i, mut j, mut best) = (0, 0, f64::MAX);
     for a in 0..m.len() - 2 {
         let Some(b) = (a + 2..m.len()).find(|b| m[*b] - m[a] >= want) else { break };
+        if !inside(a, b) {
+            continue;
+        }
         let mean = loud[a..b].iter().sum::<f64>() / (b - a) as f64;
         let score = spread(&high[a..b]) * 2.0 + spread(&loud[a..b]) / 3.0 + (top - mean - 3.0).max(0.0) / 3.0;
         if score < best {
             (i, j, best) = (a, b, score);
         }
+    }
+    if best == f64::MAX {
+        return None;
     }
     // 行って戻る長さを、整数のサンプルに（くり返しの継ぎ目が、ぴったり合う）
     let once = 2.0 * (m[j] - m[i]);
@@ -270,7 +311,7 @@ fn sustain_voice(x: &[Vec<f32>], one: &[f32], m: &[f64], rate: f64) -> (Vec<Vec<
         })
         .collect();
     let a = (start + cycle).ceil() as usize;
-    (out, (a, a + cycle as usize))
+    Some((out, (a, a + cycle as usize)))
 }
 
 /// 2 つの所の、つながりのよさ（-1〜1）: `a` の前と `b` の前の `n` サンプル
@@ -361,36 +402,45 @@ pub fn inst(p: &Slicer, of: &dyn Fn(&Slice) -> Option<Option<Arc<Piece>>>) -> Op
     let mut zones = Vec::new();
     for (s, piece) in p.slices.iter().zip(list) {
         for part in piece?.iter().flat_map(|p| &p.parts) {
-            let mut z = Zone::new(part.sample.clone());
             let own = s.tuned() && p.stretch != Stretch::Tape;
-            z.keys = if own { (s.keys[0] + part.first, s.keys[0] + part.last) } else { (s.keys[0], s.keys[1]) };
-            z.root = if own { (s.keys[0] + part.center) as f32 } else { s.root.unwrap_or(s.keys[0] as f64) as f32 };
-            z.plain = true;
-            // 同じスライスを続けて鳴らしたら、前の音は止める（鍵盤で弾くものは、和音にもできるように止めない）
-            if s.keys[0] == s.keys[1] {
-                (z.group, z.off_secs) = (s.id, Some(RELEASE / 2.0));
-            }
-            z.attenuation = -s.gain_db as f32;
-            z.vel_gain = Some(curve.clone());
-            z.amp.release = RELEASE;
-            let range = match p.long {
-                Long::Stop => None,
-                Long::Repeat => Some((0, part.sample.len)),
-                Long::Hold => part.hold,
-            };
-            match range {
-                Some((a, b)) => {
-                    (z.loop_start, z.loop_end) = (a, b);
-                    z.looped = if p.whole { LoopMode::Sustain } else { LoopMode::Forward };
-                    if p.whole {
-                        // 離したら、くり返しをやめて、終わりまで鳴らす
-                        z.amp.release = 3600.0;
-                    }
+            // `range` は、くり返す範囲。`long` は、使う音符の長さ
+            let mut add = |sample: &Arc<Sample>, range: Option<(usize, usize)>, long: (f32, f32)| {
+                let mut z = Zone::new(sample.clone());
+                z.keys = if own { (s.keys[0] + part.first, s.keys[0] + part.last) } else { (s.keys[0], s.keys[1]) };
+                z.root = if own { (s.keys[0] + part.center) as f32 } else { s.root.unwrap_or(s.keys[0] as f64) as f32 };
+                (z.plain, z.long) = (true, long);
+                // 同じスライスを続けて鳴らしたら、前の音は止める（鍵盤で弾くものは、和音にもできるように止めない）
+                if s.keys[0] == s.keys[1] {
+                    (z.group, z.off_secs) = (s.id, Some(RELEASE / 2.0));
                 }
-                None if p.whole => z.looped = LoopMode::OneShot,
-                None => {}
+                z.attenuation = -s.gain_db as f32;
+                z.vel_gain = Some(curve.clone());
+                z.amp.release = RELEASE;
+                match range {
+                    Some((a, b)) => {
+                        (z.loop_start, z.loop_end) = (a, b);
+                        z.looped = if p.whole { LoopMode::Sustain } else { LoopMode::Forward };
+                        if p.whole {
+                            // 離したら、くり返しをやめて、終わりまで鳴らす
+                            z.amp.release = 3600.0;
+                        }
+                    }
+                    None if p.whole => z.looped = LoopMode::OneShot,
+                    None => {}
+                }
+                zones.push(z);
+            };
+            let all = (-1.0, f32::INFINITY);
+            match (p.long, &part.held) {
+                (Long::Repeat, _) => add(&part.sample, Some((0, part.sample.len)), all),
+                (Long::Hold, Some((x, l))) => {
+                    // 音符の方が長いときだけ、伸ばす。同じ長さに置いた音符は、丸めでわずかに長くても、そのまま
+                    let edge = (part.sample.len as f64 / part.sample.rate + 4.0 * SLACK) as f32;
+                    add(&part.sample, None, (-1.0, edge));
+                    add(x, Some(*l), (edge, f32::INFINITY));
+                }
+                _ => add(&part.sample, None, all),
             }
-            zones.push(z);
         }
     }
     Some(Inst::new("", zones))
@@ -420,17 +470,37 @@ pub fn cut(pcm: &Pcm, how: How, a: f64, b: f64) -> Vec<(f64, f64)> {
     match how {
         How::Onsets(fine) => {
             let mut v = onsets(pcm, a, b, fine);
-            // はじめの音より前が静かなら、そこは入れない
-            let quiet = v.first().is_some_and(|o| o - a > 0.02 && sounding(pcm, a, *o, 0.05).is_empty());
-            if !quiet {
+            let Some(first) = v.first().copied() else { return Vec::new() };
+            if first - a < 0.03 {
+                // すぐに始まるなら、頭から
+                v[0] = a;
+            } else if top(pcm, a, first) > top(pcm, first, b) * QUIET {
+                // はじめの音より前が、無音か、部屋の雑音だけなら、そこは入れない
                 v.insert(0, a);
             }
-            if v.len() < 2 { Vec::new() } else { join(v) }
+            join(v)
         }
         How::Sounding(gap) => sounding(pcm, a, b, gap),
         How::Equal(n) => join((0..n).map(|i| a + (b - a) * i as f64 / n.max(1) as f64).collect()),
         How::Every(secs) => join((0..100_000).map(|i| a + secs.max(SECS.0) * i as f64).take_while(|t| *t < b - SECS.0).collect()),
     }
+}
+
+/// 後ろの音より、これだけ小さい頭（倍率。-30 dB）は、切り分けに入れない
+const QUIET: f32 = 0.032;
+
+/// 素材の `[a, b)` 秒の、いちばん大きい値（長い素材でも、メモリーに全部は置かない）
+fn top(pcm: &Pcm, a: f64, b: f64) -> f32 {
+    let rate = pcm.rate as f64;
+    let end = ((b * rate) as i64).min(pcm.len());
+    let mut at = (a * rate).round() as i64;
+    let mut m = 0f32;
+    while at < end {
+        let n = (pcm.rate as i64 * 4).min(end - at);
+        m = grab(pcm, at, n as usize).iter().flatten().fold(m, |m, v| m.max(v.abs()));
+        at += n;
+    }
+    m
 }
 
 /// もとの高さを調べる長さの上限（秒）
@@ -447,9 +517,7 @@ pub fn pitch(pcm: &Pcm, from: f64, secs: f64) -> Option<f64> {
 
 /// 素材の `[from, from + secs)` 秒の、いちばん大きい所（dB）
 pub fn loud(pcm: &Pcm, from: f64, secs: f64) -> f64 {
-    let rate = pcm.rate as f64;
-    let x = grab(pcm, (from * rate).round() as i64, (secs * rate) as usize);
-    20.0 * (x.iter().flatten().fold(0f32, |m, v| m.max(v.abs())).max(1e-6) as f64).log10()
+    20.0 * (top(pcm, from, from + secs).max(1e-6) as f64).log10()
 }
 
 /// 大きさがいったん下がって、また上がる所（サンプル）。声の言い直しのような、ゆっくりした立ち上がりも見つかる
@@ -460,8 +528,8 @@ fn rises(x: &[f32], rate: f64, fine: f64) -> Vec<usize> {
     if top < -60.0 {
         return Vec::new();
     }
-    // これだけ下がって、これだけ上がったら、別の音
-    let step = 22.0 - 18.0 * fine;
+    // これだけ下がって、これだけ上がったら、別の音。いちばん大きい音より、これだけ小さいもの（部屋の雑音など）は、音とみなさない
+    let (step, faint) = (22.0 - 18.0 * fine, 26.0 + 10.0 * fine);
     let mut out = Vec::new();
     let (mut high, mut mark, mut at) = (false, f64::MAX, 0);
     for (i, l) in level.iter().enumerate() {
@@ -473,10 +541,12 @@ fn rises(x: &[f32], rate: f64, fine: f64) -> Vec<usize> {
             }
             continue;
         }
+        // 静かな所の大きさは、少しずつ上がるものとして追う（無音のあとに部屋の雑音が続くなら、雑音の方から数える）
+        mark += 0.2;
         if l <= mark {
             (mark, at) = (l, i);
         }
-        if l - mark >= step && l > top - 36.0 {
+        if l - mark >= step && l > top - faint {
             // いちばん静かな所から、上がり始めた所まで進める
             let k = (at..=i).rev().find(|k| level[*k].max(top - 50.0) <= mark + 3.0).unwrap_or(at);
             out.push(k * hop);
@@ -547,7 +617,10 @@ pub fn sounding(pcm: &Pcm, from: f64, to: f64, gap: f64) -> Vec<(f64, f64)> {
     if top < 1e-4 {
         return Vec::new();
     }
-    let (runs, _) = clips::runs(&list, (top * 0.02).max(floor * 2.5).min(top * 0.5));
+    let (mut runs, short) = clips::runs(&list, (top * 0.02).max(floor * 2.5).min(top * 0.5));
+    // 短い音（打楽器・効果音など）は、声の録音なら物音とみなすもの。はっきり聞こえる大きさなら、切り分けでは残す
+    runs.extend(short.into_iter().filter(|r| list[r.0..r.1].iter().any(|v| *v > top * 0.1)));
+    runs.sort_unstable();
     let mut v: Vec<(usize, usize)> = Vec::new();
     for r in runs {
         match v.last_mut() {
@@ -557,7 +630,9 @@ pub fn sounding(pcm: &Pcm, from: f64, to: f64, gap: f64) -> Vec<(f64, f64)> {
     }
     // 頭と終わりを欠かさないように、少しだけ広く
     let sec = |k: usize| from + k as f64 * bin as f64 / rate;
-    v.into_iter().map(|(a, b)| (sec(a.saturating_sub(1)), sec(b + 3).min(to))).map(|(a, b)| (a, b - a)).collect()
+    let list = v.into_iter().map(|(a, b)| (sec(a.saturating_sub(1)), sec(b + 3).min(to)));
+    // スライスの長さの上限より続く音は、そこで分ける
+    list.flat_map(|(a, b)| (0..).map(move |i| a + i as f64 * SECS.1).take_while(move |s| b - s >= SECS.0).map(move |s| (s, (b - s).min(SECS.1)))).collect()
 }
 
 #[cfg(test)]
@@ -640,8 +715,8 @@ mod tests {
     #[test]
     fn held_notes_go_on_without_a_seam() {
         let long = |p: &Part, secs: f64| -> Vec<f32> {
-            let (a, b) = p.hold.unwrap();
-            let x = inner(p);
+            let (x, (a, b)) = p.held.as_ref().unwrap();
+            let (x, a, b) = (&x.data[0][crate::sampler::PAD..][..x.len], *a, *b);
             assert!(b > a && b <= x.len(), "{a} {b} {}", x.len());
             (0..(secs * RATE as f64) as usize).map(|i| if i < b { x[i] } else { x[a + (i - a) % (b - a)] }).collect()
         };
@@ -650,6 +725,7 @@ mod tests {
         let p = made(&x, &Slicer { long: Long::Hold, ..slicer([57, 64], Some(60.0), 0.5) });
         assert!(p.holds());
         for q in &p.parts {
+            assert_eq!(q.sample.len, 24000);
             let y = long(q, 3.0);
             for v in high(&y, 0.15, 2.9) {
                 assert!((v - 57.0 - q.first as f64).abs() < 0.35, "{} {v}", q.first);
@@ -672,9 +748,63 @@ mod tests {
                 assert!(hi / lo < 1.5, "{stretch:?} {} {loud:?}", q.first);
             }
         }
+        // 声の途中で切った、短いスライスでも、端のフェードがくり返す範囲に入らない
+        for (secs, hz) in [(0.12, 57.0), (0.12, 60.3), (0.2, 50.0), (0.35, 64.0), (0.5, 57.4)] {
+            let x = pcm(sing(RATE, secs, |t| Some(hz + (t * 30.0).sin() * 0.2), |t| 0.7 + 0.3 * t / secs));
+            for q in &made(&x, &Slicer { long: Long::Hold, ..slicer([55, 62], Some(hz), secs) }).parts {
+                let y = long(q, 1.5);
+                let jump = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+                assert!(jump(&y) < jump(inner(q)) * 1.5 + 0.01, "{secs} {hz} {}: {} {}", q.first, jump(&y), jump(inner(q)));
+                let loud: Vec<f64> = (4..30).map(|i| rms(&y, i as f64 * 2400.0, (i + 1) as f64 * 2400.0)).collect();
+                let (lo, hi) = loud.iter().fold((f64::MAX, 0f64), |m, v| (m.0.min(*v), m.1.max(*v)));
+                assert!(hi / lo < 1.6, "{secs} {hz} {}: {loud:?}", q.first);
+            }
+        }
         // 短すぎる・音のないものは、伸ばさない
         assert!(!made(&pcm(vec![0.0; 48000]), &Slicer { long: Long::Hold, ..slicer([60, 60], None, 1.0) }).holds());
         assert!(!made(&x, &Slicer { long: Long::Hold, ..slicer([60, 60], None, 0.02) }).holds());
+    }
+
+    /// 頭の無音や部屋の雑音は入れない。短い音も、長く続く音も、落とさない
+    #[test]
+    fn quiet_heads_are_left_out_and_nothing_loud_is_lost() {
+        let mut r = 7u32;
+        let mut noise = |n: usize, g: f32| -> Vec<f32> { (0..n).map(|_| { r = r.wrapping_mul(1664525).wrapping_add(1013904223); ((r >> 8) as f32 / (1 << 24) as f32 - 0.5) * 2.0 * g }).collect() };
+        let voice = |secs: f64| sing(RATE, secs, |_| Some(60.0), |t| (t * 30.0).min(1.0) * ((secs - t) * 20.0).clamp(0.0, 1.0));
+        // 0.5 秒の部屋の雑音（-50 dB）のあとに、声が 2 つ
+        let mut x: Vec<f32> = noise(24000, 0.003);
+        x.extend(voice(0.6));
+        x.extend(voice(0.7));
+        let v = cut(&pcm(x.clone()), How::Onsets(0.5), 0.0, 1.8);
+        assert!(v.len() == 2 && (v[0].0 - 0.5).abs() < 0.01 && (v[1].0 - 1.1).abs() < 0.03, "{v:?}");
+        // 声が 1 つだけでも
+        let v = cut(&pcm(x[..52800].to_vec()), How::Onsets(0.5), 0.0, 1.1);
+        assert!(v.len() == 1 && (v[0].0 - 0.5).abs() < 0.01, "{v:?}");
+        // 頭にも音があれば、入れる
+        let mut y = sing(RATE, 0.5, |_| Some(48.0), |_| 0.3);
+        y.extend(voice(0.6));
+        let v = cut(&pcm(y), How::Onsets(0.8), 0.0, 1.1);
+        assert!(v.len() >= 2 && v[0].0 == 0.0, "{v:?}");
+        // 0.5 秒ごとの、30 ms の音
+        let mut z = vec![0f32; 96000];
+        (0..4).for_each(|k| noise(1440, 0.5).into_iter().enumerate().for_each(|(i, v)| z[k * 24000 + 4800 + i] = v));
+        assert_eq!(sounding(&pcm(z), 0.0, 2.0, 0.1).len(), 4);
+        // 上限より長く続く音は、分ける
+        let p = Pcm::new(8000, vec![vec![0.2f32; 8000 * 1300]]);
+        assert_eq!(sounding(&p, 0.0, 1300.0, 0.1).iter().map(|v| (v.0.round(), v.1.round())).collect::<Vec<_>>(), [(0.0, 600.0), (600.0, 600.0), (1200.0, 100.0)]);
+    }
+
+    /// 長すぎるスライスは、鍵の間で波形を分け合う。使うメモリーの見込みは、作ったものと合う
+    #[test]
+    fn long_slices_share_their_sound() {
+        let p = |secs, keys| slicer(keys, Some(60.0), secs);
+        let of = |p: &Slicer| Spec::of(p, &p.slices[0]);
+        assert!(!of(&p(2.0, [36, 84])).shares(48000, 2) && of(&p(20.0, [36, 84])).shares(48000, 2) && !of(&p(600.0, [60, 60])).shares(48000, 2));
+        let x = pcm(sing(RATE, 0.5, |_| Some(60.0), |_| 1.0));
+        let k = p(0.5, [58, 62]);
+        let (want, got) = (of(&k).weight(RATE, 1) as f64, made(&x, &k).bytes() as f64);
+        assert!((got / want - 1.0).abs() < 0.05, "{want} {got}");
+        assert!(of(&p(600.0, [36, 84])).weight(48000, 2) > 1 << 30);
     }
 
     #[test]

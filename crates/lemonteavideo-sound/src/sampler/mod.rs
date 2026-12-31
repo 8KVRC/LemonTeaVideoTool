@@ -288,8 +288,11 @@ pub struct Zone {
     pub poles: u8,
     /// とがらせた分だけ、全体を下げる（SoundFont・DLS の決まり）
     pub level_peak: bool,
-    /// もとの高さで鳴らすときは、補間せずに素材の値をそのまま使い、モノラルも左右とも同じ大きさで出す（スライサー）
+    /// スライサーのもの: もとの高さで鳴らすときは、補間せずに素材の値をそのまま使い、モノラルも左右とも同じ大きさで出す。
+    /// 音符の途中から鳴らすときは、過ぎた分を飛ばす
     pub plain: bool,
+    /// 鳴らす音符の長さの範囲（この波形の中での秒。下の端は含まない）
+    pub long: (f32, f32),
 }
 
 impl Zone {
@@ -351,6 +354,7 @@ impl Zone {
             poles: 1,
             level_peak: true,
             plain: false,
+            long: (-1.0, f32::INFINITY),
         }
     }
 }

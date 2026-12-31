@@ -436,6 +436,8 @@ pub struct Board {
     /// (いちばん上の段から数えた段, クリップ)
     pub clips: Vec<(usize, Clip)>,
     media: Vec<Arc<Media>>,
+    /// もとのトラックがスライサーのときの、スライスの素材（トラックも作るときだけ使う）
+    sliced: Vec<Arc<Media>>,
     /// ARA2 のプラグインが、素材を調べた結果（クリップの編集と一緒に使う）
     ara: Vec<Arc<AraData>>,
     /// 段ごとの、もとのトラック（クリップは除いたもの）
@@ -474,6 +476,7 @@ impl Cx {
         // 試しに鳴らしている音を止める
         crate::voice::hush(self);
         self.player.hold(None);
+        self.player.listen(None);
         self.player.play(false, Some(0));
         self.player.set_song(doc.song());
         let snaps = (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film);
@@ -531,14 +534,8 @@ impl Cx {
         }
         self.levels.retain(|k, _| info.meters.contains_key(k));
         // 試しに鳴らした音を止める
-        if let Some((t, key, at)) = self.view.touch.clone().filter(|t| t.2.elapsed().as_secs_f32() > 0.35) {
-            let _ = at;
-            self.player.send(&t, Kind::Off { note: u32::MAX, key });
-            // 最後まで鳴らすスライスも、離したら止める
-            if self.doc.song().track(&t).is_some_and(|t| t.slicer().is_some()) {
-                self.player.send(&t, Kind::Hush);
-            }
-            self.view.touch = None;
+        if let Some((t, key, _)) = self.view.touch.take_if(|t| t.2.elapsed().as_secs_f32() > 0.35) {
+            self.quiet(&t, key);
         }
         if self.view.strum.as_ref().is_some_and(|s| s.until <= Instant::now())
             && let Some(mut s) = self.view.strum.take()
@@ -546,7 +543,7 @@ impl Cx {
             self.hush(&s);
             if let Some((keys, secs)) = s.rest.pop_front() {
                 for (i, k) in keys.iter().enumerate() {
-                    self.player.send(&s.track, Kind::On { note: STRUM + i as u32, key: *k, vel: 0.62, cents: 0.0 });
+                    self.player.send(&s.track, Kind::press(STRUM + i as u32, *k, 0.62));
                 }
                 (s.on, s.until) = (keys, Instant::now() + std::time::Duration::from_secs_f32(secs));
                 self.view.strum = Some(s);
@@ -615,18 +612,30 @@ impl Cx {
         self.player.seek(self.sample(&map, self.view.cursor));
     }
 
+    /// 試しに鳴らした音を止める（離しても最後まで鳴らすスライスも。曲の音は、そのまま）
+    pub fn quiet(&mut self, track: &str, key: u8) {
+        self.player.send(track, Kind::Off { note: u32::MAX, key });
+        if self.doc.song().track(track).is_some_and(|t| t.slicer().is_some()) {
+            self.player.send(track, Kind::Hush(Some(u32::MAX)));
+        }
+    }
+
+    fn strike(&mut self, track: &str, key: u8, vel: u8, long: f32) {
+        if let Some((t, k, _)) = self.view.touch.take() {
+            self.quiet(&t, k);
+        }
+        self.player.send(track, Kind::On { note: u32::MAX, key, vel: vel as f32 / 127.0, cents: 0.0, long, past: 0.0 });
+        self.view.touch = Some((track.into(), key, Instant::now()));
+    }
+
     /// 音を少しだけ鳴らして確かめる
     pub fn touch(&mut self, track: &str, key: u8, vel: u8) {
-        if let Some((t, k, _)) = self.view.touch.take() {
-            self.player.send(&t, Kind::Off { note: u32::MAX, key: k });
-        }
-        self.player.send(track, Kind::On { note: u32::MAX, key, vel: vel as f32 / 127.0, cents: 0.0 });
-        self.view.touch = Some((track.into(), key, Instant::now()));
+        self.strike(track, key, vel, f32::INFINITY);
     }
 
     /// `secs` 秒の間、鳴らし続ける
     pub fn touch_for(&mut self, track: &str, key: u8, vel: u8, secs: f64) {
-        self.touch(track, key, vel);
+        self.strike(track, key, vel, secs as f32);
         if let Some(t) = &mut self.view.touch {
             t.2 += std::time::Duration::from_secs_f64((secs - 0.3).max(0.0));
         }
@@ -647,10 +656,11 @@ impl Cx {
         let picked = |t: &Track| t.clips.iter().filter(|c| self.doc.clips.contains(&c.id)).cloned().collect::<Vec<_>>();
         let rows: Vec<(usize, &Arc<Track>, Vec<Arc<Clip>>)> = song.tracks.iter().enumerate().map(|(i, t)| (i.saturating_sub(base), t, picked(t))).filter(|r| !r.2.is_empty()).collect();
         let media = song.media.iter().filter(|m| rows.iter().flat_map(|r| &r.2).any(|c| c.as_audio().is_some_and(|a| a.uses(&m.id)))).cloned().collect();
+        let sliced = song.media.iter().filter(|m| rows.iter().filter_map(|r| r.1.slicer()).any(|p| p.slices.iter().any(|s| s.media == m.id))).cloned().collect();
         let edited = |d: &AraData| rows.iter().flat_map(|r| &r.2).filter_map(|c| c.as_audio()).any(|a| a.ara.iter().chain(a.takes.iter().filter_map(|t| t.ara.as_ref())).any(|e| (&e.archive, &e.source) == (&d.archive, &d.source)));
         let ara = song.ara.iter().filter(|d| edited(d)).cloned().collect();
         let bare = |t: &Track| Track { name: t.name.clone(), kind: t.kind, color: t.color.clone(), source: t.source.clone(), ..Default::default() };
-        self.board = Board { clips: rows.iter().flat_map(|(i, _, v)| v.iter().map(|c| (*i, (**c).clone()))).collect(), media, ara, tracks: rows.iter().map(|(i, t, _)| (*i, bare(t))).collect() };
+        self.board = Board { clips: rows.iter().flat_map(|(i, _, v)| v.iter().map(|c| (*i, (**c).clone()))).collect(), media, sliced, ara, tracks: rows.iter().map(|(i, t, _)| (*i, bare(t))).collect() };
     }
 
     /// 写したクリップを `at` から置く（選んでいるトラックから下へ。種類の合う段がなければ、新しいトラックを足す）
@@ -699,18 +709,18 @@ impl Board {
         // 素材の番号は、曲ごとに違う: 同じファイルを探して、なければ足す（足したときの番号は、試しに実行して知る）
         let mut e = Editor::new(song.clone());
         let mut ops = Vec::new();
+        // 貼り先の曲での、素材の番号（なければ足す）
+        let bring = |e: &mut Editor, ops: &mut Vec<Op>, m: &Arc<Media>| -> Result<String, String> {
+            if let Some(x) = e.song().media.iter().find(|x| x.path.eq_ignore_ascii_case(&m.path)) {
+                return Ok(x.id.clone());
+            }
+            let op = Op::AddMedia { media: (**m).clone() };
+            ops.push(op.clone());
+            Ok(e.apply(op)?.created.pop().unwrap_or_default())
+        };
         let mut ids: HashMap<&str, String> = HashMap::new();
         for m in &self.media {
-            let same = song.media.iter().find(|x| x.path.eq_ignore_ascii_case(&m.path)).map(|x| x.id.clone());
-            let id = match same {
-                Some(id) => id,
-                None => {
-                    let op = Op::AddMedia { media: (**m).clone() };
-                    ops.push(op.clone());
-                    e.apply(op)?.created.pop().unwrap_or_default()
-                }
-            };
-            ids.insert(&m.id, id);
+            ids.insert(&m.id, bring(&mut e, &mut ops, m)?);
         }
         // ARA2 のプラグインの編集: 素材の番号を読み替えて、調べた結果も（まだなければ）足す
         let rename = |s: &str| -> String {
@@ -757,7 +767,17 @@ impl Board {
                     (next, taken) = (i + 1, Some((row, i)));
                 }
                 None => {
-                    let t = self.tracks.get(&row).cloned().unwrap_or_default();
+                    let mut t = self.tracks.get(&row).cloned().unwrap_or_default();
+                    // スライサーは、スライスの素材の番号も読み替える
+                    if let Some(p) = t.slicer().cloned() {
+                        let mut p = p.as_ref().clone();
+                        for m in self.sliced.iter().filter(|m| p.slices.iter().any(|s| s.media == m.id)) {
+                            ids.insert(&m.id, bring(&mut e, &mut ops, m)?);
+                        }
+                        p.slices.iter_mut().for_each(|s| s.media = ids.get(s.media.as_str()).cloned().unwrap_or_default());
+                        p.slices.retain(|s| !s.media.is_empty());
+                        t.source = p.into_source();
+                    }
                     let name = lemonteavideo_song::place::fresh(e.song(), if t.name.is_empty() { crate::doc::kind_name(kind) } else { &t.name });
                     let op = Op::AddTrack { track: Track { name, kind, clips: clips.into_iter().map(Arc::new).collect(), ..t }, index: None };
                     ops.push(op.clone());
@@ -788,7 +808,7 @@ mod tests {
             a.ara = Some(Arc::new(lemonteavideo_song::model::AraEdit { archive: "x".into(), source: format!("{id}:1"), name: "c5".into(), ..Default::default() }));
         }
         let known = Arc::new(AraData { archive: "x".into(), source: format!("{id}:1"), name: format!("{id}:1"), ..Default::default() });
-        let board = Board { clips: vec![(0, clip), (1, Clip::notes(TICKS * 8, TICKS, vec![Note::new(0, 100, 60, 90)]))], media: a.song().media.clone(), ara: vec![known], tracks: [(0, Track { name: "歌".into(), kind: TrackKind::Audio, ..Default::default() })].into() };
+        let board = Board { clips: vec![(0, clip), (1, Clip::notes(TICKS * 8, TICKS, vec![Note::new(0, 100, 60, 90)]))], media: a.song().media.clone(), ara: vec![known], tracks: [(0, Track { name: "歌".into(), kind: TrackKind::Audio, ..Default::default() })].into(), ..Default::default() };
         // 番号は同じで、中身の違う素材のある曲
         let mut b = Editor::new(Song::default());
         b.apply_all(vec![media("c:/b.wav"), Op::AddTrack { track: Track { name: "歌".into(), kind: TrackKind::Audio, ..Default::default() }, index: None }]).unwrap();
@@ -808,6 +828,30 @@ mod tests {
             c.apply_all(ops).unwrap();
         }
         assert_eq!((c.song().media.len(), c.song().tracks.len(), c.song().tracks[0].clips.len(), c.song().ara.len()), (1, 2, 2, 1));
+    }
+
+    /// スライサーの音符を別の曲に貼って、トラックもできるときは、スライスの素材も付いてくる。トラックがあれば、音符だけ
+    #[test]
+    fn a_slicer_brings_its_files_to_another_song() {
+        let media = |p: &str| Op::AddMedia { media: Media { path: p.into(), secs: 9.0, channels: 1, ..Default::default() } };
+        let mut a = Editor::new(Song::default());
+        a.apply_all(vec![media("c:/a.mp4"), media("c:/other.wav")]).unwrap();
+        let p = lemonteavideo_song::slicer::Slicer::spread(&a.song().media[0].id, &[(0.0, 1.0), (2.0, 1.0)], 36);
+        let track = Track { name: "a".into(), source: p.into_source(), clips: vec![Arc::new(Clip::notes(0, TICKS, vec![Note::new(0, 100, 36, 90)]))], ..Default::default() };
+        let made = a.apply(Op::AddTrack { track, index: None }).unwrap().created;
+        let mut cx = Cx::new(Doc::new(a.song().as_ref().clone(), None), Player::new(a.song(), None, 0.5, crate::player::Ahead::Normal, true));
+        cx.doc.clips = [made[1].clone()].into();
+        cx.copy_clips();
+        assert_eq!((cx.board.media.len(), cx.board.sliced.len()), (0, 1));
+        // 番号は同じで、中身の違う素材のある曲
+        let mut b = Editor::new(Song::default());
+        b.apply(media("c:/b.wav")).unwrap();
+        b.apply_all(cx.board.ops(b.song(), 0, 0).unwrap()).unwrap();
+        let s = b.song().clone();
+        let of = |t: &Track| t.slicer().unwrap().slices.iter().map(|x| s.media(&x.media).unwrap().path.clone()).collect::<Vec<_>>();
+        assert_eq!((s.media.len(), of(&s.tracks[0]), s.tracks[0].clips.len()), (2, vec!["c:/a.mp4".to_string(); 2], 1));
+        b.apply_all(cx.board.ops(b.song(), 0, TICKS * 4).unwrap()).unwrap();
+        assert_eq!((b.song().media.len(), b.song().tracks.len(), b.song().tracks[0].clips.len()), (2, 1, 2));
     }
 
     #[test]

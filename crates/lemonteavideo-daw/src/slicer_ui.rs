@@ -4,6 +4,7 @@
 //! 切り分けたものは、トラックの音源（`Source::Slicer`）として、曲の編集コマンドで変える。
 
 use crate::files;
+use crate::rec_ui::pressed;
 use crate::parts::{COLORS, alpha, on_color, text_in};
 use crate::reel::{self, Key as Part, Reels, Screen};
 use crate::view::Cx;
@@ -12,7 +13,6 @@ use lemonteavideo_i18n::{nt, tf, tr};
 use lemonteavideo_song::model::{Stretch, Track, TrackKind};
 use lemonteavideo_song::slicer::{After, FIRST, FULL, LOUD, Long, SECS, Slice, Slicer};
 use lemonteavideo_song::{Media, Op, Song, theory};
-use lemonteavideo_sound::event::Kind;
 use lemonteavideo_sound::pcm::Pcm;
 use lemonteavideo_sound::slicer;
 use lemonteavideo_ui::icons::{self, Icon};
@@ -67,9 +67,22 @@ enum Drag {
     None,
     /// 範囲をなぞっている
     Range { from: f64, moved: bool },
-    Edge { id: u32, right: bool },
+    /// `off` は、つかんだ所から端まで（秒）
+    Edge { id: u32, right: bool, off: f64, moved: bool },
     /// つかんだ所と、もとの始まり
     Move { id: u32, grab: f64, from: f64, moved: bool },
+}
+
+/// 鳴らしているスライス
+#[derive(Clone, Debug)]
+struct Ring {
+    id: u32,
+    /// 鳴らしたトラックと鍵（別のトラックを開いたあとでも、止められるように）
+    track: String,
+    key: u8,
+    at: Instant,
+    /// 鳴らす長さ
+    secs: f64,
 }
 
 /// 裏で調べている・調べた、音の始まり
@@ -103,10 +116,16 @@ impl Span {
         self.left + x as f64 / self.px
     }
 
+    /// 全体が入る幅から、1 サンプルほどまで（とても短い素材では、全体が入る幅がいちばん細かい）
+    fn limit(px: f64, w: f32, all: f64) -> f64 {
+        let least = w as f64 / all.max(1e-3);
+        px.clamp(least, least.max(20_000.0))
+    }
+
     /// `x` の所を動かさずに `k` 倍する。はみ出さないように
     fn zoom(&mut self, x: f32, k: f64, w: f32, all: f64) {
         let t = self.t(x);
-        self.px = (self.px * k).clamp(w as f64 / all.max(0.01), 20_000.0);
+        self.px = Self::limit(self.px * k, w, all);
         self.left = t - x as f64 / self.px;
         self.keep(w, all);
     }
@@ -117,7 +136,7 @@ impl Span {
 
     fn fit(&mut self, a: f64, b: f64, w: f32, all: f64) {
         let pad = (b - a) * 0.08;
-        self.px = (w as f64 / (b - a + pad * 2.0).max(0.01)).clamp(w as f64 / all.max(0.01), 20_000.0);
+        self.px = Self::limit(w as f64 / (b - a + pad * 2.0).max(0.01), w, all);
         self.left = a - pad;
         self.keep(w, all);
     }
@@ -144,8 +163,9 @@ pub struct Look {
     auto: Auto,
     heard: Option<Heard>,
     cutting: Option<Cutting>,
-    /// 鳴らしているスライスと、始めた時刻
-    ring: Option<(u32, Instant)>,
+    ring: Option<Ring>,
+    /// 聞いている素材
+    hearing: Option<String>,
     screen: Screen,
     /// パッドとフィルムの小さい絵
     small: HashMap<(String, i64), Screen>,
@@ -172,25 +192,42 @@ fn secs(v: f64) -> String {
     if v < 60.0 { format!("{v:.3}") } else { format!("{}:{:06.3}", (v / 60.0) as u32, v % 60.0) }
 }
 
-/// ファイルを素材にする（同じファイルがあれば、それ）
-fn add_media(cx: &mut Cx, p: &std::path::Path) -> Option<String> {
-    match files::media(p) {
-        Ok(m) => cx.doc.apply(Op::AddMedia { media: m })?.created.into_iter().next(),
-        Err(e) => {
-            cx.complain(e);
-            None
+/// ファイルを素材にする（同じファイルがあれば、それ）。返すのは、素材の ID と、曲が変わったか
+fn add_media(cx: &mut Cx, list: &[PathBuf]) -> (Vec<String>, bool) {
+    let mut ops = Vec::new();
+    let mut paths = Vec::new();
+    for p in list {
+        match files::media(p) {
+            Ok(m) => {
+                paths.push(m.path.clone());
+                // もうあるものは、足さない（1.1.0 までに足した動画に、映像の大きさを入れるときのほかは）
+                if cx.doc.song().media.iter().find(|x| x.path == m.path).is_none_or(|x| x.video.is_none() && m.video.is_some()) {
+                    ops.push(Op::AddMedia { media: m });
+                }
+            }
+            Err(e) => cx.complain(e),
         }
     }
+    let new = cx.doc.apply_all(ops).is_some();
+    let song = cx.doc.song();
+    (paths.iter().filter_map(|p| song.media.iter().find(|m| m.path == *p)).map(|m| m.id.clone()).collect(), new)
 }
 
 fn set(id: &str, p: Slicer) -> Op {
     Op::SetTrack { id: id.into(), name: None, color: None, source: Some(p.into_source()), fixed: None, index: None }
 }
 
-/// 新しいスライサーのトラックを足す
-fn add_track(cx: &mut Cx, name: &str, p: Slicer) -> Option<String> {
+/// 新しいスライサーのトラックを足す。`more` なら、前の操作の続き（取り消しの段を増やさない）
+fn add_track(cx: &mut Cx, name: &str, p: Slicer, more: bool) -> Option<String> {
     let name = cx.doc.fresh_name(name);
-    cx.doc.add_track(Track { name, kind: TrackKind::Notes, source: p.into_source(), ..Default::default() })
+    let track = Track { name, kind: TrackKind::Notes, source: p.into_source(), ..Default::default() };
+    if !more {
+        return cx.doc.add_track(track);
+    }
+    let index = cx.doc.track.as_ref().and_then(|t| cx.doc.song().track_index(t)).map(|i| i + 1);
+    let id = cx.doc.amend(vec![Op::AddTrack { track, index }])?.created.into_iter().next()?;
+    cx.doc.track = Some(id.clone());
+    Some(id)
 }
 
 fn stem(m: &Media) -> String {
@@ -199,16 +236,26 @@ fn stem(m: &Media) -> String {
 
 /// 素材 `m` を、トラック `on`（None なら新しいトラック）で切り分け始める。`range` は、はじめに選んでおく範囲
 pub fn open(cx: &mut Cx, m: &str, on: Option<String>, range: Option<(f64, f64)>) {
+    // 1.1.0 までに音声として足した動画には、映像の大きさが入っていないので、調べて入れる
+    let old = cx.doc.song().media(m).filter(|m| m.video.is_none()).map(|m| PathBuf::from(&m.path));
+    let new = old.filter(|p| p.is_file()).is_some_and(|p| add_media(cx, &[p]).1);
+    open_after(cx, m, on, range, new);
+}
+
+fn open_after(cx: &mut Cx, m: &str, on: Option<String>, range: Option<(f64, f64)>, more: bool) {
     let song = cx.doc.song().clone();
     let Some(a) = song.media(m) else { return };
     let track = match on {
         // 音色の違うトラックなら、スライサーにする
         Some(id) => match song.track(&id) {
             Some(t) if t.slicer().is_some() => Some(id),
-            Some(_) => cx.doc.apply(set(&id, Slicer::default())).map(|_| id),
+            Some(_) => {
+                let op = set(&id, Slicer::default());
+                if more { cx.doc.amend(vec![op]) } else { cx.doc.apply(op) }.map(|_| id)
+            }
             None => None,
         },
-        None => add_track(cx, &stem(a), Slicer::default()),
+        None => add_track(cx, &stem(a), Slicer::default(), more),
     };
     if let Some(t) = track {
         show_track(cx, &t);
@@ -219,15 +266,17 @@ pub fn open(cx: &mut Cx, m: &str, on: Option<String>, range: Option<(f64, f64)>)
 
 /// もうあるスライサーのトラックを開く
 pub fn show_track(cx: &mut Cx, id: &str) {
+    // 前の窓で聞いていた素材を止める
+    cx.player.listen(None);
     let (snap, auto) = (cx.view.slicer.snap.take(), cx.view.slicer.auto.clone());
     cx.view.slicer = Look { track: Some(id.into()), snap, auto, ..Default::default() };
 }
 
 /// ファイルを、スライサーのトラックの素材に足して開く
 pub fn add_files(cx: &mut Cx, list: &[PathBuf], on: Option<String>) {
-    let ids: Vec<String> = list.iter().filter_map(|p| add_media(cx, p)).collect();
+    let (ids, new) = add_media(cx, list);
     if let Some(m) = ids.first() {
-        open(cx, m, on, None);
+        open_after(cx, m, on, None, new);
     }
 }
 
@@ -305,8 +354,8 @@ impl Look {
             open = !v.input(|i| i.viewport().close_requested());
             let files: Vec<PathBuf> = v.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
             if !files.is_empty() {
-                let ids: Vec<String> = files.iter().filter_map(|p| add_media(cx, p)).collect();
-                if let Some(m) = ids.first() {
+                if let Some(m) = add_media(cx, &files).0.first() {
+                    self.hush(cx);
                     self.watch(m);
                 }
             }
@@ -322,20 +371,27 @@ impl Look {
 
     /// 窓の中身
     fn inside(&mut self, ui: &mut egui::Ui, cx: &mut Cx, reels: &Reels) {
-        let song = cx.doc.song().clone();
-        let Some((t, p)) = self.track.as_ref().and_then(|id| song.track(id)).and_then(|t| Some((t.clone(), t.slicer()?.clone()))) else { return };
+        self.finish(cx);
+        let Some((song, _, p)) = self.now(cx) else { return };
         // 見ている素材（なくなっていれば、はじめのスライスのもの）
         if self.media.as_ref().is_none_or(|m| song.media(m).is_none()) {
             self.media = p.slices.first().map(|s| s.media.clone());
             self.span = Span::default();
         }
         self.pick.retain(|i| p.slice(*i).is_some());
-        self.finish(cx, &song);
-        self.body(ui, cx, &song, &t, &p, reels);
+        self.body(ui, cx, reels);
         // ボタンを離したら、ドラッグ中の編集を 1 段にまとめて終える
         if ui.ctx().input(|i| i.pointer.any_released()) {
             cx.doc.end_drag();
         }
+    }
+
+    /// 今の曲・トラック・切り分け方
+    fn now(&self, cx: &Cx) -> Option<(Arc<Song>, Arc<Track>, Arc<Slicer>)> {
+        let song = cx.doc.song().clone();
+        let t = song.track(self.track.as_ref()?)?.clone();
+        let p = t.slicer()?.clone();
+        Some((song, t, p))
     }
 
     /// 見る素材を替える
@@ -343,11 +399,15 @@ impl Look {
         (self.media, self.span, self.range, self.cursor, self.heard) = (Some(m.into()), Span::default(), None, 0.0, None);
     }
 
-    fn body(&mut self, root: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, t: &Arc<Track>, p: &Arc<Slicer>, reels: &Reels) {
+    fn body(&mut self, root: &mut egui::Ui, cx: &mut Cx, reels: &Reels) {
+        let Some((song, t, p)) = self.now(cx) else { return };
         let media = self.media.as_ref().and_then(|m| song.media(m)).cloned();
-        let sound = media.as_ref().and_then(|m| cx.player.bank().view(song).media(m));
+        let sound = media.as_ref().and_then(|m| cx.player.bank().view(&song).media(m));
         let pcm = sound.as_ref().map(|s| s.pcm.clone());
-        self.keys(root.ctx(), cx, t, p, media.as_deref(), pcm.as_ref());
+        self.keys(root.ctx(), cx, &t, &p, media.as_deref(), pcm.as_ref());
+        // キーで変わったあとの形から（取り消し・消すなど）
+        let Some((song, t, p)) = self.now(cx) else { return };
+        let (song, t, p) = (&song, &t, &p);
         if let (true, Some(m), Some(pcm)) = (self.auto_now, &media, &pcm) {
             self.auto_now = false;
             self.start(root.ctx(), cx, song, t, m, pcm);
@@ -383,8 +443,8 @@ impl Look {
 
     fn choose(&mut self, cx: &mut Cx) {
         if let Some(v) = rfd::FileDialog::new().set_title(tr!("切り分けるファイルを選ぶ")).add_filter(tr!("動画・音声のファイル"), files::AUDIO).pick_files() {
-            let ids: Vec<String> = v.iter().filter_map(|p| add_media(cx, p)).collect();
-            if let Some(m) = ids.first() {
+            if let Some(m) = add_media(cx, &v).0.first() {
+                self.hush(cx);
                 self.watch(m);
             }
         }
@@ -394,11 +454,10 @@ impl Look {
 
     fn hush(&mut self, cx: &mut Cx) {
         cx.player.listen(None);
-        if self.ring.take().is_some()
-            && let Some((t, key, _)) = cx.view.touch.take()
-        {
-            cx.player.send(&t, Kind::Off { note: u32::MAX, key });
-            cx.player.send(&t, Kind::Hush);
+        self.hearing = None;
+        if let Some(r) = self.ring.take() {
+            cx.quiet(&r.track, r.key);
+            cx.view.touch.take_if(|t| t.0 == r.track && t.1 == r.key);
         }
     }
 
@@ -407,40 +466,47 @@ impl Look {
         self.hush(cx);
         // 範囲のあるものは、もとの高さに近い鍵で
         let key = s.root.map_or(s.keys[0], |r| (r.round() as u8).clamp(s.keys[0], s.keys[1]));
-        cx.touch_for(&t.id, key, FULL, s.secs.min(20.0));
-        self.ring = Some((s.id, Instant::now()));
+        let secs = s.secs.min(20.0);
+        cx.touch_for(&t.id, key, FULL, secs);
+        self.ring = Some(Ring { id: s.id, track: t.id.clone(), key, at: Instant::now(), secs });
     }
 
     /// 素材の `[a, b)` 秒を、そのまま聞く
-    fn listen(&mut self, cx: &mut Cx, pcm: &Arc<Pcm>, a: f64, b: f64) {
+    fn listen(&mut self, cx: &mut Cx, media: &str, pcm: &Arc<Pcm>, a: f64, b: f64) {
         self.hush(cx);
         cx.player.listen(Some((pcm.clone(), a, b)));
+        self.hearing = Some(media.into());
     }
 
-    /// 鳴らしている所（素材の秒）
+    /// 鳴らしているスライスと、始めてからの秒
+    fn ringing(&self) -> Option<(&Ring, f64)> {
+        self.ring.as_ref().map(|r| (r, r.at.elapsed().as_secs_f64())).filter(|(r, t)| *t < r.secs)
+    }
+
+    /// 鳴らしている所（素材 `media` の秒）
     fn sounding(&self, cx: &Cx, p: &Slicer, media: &str) -> Option<f64> {
         if let Some(t) = cx.player.listening() {
-            return Some(t);
+            return Some(t).filter(|_| self.hearing.as_deref() == Some(media));
         }
-        let (id, at) = self.ring?;
-        let s = p.slice(id).filter(|s| s.media == media)?;
-        let t = at.elapsed().as_secs_f64() - cx.player.output_ms() / 1000.0;
-        (t < s.secs).then(|| if s.reverse { s.end() - t.max(0.0) } else { s.from + t.max(0.0) })
+        let (r, t) = self.ringing()?;
+        let s = p.slice(r.id).filter(|s| s.media == media)?;
+        let t = (t - cx.player.output_ms() / 1000.0).max(0.0);
+        Some(if s.reverse { s.end() - t } else { s.from + t })
     }
 
     fn play_or_stop(&mut self, cx: &mut Cx, t: &Track, p: &Slicer, m: Option<&Media>, pcm: Option<&Arc<Pcm>>) {
         let Some(m) = m else { return };
-        if self.sounding(cx, p, &m.id).is_some() {
+        if cx.player.listening().is_some() || self.ringing().is_some() {
             return self.hush(cx);
         }
         if let (Some((a, b)), Some(pcm)) = (self.range, pcm) {
-            return self.listen(cx, pcm, a, b);
+            return self.listen(cx, &m.id, pcm, a, b);
         }
         if let Some(s) = self.pick.first().filter(|_| self.pick.len() == 1).and_then(|i| p.slice(*i)).cloned() {
             return self.ring(cx, t, &s);
         }
         if let Some(pcm) = pcm {
-            self.listen(cx, pcm, self.cursor, m.secs);
+            self.listen(cx, &m.id, pcm, self.cursor, m.secs);
         }
     }
 
@@ -448,10 +514,11 @@ impl Look {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (space, enter, delete, undo, redo, all) = ctx.input_mut(|i| {
+        let (space, enter) = (pressed(ctx, Key::Space), pressed(ctx, Key::Enter));
+        let (delete, undo, redo, all) = ctx.input_mut(|i| {
             let c = egui::Modifiers::COMMAND;
             let redo = i.consume_key(c | egui::Modifiers::SHIFT, Key::Z) || i.consume_key(c, Key::Y);
-            (i.consume_key(egui::Modifiers::NONE, Key::Space), i.consume_key(egui::Modifiers::NONE, Key::Enter), i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace), i.consume_key(c, Key::Z), redo, i.consume_key(c, Key::A))
+            (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace), i.consume_key(c, Key::Z), redo, i.consume_key(c, Key::A))
         });
         if space {
             self.play_or_stop(cx, t, p, m, pcm);
@@ -512,7 +579,7 @@ impl Look {
     }
 
     /// 探し終わったら、スライスにする
-    fn finish(&mut self, cx: &mut Cx, song: &Song) {
+    fn finish(&mut self, cx: &mut Cx) {
         let Some(c) = &self.cutting else { return };
         let list = match c.rx.try_recv() {
             Ok(l) => l,
@@ -520,7 +587,7 @@ impl Look {
             Err(_) => Vec::new(),
         };
         let Some(c) = self.cutting.take() else { return };
-        let Some(p) = song.track(&c.track).and_then(|t| t.slicer()).cloned() else { return };
+        let Some(p) = cx.doc.song().track(&c.track).and_then(|t| t.slicer()).cloned() else { return };
         if list.is_empty() {
             return cx.complain(tr!("切る所が見つかりませんでした。細かさを上げるか、別の分け方を試してください"));
         }
@@ -543,6 +610,7 @@ impl Look {
             egui::ComboBox::from_id_salt("slicer-media").width(190.0).truncate().selected_text(media.map_or(tr!("(なし)"), |m| m.name())).show_ui(ui, |ui| {
                 for m in &song.media {
                     if ui.selectable_label(media.is_some_and(|x| x.id == m.id), m.name()).on_hover_text(&m.path).clicked() {
+                        self.hush(cx);
                         self.watch(&m.id);
                     }
                 }
@@ -551,7 +619,7 @@ impl Look {
                 self.choose(cx);
             }
             ui.separator();
-            let on = media.is_some_and(|m| self.sounding(cx, p, &m.id).is_some());
+            let on = cx.player.listening().is_some() || self.ringing().is_some();
             let r = icons::button_text(ui, if on { Icon::Stop } else { Icon::Play }, if on { tr!("止める") } else { tr!("聞く") }, on, tr!("なぞった範囲か、選んだスライスを聞きます。どちらもなければ、線の所から (Space)"));
             if r.clicked() {
                 self.play_or_stop(cx, t, p, media, pcm);
@@ -660,11 +728,11 @@ impl Look {
         if self.span.px <= 0.0 {
             match self.range {
                 Some((a, b)) => self.span.fit(a, b, w, m.secs),
-                None => self.span = Span { left: 0.0, px: w as f64 / m.secs.max(0.01) },
+                None => self.span = Span { left: 0.0, px: w as f64 / m.secs.max(1e-3) },
             }
         }
         // 窓を広げたときも、全体が入るより小さくはしない
-        self.span.px = self.span.px.max(w as f64 / m.secs.max(0.01));
+        self.span.px = self.span.px.max(w as f64 / m.secs.max(1e-3));
         self.span.keep(w, m.secs);
         let film_h = if m.video.is_some() { (body.height() * 0.2).clamp(30.0, 64.0) } else { 0.0 };
         let film = Rect::from_min_size(body.min, vec2(w, film_h));
@@ -751,7 +819,7 @@ impl Look {
         }
         self.hand(ui, cx, t, p, m, &resp, body, lane, &mine, &rows, row_h, &onsets);
         // 横のスクロールバー
-        let b = RangeBar { id: Id::unique("slicer-hbar"), vertical: false, total: m.secs, shown: (span.left, span.t(w)), least: w as f64 / 20_000.0, tip: tr!("横スクロール。つまみの端をドラッグで表示する幅を変える (ダブルクリックで全体を表示)") };
+        let b = RangeBar { id: Id::unique("slicer-hbar"), vertical: false, total: m.secs, shown: (span.left, span.t(w)), least: (w as f64 / 20_000.0).min(m.secs), tip: tr!("横スクロール。つまみの端をドラッグで表示する幅を変える (ダブルクリックで全体を表示)") };
         ui.painter_at(all).rect_filled(bar, 0.0, pal.gray(30));
         match b.show(ui, bar) {
             Some(Moved::Range { from, to, grab, .. }) => {
@@ -809,6 +877,8 @@ impl Look {
         let span = self.span;
         let x = |t: f64| body.left() + span.x(t);
         let time = |p: egui::Pos2| span.t(p.x - body.left()).clamp(0.0, m.secs);
+        // 帯の段の数（これより多く重なったものは、いちばん下の段に描いてある）
+        let deep = (((lane.height() - 4.0) / row_h).round() as usize).max(1);
         // 近くの音の始まり・ほかのスライスの端に合わせる（Shift を押している間は合わせない）
         let stick = |v: f64, own: Option<u32>, free: bool| {
             let near = mine.iter().filter(|s| Some(s.id) != own).flat_map(|s| [s.from, s.end()]).chain(onsets.iter().copied()).min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()));
@@ -823,7 +893,7 @@ impl Look {
             list.sort_by_key(|s| !picked.contains(&s.0.id));
             if lane.contains(p) {
                 let row = ((p.y - lane.top() - 2.0) / row_h).max(0.0) as usize;
-                let here: Vec<&&Slice> = list.iter().filter(|s| s.1 == row).map(|s| s.0).collect();
+                let here: Vec<&&Slice> = list.iter().filter(|s| s.1.min(deep - 1) == row.min(deep - 1)).map(|s| s.0).collect();
                 return here.iter().find_map(edge).or_else(|| here.iter().find(|s| (x(s.from)..=x(s.end())).contains(&p.x)).map(|s| (s.id, None)));
             }
             list.iter().map(|s| s.0).find_map(|s| edge(&s))
@@ -841,7 +911,8 @@ impl Look {
             self.drag = match over(q) {
                 Some((id, Some(right))) => {
                     if !self.pick.contains(&id) { self.pick = [id].into(); }
-                    Drag::Edge { id, right }
+                    let edge = p.slice(id).map_or(0.0, |s| if right { s.end() } else { s.from });
+                    Drag::Edge { id, right, off: edge - time(q), moved: false }
                 }
                 Some((id, None)) => {
                     if many {
@@ -873,11 +944,13 @@ impl Look {
                     self.range = Some((from.min(to), from.max(to))).filter(|r| r.1 - r.0 >= SECS.0);
                     self.drag = Drag::Range { from, moved: true };
                 }
-                Drag::Edge { id, right } => {
-                    let to = stick(time(q), Some(id), free);
+                Drag::Edge { id, right, off, moved } if moved || far => {
+                    self.drag = Drag::Edge { id, right, off, moved: true };
+                    let to = stick((time(q) + off).clamp(0.0, m.secs), Some(id), free);
                     change(cx, id, &|s| {
                         let (a, b) = (s.from, s.end());
-                        (s.from, s.secs) = if right { (a, (to - a).clamp(SECS.0, SECS.1)) } else { let f = to.min(b - SECS.0).max(b - SECS.1).max(0.0); (f, b - f) };
+                        // 長さは、丸めで上限と下限の外に出ないように
+                        (s.from, s.secs) = if right { (a, (to - a).clamp(SECS.0, SECS.1)) } else { let n = (b - to).clamp(SECS.0, SECS.1).min(b.max(SECS.0)); ((b - n).max(0.0), n) };
                     });
                 }
                 Drag::Move { id, grab, from, moved } if moved || far => {
@@ -953,14 +1026,14 @@ impl Look {
         let (mut m, mut t) = (m, None);
         if let Some(s) = self.sounding(cx, p, &m.id) {
             t = Some(s);
-        } else if let Some((s, at)) = self.ring.and_then(|(i, at)| Some((p.slice(i)?, at))).filter(|(s, at)| s.media != m.id && at.elapsed().as_secs_f64() < s.secs)
+        } else if let Some((s, at)) = self.ringing().and_then(|(r, at)| Some((p.slice(r.id)?, at))).filter(|(s, _)| s.media != m.id)
             && let Some(x) = song.media(&s.media)
         {
             // 別の素材のパッドを鳴らしたとき
-            (m, t) = (x, Some(s.from + at.elapsed().as_secs_f64()));
+            (m, t) = (x, Some(if s.reverse { s.end() - at } else { s.from + at }));
             ui.ctx().request_repaint();
         }
-        let edge = if let Drag::Edge { id, right } = self.drag { p.slice(id).map(|s| if right { s.end() - 0.02 } else { s.from }) } else { None };
+        let edge = if let Drag::Edge { id, right, .. } = self.drag { p.slice(id).map(|s| if right { s.end() - 0.02 } else { s.from }) } else { None };
         let t = t.or(edge).or_else(|| picked.filter(|s| s.media == m.id).map(|s| if s.reverse { s.end() - 0.02 } else { s.from })).unwrap_or(self.range.map_or(self.cursor, |r| r.0));
         let path: Arc<str> = m.path.as_str().into();
         // 選んでいるスライスは、続きも先に
@@ -1052,7 +1125,7 @@ impl Look {
                 ui.label(tr!("始まり"));
                 let most = song.media(&s.media).map_or(1e6, |m| m.secs);
                 let mut v = s.from;
-                let r = ui.add(egui::DragValue::new(&mut v).speed(0.002).range(0.0..=(most - s.secs).max(0.0)).fixed_decimals(3).suffix(format!(" {}", tr!("秒"))).update_while_editing(false));
+                let r = ui.add(egui::DragValue::new(&mut v).speed(0.002).range(0.0..=(most - s.secs).max(0.0)).clamp_existing_to_range(false).fixed_decimals(3).suffix(format!(" {}", tr!("秒"))).update_while_editing(false));
                 if r.changed() {
                     all(cx, "from", &|s| s.from = v);
                 }
@@ -1060,7 +1133,7 @@ impl Look {
                 ui.end_row();
                 ui.label(tr!("長さ"));
                 let mut v = s.secs;
-                let r = ui.add(egui::DragValue::new(&mut v).speed(0.002).range(SECS.0..=SECS.1).fixed_decimals(3).suffix(format!(" {}", tr!("秒"))).update_while_editing(false));
+                let r = ui.add(egui::DragValue::new(&mut v).speed(0.002).range(SECS.0..=(most - s.from).clamp(SECS.0, SECS.1)).clamp_existing_to_range(false).fixed_decimals(3).suffix(format!(" {}", tr!("秒"))).update_while_editing(false));
                 if r.changed() {
                     all(cx, "secs", &|s| s.secs = v);
                 }
@@ -1069,7 +1142,7 @@ impl Look {
             }
             ui.label(tr!("音量"));
             let mut v = first.gain_db;
-            let r = ui.add(egui::DragValue::new(&mut v).speed(0.1).range(-60.0..=LOUD).max_decimals(1).suffix(" dB").update_while_editing(false));
+            let r = ui.add(egui::DragValue::new(&mut v).speed(0.1).range(-60.0..=LOUD).clamp_existing_to_range(false).max_decimals(1).suffix(" dB").update_while_editing(false));
             if r.changed() {
                 let d = v - first.gain_db;
                 all(cx, "gain", &|s| s.gain_db = (s.gain_db + d).clamp(-60.0, LOUD));
@@ -1098,10 +1171,10 @@ impl Look {
         let n = Slicer::melody(s, found, p.film);
         let name = song.media(&s.media).map_or_else(String::new, |m| stem(m));
         let name = if s.name.is_empty() { tf!("{name} (メロディー)") } else { s.name.clone() };
-        if let Some(id) = add_track(cx, &name, n) {
+        if let Some(id) = add_track(cx, &name, n, false) {
             self.hush(cx);
             show_track(cx, &id);
-            (cx.view.slicer.media, cx.view.slicer.pick) = (Some(s.media.clone()), [1].into());
+            (cx.view.slicer.media, cx.view.slicer.pick, cx.view.slicer.auto) = (Some(s.media.clone()), [1].into(), self.auto.clone());
             match found {
                 Some(_) => cx.say(tf!("もとの高さは {} でした。ピアノロールに音符を置くと、この音で鳴ります", theory::shown(found.unwrap_or(60.0).round() as u8, false))),
                 None => cx.say(tf!("高さが分からなかったので、{} を、もとの高さにしました。右の「もとの高さ」で変えられます", theory::shown(60, false))),
@@ -1134,6 +1207,10 @@ impl Look {
                 });
             });
             ui.label(RichText::new(if n.stretch == Stretch::Tape { tr!("高い音ほど短く、低い音ほど長くなります。映像の速さも一緒に変わります") } else { tr!("高さを変えても、長さは変わりません") }).small().weak());
+            let song = cx.doc.song();
+            if p.slices.iter().any(|s| slicer::Spec::of(p, s).shares(song.settings.sample_rate, song.media(&s.media).map_or(2, |m| m.channels as usize))) {
+                ui.label(RichText::new(tr!("長いスライスは、メモリを使いすぎないように、となりの鍵と同じ波形で鳴らします。鍵によって、長さが少し変わります")).small().color(Pal::of(ui).warn()));
+            }
         }
         crate::inspect::section(ui, tr!("映像"));
         ui.checkbox(&mut n.film.on, tr!("このトラックの映像を出す"));
@@ -1191,7 +1268,7 @@ impl Look {
             let cols = (((ui.available_width() + gap) / (size.x + gap)) as usize).max(1);
             let rows = list.len().div_ceil(cols);
             let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows as f32 * (size.y + gap)), Sense::hover());
-            let ringing = self.ring.filter(|(i, at)| p.slice(*i).is_some_and(|s| at.elapsed().as_secs_f64() < s.secs)).map(|r| r.0);
+            let ringing = self.ringing().map(|r| r.0.id);
             for (i, s) in list.into_iter().enumerate() {
                 let r = Rect::from_min_size(all.min + vec2((i % cols) as f32 * (size.x + gap), (i / cols) as f32 * (size.y + gap)), size);
                 if !ui.is_rect_visible(r) {
@@ -1304,10 +1381,18 @@ mod tests {
     impl Window {
         /// 0.3・1.0・1.6 秒に音のある、2 秒の素材を開いた窓
         fn new(name: &str) -> (Window, std::path::PathBuf) {
+            let (mut s, f) = Window::with(name, 2.0);
+            // 音が読めて、音の始まりが見つかるまで
+            s.until(|l, _| l.heard.as_ref().is_some_and(|h| !h.list.is_empty()));
+            (s, f)
+        }
+
+        /// 頭の `secs` 秒だけの素材を開いた窓
+        fn with(name: &str, secs: f64) -> (Window, std::path::PathBuf) {
             let f = std::env::temp_dir().join(format!("ltv-slicer-ui-{name}-{}.wav", std::process::id()));
             let mut w = lemonteavideo_media::wav_file::WavFile::create(&f, 48000, 1, 16, false).unwrap();
             let at = [0.3, 1.0, 1.6];
-            let x: Vec<u8> = (0..96000).flat_map(|i| {
+            let x: Vec<u8> = (0..(secs * 48000.0) as usize).flat_map(|i| {
                 let t = i as f64 / 48000.0;
                 let v: f64 = at.iter().filter(|a| t >= **a).map(|a| (-(t - a) * 12.0).exp()).sum::<f64>() * (1..20).map(|k| (t * 220.0 * k as f64 * std::f64::consts::TAU).sin()).sum::<f64>() * 0.05;
                 ((v * 30000.0) as i16).to_le_bytes()
@@ -1318,10 +1403,7 @@ mod tests {
             let player = Player::new(doc.song(), None, 0.5, Ahead::Normal, true);
             let ctx = egui::Context::default();
             let mut s = Window { cx: Cx::new(doc, player), reels: Reels::new(&ctx), ctx, now: 0.0 };
-            let m = add_media(&mut s.cx, &f).unwrap();
-            open(&mut s.cx, &m, None, None);
-            // 音が読めて、音の始まりが見つかるまで
-            s.until(|l, _| l.heard.as_ref().is_some_and(|h| !h.list.is_empty()));
+            add_files(&mut s.cx, &[f.clone()], None);
             (s, f)
         }
 
@@ -1443,6 +1525,114 @@ mod tests {
             egui::Context::default().run_ui(input, |ui| assert!(!a.auto_ui(ui))).textures_delta.clear();
         }
         s.frame(vec![]);
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// ファイルを足してトラックを作るのは、取り消しの 1 段。もうあるファイルなら、素材の段は増えない
+    #[test]
+    fn opening_a_file_is_one_step() {
+        let (mut s, file) = Window::new("steps");
+        assert_eq!((s.cx.doc.editor.depth(), s.cx.doc.song().media.len(), s.cx.doc.song().tracks.len()), (1, 1, 1));
+        add_files(&mut s.cx, &[file.clone()], None);
+        assert_eq!((s.cx.doc.editor.depth(), s.cx.doc.song().media.len(), s.cx.doc.song().tracks.len()), (2, 1, 2));
+        let id = s.cx.doc.song().tracks[1].id.clone();
+        add_files(&mut s.cx, &[file.clone()], Some(id));
+        assert_eq!(s.cx.doc.editor.depth(), 2);
+        assert!(s.cx.doc.undo(false).is_some() && s.cx.doc.undo(false).is_some());
+        assert!(s.cx.doc.song().media.is_empty() && s.cx.doc.song().tracks.is_empty());
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// 選んだだけ・押さえただけでは、何も変わらない。取り消しは、押した数だけ戻る
+    #[test]
+    fn looking_does_not_change_the_song() {
+        let (mut s, file) = Window::new("still");
+        let id = s.cx.doc.song().tracks[0].id.clone();
+        let m = s.cx.doc.song().media[0].id.clone();
+        // 素材の終わりまで続くもの（足し算の丸めで、終わりをわずかに越える）・重なった 6 つ
+        let mut p = Slicer::spread(&m, &[(0.1 + 0.2, 2.0 - 0.3), (0.7, 1.3000000001), (0.5, 1.0), (0.52, 1.0), (0.54, 1.0), (0.56, 1.0)], 40);
+        p.slices[1].secs = 1.3000001;
+        s.cx.doc.apply(set(&id, p)).unwrap();
+        let (song, depth) = (s.cx.doc.song().clone(), s.cx.doc.editor.depth());
+        for i in 1..=6 {
+            s.cx.view.slicer.pick = [i].into();
+            (0..3).for_each(|_| s.frame(vec![]));
+        }
+        assert!(Arc::ptr_eq(&song, s.cx.doc.song()) && s.cx.doc.editor.depth() == depth);
+        // 端を、少し外れた所で 1 秒押さえる
+        let (a, button) = (s.at(0.3)[0] + vec2(4.0, 0.0), |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        s.frame(vec![Event::PointerMoved(a)]);
+        s.frame(vec![button(a, true)]);
+        (0..70).for_each(|_| s.frame(vec![]));
+        assert!(matches!(s.cx.view.slicer.drag, Drag::Edge { moved: false, .. }));
+        s.frame(vec![button(a, false)]);
+        assert!(Arc::ptr_eq(&song, s.cx.doc.song()));
+        // 左の端を、右の端より右まで: いちばん短い長さで止まる
+        let (a, b) = (s.at(0.3)[0], s.at(1.99)[0]);
+        s.cx.view.slicer.pick = [1].into();
+        s.drag(a, b);
+        let x = &s.cx.doc.song().tracks[0].slicer().unwrap().slices[0];
+        assert!(x.secs >= SECS.0 && x.secs < 0.02 && (x.end() - 2.0).abs() < 1e-6, "{x:?}");
+        assert_eq!(s.cx.doc.editor.depth(), depth + 1);
+        // 重なった 5 つ目からも、帯で選べる
+        let p = s.at(1.4)[1] + vec2(0.0, 62.0);
+        s.cx.view.slicer.pick.clear();
+        s.drag(p, p);
+        assert_eq!(s.cx.view.slicer.pick.len(), 1);
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// とても短い素材も開いて、拡大できる
+    #[test]
+    fn a_very_short_file_can_be_opened() {
+        let (mut s, file) = Window::with("short", 0.012);
+        for zoom in [1.0, 2.0, 0.5] {
+            s.frame(vec![Event::PointerMoved(pos2(300.0, 300.0)), Event::Zoom(zoom)]);
+            s.frame(vec![]);
+        }
+        assert!(s.cx.view.slicer.span.px >= 20_000.0);
+        let mut p = Span::default();
+        p.fit(0.0, 0.001, 2560.0, 0.001);
+        p.zoom(10.0, 3.0, 2560.0, 0.001);
+        assert!(p.px.is_finite() && p.left == 0.0);
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// パッドの音は、別のトラックを開いたあとでも止められる。「聞く」は、窓を替えると止まる
+    #[test]
+    fn sounds_can_always_be_stopped() {
+        let (mut s, file) = Window::new("stop");
+        s.cx.view.slicer.auto_now = true;
+        s.until(|_, cx| cx.doc.song().tracks[0].slicer().unwrap().slices.len() == 3);
+        let t = s.cx.doc.song().tracks[0].clone();
+        let x = t.slicer().unwrap().slices[0].clone();
+        let mut l = std::mem::take(&mut s.cx.view.slicer);
+        l.ring(&mut s.cx, &t, &x);
+        assert!(l.ringing().is_some() && s.cx.view.touch.is_some());
+        // ほかのトラックの鍵を押すと、前の音は止まる
+        s.cx.touch("another", 60, 90);
+        l.hush(&mut s.cx);
+        assert!(l.ringing().is_none() && s.cx.view.touch.as_ref().is_some_and(|t| t.0 == "another"));
+        s.cx.view.slicer = l;
+        // 何も選んでいなければ、素材を聞く
+        s.cx.view.slicer.pick.clear();
+        s.key(Key::Space, Modifiers::NONE);
+        assert!(s.cx.player.listening().is_some() && s.cx.view.slicer.hearing.is_some());
+        show_track(&mut s.cx, &t.id);
+        assert!(s.cx.player.listening().is_none());
+        // 押し続けても、鳴る・止まるをくり返さない
+        let hold = |repeat| Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE };
+        s.frame(vec![]);
+        s.until(|_, cx| cx.player.bank().pending() == 0);
+        s.frame(vec![hold(false)]);
+        (0..4).for_each(|_| s.frame(vec![hold(true)]));
+        assert!(s.cx.player.listening().is_some());
+        s.cx.swap(Doc::new(Song::default(), None));
+        assert!(s.cx.player.listening().is_none());
         drop(s);
         std::fs::remove_file(&file).unwrap();
     }

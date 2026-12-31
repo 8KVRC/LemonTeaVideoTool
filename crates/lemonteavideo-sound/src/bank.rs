@@ -138,6 +138,8 @@ struct State {
     clock: u64,
     /// 前に片付けたときの `clock`
     tidied: u64,
+    /// 書き出しなどが、そろうのを待っているもの（片付けない）
+    wanted: Vec<(u64, Needs)>,
 }
 
 struct Inner {
@@ -453,10 +455,26 @@ impl Bank {
         self.refresh(song);
         let view = self.view(song);
         view.ask();
-        let Needs { insts, sounds, slices } = view.needs();
+        let needs = view.needs();
+        let Needs { insts, sounds, slices } = needs.clone();
+        // 待っている間は、画面の側の片付けで外されないように
+        struct Mark<'a>(&'a Mutex<State>, u64);
+        impl Drop for Mark<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).wanted.retain(|w| w.0 != self.1);
+            }
+        }
+        let mark = {
+            let mut s = self.0.state.lock().unwrap();
+            s.clock += 1;
+            let n = s.clock;
+            s.wanted.push((n, needs));
+            Mark(&self.0.state, n)
+        };
         let mut s = self.0.state.lock().unwrap();
         loop {
             if stop.load(Ordering::Relaxed) || self.0.stop.load(Ordering::Relaxed) {
+                drop(s);
                 return Err(tr!("中止しました").into());
             }
             // 画面の側の片付けで外されたものは、頼み直す
@@ -476,6 +494,8 @@ impl Bank {
         v.extend(slices.iter().filter_map(|k| if let Some((Slot::Failed(e), _)) = s.slices.get(k) { Some((k.0.path.clone(), e.clone())) } else { None }));
         v.sort();
         v.dedup();
+        drop(s);
+        drop(mark);
         Ok(v)
     }
 
@@ -509,10 +529,14 @@ impl Bank {
     /// 使っていない波形を片付ける（`song` のものは残す）
     pub fn tidy(&self, song: &Song) {
         let view = self.view(song);
-        let slices = view.slices(true);
+        let mut slices = view.slices(true);
         // スライサーの素材は、切り直すときと、画面の波形に使う
-        let used: std::collections::HashSet<SoundKey> = song.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| view.key(c).map(|k| k.0)).chain(slices.iter().map(|k| k.0.clone())).collect();
+        let mut used: std::collections::HashSet<SoundKey> = song.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| view.key(c).map(|k| k.0)).chain(slices.iter().map(|k| k.0.clone())).collect();
         let mut s = self.0.state.lock().unwrap();
+        for (_, w) in &s.wanted {
+            used.extend(w.sounds.iter().chain(w.slices.iter().map(|k| &k.0)).cloned());
+            slices.extend(w.slices.iter().cloned());
+        }
         s.sounds.values().filter_map(|x| if let Slot::Ready(p) = &x.0 { p.far() } else { None }).for_each(|f| f.rest());
         // メモリーが足りなければ、使っていないものは残さない
         let keep = if s.held() > self.0.room.load(Ordering::Relaxed) { 0 } else { SPARE };
@@ -581,6 +605,10 @@ impl Inner {
                 }
                 Task::Slice(k) => {
                     let r = self.source(&k.0).and_then(|s| {
+                        // 作っている間は、できあがりの何倍かを使う
+                        if k.1.weight(self.rate, s.pcm.channels()) > lemonteavideo_media::cpu::total_memory().unwrap_or(16 << 30) / 8 {
+                            return Err(tr!("スライスが長すぎて、メモリに入りません。短くするか、弾く鍵の範囲を狭くしてください").into());
+                        }
                         let p = slicer::make(&s.pcm, &k.1, &self.stop)?;
                         if s.far().is_some_and(|f| f.stale()) { Err(tr!("読んでいる間に、ファイルが書き換えられたか、読めなくなりました").into()) } else { Ok(Arc::new(p)) }
                     });
@@ -778,7 +806,7 @@ impl Inner {
         // とても遅い速さ・とても長いクリップで、メモリーが足りなくなって落ちないように
         let each = 8 + if self.processing == Processing::Float64 { 8 } else { 4 };
         if (len as u64).saturating_mul(2 * each) > lemonteavideo_media::cpu::total_memory().unwrap_or(16 << 30) / 2 {
-            return Err(tr!("音が長すぎて、メモリーに入りません。クリップを短くするか、速さを上げてください").into());
+            return Err(tr!("音が長すぎて、メモリに入りません。クリップを短くするか、速さを上げてください").into());
         }
         let tape = mode == Stretch::Tape as u8;
         if tape && notes.0.is_some() {
@@ -832,7 +860,8 @@ impl Inner {
 impl State {
     /// 波形に使っているメモリー（バイト）
     fn held(&self) -> u64 {
-        self.sounds.values().map(|x| if let Slot::Ready(s) = &x.0 { s.pcm.bytes() as u64 } else { 0 }).sum()
+        let slices: u64 = self.slices.values().map(|x| if let Slot::Ready(p) = &x.0 { p.bytes() as u64 } else { 0 }).sum();
+        slices + self.sounds.values().map(|x| if let Slot::Ready(s) = &x.0 { s.pcm.bytes() as u64 } else { 0 }).sum::<u64>()
     }
 }
 
@@ -854,6 +883,7 @@ fn line(p: &[(f64, f64)], t: f64) -> f64 {
 }
 
 /// 鳴らすのに要るもの
+#[derive(Clone)]
 struct Needs {
     insts: Vec<InstKey>,
     sounds: Vec<SoundKey>,
@@ -1013,10 +1043,12 @@ impl View<'_> {
     fn slicer_tag(&self, p: &Slicer) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        let files = &self.bank.0.state.lock().unwrap().files;
+        let state = self.bank.0.state.lock().unwrap();
         for s in &p.slices {
             let k = self.slice_key(p, s);
-            k.as_ref().and_then(|k| files.get(&k.0.path)).hash(&mut h);
+            k.as_ref().and_then(|k| state.files.get(&k.0.path)).hash(&mut h);
+            // 読めなかったものを、もう一度試すときに、頼み直すように
+            k.as_ref().is_some_and(|k| matches!(state.slices.get(k), Some((Slot::Failed(_), _)))).hash(&mut h);
             (k, s.keys, s.root.map(f64::to_bits), s.gain_db.to_bits()).hash(&mut h);
         }
         (p.long, p.whole, p.stretch).hash(&mut h);
@@ -1295,9 +1327,59 @@ pub(crate) mod tests {
         g.play(false);
         run(&mut g, 2400);
         assert!(run(&mut g, 2400).iter().all(|v| *v == 0.0));
+        // 音符の途中から鳴らしたら、音も途中から（映像と同じ）。離したあとも最後まで鳴らすものは、離したあとからでも
+        for (whole, at) in [(false, 24000 + 4800), (true, 48000 + 12000usize)] {
+            set(&mut e, &Slicer { whole, ..kit.clone() });
+            bank.wait(&e.song(), &AtomicBool::new(false)).unwrap();
+            g.set_song(&e.song(), &bank.view(&e.song()));
+            g.seek(at as i64);
+            g.play(true);
+            let from = if whole { at } else { at - 12000 };
+            same(&run(&mut g, 4000)[200..], &kept[from + 200..from + 4000]);
+            g.play(false);
+            run(&mut g, 4000);
+        }
+        // くり返しが、音符とちょうど同じ長さで終わるなら、頭の音は、もう 1 度鳴らない
+        let c = e.song().track(&t).unwrap().clips[0].id.clone();
+        for (whole, ticks) in [(false, TICKS), (true, TICKS), (true, TICKS - 1), (true, TICKS + 1)] {
+            let list = vec![lemonteavideo_song::Note::new(0, ticks, FIRST, 100)];
+            e.apply(Op::SetNotes { clip: c.clone(), list, keep_made: false }).unwrap();
+            set(&mut e, &Slicer { long: Long::Repeat, whole, ..Slicer::spread(&m, &[(0.25, 0.25)], FIRST) });
+            let y = play(&e.song(), &bank, 1.0);
+            same(&y[12100..23700], &kept[12100..23700]);
+            assert!(y[24400..].iter().all(|v| *v == 0.0), "{whole} {ticks}");
+        }
+        // 試し弾きを止めても、曲の音は鳴り続ける
+        set(&mut e, &Slicer { whole: true, ..kit.clone() });
+        e.apply(Op::SetNotes { clip: c, list: vec![lemonteavideo_song::Note::new(0, TICKS / 5, FIRST + 1, 100)], keep_made: false }).unwrap();
+        bank.wait(&e.song(), &AtomicBool::new(false)).unwrap();
+        g.set_song(&e.song(), &bank.view(&e.song()));
+        g.seek(0);
+        g.play(true);
+        run(&mut g, 3000);
+        g.send(&t, crate::event::Kind::press(u32::MAX, FIRST, 1.0));
+        run(&mut g, 2000);
+        g.send(&t, crate::event::Kind::Hush(Some(u32::MAX)));
+        run(&mut g, 3000);
+        same(&run(&mut g, 3000), &kept[48000 + 8000..48000 + 11000]);
+        g.play(false);
         // 片付けても、使っているものは残る。素材がなければ、鳴らさずに知らせる
         bank.tidy(&e.song());
         assert!(bank.complete(&e.song()) && bank.pending() == 0);
+        // 読めなかったファイルを戻して、もう一度試すと、鳴るようになる
+        let (away, lost) = (dir.join("away.wav"), Bank::new(48000, Processing::Float32, None));
+        std::fs::rename(&p, &away).unwrap();
+        assert_eq!(lost.wait(&e.song(), &AtomicBool::new(false)).unwrap().len(), 1);
+        let mut g = Engine::new(48000.0, Processing::Float32);
+        g.set_song(&e.song(), &lost.view(&e.song()));
+        std::fs::rename(&away, &p).unwrap();
+        lost.retry();
+        g.set_song(&e.song(), &lost.view(&e.song()));
+        assert!(lost.pending() > 0);
+        assert!(lost.wait(&e.song(), &AtomicBool::new(false)).unwrap().is_empty());
+        g.set_song(&e.song(), &lost.view(&e.song()));
+        g.play(true);
+        assert!(run(&mut g, 4000).iter().any(|v| v.abs() > 0.1));
         std::fs::remove_dir_all(&dir).unwrap();
         let empty = Bank::new(48000, Processing::Float32, None);
         assert_eq!(empty.wait(&e.song(), &AtomicBool::new(false)).unwrap().len(), 1);

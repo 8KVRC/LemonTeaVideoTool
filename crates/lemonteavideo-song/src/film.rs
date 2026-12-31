@@ -4,8 +4,8 @@
 //! - `sequence`: 動画編集のタイムラインの形に
 //! - `command`: 動画編集のプロジェクトに、映像のグループを作る（作り直す）コマンド
 
-use crate::model::{Song, Stretch, Track, TrackKind};
-use crate::slicer::{After, Long, Screen, Slice, Slicer};
+use crate::model::{Song, Track, TrackKind, value_at};
+use crate::slicer::{After, Long, Screen, Slicer};
 use crate::time::TimeMap;
 use lemonteavideo_core as core;
 use lemonteavideo_core::Rational;
@@ -49,32 +49,31 @@ pub struct Reel {
     pub shots: Vec<Shot>,
 }
 
-/// スライス `s` を鍵 `key` で鳴らすときの、映像の速さ（テープのように高さを変えるものだけ、音と一緒に速さが変わる）
-fn speed(p: &Slicer, s: &Slice, key: u8) -> f64 {
-    if p.stretch == Stretch::Tape { (s.semis(key) / 12.0).exp2() } else { 1.0 }
+/// オートメーションで、トラックがミュートになる所（秒）と、その時刻（拍）にミュートかどうか
+fn muted<'a>(t: &'a Track, map: &TimeMap) -> (Vec<f64>, impl Fn(f64) -> bool + 'a) {
+    let points = t.lanes.iter().find(|l| l.param == "mute" && l.on).map_or(&[][..], |l| &l.points);
+    let off = |v: f64| v >= 0.5;
+    let from = (0..points.len()).filter(|i| off(points[*i].value) && (*i == 0 || !off(points[i - 1].value))).map(|i| map.secs(points[i].at as f64)).collect();
+    (from, move |at| value_at(points, at).is_some_and(off))
 }
 
 fn shots(song: &Song, map: &TimeMap, t: &Track, p: &Slicer) -> Vec<Shot> {
     let mut v: Vec<(f64, u8, Shot)> = Vec::new();
+    let (_, silent) = muted(t, map);
     for c in t.clips.iter().filter(|c| !c.mute) {
         let Some(n) = c.as_notes() else { continue };
         for (at, len, x) in n.played() {
             if v.len() >= MOST {
                 break;
             }
+            if silent((c.at + at) as f64) {
+                continue;
+            }
             // 同じ鍵にいくつもあれば、映像のある、上のもの
             let Some(s) = p.at(x.key).find(|s| song.slice_media(s).is_some_and(|m| m.video.is_some())) else { continue };
             let (start, off) = (map.secs((c.at + at) as f64), map.secs((c.at + at + len) as f64));
-            let speed = speed(p, s, x.key);
-            let once = s.secs / speed;
-            let held = (off - start).max(1e-3);
-            let stop = start
-                + match p.long {
-                    Long::Repeat if p.whole => (held / once - 1e-6).ceil().max(1.0) * once,
-                    Long::Repeat => held,
-                    _ if p.whole => once,
-                    _ => once.min(held),
-                };
+            let speed = p.speed(s, x.key);
+            let stop = start + p.runs(s, x.key, (off - start).max(1e-3));
             // 音を伸ばしている間は、最後のコマのまま
             let end = if p.long == Long::Hold { stop.max(off) } else { stop };
             let round = at.div_euclid(n.cycle.filter(|c| *c > 0).unwrap_or(i64::MAX)) as u32;
@@ -95,30 +94,31 @@ pub fn any(song: &Song) -> bool {
     song.tracks.iter().any(|t| shows(song, t))
 }
 
-/// 鳴っているトラックごとの、場面の並び。重なった所は、新しい音の方を出す
+/// 鳴っているトラックごとの、場面の並び。重なった所は、新しい音の方を出す。
+/// 書き出しに入らないもの（ミュート・自分だけに流すトラック）は、映さない
 pub fn reels(song: &Song) -> Vec<Reel> {
     let map = song.map();
     let on = song.audible();
     let last = map.secs(song.end(&map) as f64);
-    let mut list: Vec<(Reel, &Slicer)> = song
+    let mut list: Vec<(Reel, &Slicer, Vec<f64>)> = song
         .tracks
         .iter()
-        .filter(|t| on.contains(&t.id) && shows(song, t))
+        .filter(|t| on.contains(&t.id) && !t.channel.cue && shows(song, t))
         .filter_map(|t| {
             let p = t.slicer()?;
-            Some((Reel { track: t.id.clone(), name: t.name.clone(), shots: shots(song, &map, t, p) }, p.as_ref()))
+            Some((Reel { track: t.id.clone(), name: t.name.clone(), shots: shots(song, &map, t, p) }, p.as_ref(), muted(t, &map).0))
         })
         .filter(|r| !r.0.shots.is_empty())
         .collect();
-    for (r, p) in &mut list {
+    for (r, p, off) in &mut list {
         for i in 0..r.shots.len() {
             let next = r.shots.get(i + 1).map(|n| n.start);
             let s = &mut r.shots[i];
             if p.film.after == After::Keep {
                 s.end = next.unwrap_or(last).max(s.end);
             }
-            if let Some(n) = next {
-                s.end = s.end.min(n);
+            for n in next.iter().chain(off.iter().find(|o| **o > s.start)) {
+                s.end = s.end.min(*n);
             }
         }
     }
@@ -134,7 +134,7 @@ pub fn reels(song: &Song) -> Vec<Reel> {
             }
         }
     }
-    for (r, p) in &mut list {
+    for (r, p, _) in &mut list {
         r.shots.retain(|s| s.end - s.start > 1e-6);
         if p.film.flip {
             r.shots.iter_mut().enumerate().for_each(|(i, s)| s.flip = i % 2 == 1);
@@ -161,7 +161,8 @@ impl Shot {
     }
 
     fn parts(&self, fps: f64) -> Vec<Part> {
-        let (f0, f1) = ((self.start * fps).round() as i64, (self.end * fps).round() as i64);
+        // 曲の頭より前から鳴る音符は、頭から映す
+        let (f0, f1) = (((self.start * fps).round() as i64).max(0), (self.end * fps).round() as i64);
         if f1 <= f0 {
             return Vec::new();
         }
@@ -296,7 +297,7 @@ pub fn command(song: &Song, p: &core::Project, media_id: &str, name: &str, setti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Clip, Media, Note, NotesClip, Source};
+    use crate::model::{Clip, Media, Note, NotesClip, Source, Stretch};
     use crate::slicer::{FIRST, Film, Video};
     use crate::time::TICKS;
     use std::sync::Arc;
@@ -337,6 +338,17 @@ mod tests {
         assert_eq!(one(Slicer { long: Long::Repeat, ..clear.clone() }), [(2, 0.0, 0.25, 0.25), (1, 2.0, 2.5, 2.5)]);
         assert_eq!(one(Slicer { long: Long::Repeat, whole: true, ..clear.clone() }), [(2, 0.0, 1.0, 1.0), (1, 2.0, 2.5, 2.5)]);
         assert_eq!(one(Slicer { long: Long::Hold, ..clear.clone() }), [(2, 0.0, 0.25, 0.25), (1, 2.0, 2.25, 2.5)]);
+        // 1 回分とほとんど同じ長さの音符（拍からの丸め）では、余計にくり返さない
+        let near = |more: f64| Slicer { long: Long::Repeat, whole: true, ..kit() }.runs(&kit().slices[0], FIRST, 0.5 + more);
+        assert_eq!([-0.001, 0.0, 0.001, 0.01].map(near), [0.5, 0.5, 0.5, 0.75]);
+        // 自分だけに流すトラックと、オートメーションでミュートにした所は、映さない
+        let mut m = s.clone();
+        Arc::make_mut(&mut m.tracks[0]).channel.cue = true;
+        assert!(any(&m) && reels(&m).is_empty());
+        let mut m = s.clone();
+        let hold = |at, value| crate::Point { at, value, shape: crate::Shape::Hold };
+        Arc::make_mut(&mut m.tracks[0]).lanes = vec![crate::Lane { param: "mute".into(), on: true, points: vec![hold(0, 0.0), hold(TICKS * 3 / 2, 1.0), hold(TICKS * 6, 0.0)] }];
+        assert_eq!(times(&reels(&m)[0]), [(1, 0.0, 0.25, 0.5), (2, 0.5, 0.75, 0.75)]);
         // 映さない・ミュート・音声だけの素材
         assert!(reels(&song(vec![(Slicer { film: Film { on: false, ..Default::default() }, ..kit() }, list.clone())])).is_empty());
         let mut m = s.clone();
@@ -401,6 +413,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 曲の頭より前から始まる音符があっても、曲の頭から映す
+    #[test]
+    fn notes_before_the_song_are_shown_from_its_head() {
+        let mut s = song(vec![(kit(), vec![Note::new(0, TICKS * 2, FIRST + 1, 100), Note::new(TICKS * 2, TICKS, FIRST, 100)])]);
+        Arc::make_mut(&mut Arc::make_mut(&mut s.tracks[0]).clips[0]).at = -TICKS;
+        let c = made(&s, 60).tracks[0].clips.clone();
+        assert_eq!(c.iter().map(|c| (c.start.as_f64(), c.source_in.as_f64(), c.duration.as_f64())).collect::<Vec<_>>()[..2], [(0.0, 2.5, 0.5), (0.5, 1.0, 0.25)]);
     }
 
     #[test]

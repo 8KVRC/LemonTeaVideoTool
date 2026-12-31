@@ -454,6 +454,8 @@ impl Part {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     from: i64,
+    /// 離す所と、音が終わる所（離したあとも最後まで鳴らすスライスは、離す所より後）
+    off: i64,
     to: i64,
     note: u32,
     key: u8,
@@ -525,7 +527,7 @@ impl<S: Float> Node<S> {
         self.now.extend(held.into_iter().map(|(note, key)| Kind::Off { note, key }));
         // 最後まで鳴らす長いスライスが、止めたあとも鳴り続けないように
         if self.track.slicer().is_some() {
-            self.now.push(Kind::Hush);
+            self.now.push(Kind::Hush(None));
         }
         if let Some(i) = self.sent.iter().position(|s| s.0 == PEDAL) {
             self.sent.swap_remove(i);
@@ -547,11 +549,17 @@ impl<S: Float> Node<S> {
     }
 
     /// 曲の時刻 `pos` から鳴らし始める準備（途中の音符と、そこまでに動いたコントロールの値も）
-    fn start(&mut self, pos: i64) {
+    fn start(&mut self, pos: i64, rate: f64) {
         self.next = self.events.partition_point(|e| e.0 < pos);
         self.settle();
         self.begin.clear();
-        self.begin.extend(self.spans.iter().filter(|s| s.from < pos && pos < s.to).map(|s| Kind::On { note: s.note, key: s.key, vel: s.vel, cents: s.cents }));
+        for s in self.spans.iter().filter(|s| s.from < pos && pos < s.to) {
+            let secs = |n: i64| (n as f64 / rate) as f32;
+            self.begin.push(Kind::On { note: s.note, key: s.key, vel: s.vel, cents: s.cents, long: secs(s.off - s.from), past: secs(pos - s.from) });
+            if pos >= s.off {
+                self.begin.push(Kind::Off { note: s.note, key: s.key });
+            }
+        }
     }
 
     fn run(&mut self, done: &[Tap<S>], tap: &mut Tap<S>, n: usize, ctx: &Ctx, map: &TimeMap) {
@@ -874,18 +882,20 @@ impl<S: Float> Core<S> {
                     fresh = true;
                 }
             }
-            let same = !retimed && n.track.clips.len() == t.clips.len() && n.track.clips.iter().zip(&t.clips).all(|(a, b)| Arc::ptr_eq(a, b));
+            // スライサーは、音の高さをそろえるか・いつまで鳴るかが、切り分け方で変わる
+            let same = !retimed && n.track.clips.len() == t.clips.len() && n.track.clips.iter().zip(&t.clips).all(|(a, b)| Arc::ptr_eq(a, b)) && (t.slicer().is_none() || n.track.source == t.source);
             if t.kind == TrackKind::Notes && (!same || fresh) {
                 (n.events, n.spans) = events(t, &map, self.rate, if t.is_drums() { 0.0 } else { tune });
                 if self.playing {
                     n.next = n.events.partition_point(|e| e.0 < self.pos);
                     if fresh {
-                        n.start(self.pos);
+                        n.start(self.pos, self.rate);
                     } else {
                         // なくなった・短くなった・高さの変わった音を止める
-                        let alive: HashSet<(u32, u8)> = n.spans.iter().filter(|s| s.from < self.pos && self.pos <= s.to).map(|s| (s.note, s.key)).collect();
-                        n.now.extend(n.held.iter().filter(|h| !alive.contains(h)).map(|(note, key)| Kind::Off { note: *note, key: *key }));
-                        n.begin.retain(|k| matches!(k, Kind::On { note, key, .. } if alive.contains(&(*note, *key))));
+                        let alive = |end: fn(&Span) -> i64| -> HashSet<(u32, u8)> { n.spans.iter().filter(|s| s.from < self.pos && self.pos <= end(s)).map(|s| (s.note, s.key)).collect() };
+                        let (held, heard) = (alive(|s| s.off), alive(|s| s.to));
+                        n.now.extend(n.held.iter().filter(|h| !held.contains(h)).map(|(note, key)| Kind::Off { note: *note, key: *key }));
+                        n.begin.retain(|k| matches!(k, Kind::On { note, key, .. } | Kind::Off { note, key } if heard.contains(&(*note, *key))));
                         n.settle();
                     }
                 }
@@ -999,7 +1009,7 @@ impl<S: Float> Core<S> {
         for n in &mut self.nodes {
             n.release();
             if self.playing {
-                n.start(pos);
+                n.start(pos, self.rate);
             }
         }
     }
@@ -1010,7 +1020,7 @@ impl<S: Float> Core<S> {
         }
         self.playing = on;
         for n in &mut self.nodes {
-            if on { n.start(self.pos) } else { n.release() }
+            if on { n.start(self.pos, self.rate) } else { n.release() }
         }
     }
 
@@ -1035,8 +1045,8 @@ impl<S: Float> Core<S> {
         self.click_delay.clear();
         self.click.on.clear();
         if self.playing {
-            let pos = self.pos;
-            self.nodes.iter_mut().for_each(|n| n.start(pos));
+            let (pos, rate) = (self.pos, self.rate);
+            self.nodes.iter_mut().for_each(|n| n.start(pos, rate));
         }
     }
 
@@ -1044,12 +1054,12 @@ impl<S: Float> Core<S> {
     pub fn send(&mut self, track: &str, k: Kind) {
         let Some(n) = self.nodes.iter_mut().find(|n| n.track.id == track) else { return };
         let k = match k {
-            Kind::On { note, key, vel, cents } => {
+            Kind::On { note, key, vel, cents, long, past } => {
                 // 止まっている間は、曲の途中の値（下げた表情・曲げた高さなど）を引きずらない
                 if !self.playing {
                     n.now.extend(n.sent.drain(..).map(|s| Kind::Rest(s.0)));
                 }
-                Kind::On { note, key, vel, cents: cents + if n.track.is_drums() { 0.0 } else { self.tune } }
+                Kind::On { note, key, vel, cents: cents + if n.track.is_drums() { 0.0 } else { self.tune }, long, past }
             }
             k => k,
         };
@@ -1256,6 +1266,7 @@ fn events(t: &Track, map: &TimeMap, rate: f64, tune: f32) -> (Vec<(i64, Kind)>, 
     let at = |tick: Tick| (map.secs(tick as f64) * rate).round() as i64;
     let mut v: Vec<(i64, u8, Kind)> = Vec::new();
     let mut spans = Vec::new();
+    let slicer = t.slicer();
     for c in t.clips.iter().filter(|c| !c.mute) {
         let Some(n) = c.as_notes() else { continue };
         let head = c.id.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
@@ -1265,9 +1276,12 @@ fn events(t: &Track, map: &TimeMap, rate: f64, tune: f32) -> (Vec<(i64, Kind)>, 
             let note = head ^ x.id.wrapping_mul(0x9e37_79b1) ^ (a.div_euclid(n.cycle.unwrap_or(i64::MAX).max(1)) as u32).wrapping_mul(0x85eb_ca77);
             let to = to.max(from + 1);
             let (vel, cents) = (x.vel as f32 / 127.0, x.cents + tune);
-            v.push((from, 2, Kind::On { note, key: x.key, vel, cents }));
+            let long = (to - from) as f64 / rate;
+            v.push((from, 2, Kind::On { note, key: x.key, vel, cents, long: long as f32, past: 0.0 }));
             v.push((to, 0, Kind::Off { note, key: x.key }));
-            spans.push(Span { from, to, note, key: x.key, vel, cents });
+            // 離したあとも、最後まで鳴らすスライス
+            let last = slicer.filter(|p| p.whole).and_then(|p| p.at(x.key).map(|s| p.runs(s, x.key, long)).reduce(f64::max)).map_or(to, |s| to.max(from + (s * rate).round() as i64));
+            spans.push(Span { from, off: to, to: last, note, key: x.key, vel, cents });
         }
         for (name, p) in &n.controls {
             let make = |x: f64| -> Option<Kind> {
@@ -1619,7 +1633,7 @@ pub(crate) mod tests {
         play(&mut x, 0.1);
         assert_eq!(x.pos(), p, "止まっている間は進まない");
         // 鍵盤から
-        x.send(&id[0], Kind::On { note: 1, key: 77, vel: 1.0, cents: 0.0 });
+        x.send(&id[0], Kind::press(1, 77, 1.0));
         assert_eq!(at(&play(&mut x, 0.1)[0], 0.05), 0.77);
     }
 

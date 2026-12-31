@@ -490,8 +490,11 @@ impl Song {
             }
             Op::SetCue { cue } => self.cue = cue,
             Op::AddMedia { mut media } => {
-                // 同じファイルは 1 つだけ
-                if let Some(m) = self.media.iter().find(|m| m.path == media.path) {
+                // 同じファイルは 1 つだけ。1.1.0 までに足した動画には、映像の大きさが入っていないので、足し直したときに入れる
+                if let Some(m) = self.media.iter_mut().find(|m| m.path == media.path) {
+                    if m.video.is_none() && media.video.is_some() {
+                        Arc::make_mut(m).video = media.video;
+                    }
                     out.created.push(m.id.clone());
                     return Ok(());
                 }

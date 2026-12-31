@@ -279,7 +279,7 @@ impl<S: Float> Instrument<S> for PlugInst {
         self.list.append(&mut self.left);
         for e in events {
             let what = match e.kind {
-                Kind::On { note, key, vel, cents } => What::On { note: note as i32, key, vel, cents },
+                Kind::On { note, key, vel, cents, .. } => What::On { note: note as i32, key, vel, cents },
                 Kind::Off { note, key } => What::Off { note: note as i32, key },
                 Kind::Cc { cc, value } => What::Cc { cc, value },
                 Kind::Bend(v) => What::Bend(v),
@@ -294,7 +294,7 @@ impl<S: Float> Instrument<S> for PlugInst {
                     Kind::Cc { cc, .. } => What::Cc { cc, value: rest(cc) },
                     _ => continue,
                 },
-                Kind::Hush => continue,
+                Kind::Hush(_) => continue,
             };
             self.list.push(Happening { at: e.at, what });
         }

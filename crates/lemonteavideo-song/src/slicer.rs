@@ -231,7 +231,26 @@ impl Default for Slicer {
     }
 }
 
+/// 音符とスライスの長さを比べるときの、ゆとり（秒）。拍を秒にするときの丸めで、1 回余計にくり返したり、伸ばしたりしないように
+pub const SLACK: f64 = 0.005;
+
 impl Slicer {
+    /// スライス `s` を鍵 `key` で鳴らすときの速さ（テープのように高さを変えるものだけ、高さと一緒に変わる）
+    pub fn speed(&self, s: &Slice, key: u8) -> f64 {
+        if self.stretch == Stretch::Tape { (s.semis(key) / 12.0).exp2() } else { 1.0 }
+    }
+
+    /// 長さ `held` 秒の音符で鳴らしたとき、素材が進み続ける長さ（秒）。「音を伸ばす」では、そのあとを伸ばす
+    pub fn runs(&self, s: &Slice, key: u8, held: f64) -> f64 {
+        let once = s.secs / self.speed(s, key);
+        match self.long {
+            Long::Repeat if self.whole => ((held - SLACK) / once).ceil().max(1.0) * once,
+            Long::Repeat => held,
+            _ if self.whole => once,
+            _ => once.min(held),
+        }
+    }
+
     /// 切り分けた範囲（始まり・長さ）を、`first` から順に、鍵に 1 つずつ割り当てる（鍵が足りない分は入れない）
     pub fn spread(media: &str, parts: &[(f64, f64)], first: u8) -> Slicer {
         let slices = parts.iter().zip(first..=127).enumerate().map(|(i, ((from, secs), key))| Slice::new(i as u32 + 1, media, *from, *secs, key)).collect();

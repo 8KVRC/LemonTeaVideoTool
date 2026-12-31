@@ -338,7 +338,7 @@ impl Synth {
 
     fn event(&mut self, k: Kind) {
         match k {
-            Kind::On { note, key, vel, cents } => self.on(note, key, vel as f64, cents as f64),
+            Kind::On { note, key, vel, cents, .. } => self.on(note, key, vel as f64, cents as f64),
             Kind::Off { note, key } => self.off(note, key),
             Kind::Cc { cc, value } => {
                 self.cc[cc as usize & 127] = value as f64;
@@ -362,7 +362,7 @@ impl Synth {
                     self.v[key as usize] = value.clamp(p.lo, p.hi);
                 }
             }
-            Kind::Hush => {}
+            Kind::Hush(_) => {}
         }
     }
 
@@ -560,7 +560,7 @@ mod tests {
 
     fn play(id: &str, notes: &[(f64, f64, u8, f32)], secs: f64) -> [Vec<f64>; 2] {
         let mut s = create::<f64>(id, &BTreeMap::new(), RATE).unwrap();
-        let mut ev: Vec<(usize, Kind)> = notes.iter().enumerate().flat_map(|(i, (a, l, key, vel))| [((a * RATE) as usize, Kind::On { note: i as u32, key: *key, vel: *vel, cents: 0.0 }), (((a + l) * RATE) as usize, Kind::Off { note: i as u32, key: *key })]).collect();
+        let mut ev: Vec<(usize, Kind)> = notes.iter().enumerate().flat_map(|(i, (a, l, key, vel))| [((a * RATE) as usize, Kind::press(i as u32, *key, *vel)), (((a + l) * RATE) as usize, Kind::Off { note: i as u32, key: *key })]).collect();
         ev.sort_by_key(|e| e.0);
         let n = (secs * RATE) as usize;
         let mut o = [vec![0.0; n], vec![0.0; n]];

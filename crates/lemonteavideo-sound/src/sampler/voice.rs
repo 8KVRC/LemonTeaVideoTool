@@ -4,6 +4,7 @@ use super::tables::{PHASES, Table, pick};
 use super::{Curve, Env, FilterKind, From, Inst, Lfo, LoopMode, Mod, PAD, STEP, Sample, To, Trigger, secs};
 use crate::Float;
 use crate::event::{Event, Instrument, Kind};
+use lemonteavideo_song::slicer::SLACK;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -222,6 +223,8 @@ struct Voice {
     /// 計算の区切りまでの残りと、時間（秒）
     left: usize,
     t: f32,
+    /// 音符の長さ（秒。スライサーのものだけ。ほかは無限大）
+    long: f32,
     /// 左右の音量（今と、次の区切りまでの動き）
     gain: [f64; 2],
     slope: [f64; 2],
@@ -322,6 +325,18 @@ fn moved(mut m: Moved, mods: &[Mod], h: &Hands, vel: f32, key: u8) -> Moved {
 }
 
 impl Voice {
+    /// 音符の途中から鳴らす: 始めの `secs` 秒を飛ばす
+    fn skip(&mut self, secs: f64, rate: f64) {
+        let z = &self.inst.zones[self.zone];
+        let (ls, le) = (z.loop_start as f64, z.loop_end as f64);
+        self.t = secs as f32;
+        self.pos = (self.pos + secs * rate * self.ratio).round();
+        if self.looping && self.pos >= le {
+            (self.pos, self.wrapped) = (ls + (self.pos - ls) % (le - ls), true);
+        }
+        self.done = self.pos >= z.end as f64;
+    }
+
     /// 次の `STEP` サンプルの、音程・音量・フィルター。`first` なら、音量をすぐその値に
     fn control(&mut self, h: &Hands, rate: f64, first: bool) {
         let inst = self.inst.clone();
@@ -446,7 +461,10 @@ impl Voice {
             }
             self.pos += self.ratio;
             if self.looping {
-                if self.pos >= le as f64 {
+                if self.pos >= le as f64 && self.t as f64 > self.long as f64 - SLACK {
+                    // 音符がちょうど終わる: 頭には戻らず、このまま終わりへ
+                    self.looping = false;
+                } else if self.pos >= le as f64 {
                     let len = (le - ls) as f64;
                     self.pos = ls as f64 + (self.pos - le as f64) % len;
                     self.wrapped = true;
@@ -497,8 +515,8 @@ impl Sampler {
         (self.rng >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// `held` は、離したときの音で、押していた長さ（秒）
-    fn start(&mut self, note: u32, key: u8, vel: f32, cents: f32, held: Option<f32>) {
+    /// `held` は、離したときの音で、押していた長さ（秒）。`long`・`past` は `Kind::On` のもの
+    fn start(&mut self, note: u32, key: u8, vel: f32, cents: f32, held: Option<f32>, (long, past): (f32, f32)) {
         let release = held.is_some();
         let inst = self.inst.clone();
         if !release
@@ -524,7 +542,12 @@ impl Sampler {
                 && z.switch.is_none_or(|(a, b)| self.switch.is_some_and(|s| (a..=b).contains(&s)))
                 && z.down.is_none_or(|k| self.down[k as usize & 127])
                 && z.up.is_none_or(|k| !self.down[k as usize & 127])
-                && z.cc.iter().all(|(n, lo, hi)| (*lo..=*hi).contains(&((self.hands.cc[*n as usize & 127] * 127.0).round() as u8)));
+                && z.cc.iter().all(|(n, lo, hi)| (*lo..=*hi).contains(&((self.hands.cc[*n as usize & 127] * 127.0).round() as u8)))
+                && {
+                    // この鍵での速さで、波形のどこまで進む長さか
+                    let far = long as f64 * 2f64.powf(((key as f64 - z.root as f64) * z.track as f64 + z.tune as f64) / 1200.0);
+                    z.long.0 < far as f32 && far as f32 <= z.long.1
+                };
             if !ok || z.end <= z.start || z.sample.data.is_empty() {
                 continue;
             }
@@ -563,6 +586,11 @@ impl Sampler {
             if z.looped == LoopMode::OneShot {
                 amp.release = amp.release.max(0.0);
             }
+            let past = if z.plain { past } else { 0.0 };
+            if past > 0.0 {
+                // 途中から始めるので、頭の「プチッ」を消す
+                amp.attack = amp.attack.max(0.003);
+            }
             let mut voice = Voice {
                 zone: i as usize,
                 sample: z.sample.clone(),
@@ -581,6 +609,7 @@ impl Sampler {
                 wait: (z.wait as f64 * self.rate).round().clamp(0.0, 1e8) as usize,
                 left: STEP,
                 t: 0.0,
+                long: if z.plain { long } else { f32::INFINITY },
                 gain: [0.0; 2],
                 slope: [0.0; 2],
                 // 離したときの音をくり返すと、止めるきっかけがなくなる
@@ -595,6 +624,12 @@ impl Sampler {
                 inst: inst.clone(),
             };
             voice.control(&self.hands, self.rate, true);
+            if past > 0.0 {
+                voice.skip(past as f64, self.rate);
+                if voice.done {
+                    continue;
+                }
+            }
             if self.voices.len() >= VOICES {
                 // 一番小さい音を消して空ける
                 let k = (0..self.voices.len()).min_by(|a, b| {
@@ -630,7 +665,7 @@ impl Sampler {
     /// 離したときの音（鍵盤の戻る音など）
     fn after(&mut self, note: u32, key: u8, vel: f32, held: f32, cents: f32) {
         if self.inst.zones.iter().any(|z| z.trigger == Trigger::Release) {
-            self.start(note, key, vel, cents, Some(held));
+            self.start(note, key, vel, cents, Some(held), (f32::INFINITY, 0.0));
         }
     }
 
@@ -648,9 +683,9 @@ impl Sampler {
 
     fn event(&mut self, k: Kind) {
         match k {
-            Kind::On { note, key, vel, cents } => {
+            Kind::On { note, key, vel, cents, long, past } => {
                 self.down[key as usize & 127] = true;
-                self.start(note, key.min(127), vel.clamp(0.0, 1.0), cents, None);
+                self.start(note, key.min(127), vel.clamp(0.0, 1.0), cents, None, (long, past));
             }
             Kind::Off { note, key } => self.stop(note, key),
             Kind::Cc { cc, value } => {
@@ -670,7 +705,7 @@ impl Sampler {
             Kind::Pressure(v) => self.hands.pressure = v,
             Kind::Rest(id) => self.event(Kind::of(id, Hands::of(&self.inst).cc.get(id as usize).copied().unwrap_or(0.0))),
             Kind::Param { .. } => {}
-            Kind::Hush => self.voices.iter_mut().for_each(|v| v.amp.choke(HUSH)),
+            Kind::Hush(n) => self.voices.iter_mut().filter(|v| n.is_none_or(|n| v.note == n)).for_each(|v| v.amp.choke(HUSH)),
         }
     }
 }
@@ -772,7 +807,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn on(key: u8, vel: f32) -> Kind {
-        Kind::On { note: key as u32, key, vel, cents: 0.0 }
+        Kind::press(key as u32, key, vel)
     }
     pub(crate) fn off(key: u8) -> Kind {
         Kind::Off { note: key as u32, key }

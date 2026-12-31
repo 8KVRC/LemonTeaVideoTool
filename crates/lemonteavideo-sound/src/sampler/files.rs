@@ -53,7 +53,7 @@ impl Place {
         let guess: u64 = list.iter().filter_map(|n| Some(self.size(n)? as f64 * if n.to_ascii_lowercase().ends_with(".wav") { 1.6 } else { 3.0 })).sum::<f64>() as u64;
         let room = lemonteavideo_media::cpu::total_memory().unwrap_or(16 << 30) / 2;
         if guess > room {
-            return Err(tf!("音色が大きすぎて、メモリーに入り切りません (約 {} GB)", guess >> 30));
+            return Err(tf!("音色が大きすぎて、メモリに入り切りません (約 {} GB)", guess >> 30));
         }
         let bad: Mutex<Option<String>> = Mutex::new(None);
         let map = list
