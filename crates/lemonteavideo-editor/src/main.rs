@@ -3476,13 +3476,18 @@ impl App {
 
     /// 終了が決まった: 動いている作業を中止し、途中のファイルが片付くのを待ってから閉じる (`guard_close`)
     fn leave(&mut self, ctx: &egui::Context) {
+        self.stop_jobs();
+        self.closing = Some(Instant::now());
+        ctx.request_repaint();
+    }
+
+    /// 動いている作業を中止する（途中のファイルは、それぞれのスレッドが片付ける）
+    fn stop_jobs(&mut self) {
         self.export.cancel();
         self.proxies.cancel();
         self.package.cancel();
         self.html.cancel();
         self.transcript.cancel_all();
-        self.closing = Some(Instant::now());
-        ctx.request_repaint();
     }
 
     /// ほかのモーダル (「ようこそ」・変換中など) の後ろに隠れないように、これもモーダルで、最後に出す
@@ -12301,6 +12306,13 @@ impl eframe::App for App {
         if self.autotest.is_none() && !self.allow_close && self.closing.is_none() {
             self.autosaver.arm_session_end(self.doc.as_ref());
             session_end::write_now();
+            // 動いている作業を中止して、書き出しの途中のファイルが片付くのを待つ
+            self.stop_jobs();
+            let t = Instant::now();
+            while self.export.busy() && t.elapsed() < lemonteavideo_ui::close_guard::WAIT {
+                self.export.poll();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
 

@@ -136,10 +136,10 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | ペン (筆圧) | × | × | マウスと同じ描き方はできる。今使っている winit 0.30 は、Linux (X11) と macOS では筆圧を渡さない (`Touch::force` がいつも空)。winit の側が先に要る。受ける側は ARCHITECTURE.md の「ペン」。`editor/src/draw/pen.rs` は Windows の合図を消すだけで、ほかの OS では要らない |
 | フォルダを開く・ファイルの場所を開く・ごみ箱へ移す | △ | △ | `ui/src/os_shell.rs`。書いてあるが、実機では確かめていない (`xdg-open`・`gio trash` / `open`・Finder) |
 | 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く |
-| スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit`、macOS は `caffeinate` |
+| スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit` (GNOME では `gnome-session-inhibit` も)、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
 | ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |
-| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換と高速編集は、作業を中止して、途中のファイルを片付けてから終わる。動画編集の書き出しの途中では、仮の名前 (`~` で始まる) のファイルが残る。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
+| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換・高速編集・動画編集の書き出しは、中止して、途中のファイルを片付けてから終わる。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
 | 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
 | 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
