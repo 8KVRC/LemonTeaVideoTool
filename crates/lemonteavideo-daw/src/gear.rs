@@ -461,9 +461,14 @@ impl Gear {
         });
     }
 
+    /// 「一覧を更新」: ASIO のドライバーの一覧も（別のプログラムに聞くので、押したときだけ）
+    pub fn reload(&mut self, ctx: &egui::Context) {
+        lemonteavideo_media::asio::refresh();
+        self.refresh(ctx);
+    }
+
     /// デバイスの一覧を取り直す
     pub fn refresh(&mut self, ctx: &egui::Context) {
-        lemonteavideo_media::asio::refresh();
         self.found(input::list_devices(), input::default_device_name().unwrap_or_default());
         self.outputs = speaker::devices();
         self.default_output = output::default_device_name().unwrap_or_default();

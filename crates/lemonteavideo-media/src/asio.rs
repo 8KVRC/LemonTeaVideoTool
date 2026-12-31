@@ -9,7 +9,7 @@
 //!
 //! ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 
-use crate::ffmpeg_exe::{read_setting, write_setting};
+use crate::ffmpeg_exe::{edit_setting, read_setting};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -203,9 +203,11 @@ impl Choice {
     }
 
     pub fn save(self, key: &str) {
-        let mut all = read_setting(Self::KEY).filter(Value::is_object).unwrap_or_else(|| json!({}));
-        all[key] = self.to_json();
-        write_setting(Self::KEY, all);
+        edit_setting(Self::KEY, |all| {
+            let mut all = all.filter(Value::is_object).unwrap_or_else(|| json!({}));
+            all[key] = self.to_json();
+            Some(all)
+        });
         forgive(key);
     }
 }
@@ -221,6 +223,8 @@ pub struct Facts {
     pub sizes: (i64, i64, i64, i64),
     /// 受け付けるサンプリングレート（鳴らしている間に知ったものには、ない）
     pub rates: Vec<u32>,
+    /// そのときのサンプリングレート（分からなければ 0）
+    pub rate: u32,
 }
 
 impl Facts {
@@ -236,10 +240,20 @@ impl Facts {
                     self.sizes = (a, b, c, d);
                 }
             }
+            "rate" => self.rate = rest.parse().unwrap_or(0),
             "rates" => self.rates = rest.split(' ').filter_map(|n| n.parse().ok()).collect(),
             _ => return false,
         }
         true
+    }
+
+    fn of(lines: &[String]) -> Facts {
+        let mut f = Facts::default();
+        for l in lines {
+            let (word, rest) = l.split_once(' ').unwrap_or((l, ""));
+            f.read(word, rest);
+        }
+        f
     }
 
     /// 選べるバッファの大きさ（選べないドライバーなら空）
@@ -270,6 +284,19 @@ fn know(key: &str, f: Option<Result<Facts, String>>) {
     all.push((key.to_string(), f));
 }
 
+/// 調べて、だめだったことを忘れる（次の `facts` で、もう一度調べる）
+pub fn ask_again(key: &str) {
+    lock(&FACTS).retain(|x| x.0 != key || !matches!(x.1, Some(Err(_))));
+}
+
+/// ドライバーの設定画面で、バッファの大きさを変えた: 次からも、ドライバーのものを使う
+fn follow(key: &str) {
+    let c = Choice::load(key);
+    if c.buffer != 0 {
+        Choice { buffer: 0, ..c }.save(key);
+    }
+}
+
 /// ドライバーのこと。まだ分かっていなければ、裏で調べて None（分かったら `done`）。できなければ、そのわけ
 pub fn facts(key: &str, done: impl FnOnce() + Send + 'static) -> Option<Result<Facts, String>> {
     // 鳴らしている間は、そのプログラムの言ったこと（調べるために、もう 1 つ起動しない）
@@ -283,16 +310,7 @@ pub fn facts(key: &str, done: impl FnOnce() + Send + 'static) -> Option<Result<F
     let key = key.to_string();
     std::thread::spawn(move || {
         let r = allowed(&key).map_or_else(|e| Some(Err(e)), |_| side(&key, false));
-        let r = r.map(|r| {
-            r.map(|lines| {
-                let mut f = Facts::default();
-                for l in &lines {
-                    let (word, rest) = l.split_once(' ').unwrap_or((l, ""));
-                    f.read(word, rest);
-                }
-                f
-            })
-        });
+        let r = r.map(|r| r.map(|lines| Facts::of(&lines)));
         // 調べている間に鳴らし始めていれば、そちらで分かったものを残す。鳴らすために途中でやめたなら、分からないままにして、次に聞かれたときに
         let known = lock(&FACTS).iter().any(|x| x.0 == key && x.1.is_some());
         match r {
@@ -764,6 +782,7 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
                 // （本当の速さは、作り直すたびに測り直す）
                 s.speed.store(0, Relaxed);
                 s.rate.store(o.rate, Release);
+                facts.rate = o.rate;
                 *lock(&s.facts) = facts.clone();
                 know(key, Some(Ok(facts.clone())));
                 if now == Opened::default() && o.rate > 0 && o.channels > 0 {
@@ -778,15 +797,10 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
             "latency" => s.latency.store(rest.parse().unwrap_or(0), Relaxed),
             "gaps" => s.gaps.store(rest.parse().unwrap_or(0), Relaxed),
             "speed" => s.speed.store(rest.parse().unwrap_or(0), Relaxed),
-            // ドライバーの設定画面で、バッファの大きさを変えた: 次からも、ドライバーのものを使う（音を待たせないように、裏で書く）
+            // （音を待たせないように、裏で書く）
             "follow" => {
                 let key = key.to_string();
-                std::thread::spawn(move || {
-                    let c = Choice::load(&key);
-                    if c.buffer != 0 {
-                        Choice { buffer: 0, ..c }.save(&key);
-                    }
-                });
+                std::thread::spawn(move || follow(&key));
             }
             "nopanel" => *lock(&PANEL) = Some((key.to_string(), explain("nopanel"))),
             // （ドライバーの片付けに時間がかかることがあるので、終わるのは待たない）
@@ -859,11 +873,28 @@ pub fn panel(key: &str, done: impl FnOnce() + Send + 'static) {
         match live {
             Some(s) => s.send(b"panel\n"),
             None => {
+                let before = lock(&FACTS).iter().find(|x| x.0 == key).and_then(|x| x.1.clone()?.ok());
                 if let Some(Err(e)) = allowed(&key).map_or_else(|e| Some(Err(e)), |_| side(&key, true)) {
                     *lock(&PANEL) = Some((key.clone(), e));
                 }
-                // 変えたかもしれないので、調べ直す
-                lock(&FACTS).retain(|x| x.0 != key);
+                let forget = || lock(&FACTS).retain(|x| x.0 != key);
+                // 変えたかもしれないので、調べ直す。本体で大きさを選んでいれば、ここで調べて、変えたものに従う（レートも変わったときは、そのせいかもしれないので、従わない）
+                match before.filter(|_| Choice::load(&key).buffer != 0) {
+                    Some(b) => {
+                        know(&key, None);
+                        match side(&key, false) {
+                            Some(r) => {
+                                let r = r.map(|l| Facts::of(&l));
+                                if r.as_ref().is_ok_and(|f| f.rate == b.rate && f.sizes.2 != b.sizes.2) {
+                                    follow(&key);
+                                }
+                                know(&key, Some(r));
+                            }
+                            None => forget(),
+                        }
+                    }
+                    None => forget(),
+                }
             }
         }
         done();
@@ -913,11 +944,11 @@ mod tests {
     #[test]
     fn facts_are_read() {
         let mut f = Facts::default();
-        for l in ["driver Some Driver", "outputs 2", "output 0 Analog Out 1", "output 1 ", "buffers 64 2048 256 -1", "rates 44100 48000"] {
+        for l in ["driver Some Driver", "outputs 2", "output 0 Analog Out 1", "output 1 ", "buffers 64 2048 256 -1", "rates 44100 48000", "rate 44100"] {
             let (w, r) = l.split_once(' ').unwrap();
             assert!(f.read(w, r), "{l}");
         }
-        assert_eq!(f, Facts { outputs: vec!["Analog Out 1".into(), "".into()], sizes: (64, 2048, 256, -1), rates: vec![44100, 48000] });
+        assert_eq!(f, Facts { outputs: vec!["Analog Out 1".into(), "".into()], sizes: (64, 2048, 256, -1), rates: vec![44100, 48000], rate: 44100 });
         assert!(!f.read("something", "new"));
     }
 

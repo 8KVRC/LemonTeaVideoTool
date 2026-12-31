@@ -190,8 +190,8 @@ fn load(o: &Options, window: HWND) -> Result<Driver, Trouble> {
 }
 
 impl Running {
-    /// `ahead` は、今もらっておく分 (はじめは 0)。`had` は、前に開いたときに勧められた、バッファの大きさ
-    fn open(o: &mut Options, window: HWND, ahead: u32, had: Option<i32>) -> Result<Running, Trouble> {
+    /// `ahead` は、今もらっておく分 (はじめは 0)。`had` は、前に開いたときのレートと、勧められたバッファの大きさ
+    fn open(o: &mut Options, window: HWND, ahead: u32, had: Option<(u32, i32)>) -> Result<Running, Trouble> {
         let driver = load(o, window)?;
         let all = driver.outputs()?;
         let channels = o.channels.min(all);
@@ -199,7 +199,8 @@ impl Running {
         let rate = driver.rate().ok_or_else(|| Trouble("rate", String::new()))?;
         let sizes = driver.buffer_sizes()?;
         // 勧める大きさが変わった: 使っている人が、ドライバーの設定画面で変えた。本体で選んだ大きさより、あとから選んだものなので、そちらを使う
-        if o.buffer != 0 && had.is_some_and(|n| n != sizes.2) {
+        // (レートが変わると、勧める大きさも変わるドライバーがあるので、同じレートのときだけ)
+        if o.buffer != 0 && had.is_some_and(|(r, n)| r == rate && n != sizes.2) {
             o.buffer = 0;
             say("follow");
         }
@@ -237,7 +238,7 @@ impl Running {
 
     /// 作り直す。サンプリングレートか出力の数、使うビット数が変わったら、本体に開き直してもらう
     fn again(self, o: &mut Options, window: HWND) -> Result<Running, Trouble> {
-        let (rate, channels, ahead, had, bits) = (self.rate, self.channels, self.ahead, self.preferred, (self.format.bits, self.format.float));
+        let (rate, channels, ahead, had, bits) = (self.rate, self.channels, self.ahead, (self.rate, self.preferred), (self.format.bits, self.format.float));
         drop(self);
         let mut r = Running::open(o, window, ahead, Some(had))?;
         // (録音の伴奏は、ビット数が変わっただけなら、止めずに続ける)
@@ -413,6 +414,9 @@ fn info(o: &Options, window: HWND) -> Result<(), Trouble> {
             say(facts(&d)?);
             let rates: Vec<String> = [32000, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000].into_iter().filter(|r| d.can_rate(*r)).map(|r| r.to_string()).collect();
             say(format!("rates {}", rates.join(" ")));
+            if let Some(r) = d.rate() {
+                say(format!("rate {r}"));
+            }
             Ok(())
         })?;
     }

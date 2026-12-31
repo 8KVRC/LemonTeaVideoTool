@@ -521,7 +521,7 @@ fn lists_and_describes() {
     assert_eq!((v[0].as_str(), v.last().unwrap().as_str()), ("lemonteavideo-for-asio 1", "end"));
     assert!(v[1..v.len() - 1].iter().all(|l| l.starts_with("driver ") && l.contains('\t')), "{v:?}");
     let v = say(&["info", "--driver", "fake:outs=3;pref=480;min=48;max=4800;step=48"]);
-    assert_eq!(v[1..], ["driver Fake Driver", "outputs 3", "output 0 Out 1", "output 1 Out 2", "output 2 Out 3", "buffers 48 4800 480 48", "rates 44100 48000 96000", "end"]);
+    assert_eq!(v[1..], ["driver Fake Driver", "outputs 3", "output 0 Out 1", "output 1 Out 2", "output 2 Out 3", "buffers 48 4800 480 48", "rates 44100 48000 96000", "rate 48000", "end"]);
     let v = say(&["--help"]).join("\n");
     assert!(v.contains("General Public License") && v.contains("registered trademark of Steinberg Media Technologies GmbH"));
 }

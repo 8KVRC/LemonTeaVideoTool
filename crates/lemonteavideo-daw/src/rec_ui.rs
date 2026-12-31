@@ -325,7 +325,7 @@ impl RecApp {
             }
         }
         if changed.again {
-            self.gear.refresh(&ctx);
+            self.gear.reload(&ctx);
         } else if changed.device {
             self.gear.look(&ctx);
         }

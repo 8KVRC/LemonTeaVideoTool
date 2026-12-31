@@ -56,7 +56,7 @@ lemonteavideo-for-asio play  --driver <名前> [--rate 48000,44100] [--buffer 25
 |---|---|
 | `lemonteavideo-for-asio 1` | いつも最初。数字は、この決まりの版 |
 | `driver <名前>⇥<画面に出す名前>` | `list`: 登録されたドライバー |
-| `driver <名前>`・`outputs <数>`・`output <番号> <名前>`・`buffers <最小> <最大> <勧めるもの> <刻み>`・`rates <レート> ...` | ドライバーのこと (`info` と `play`。`rates` は `info` だけ)。刻みの -1 は、最小の 2 倍ごと。ほかは、刻みの倍数 |
+| `driver <名前>`・`outputs <数>`・`output <番号> <名前>`・`buffers <最小> <最大> <勧めるもの> <刻み>`・`rates <レート> ...`・`rate <今のレート>` | ドライバーのこと (`info` と `play`。`rates` と `rate` は `info` だけ)。刻みの -1 は、最小の 2 倍ごと。ほかは、刻みの倍数 |
 | `open rate= channels= first= buffer= bits= bytes= float= latency=` | `play`: 開いた形式。`latency` は、アプリが音を作ってから聞こえるまで (フレーム)。作り直すと、もう一度出る |
 | `started` | 鳴り始めた |
 | `need <フレーム>` | この分の音を作って送ってほしい |

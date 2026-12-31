@@ -1708,7 +1708,8 @@ impl Doc {
         }
         let n = if since.is_some_and(|s| s > 60.0) { 0 } else { n };
         self.audio_retry = (n + 1, Some(Instant::now()));
-        if n < 3 {
+        // （ASIO は、何度も止まれば、開く方 (`asio::Stream::open`) が断って、共有モードに替わる。設定画面でレートやビット数を何度か変えただけで、音なしにしない）
+        if n < 3 || self.audio.as_ref().is_some_and(|a| a.mode == lemonteavideo_playback::output::OutputMode::Asio) {
             self.reopen_audio(&lemonteavideo_playback::output::OutputSettings::load());
         } else {
             let pos = self.position();

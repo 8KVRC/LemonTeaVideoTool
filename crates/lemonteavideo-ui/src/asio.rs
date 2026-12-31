@@ -57,8 +57,18 @@ pub fn settings(ui: &mut egui::Ui, device: &str, width: f32) -> Option<Change> {
     }
     if !key.is_empty() {
         let ctx = ui.ctx().clone();
+        // 前のフレームでも、このドライバーを出していたか、使えると分かっていたか（番号は本体の窓のもの。別の窓の番号は、開き直すと 0 に戻る）
+        let (id, n) = (egui::Id::unique("asio-shown"), ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
+        let last = ctx.data(|d| d.get_temp::<(String, u64, bool)>(id)).filter(|(k, at, _)| *k == key && at + 1 >= n);
+        if last.is_none() {
+            // 画面を開いた: 前にだめだったものは、調べ直す
+            asio::ask_again(&key);
+        }
         let wake = ctx.clone();
-        match asio::facts(&key, move || wake.request_repaint()) {
+        let facts = asio::facts(&key, move || wake.request_repaint());
+        let ok = matches!(facts, Some(Ok(_)));
+        ctx.data_mut(|d| d.insert_temp(id, (key.clone(), n, ok)));
+        match facts {
             None => _ = ui.label(RichText::new(tr!("ドライバーを調べています...")).small().weak()),
             Some(Err(e)) => {
                 ui.add(egui::Label::new(RichText::new(e).small().color(warn)).wrap());
@@ -68,10 +78,7 @@ pub fn settings(ui: &mut egui::Ui, device: &str, width: f32) -> Option<Change> {
             }
             Some(Ok(f)) => {
                 // このドライバーで鳴らしていない（電源があとから入った・ほかのアプリが離したなど）: 画面を開いたときと、調べ直して分かったときに、もう一度開いてもらう
-                let (id, n) = (egui::Id::unique("asio-ready"), ctx.cumulative_frame_nr());
-                let seen = ctx.data(|d| d.get_temp::<(String, u64)>(id)).is_some_and(|(k, at)| k == key && at + 1 >= n);
-                ctx.data_mut(|d| d.insert_temp(id, (key.clone(), n)));
-                if !seen && asio::now(&key).is_none() {
+                if !last.is_some_and(|l| l.2) && asio::now(&key).is_none() {
                     change = change.or(Some(Change::Values));
                 }
                 let old = Choice::load(&key);
