@@ -863,7 +863,8 @@ impl<S: Float> Core<S> {
         self.levels.clear();
         for (i, level) in &order {
             let t = &song.tracks[*i];
-            let (mut n, mut fresh) = match old.remove(&t.id) {
+            // （別の曲の、同じ番号の違う種類のトラックを、使い回さない。前の曲の音符や歌が鳴る）
+            let (mut n, mut fresh) = match old.remove(&t.id).filter(|n| n.track.kind == t.kind) {
                 Some(n) => (n, false),
                 None => (Node::new(t), true),
             };
@@ -1212,6 +1213,11 @@ impl Engine {
 
     pub fn set_song<P: Parts<f32> + Parts<f64>>(&mut self, song: &Arc<Song>, parts: &P) {
         each!(self, e => e.set_song(song, parts))
+    }
+
+    /// 別の曲を開く前に: 前の曲のトラックの音源・残った音・手で動かした値を、全部捨てる（すぐあとに `set_song` をする）
+    pub fn forget(&mut self) {
+        each!(self, e => e.nodes.clear())
     }
 
     pub fn rate(&self) -> f64 {
@@ -1708,6 +1714,29 @@ pub(crate) mod tests {
         assert!((at(&play(&mut x, 0.1)[0], 0.05) - 0.4).abs() < 1e-9);
         x.send(&id[0], Kind::Off { note: a, key: 40 });
         assert_eq!(at(&play(&mut x, 0.1)[0], 0.05), 0.0);
+    }
+
+    /// 別の曲の、同じ番号の違う種類のトラックに、前の曲の音符は残らない
+    #[test]
+    fn another_song_does_not_keep_old_notes() {
+        let (e, id) = song(vec![track("0", &[(0.0, 4.0, 30)])]);
+        let mut x = engine(&e);
+        assert!((at(&play(&mut x, 0.2)[0], 0.1) - 0.3).abs() < 1e-9);
+        let mut other = Song::clone(e.song());
+        let t = Arc::make_mut(&mut other.tracks[0]);
+        (t.kind, t.clips) = (TrackKind::Bus, vec![]);
+        assert_eq!(t.id, id[0]);
+        x.set_song(&Arc::new(other), &Test);
+        assert_eq!(at(&play(&mut x, 0.2)[0], 0.1), 0.0);
+        // 手で動かした値も、別の曲を開けば残らない
+        x.set_song(e.song(), &Test);
+        x.play(false);
+        x.send(&id[0], Kind::Bend(1.0));
+        play(&mut x, 0.05);
+        x.forget();
+        x.set_song(e.song(), &Test);
+        x.send(&id[0], Kind::press(HAND + 1, 30, 1.0));
+        assert!((at(&play(&mut x, 0.2)[0], 0.1) - 0.3).abs() < 1e-9);
     }
 
     /// 止まっている間に位置だけを移しても、手で鳴らしている音は続く。オートメーションの値は、移った先のもの

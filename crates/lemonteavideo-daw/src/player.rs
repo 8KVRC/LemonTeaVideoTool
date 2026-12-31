@@ -342,7 +342,8 @@ impl Timer for SongClock {
 
 enum Cmd {
     Bank(Bank),
-    Song(Arc<Song>),
+    /// 曲と、別の曲を開いたのか
+    Song(Arc<Song>, bool),
     Link(Arc<Link>),
     Play(bool, Option<i64>),
     Roll(Roll),
@@ -393,6 +394,8 @@ pub struct Info {
 
 pub struct Player {
     tx: Sender<Cmd>,
+    /// 次の `set_song` は、別の曲
+    fresh: bool,
     shared: Arc<Shared>,
     link: Arc<Link>,
     output: Option<Output>,
@@ -431,7 +434,7 @@ impl Player {
         std::thread::Builder::new().name("sound-engine".into()).spawn(move || work(rx, s, b, l, first, ahead)).expect("thread");
         let guard = bank.guard();
         let second = Second::new(if mute { Default::default() } else { second::Set::load() }, link.clone());
-        let mut p = Player { tx, shared, link, output: None, timed: None, timed_name: String::new(), silent: None, bank, _guard: guard, gm, volume, ahead, song: song.clone(), mute, settings: OutputSettings::load(), shut: false, looked: Instant::now(), second, window: 0 };
+        let mut p = Player { tx, fresh: false, shared, link, output: None, timed: None, timed_name: String::new(), silent: None, bank, _guard: guard, gm, volume, ahead, song: song.clone(), mute, settings: OutputSettings::load(), shut: false, looked: Instant::now(), second, window: 0 };
         p.open();
         p
     }
@@ -593,6 +596,12 @@ impl Player {
     }
 
     /// 曲を渡す（変わるたびに）
+    /// 別の曲を開く（前の曲の音源や、手で動かした値を引き継がない）
+    pub fn open_song(&mut self, song: &Arc<Song>) {
+        self.fresh = true;
+        self.set_song(song);
+    }
+
     pub fn set_song(&mut self, song: &Arc<Song>) {
         let (a, b) = (&self.song.settings, &song.settings);
         let other = a.sample_rate != b.sample_rate || a.audio_processing != b.audio_processing;
@@ -607,7 +616,7 @@ impl Player {
         if let Some(r) = self.bank.rack() {
             r.set_main(self.window);
         }
-        self.tx.send(Cmd::Song(song.clone())).ok();
+        self.tx.send(Cmd::Song(song.clone(), std::mem::take(&mut self.fresh))).ok();
         if rate && self.settings.mode.follows_rate() {
             self.open();
         }
@@ -620,7 +629,7 @@ impl Player {
     pub fn set_gm(&mut self, gm: Option<PathBuf>) {
         self.gm = gm.clone();
         self.bank.set_gm(gm);
-        self.tx.send(Cmd::Song(self.song.clone())).ok();
+        self.tx.send(Cmd::Song(self.song.clone(), false)).ok();
     }
 
     /// `from` は、始める所（サンプル。None なら今の所から）
@@ -886,7 +895,10 @@ impl Maker {
                 self.bank = b;
                 self.relink();
             }
-            Cmd::Song(s) => {
+            Cmd::Song(s, fresh) => {
+                if fresh {
+                    self.engine.forget();
+                }
                 self.song = s;
                 self.refresh();
             }

@@ -485,7 +485,7 @@ impl Cx {
         self.player.hold(None);
         self.player.listen(None);
         self.player.play(false, Some(0));
-        self.player.set_song(doc.song());
+        self.player.open_song(doc.song());
         let snaps = (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film);
         self.view = View::default();
         (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film) = snaps;
