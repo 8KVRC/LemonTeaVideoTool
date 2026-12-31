@@ -6801,6 +6801,7 @@
   "MIDI キーボードで弾いたものを、ここに録ります": "What you play on the MIDI keyboard is recorded here",
   "長いほど途切れにくく、短いほど、弾いてから聞こえるまでが早くなります。MIDI キーボードで弾いている間は、自動で短くします": "Longer is less likely to break up. Shorter means you hear what you play sooner. It is shortened automatically while you play a MIDI keyboard",
   "使うときは、{first} がアングル 1、その右隣がアングル 2、のように決まります。環境設定の「MIDI キーボード」で、いつでも変えられます": "If you use it, {first} becomes angle 1, the key to its right angle 2, and so on. You can change this anytime in \"MIDI keyboard\" in Preferences",
-  "使わない鍵や、ボタンに割り当てられます。ボタンは、押している間だけオンになる設定にしておきます": "You can assign these to unused keys or buttons. Set buttons on the device to be on only while pressed",
-  "テンポが変わったので、録るのを止めました": "The tempo changed, so recording was stopped"
+  "使わない鍵や、ボタンに割り当てられます。ボタンは、機器の側で、押している間だけオンになる設定にしておいてください": "You can assign these to unused keys or buttons. Set buttons on the device to be on only while pressed",
+  "テンポが変わったので、録るのを止めました": "The tempo changed, so recording was stopped",
+  "再生が終わったところなので、切り替えていません": "Playback has just ended, so the angle was not switched"
 }

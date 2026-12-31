@@ -2398,7 +2398,9 @@ impl App {
         // （起動画面では、機器を開かない。このあと開く音声編集などのもの。環境設定を開いている間は、押して決められるように）
         if self.launcher {
             if self.show_prefs {
-                self.midi.tick(ctx, false, false);
+                self.midi.tick(ctx, false, false, true);
+            } else {
+                self.midi.release();
             }
             return;
         }
@@ -2407,9 +2409,10 @@ impl App {
         }
         let free = !dialog_win::in_use(ctx) && !self.draw.is_open() && !self.asking(ctx);
         let playing = self.doc.as_ref().is_some_and(|d| d.playing);
-        for (t, ago) in self.midi.tick(ctx, free, playing) {
+        for (t, at) in self.midi.tick(ctx, free, playing, self.show_prefs) {
             let Some(doc) = self.doc.as_mut() else { continue };
-            if let Some(m) = self.midi.play(doc, t, ago) {
+            // （押してからの時間は、1 つずつ数える。前のものの編集にかかった分も入るように）
+            if let Some(m) = self.midi.play(doc, t, midi_ui::ago(at)) {
                 self.message = m;
             }
         }
@@ -12454,6 +12457,7 @@ impl eframe::App for App {
             lemonteavideo_ui::credits::window(ctx, &mut self.show_credits);
             self.autosave_dialogs(ctx);
             // 読み込まなかったときの案内から開く
+            self.midi_keys(ctx);
             self.prefs_window(ctx);
             if let Some(at) = self.autotest.as_mut() {
                 at.frames += 1;

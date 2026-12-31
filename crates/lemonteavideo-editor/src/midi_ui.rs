@@ -267,11 +267,16 @@ impl MidiUi {
         self.map.keys().take(count).map(|t| if self.map.act(t).is_none() { t.label() } else { String::new() }).collect()
     }
 
-    /// 毎フレーム: 押されたものと、押してからの秒数を受け取る。環境設定で鍵を決めるのを待っていれば、それに使う。
-    /// `free` は、操作してよいとき（確認の画面などが出ていない）
-    pub fn tick(&mut self, ctx: &egui::Context, free: bool, playing: bool) -> Vec<(Trigger, f64)> {
+    /// 毎フレーム: 押されたものと、届いた時刻を受け取る。環境設定で鍵を決めるのを待っていれば、それに使う。
+    /// `free` は、操作してよいとき（確認の画面などが出ていない）、`setup` は、環境設定を開いているとき
+    pub fn tick(&mut self, ctx: &egui::Context, free: bool, playing: bool, setup: bool) -> Vec<(Trigger, i64)> {
         if !self.test {
-            self.open(ctx);
+            // 使わないと決めた人の機器は、開いておかない（音声編集や、ほかのアプリが使えるように）
+            if setup || self.map.angles || !self.map.acts.is_empty() {
+                self.open(ctx);
+            } else {
+                (self.hub, self.sign) = (None, None);
+            }
         }
         let list = std::mem::take(&mut *self.seen.lock().unwrap());
         if list.is_empty() {
@@ -279,7 +284,7 @@ impl MidiUi {
         }
         let now = ticks();
         let old = OLD[!playing as usize];
-        let list: Vec<(Trigger, f64)> = list.into_iter().map(|(t, at)| (t, ((now - at) as f64 / 1e7).max(0.0))).filter(|l| l.1 < old).collect();
+        let list: Vec<(Trigger, i64)> = list.into_iter().filter(|l| ago(l.1) < old).collect();
         self.last = list.last().map(|l| l.0).or(self.last);
         if let (Some(l), Some((t, _))) = (self.learn, list.first()) {
             self.learn = None;
@@ -451,6 +456,16 @@ impl MidiUi {
     pub fn close(&mut self) {
         self.learn = None;
     }
+
+    /// 機器を離す（起動画面に戻ったとき。このあと開くアプリのもの）
+    pub fn release(&mut self) {
+        (self.hub, self.sign, self.learn) = (None, None, None);
+    }
+}
+
+/// `at` に届いてからの秒数
+pub fn ago(at: i64) -> f64 {
+    ((ticks() - at) as f64 / 1e7).max(0.0)
 }
 
 /// 操作 `a` をする
@@ -563,15 +578,15 @@ mod tests {
         let press = |m: &MidiUi, t, ago: f64| m.seen.lock().unwrap().push((t, ticks() - (ago * 1e7) as i64));
         press(&m, key(40), 1.0);
         press(&m, key(41), 0.1);
-        let v = m.tick(&ctx, true, false);
-        assert!(v.len() == 1 && v[0].0 == key(41) && (v[0].1 - 0.1).abs() < 0.05, "{v:?}");
+        let v = m.tick(&ctx, true, false, false);
+        assert!(v.len() == 1 && v[0].0 == key(41) && (ago(v[0].1) - 0.1).abs() < 0.05, "{v:?}");
         press(&m, key(40), 1.0);
-        assert_eq!(m.tick(&ctx, true, true).len(), 1);
+        assert_eq!(m.tick(&ctx, true, true, false).len(), 1);
         press(&m, key(40), 0.0);
-        assert!(m.tick(&ctx, false, false).is_empty() && m.last == Some(key(40)));
+        assert!(m.tick(&ctx, false, false, false).is_empty() && m.last == Some(key(40)));
         m.learn = Some(Learn::Act(Act::Undo));
         press(&m, Trigger::Cc(9), 0.0);
-        assert!(m.tick(&ctx, false, false).is_empty() && m.learn.is_none());
+        assert!(m.tick(&ctx, false, false, true).is_empty() && m.learn.is_none());
         assert_eq!(m.map.act(Trigger::Cc(9)), Some(Act::Undo));
     }
 
