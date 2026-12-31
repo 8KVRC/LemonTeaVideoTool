@@ -606,7 +606,8 @@ impl Player {
 
     /// 素材の範囲（秒）を、そのまま聞く（自分にだけ聞こえる）。None で止める
     pub fn listen(&self, h: Option<(Arc<Pcm>, f64, f64)>) {
-        *self.shared.heard.lock().unwrap() = None;
+        // 音を作る側が受け取るまでの間も、頭で待っていることにする（すぐにもう一度押しても、止められるように）
+        *self.shared.heard.lock().unwrap() = h.as_ref().map(|(_, a, b)| (u64::MAX, *a, *b));
         self.tx.send(Cmd::Listen(h)).ok();
     }
 
@@ -830,7 +831,11 @@ impl Maker {
             }
             Cmd::Listen(h) => {
                 self.heard.iter_mut().for_each(|h| h.off = true);
-                let Some((pcm, a, b)) = h else { return };
+                let Some((pcm, a, b)) = h else {
+                    // 鳴らし始めるのと入れ違いになっても、鳴っていることにしない
+                    *self.shared.heard.lock().unwrap() = None;
+                    return;
+                };
                 let at = |s: f64| (s * pcm.rate as f64).round() as i64;
                 let h = Heard { at: at(a), to: at(b), pcm, level: 0.0, off: false };
                 if !self.engine.playing() && self.quiet > 0.2 {
@@ -1090,7 +1095,9 @@ mod tests {
         assert!(out[4800 + 1400..].iter().all(|v| v.abs() < 1e-3) && m.heard.is_empty());
         m.command(Cmd::Listen(Some((pcm, 0.3, 0.5))));
         m.make();
+        assert!(shared.heard.lock().unwrap().is_some());
         m.command(Cmd::Listen(None));
+        assert!(shared.heard.lock().unwrap().is_none());
         (0..6).for_each(|_| m.make());
         assert!(m.heard.is_empty());
     }

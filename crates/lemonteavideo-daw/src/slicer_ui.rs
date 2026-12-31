@@ -1094,7 +1094,7 @@ impl Look {
                     }
                     done(cx, &r);
                     if s.keys[0] != s.keys[1] {
-                        ui.label("〜");
+                        ui.label(tr!("〜"));
                         let r = ui.add(key_drag(&mut b));
                         if r.changed() {
                             all(cx, "key-to", &|s| s.keys[1] = b.max(s.keys[0]));
