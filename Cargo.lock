@@ -2495,6 +2495,7 @@ dependencies = [
 name = "lemonteavideo-media"
 version = "1.1.1"
 dependencies = [
+ "alsa",
  "ffmpeg-next",
  "lemonteavideo-core",
  "lemonteavideo-i18n",

@@ -24,6 +24,7 @@ pub mod icons;
 pub mod labels;
 pub mod lang;
 pub mod look;
+pub mod midi;
 pub mod os_pointer;
 pub mod os_shell;
 pub mod outputs;

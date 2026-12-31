@@ -61,6 +61,7 @@ GitHub の環境には、画面・音の機器・GPU がない (か、代わり�
 
 - 5 つのアプリが開くか。文字の大きさ・窓の大きさ・拡大率 (150 % など) が合っているか
 - 動画を読み込んで再生できるか。**音が鳴るか**。10 分ほど再生して、映像と音がずれないか
+- (MIDI キーボードがあれば) つないで、音声編集で楽器のトラックを選んで弾くと鳴るか。抜いて、つなぎ直しても鳴るか。弾いてから聞こえるまでが遅くないか
 - 書き出しとプロキシの作成ができるか (CPU と、あれば GPU のエンコーダー)
 - 日本語入力 (IME) で、文字のクリップやファイルの名前を打てるか
 - ファイルを選ぶ窓・ファイルのドラッグ & ドロップ
@@ -81,7 +82,7 @@ GitHub の環境には、画面・音の機器・GPU がない (か、代わり�
    `lemonteavideo_media::formats::AacEncoder` と `lemonteavideo_sound::export::aac_encoders`。macOS の FFmpeg なら `aac_at` で使える
 6. **配る FFmpeg は LGPL のもの。** Homebrew の ffmpeg-full は GPL なので、開発だけに使う
 7. **画面の文は日本語が元で、4 つの言語の訳を付ける。** 書き方は ARCHITECTURE.md の「画面の言語」。訳が足りないと試験が落ちます
-8. OS の機能を呼ぶための部品は、Windows は `windows-sys`・`windows`、Linux と macOS は `libc` を使っています。ほかの部品を足すときは、
+8. OS の機能を呼ぶための部品は、Windows は `windows-sys`・`windows`、Linux と macOS は `libc` を使っています (Linux の MIDI は `alsa`)。ほかの部品を足すときは、
    使う OS だけの依存にし (`[target.'cfg(…)'.dependencies]`)、`crates/lemonteavideo-ui/src/credits.rs` の一覧にも足す
 
 ## もうある部品
@@ -92,7 +93,8 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 |---|---|
 | 設定・作業用のデータの場所、同梱のフォントの場所 | `lemonteavideo_core::dirs` |
 | ビデオ・ミュージック・ドキュメントの場所、ドライブの空き | `lemonteavideo_media::folders` |
-| 今の日時 (現地の時刻)、世界標準時との差 | `lemonteavideo_media::clock` |
+| 今の日時 (現地の時刻)、世界標準時との差、音と MIDI の位置を突き合わせる時計 (`ticks`) | `lemonteavideo_media::clock` |
+| つながっている MIDI の機器と、その入力 | `lemonteavideo_media::midi` |
 | ffmpeg の実行ファイル (名前・探し方) | `lemonteavideo_media::ffmpeg_exe` |
 | 子のプロセスを、別のスレッドから止める・アプリと一緒に終わらせる | `lemonteavideo_media::child` |
 | 書き出しの間、スリープを止める | `lemonteavideo_media::awake` |
@@ -119,6 +121,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | GPU での合成・プレビュー | ○ | ○ | 共通の実装 (wgpu)。Linux は Vulkan (CI では、CPU で動く Mesa の lavapipe)、macOS は Metal (CI では、仮想の GPU)。CPU の合成と同じ絵になることを、50 あまりの試験で見ている |
 | 音声の出力 (共有モード) | △ | △ | `playback/src/output.rs`。cpal で鳴らす作りは共通だが、**実際の機器で鳴るかは確かめていない** (GitHub の環境には機器がない)。Linux は今 ALSA で、同じ機器がいくつもの名前で一覧に並ぶ。PipeWire にするなら cpal の機能 `pipewire`。方式の名前の「WASAPI 共有モード」などの文も、OS に合わせて変える |
 | 録音と、伴奏を流しながらの録音 | × | × | `playback/src/input.rs` と `speaker.rs` の、それぞれの `mod wasapi` (Windows のほかは「まだ使えません」を返すだけ)。下の「録音」 |
+| MIDI キーボードの入力 | ○ | ○ | `media/src/midi/alsa.rs` (ALSA のシーケンサー)・`coremidi.rs` (CoreMIDI)。見つける・開く・受け取る・抜くを、OS の仮の機器で試験している (`midi::tests::a_virtual_device_of_the_os`。GitHub の Linux の環境のカーネルには音の部品がなくて飛ばすので、Linux は 2026-12-31 に、Ubuntu 24.04 の仮想マシンで通した)。本物の機器では確かめていない。弾いて録った音符の位置は、出力の遅れ (cpal の答える値) が合っているかによる。動画編集と音声編集が、鍵を取り合わないようにする仕組み (`ui/src/midi.rs` の `Sign`・`front`) は Windows だけで、ほかの OS では両方が受け取る |
 | GPU でのデコード | △ | × | `media/src/hw.rs` の `HwKind`。下の「GPU のデコード」 |
 | GPU での書き出し | △ | × | `media/src/presets.rs` の `Backend`。下の「GPU の書き出し」 |
 | 配布物 (パッケージ) | × | × | 下の「配るとき」 |
@@ -172,7 +175,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 `Input::open` (`playback/src/input.rs`) は、望む形式 (`Want`) を受け取り、開いた形式 (`Info`) を返し、音のまとまり (`Packet`) を音声のスレッドから
 `Sink` に渡します。使う側 (音声編集) は、この 3 つだけを見ています。
 
-- `Packet::at` は、最初のフレームを録った時刻です (100 ナノ秒の単位)。伴奏と声をそろえるのに使うので、`speaker.rs` の `now` と**同じ時計**にします
+- `Packet::at` は、最初のフレームを録った時刻です (100 ナノ秒の単位)。伴奏と声をそろえるのに使うので、`lemonteavideo_media::clock::ticks` と**同じ時計**にします
 - Windows の「自動」は、機器の上限のビット深度と 48 kHz を排他モードで開きます。ほかの OS では、まず cpal の共有の入力だけでも十分です
   (`Info::exclusive` を false にし、上限の形式で開けなければ `note` に理由を入れる)
 - 伴奏 (`Speaker`。`playback/src/speaker.rs`) は、「音の 0 フレーム目が鳴った時刻」を答える必要があります。cpal の `OutputCallbackInfo` の時刻が使えます

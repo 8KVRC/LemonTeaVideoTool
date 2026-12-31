@@ -166,10 +166,8 @@ pub fn rate(device: &str) -> Result<u32, String> {
     std::thread::spawn(move || wasapi::rate(&id)).join().unwrap_or_else(|_| Err(tr!("音声のスレッドが止まりました").into()))
 }
 
-/// 今の時刻（`zero`・`input::Packet::at` と同じ、100 ナノ秒の単位）
-pub fn now() -> i64 {
-    wasapi::now()
-}
+/// 今の時刻（`zero`・`input::Packet::at`・`lemonteavideo_media::midi::Message::at` と同じ、100 ナノ秒の単位）
+pub use lemonteavideo_media::clock::ticks as now;
 
 impl Speaker {
     /// `from` フレーム目から流し始める（負なら、その分だけ無音にしてから頭へ）
@@ -398,23 +396,6 @@ mod wasapi {
     use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
     use windows::core::{HSTRING, PCWSTR};
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryPerformanceCounter(v: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(v: *mut i64) -> i32;
-    }
-
-    pub fn now() -> i64 {
-        let (mut c, mut f) = (0i64, 0i64);
-        // SAFETY: 書き込む先は、どちらも自分の変数
-        unsafe {
-            QueryPerformanceCounter(&mut c);
-            QueryPerformanceFrequency(&mut f);
-        }
-        let f = f.max(1);
-        c / f * 10_000_000 + c % f * 10_000_000 / f
-    }
-
     /// 開いた機器: 形式（レート・チャンネル数）と、そのまま渡す形式の構造体
     struct Mix {
         client: IAudioClient,
@@ -540,11 +521,6 @@ mod wasapi {
 #[cfg(not(windows))]
 mod wasapi {
     use super::*;
-
-    pub fn now() -> i64 {
-        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-        START.elapsed().as_nanos() as i64 / 100
-    }
 
     pub fn rate(_: &str) -> Result<u32, String> {
         Err(tr!("この OS では、まだ使えません").into())

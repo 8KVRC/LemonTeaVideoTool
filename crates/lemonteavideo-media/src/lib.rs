@@ -47,6 +47,7 @@ pub mod letterbox;
 pub mod matte;
 pub mod motion;
 pub mod own_video;
+pub mod midi;
 pub mod parts;
 pub mod passes;
 pub mod peaks;

@@ -37,7 +37,7 @@
 crates/
   lemonteavideo-core    プロジェクトモデル、有理数時間、編集コマンド (Undo/Redo)、
                  スキーマバージョンとマイグレーション。FFmpeg 非依存。
-  lemonteavideo-media   FFmpeg ラッパー: probe、デコード、音声抽出、プロキシ作成コマンド生成
+  lemonteavideo-media   FFmpeg ラッパー: probe、デコード、音声抽出、プロキシ作成コマンド生成。OS ごとの部品 (時計・フォルダ・子のプロセス・MIDI の入力など) も
   lemonteavideo-sync    音声波形の相互相関によるオフセット推定
   lemonteavideo-cli     ヘッドレス CLI: probe / proxy / sync / validate / apply / export / cut / transcribe など (一覧は `--help`、`src/main.rs` の `Cmd`)
   lemonteavideo-render  書き出し: タイムライン評価・音声ミックス・ffmpeg へ生フレーム送出・プリセット
