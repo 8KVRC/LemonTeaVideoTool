@@ -1259,7 +1259,7 @@ impl MediaUi {
                         }
                     }
                     if !multi && lemonteavideo_plugin::song::original(m).is_some() {
-                        let label = if p.song_film(&m.id).is_some() { tr!("スライサーの映像を作り直す") } else { tr!("スライサーの映像のグループを作る") };
+                        let label = if p.song_film(&m.id).is_some() { tr!("スライサーの映像を、今の曲に合わせる") } else { tr!("スライサーの映像のグループを作る") };
                         if ui.button(label).on_hover_text(tr!("動画を切り分けて鳴らしたトラックの映像を、音符のとおりに並べたグループにします。グループを開くと、1 音ずつエフェクトなどを付けられます")).clicked() {
                             action = MediaAction::SongFilm(m.id.clone());
                             ui.close();

@@ -172,6 +172,11 @@ fn par_from(det: Option<&Detection>, fx: &SourceFx) -> AspectChoice {
 }
 
 impl SourceUi {
+    /// 読み込んだ素材を調べている・確認の答えを待っている（素材の大きさが、このあと変わるかもしれない）
+    pub fn waiting(&self) -> bool {
+        self.pending > 0 || !self.to_check.is_empty() || !self.queue.is_empty() || self.open.is_some()
+    }
+
     /// 別のプロジェクトに替わる: 前のプロジェクトの素材の確認・調べている途中のものを捨てる
     pub fn leave_project(&mut self) {
         *self = SourceUi { auto_deinterlace: self.auto_deinterlace, ..Default::default() };

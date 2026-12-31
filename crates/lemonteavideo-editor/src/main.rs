@@ -12607,8 +12607,8 @@ impl eframe::App for App {
             if self.autotest.is_none() {
                 self.songs.show(ctx, doc, &mut self.relink, &mut self.message);
             }
-            // 読み込みや確認の画面が出ている間は、待つ
-            let busy = self.pending_match.is_some() || self.pending_import.is_some() || self.converting.is_some() || self.restoring.is_some() || self.import_ask.is_some() || self.relink.converting();
+            // 読み込みや確認の画面が出ている間・読み込んだ動画の大きさを調べている間（インターレースの解除などで変わる）は、待つ
+            let busy = !doc.imported.is_empty() || self.source.waiting() || self.pending_match.is_some() || self.pending_import.is_some() || self.converting.is_some() || self.restoring.is_some() || self.import_ask.is_some() || self.relink.converting();
             need = self.films.step(ctx, doc, busy, &mut self.message);
             self.chapters.show(ctx, doc, &mut self.message);
             self.markers.show(ctx, doc, &mut self.message);

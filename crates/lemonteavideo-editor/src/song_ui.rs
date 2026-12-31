@@ -10,7 +10,7 @@ use lemonteavideo_core::{ClipSource, Command, Rational, SequenceKind, TrackKind}
 use lemonteavideo_plugin::song;
 use lemonteavideo_song::{Song, film};
 use std::collections::{BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -106,6 +106,10 @@ impl SongFilms {
             *self = SongFilms { doc: Some(doc.id), ..Default::default() };
         }
         for (media, asked) in std::mem::take(&mut doc.songs) {
+            // 作ったグループを消してあれば、曲を読み込み直しても、頼まれるまで作り直さない
+            if !asked && doc.editor.project.song_film_removed(&media) {
+                continue;
+            }
             let Some(file) = doc.editor.project.media(&media).and_then(song::original) else { continue };
             let (tx, rx) = std::sync::mpsc::channel();
             let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -135,7 +139,8 @@ impl SongFilms {
         }
         let Some(song) = job.song.clone() else { return Vec::new() };
         if !std::mem::replace(&mut job.loaded, true) {
-            let need = missing(doc, &song);
+            // まだ素材にない動画（ファイルのあるものだけ）
+            let need: Vec<PathBuf> = film::needs(&song, &doc.editor.project, &job.media).into_iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
             if !need.is_empty() {
                 return need;
             }
@@ -151,32 +156,37 @@ impl SongFilms {
     }
 }
 
-/// まだ素材にない動画（ファイルのあるものだけ）
-fn missing(doc: &Doc, song: &Song) -> Vec<PathBuf> {
-    let has = |f: &str| doc.editor.project.media.iter().any(|m| m.path.eq_ignore_ascii_case(f));
-    film::files(song).into_iter().filter(|f| !has(f) && Path::new(f).is_file()).map(PathBuf::from).collect()
-}
-
-/// グループを作って（作り直して）、曲を置いてある所に映像も並べる。1 回で元に戻せる。知らせる文を返す（映像がなければ None）
+/// グループを作って（今の曲に合わせて）、曲を置いてある所に映像も並べる。1 回で元に戻せる。知らせる文を返す（映像がなければ None）
 fn put(doc: &mut Doc, song: &Song, media: &str, name: &str) -> Result<Option<String>, String> {
-    let again = doc.editor.project.song_film(media).is_some();
     let title = tf!("{} (映像)", name);
-    let Some(cmd) = film::command(song, &doc.editor.project, media, &title, &doc.seq().settings.clone()) else { return Ok(None) };
+    let plan = film::plan(song, &doc.editor.project, media, &title, &doc.seq().settings.clone());
+    let lost = plan.lost.join(tr!("、"));
+    if plan.commands.is_empty() {
+        return Ok((!lost.is_empty()).then(|| tf!("スライサーの動画が見つからないので、映像のグループを作れません: {}", lost)));
+    }
     let mark = doc.editor.undo_mark();
-    let group = doc.apply(cmd)?.created.into_iter().next().unwrap_or_default();
-    let n = if again { 0 } else { beside(doc, media, &group)? };
+    let group = doc.apply_batch(plan.commands)?.into_iter().flat_map(|o| o.created).next().unwrap_or_default();
+    let n = if plan.again { 0 } else { beside(doc, media, &group)? };
     doc.editor.join_undo(mark);
     let shown = doc.editor.project.sequence(&group).map_or(title, |s| s.name.clone());
-    Ok(Some(if again {
-        tf!("曲に合わせて、グループ「{}」の映像を並べ直しました。グループの中で付けたエフェクトなどは残っています", shown)
+    let mut t = if plan.again {
+        tf!("今の曲に合わせて、グループ「{}」の映像を直しました。グループの中で手を加えた所は、そのまま残っています", shown)
     } else if n > 0 {
         tf!("曲のスライサーの映像を、グループ「{}」にして、曲の上に並べました", shown)
     } else {
         tf!("曲のスライサーの映像と音を、グループ「{}」にまとめました。素材の一覧からタイムラインに置けます", shown)
-    }))
+    };
+    if plan.locked > 0 {
+        t += &format!(" / {}", tf!("ロックしたトラック {} 本は、変えていません", plan.locked));
+    }
+    if !lost.is_empty() {
+        t += &format!(" / {}", tf!("見つからない動画: {}", lost));
+    }
+    Ok(Some(t))
 }
 
-/// 今のタイムラインに置いてある曲の音の上に、映像のグループを並べる。並べた数
+/// 今のタイムラインに置いてある曲の音の上に、映像のグループを並べる。並べた数。
+/// グループの中にも曲の音があるので、置いた映像のクリップはミュートにする（同じ音が重なって、2 倍の大きさで鳴らないように）
 fn beside(doc: &mut Doc, media: &str, group: &str) -> Result<usize, String> {
     if doc.seq().kind != SequenceKind::Timeline {
         return Ok(0);
@@ -188,14 +198,18 @@ fn beside(doc: &mut Doc, media: &str, group: &str) -> Result<usize, String> {
         let free = |t: &lemonteavideo_core::Track| t.kind == TrackKind::Video && !t.locked && t.clips.iter().all(|x| x.end() <= c.start || end <= x.start);
         let track = match doc.seq().tracks.iter().find(|t| free(t)).map(|t| t.id.clone()) {
             Some(t) => t,
-            None => doc.apply(Command::AddTrack { timeline_id: id.clone(), kind: TrackKind::Video, name: String::new() })?.created.into_iter().next().unwrap_or_default(),
+            None => {
+                let name = TrackKind::Video.next_default_name(&doc.seq().tracks);
+                doc.apply(Command::AddTrack { timeline_id: id.clone(), kind: TrackKind::Video, name })?.created.into_iter().next().unwrap_or_default()
+            }
         };
         let link = c.link.clone().unwrap_or_else(new_link_id);
         let mut cmds = vec![Command::AddClip { timeline_id: id.clone(), track_id: track, source: ClipSource::Sequence { timeline_id: group.into(), angle_id: None, audio_mode: Default::default() }, start: c.start, source_in: c.source_in, duration: c.duration, link: Some(link.clone()) }];
         if c.link.is_none() {
             cmds.push(Command::SetClipLink { timeline_id: id.clone(), clip_ids: vec![c.id.clone()], link: Some(link) });
         }
-        doc.apply_batch(cmds)?;
+        let made: Vec<String> = doc.apply_batch(cmds)?.into_iter().flat_map(|o| o.created).collect();
+        doc.apply(Command::SetClipMute { timeline_id: id.clone(), clip_ids: made, muted: true })?;
     }
     Ok(songs.len())
 }
@@ -204,7 +218,15 @@ fn beside(doc: &mut Doc, media: &str, group: &str) -> Result<usize, String> {
 mod tests {
     use super::*;
     use crate::state::MatchChoice;
+    use std::path::Path;
     use lemonteavideo_song::{Clip, Media, Note, Op, Slicer, Track};
+
+    /// 頼んでも、何も始まらない
+    fn films_idle(doc: &mut Doc) -> bool {
+        let (mut f, mut msg) = (SongFilms { doc: Some(doc.id), ..Default::default() }, String::new());
+        let need = f.step(&egui::Context::default(), doc, false, &mut msg);
+        need.is_empty() && msg.is_empty() && f.jobs.is_empty() && doc.songs.is_empty()
+    }
 
     /// 曲を読み込むと、足りない動画を頼んでから、映像と音のグループができる。置いてある曲の上にも並ぶ。曲を直すと、並べ直す
     #[test]
@@ -256,6 +278,9 @@ mod tests {
         let g = doc.editor.project.song_film(&id).unwrap().clone();
         let shot = |g: &lemonteavideo_core::Sequence| g.tracks[0].clips.iter().map(|c| (c.start.as_f64(), c.source_in.as_f64(), c.freeze)).collect::<Vec<_>>();
         assert_eq!((g.name.as_str(), g.tracks[0].name.as_str(), &shot(&g)[..2]), ("曲 (映像)", "動画", &[(0.0, 1.0, false), (0.5, 3.0, false)][..]));
+        // 映像の方はミュート: 曲の音は 1 つだけ鳴る
+        let heard = |doc: &Doc| lemonteavideo_render::timeline::TimelineView::new(&doc.editor.project, &doc.seq_id).unwrap().audio_at(1.2).len();
+        assert_eq!((doc.seq().tracks.iter().flat_map(|t| &t.clips).filter(|c| c.muted).count(), heard(&doc)), (1, 1));
         // 置いてある曲の上に、リンクした映像
         let on: Vec<_> = doc.seq().tracks.iter().flat_map(|t| &t.clips).map(|c| (matches!(c.source, ClipSource::Sequence { .. }), c.start.as_f64(), c.duration.as_f64(), c.link.clone())).collect();
         assert!(on.len() == 2 && on[0].0 != on[1].0 && on.iter().all(|c| c.1 == 1.0 && c.2 == 2.0 && c.3.is_some() && c.3 == on[0].3), "{on:?}");
@@ -264,12 +289,25 @@ mod tests {
         e.apply(Op::SetNotes { clip: c, list: vec![Note { id: 1, ..Note::new(0, beat, 36, 100) }, Note { id: 2, ..Note::new(beat * 2, beat, 37, 100) }], keep_made: false }).unwrap();
         lemonteavideo_song::io::save(e.song(), &file).unwrap();
         doc.songs.push((id.clone(), false));
-        assert!(go(&mut doc, &mut msg).is_empty() && msg.contains("並べ直しました"), "{msg}");
+        assert!(go(&mut doc, &mut msg).is_empty() && msg.contains("今の曲に合わせて"), "{msg}");
         let h = doc.editor.project.song_film(&id).unwrap();
         assert!(h.id == g.id && shot(h).contains(&(1.0, 3.0, false)), "{:?}", shot(h));
         // 1 回で元に戻る
         doc.undo();
         assert_eq!(shot(doc.editor.project.song_film(&id).unwrap()), shot(&g));
+        // グループを消したら、読み込み直しても作らない。頼めば作る
+        let mark = doc.editor.undo_mark();
+        let placed: Vec<String> = doc.seq().tracks.iter().flat_map(|t| &t.clips).filter(|c| matches!(c.source, ClipSource::Sequence { .. })).map(|c| c.id.clone()).collect();
+        for c in placed {
+            doc.apply(Command::DeleteClip { timeline_id: doc.seq_id.clone(), clip_id: c }).unwrap();
+        }
+        doc.apply(Command::DeleteTimeline { timeline_id: g.id.clone() }).unwrap();
+        doc.editor.join_undo(mark);
+        doc.songs.push((id.clone(), false));
+        for _ in 0..40 {
+            assert!(films_idle(&mut doc));
+        }
+        doc.undo();
         // 映像のない曲では、頼んだときだけ知らせる
         lemonteavideo_song::io::save(&Song::default(), &file).unwrap();
         doc.undo();

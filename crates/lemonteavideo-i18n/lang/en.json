@@ -6660,12 +6660,10 @@
   "次の音まで、最後のコマを残す": "Keep the last frame until the next note",
   "いちばん新しい音を、画面いっぱいに": "Fill the screen with the newest note",
   "トラックごとに画面を分ける": "Split the screen by track",
-  "スライサーの映像を作り直す": "Rebuild the slicer video",
   "スライサーの映像のグループを作る": "Make a group from the slicer video",
   "動画を切り分けて鳴らしたトラックの映像を、音符のとおりに並べたグループにします。グループを開くと、1 音ずつエフェクトなどを付けられます": "Lines up the pictures of tracks that play a sliced video, following the notes, and makes them a group. Open the group to add effects to each note",
   "「{}」には、スライサーの映像がありません": "\"{}\" has no slicer video",
   "{} (映像)": "{} (video)",
-  "曲に合わせて、グループ「{}」の映像を並べ直しました。グループの中で付けたエフェクトなどは残っています": "Lined up the pictures in the group \"{}\" again to match the song. Effects added inside the group are kept",
   "曲のスライサーの映像を、グループ「{}」にして、曲の上に並べました": "Made the song's slicer video into the group \"{}\" and placed it above the song",
   "曲のスライサーの映像と音を、グループ「{}」にまとめました。素材の一覧からタイムラインに置けます": "Put the song's slicer video and sound into the group \"{}\". You can place it on the timeline from the media list",
   "描く (オートメーションの段に、なぞって曲線を描く)": "Draw (trace a curve on an automation lane)",
@@ -6683,5 +6681,11 @@
   "スライスが長すぎて、メモリに入りません。短くするか、弾く鍵の範囲を狭くしてください": "The slice is too long to fit in memory. Shorten it, or narrow the range of keys",
   "長いスライスは、メモリを使いすぎないように、となりの鍵と同じ波形で鳴らします。鍵によって、長さが少し変わります": "Long slices share a waveform between neighboring keys to save memory, so their length changes slightly from key to key",
   "高さの揺れをなくす": "Flatten the pitch",
-  "話し声のように 1 音の中で高さが動く音も、弾いた鍵の高さにぴったり合わせます": "Even sounds whose pitch moves within a note, such as speech, match the played key exactly"
+  "話し声のように 1 音の中で高さが動く音も、弾いた鍵の高さにぴったり合わせます": "Even sounds whose pitch moves within a note, such as speech, match the played key exactly",
+  "スライサーの動画が見つからないので、映像のグループを作れません: {}": "The slicer's videos were not found, so the video group cannot be made: {}",
+  "今の曲に合わせて、グループ「{}」の映像を直しました。グループの中で手を加えた所は、そのまま残っています": "Updated the video in group “{}” to match the current song. Your own edits inside the group are kept",
+  "ロックしたトラック {} 本は、変えていません": "{} locked tracks were left unchanged",
+  "見つからない動画: {}": "Videos not found: {}",
+  "先頭の「{}」は ARA2 専用なので、入れ替えられません。先に、それを消してください": "“{}” at the top works only with ARA2, so it cannot be swapped. Remove it first",
+  "スライサーの映像を、今の曲に合わせる": "Update the slicer video to the current song"
 }

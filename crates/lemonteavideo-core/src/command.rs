@@ -311,14 +311,20 @@ pub enum Command {
         #[serde(default)]
         settings: Option<SequenceSettings>,
     },
-    /// 作曲プロジェクトの素材 `media_id` の、スライサーの映像のグループを作る（もうあれば、中身を入れ替える。`song_film`）。
-    /// 曲の音も、同じグループに置く。`tracks` の ID は付け直す。created: [グループ]
+    /// 作曲プロジェクトの素材 `media_id` の、スライサーの映像のグループを作る（曲の音も、同じグループに置く）か、
+    /// 前に作ったグループ `timeline_id` の中身を、今の曲に合わせる（`song_film`）。`tracks` の ID は付け直す。created: [グループ]
     SetSongFilm {
         media_id: String,
+        #[serde(default)]
+        timeline_id: Option<String>,
         name: String,
         /// 新しく作るときの設定（None なら、プロジェクトの設定）
         #[serde(default)]
         settings: Option<SequenceSettings>,
+        /// 曲の側の動画の場所 → 素材の ID
+        #[serde(default)]
+        files: std::collections::BTreeMap<String, String>,
+        /// 曲の側で鳴らしていないトラックは `muted`。動画が見つからないクリップは、素材の ID を空に
         tracks: Vec<Track>,
     },
     /// シーケンスの名前を変える
@@ -991,6 +997,9 @@ fn adjust_layout(p: &mut Project, timeline_id: &str, from: (u32, u32), to: (u32,
                 b.apply_to(c);
                 // キーフレーム（編集拡張）の位置・拡大も、前の倍率からの変化の分だけ直す
                 let (kr, kg) = (b.ratio / r0, b.group_ratio / g0);
+                if own && !vr {
+                    crate::song_film::resized(c, kr);
+                }
                 let text = matches!(c.source, ClipSource::Text { .. });
                 for (param, keys) in c.keyframes.iter_mut() {
                     let k = match param {
@@ -1808,11 +1817,11 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             p.sequences.push(Sequence { id: seq_id.clone(), name: name.clone(), kind: SequenceKind::Group, settings, tracks, legacy_angles: vec![], markers: vec![], extra: Map::new() });
             out.created.push(seq_id);
         }
-        Command::SetSongFilm { media_id, name, settings, tracks } => {
+        Command::SetSongFilm { media_id, timeline_id, name, settings, files, tracks } => {
             if let Some(s) = settings {
                 check_settings(s)?;
             }
-            out.created.push(crate::song_film::set(p, media_id, name, settings.as_ref(), tracks)?);
+            out.created.push(crate::song_film::set(p, media_id, timeline_id.as_deref(), name, settings.as_ref(), files, tracks)?);
         }
         Command::RenameTimeline { timeline_id, name } => {
             seq_mut(p, timeline_id)?.name = name.clone();
@@ -2341,6 +2350,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 clip.link = clip.link.as_ref().map(|l| links.entry(l.clone()).or_insert_with(|| format!("p{id}")).clone());
                 clip.id = id.clone();
                 clip.start = *at + c.clip.start;
+                crate::song_film::cut_loose(&mut clip);
                 let sh = if c.kind == TrackKind::Video { sv } else { sa };
                 // 自作のトランジション: 消したアニメーションのもの・VR のタイムラインでは外す
                 let vr = p.sequence(timeline_id).is_some_and(|s| s.settings.vr.is_vr());
@@ -2564,6 +2574,7 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
             fc.transition_out = None;
             fc.audio_transition_in = None;
             fc.audio_transition_out = None;
+            crate::song_film::cut_loose(&mut fc);
             fc.trim_keyframes();
             match placement {
                 FreezePlacement::Insert => {
@@ -3882,7 +3893,7 @@ fn set_range(c: &mut Clip, start: Rational, source_in: Rational, duration: Ratio
 }
 
 /// 切れ目（接している 2 つのクリップの間）にかかっているトランジション: (後ろのクリップ, 前のクリップ)
-fn cut_transitions(s: &Sequence) -> Vec<(String, String)> {
+pub(crate) fn cut_transitions(s: &Sequence) -> Vec<(String, String)> {
     s.tracks
         .iter()
         .flat_map(|t| t.clips.windows(2))
@@ -3893,7 +3904,7 @@ fn cut_transitions(s: &Sequence) -> Vec<(String, String)> {
 
 /// 移動・トリムで切れ目が離れた（または前に接するクリップが変わった）トランジションを外す。
 /// そのままだと、離れたクリップの頭のフェードインに変わってしまうため
-fn drop_broken_cuts(s: &mut Sequence, before: &[(String, String)]) {
+pub(crate) fn drop_broken_cuts(s: &mut Sequence, before: &[(String, String)]) {
     for t in &mut s.tracks {
         for i in 0..t.clips.len() {
             let Some((_, prev)) = before.iter().find(|(c, _)| *c == t.clips[i].id) else { continue };

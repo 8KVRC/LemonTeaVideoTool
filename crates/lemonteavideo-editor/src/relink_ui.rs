@@ -148,6 +148,12 @@ fn window<'a>(ctx: &egui::Context, title: &'a str, id: &str) -> egui::Window<'a>
     egui::Window::new(title).id(egui::Id::unique(id)).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
 }
 
+/// つなぎ直す素材のうち、作曲プロジェクトのもの（スライサーの映像も、今の曲に合わせる。`Doc::songs`）
+pub fn relinked_songs(doc: &Doc, cmds: &[Command]) -> Vec<(String, bool)> {
+    let song = |id: &str| doc.editor.project.media(id).is_some_and(|m| lemonteavideo_plugin::song::original(m).is_some());
+    cmds.iter().filter_map(|c| if let Command::RelinkMedia { media_id, .. } = c { Some(media_id) } else { None }).filter(|id| song(id)).map(|id| (id.clone(), false)).collect()
+}
+
 impl RelinkUi {
     /// 別のプロジェクトに替わる: 探すのをやめて、窓を閉じる
     pub fn leave_project(&mut self) {
@@ -369,7 +375,9 @@ impl RelinkUi {
         if n == 0 {
             return Ok(0);
         }
+        let songs = relinked_songs(doc, &cmds);
         doc.apply_batch(cmds)?;
+        doc.songs.extend(songs);
         doc.imported.extend(changed);
         file_check::invalidate();
         rows.retain(|r| !r.on);

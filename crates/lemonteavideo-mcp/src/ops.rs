@@ -287,12 +287,11 @@ pub fn song_film(editor: &mut Editor, id: &str) -> Result<Option<String>> {
     use lemonteavideo_song::film;
     let Some(file) = editor.project.media(id).and_then(lemonteavideo_plugin::song::original).filter(|f| f.is_file()) else { return Ok(None) };
     let song = lemonteavideo_song::io::load(&file).map_err(|e| anyhow!("{e}"))?;
-    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let mut cmds = Vec::new();
-    for f in film::files(&song) {
+    for f in film::needs(&song, &editor.project, id) {
         let p = Path::new(&f);
         // 見つからない動画は、映さない
-        if editor.project.media.iter().any(|m| same(&m.path, &f)) || !p.is_file() {
+        if !p.is_file() {
             continue;
         }
         let info = lemonteavideo_media::probe::probe(p).with_context(|| format!("{f} を読めません"))?;
@@ -304,11 +303,13 @@ pub fn song_film(editor: &mut Editor, id: &str) -> Result<Option<String>> {
         editor.apply_batch(cmds).map_err(|e| anyhow!("{e}"))?;
     }
     let name = file.file_stem().unwrap_or_default().to_string_lossy();
-    let settings = editor.project.settings.clone();
-    let made = match film::command(&song, &editor.project, id, &format!("{name} (映像)"), &settings) {
-        Some(c) => editor.apply(c).map_err(|e| anyhow!("{e}"))?.created.into_iter().next(),
-        None => None,
-    };
+    // 置く先のタイムラインに合わせる（まだなければ、プロジェクトの既定）
+    let settings = editor.project.sequences.iter().find(|s| s.kind == lemonteavideo_core::SequenceKind::Timeline).map_or(&editor.project.settings, |s| &s.settings).clone();
+    let plan = film::plan(&song, &editor.project, id, &format!("{name} (映像)"), &settings);
+    if plan.commands.is_empty() && !plan.lost.is_empty() {
+        bail!("動画が見つかりません: {}", plan.lost.join("、"));
+    }
+    let made = if plan.commands.is_empty() { None } else { editor.apply_batch(plan.commands).map_err(|e| anyhow!("{e}"))?.into_iter().flat_map(|o| o.created).next() };
     editor.join_undo(mark);
     Ok(made)
 }
@@ -855,6 +856,7 @@ fn keep_states(effects: &mut Value, current: &[lemonteavideo_core::PluginEffect]
 pub fn edit(editor: &mut Editor, a: &Value) -> Result<String> {
     let parsed = parse_edit(&editor.project, a)?;
     let before = editor.project.clone();
+    let mark = editor.undo_mark();
     let mut r = editor.apply_batch(parsed.clone()).map_err(|e| e.to_string());
     if r.is_ok() && !parsed.is_empty() {
         if let Some(e) = refused(&before, &editor.project) {
@@ -862,7 +864,19 @@ pub fn edit(editor: &mut Editor, a: &Value) -> Result<String> {
             r = Err(e);
         }
     }
-    edit_result(&editor.project, &parsed, r)
+    let mut out = edit_result(&editor.project, &parsed, r)?;
+    // 曲を替えたら、スライサーの映像のグループも、新しい曲に合わせる
+    for id in parsed.iter().filter_map(|c| if let Command::RelinkMedia { media_id, .. } = c { Some(media_id) } else { None }) {
+        if editor.project.song_film(id).is_some() {
+            match song_film(editor, id) {
+                Ok(Some(g)) => write!(out, "\n{id} のスライサーの映像のグループ {g} も、新しい曲に合わせました")?,
+                Ok(None) => {}
+                Err(e) => write!(out, "\n{id} のスライサーの映像は、合わせられませんでした: {e}")?,
+            }
+        }
+    }
+    editor.join_undo(mark);
+    Ok(out)
 }
 
 /// `edit` の commands を、編集コマンドとして読む

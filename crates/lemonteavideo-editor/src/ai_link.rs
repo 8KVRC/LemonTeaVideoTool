@@ -188,6 +188,7 @@ impl App {
 fn ai_edit(doc: &mut Doc, a: &Value) -> anyhow::Result<String> {
     let cmds = ops::parse_edit(&doc.editor.project, a)?;
     let before = doc.editor.project.clone();
+    let songs = crate::relink_ui::relinked_songs(doc, &cmds);
     let mut r = doc.apply_batch(cmds.clone());
     if r.is_ok() && !cmds.is_empty() {
         if let Some(e) = ops::refused(&before, &doc.editor.project) {
@@ -195,6 +196,9 @@ fn ai_edit(doc: &mut Doc, a: &Value) -> anyhow::Result<String> {
             doc.sync();
             r = Err(e);
         }
+    }
+    if r.is_ok() {
+        doc.songs.extend(songs);
     }
     ops::edit_result(&doc.editor.project, &cmds, r)
 }

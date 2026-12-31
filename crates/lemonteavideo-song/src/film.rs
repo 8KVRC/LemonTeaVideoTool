@@ -1,8 +1,7 @@
 //! スライサーで鳴らした音符から、映像の並びを作る。
 //!
 //! - `reels`: トラックごとの、場面の並び（時刻は秒）
-//! - `sequence`: 動画編集のタイムラインの形に
-//! - `command`: 動画編集のプロジェクトに、映像のグループを作る（作り直す）コマンド
+//! - `plan`: 動画編集のプロジェクトに、映像のグループを作る（今の曲に合わせる）コマンド
 
 use crate::model::{Song, Track, TrackKind, value_at};
 use crate::slicer::{After, Long, Screen, Slicer};
@@ -11,8 +10,9 @@ use lemonteavideo_core as core;
 use lemonteavideo_core::Rational;
 use lemonteavideo_core::song_film::{NOTE, TRACK};
 use lemonteavideo_core::effects::{EffectKind, VideoEffect};
-use lemonteavideo_core::project::{ClipSource, Sequence, SequenceKind, SequenceSettings, Transform};
+use lemonteavideo_core::project::{ClipSource, Sequence, SequenceSettings, Transform};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 /// 1 曲に並べる場面の数の上限（くり返しの多い曲で、タイムラインが重くなりすぎないように）
 pub const MOST: usize = 20_000;
@@ -97,20 +97,26 @@ pub fn any(song: &Song) -> bool {
 /// 鳴っているトラックごとの、場面の並び。重なった所は、新しい音の方を出す。
 /// 書き出しに入らないもの（ミュート・自分だけに流すトラック）は、映さない
 pub fn reels(song: &Song) -> Vec<Reel> {
+    all(song).into_iter().filter(|r| r.1).map(|r| r.0).collect()
+}
+
+/// 映像のあるスライサーのトラックの全部（曲のトラックの順）と、映すものか
+fn all(song: &Song) -> Vec<(Reel, bool)> {
     let map = song.map();
     let on = song.audible();
     let last = map.secs(song.end(&map) as f64);
-    let mut list: Vec<(Reel, &Slicer, Vec<f64>)> = song
+    let video = |p: &Slicer| p.slices.iter().any(|s| song.slice_media(s).is_some_and(|m| m.video.is_some()));
+    let mut list: Vec<(Reel, &Slicer, Vec<f64>, bool)> = song
         .tracks
         .iter()
-        .filter(|t| on.contains(&t.id) && !t.channel.cue && shows(song, t))
         .filter_map(|t| {
-            let p = t.slicer()?;
-            Some((Reel { track: t.id.clone(), name: t.name.clone(), shots: shots(song, &map, t, p) }, p.as_ref(), muted(t, &map).0))
+            let p = t.slicer().filter(|p| t.kind == TrackKind::Notes && video(p))?;
+            let shown = on.contains(&t.id) && !t.channel.cue && p.film.on;
+            Some((Reel { track: t.id.clone(), name: t.name.clone(), shots: shots(song, &map, t, p) }, p.as_ref(), muted(t, &map).0, shown))
         })
         .filter(|r| !r.0.shots.is_empty())
         .collect();
-    for (r, p, off) in &mut list {
+    for (r, p, off, _) in &mut list {
         for i in 0..r.shots.len() {
             let next = r.shots.get(i + 1).map(|n| n.start);
             let s = &mut r.shots[i];
@@ -126,21 +132,24 @@ pub fn reels(song: &Song) -> Vec<Reel> {
         // 上に重ねるトラックの場面は、下のトラックで新しい音が鳴ったら、そこまで
         for i in 0..list.len() {
             let (low, up) = list.split_at_mut(i + 1);
+            if !low[i].3 {
+                continue;
+            }
             let news: Vec<f64> = low[i].0.shots.iter().map(|s| s.start).collect();
-            for s in up.iter_mut().flat_map(|r| &mut r.0.shots) {
+            for s in up.iter_mut().filter(|r| r.3).flat_map(|r| &mut r.0.shots) {
                 if let Some(n) = news.get(news.partition_point(|n| *n <= s.start)) {
                     s.end = s.end.min(*n);
                 }
             }
         }
     }
-    for (r, p, _) in &mut list {
+    for (r, p, ..) in &mut list {
         r.shots.retain(|s| s.end - s.start > 1e-6);
         if p.film.flip {
             r.shots.iter_mut().enumerate().for_each(|(i, s)| s.flip = i % 2 == 1);
         }
     }
-    list.into_iter().map(|r| r.0).filter(|r| !r.shots.is_empty()).collect()
+    list.into_iter().filter(|r| !r.0.shots.is_empty()).map(|r| (r.0, r.3)).collect()
 }
 
 /// 場面を、タイムラインのコマに合わせて切ったもの
@@ -229,42 +238,38 @@ pub fn cell(n: usize, i: usize) -> [f64; 4] {
     [(c as f64 + 0.5 - row as f64 / 2.0) / cols as f64, (r as f64 + 0.5) / rows as f64 - 0.5, 1.0 / cols as f64, 1.0 / rows as f64]
 }
 
-/// 動画編集のタイムラインに並べる。`picture` は素材の ID（`Media::id`）から。`id` は、新しい ID を作る（トラックは "t"、クリップは "c"）
-pub fn sequence(song: &Song, list: &[Reel], name: &str, kind: SequenceKind, settings: SequenceSettings, picture: &dyn Fn(&str) -> Option<Picture>, id: &mut dyn FnMut(&str) -> String) -> Sequence {
+/// 1 つのトラックの並びを、動画編集のトラックに。`area` は、画面の中の場所（`cell`）。動画が見つからないもの（`picture` が None）は、
+/// 素材の ID を空にする
+fn track(r: &Reel, area: [f64; 4], settings: &SequenceSettings, picture: &dyn Fn(&str) -> Option<Picture>, id: &mut dyn FnMut(&str) -> String) -> core::Track {
     let (w, h, rate) = (settings.width as f64, settings.height as f64, settings.frame_rate);
-    let fps = rate.as_f64();
-    let split = song.settings.screen == Screen::Split;
-    let mut tracks = Vec::new();
-    for (i, r) in list.iter().enumerate() {
-        let [x, y, cw, ch] = if split { cell(list.len(), i) } else { [0.0, 0.0, 1.0, 1.0] };
-        let mut t = core::Track::new(id("t"), core::TrackKind::Video, if r.name.is_empty() { format!("Video {}", i + 1) } else { r.name.clone() });
-        t.extra.insert(TRACK.into(), json!(r.track));
-        for s in &r.shots {
-            let Some(p) = picture(&s.media) else { continue };
-            let scale = if p.width == 0 || p.height == 0 { 1.0 } else { (w * cw / p.width as f64).min(h * ch / p.height as f64) };
-            for (k, part) in s.parts(fps).into_iter().enumerate() {
-                let start = Rational::from_frames(part.a, rate);
-                let source = ClipSource::Media { media_id: p.id.clone(), stream_index: None };
-                let mut c = core::Clip::new(id("c"), source, start, Rational::from_seconds_on_grid(part.from, rate), Rational::from_frames(part.b, rate) - start);
-                (c.freeze, c.reverse) = (part.freeze, s.reverse && !part.freeze);
-                if s.speed != 1.0 && !part.freeze {
-                    c.speed = Rational::from_seconds_f64(s.speed, 10_000);
-                }
-                if scale != 1.0 || x != 0.0 || y != 0.0 {
-                    c.transform = Some(Transform { x: x * w, y: y * h, scale, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
-                }
-                if s.flip {
-                    let mut e = VideoEffect::new(EffectKind::Transform3d, 1);
-                    e.set("rot_y", 180.0);
-                    c.effects.push(e);
-                }
-                c.extra.insert(NOTE.into(), s.mark(k));
-                t.clips.push(c);
+    let [x, y, cw, ch] = area;
+    let mut t = core::Track::new(id("t"), core::TrackKind::Video, r.name.clone());
+    t.extra.insert(TRACK.into(), json!(r.track));
+    let none = Picture { id: String::new(), width: 0, height: 0 };
+    for s in &r.shots {
+        let p = picture(&s.media).unwrap_or_else(|| none.clone());
+        let scale = if p.width == 0 || p.height == 0 { 1.0 } else { (w * cw / p.width as f64).min(h * ch / p.height as f64) };
+        for (k, part) in s.parts(rate.as_f64()).into_iter().enumerate() {
+            let start = Rational::from_frames(part.a, rate);
+            let source = ClipSource::Media { media_id: p.id.clone(), stream_index: None };
+            let mut c = core::Clip::new(id("c"), source, start, Rational::from_seconds_on_grid(part.from, rate), Rational::from_frames(part.b, rate) - start);
+            (c.freeze, c.reverse) = (part.freeze, s.reverse && !part.freeze);
+            if s.speed != 1.0 && !part.freeze {
+                c.speed = Rational::from_seconds_f64(s.speed, 10_000);
             }
+            if scale != 1.0 || x != 0.0 || y != 0.0 {
+                c.transform = Some(Transform { x: x * w, y: y * h, scale, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+            }
+            if s.flip {
+                let mut e = VideoEffect::new(EffectKind::Transform3d, 1);
+                e.set("rot_y", 180.0);
+                c.effects.push(e);
+            }
+            c.extra.insert(NOTE.into(), s.mark(k));
+            t.clips.push(c);
         }
-        tracks.push(t);
     }
-    Sequence { id: id("s"), name: name.into(), kind, settings, tracks, legacy_angles: Vec::new(), markers: Vec::new(), extra: Default::default() }
+    t
 }
 
 /// 映像に使う動画のファイル（使う順に）
@@ -278,20 +283,95 @@ pub fn files(song: &Song) -> Vec<String> {
     v
 }
 
-/// 動画編集のプロジェクト `p` に、曲の素材 `media_id` の、映像のグループを作る（もうあれば、作り直す）コマンド。
-/// 動画のファイルは、先に素材に足しておく（ないものは映さない）。`settings` は、新しく作るときのタイムラインの設定。
-/// 映すものがなく、前に作ったグループもなければ None
-pub fn command(song: &Song, p: &core::Project, media_id: &str, name: &str, settings: &SequenceSettings) -> Option<core::Command> {
-    let old = p.song_film(media_id);
-    let settings = old.map_or(settings, |s| &s.settings).clone();
-    let same = |a: &str, b: &str| a == b || a.eq_ignore_ascii_case(b);
-    let picture = |m: &str| {
-        let path = &song.media(m)?.path;
-        p.media.iter().filter(|x| same(&x.path, path)).find_map(|x| x.stream_out(None).map(|v| Picture { id: x.id.clone(), width: v.width, height: v.height }))
+/// 同じファイルを指しているか（区切りの書き方と、大文字・小文字の違いは見ない）
+fn same_file(a: &str, b: &str) -> bool {
+    let full = |p: &str| std::path::absolute(p).map_or_else(|_| p.into(), |p| p.to_string_lossy().into_owned());
+    a.eq_ignore_ascii_case(b) || full(a).eq_ignore_ascii_case(&full(b))
+}
+
+/// 曲の側の動画 `path` に当たる、動画編集の素材。前に作ったときの対応があれば、それ（動画編集の側で、つなぎ直した・別のファイルに
+/// 替えたものも、そのまま使う）
+fn found<'a>(p: &'a core::Project, known: &BTreeMap<String, String>, path: &str) -> Option<&'a core::Media> {
+    known.get(path).and_then(|id| p.media(id)).or_else(|| p.media.iter().find(|m| same_file(&m.path, path)))
+}
+
+/// 曲の素材 `media_id` の映像に使う動画のうち、動画編集のプロジェクト `p` に、まだないもの
+pub fn needs(song: &Song, p: &core::Project, media_id: &str) -> Vec<String> {
+    let mut known: Vec<BTreeMap<String, String>> = p.song_films(media_id).map(core::song_film::files).collect();
+    if known.is_empty() {
+        known.push(BTreeMap::new());
+    }
+    files(song).into_iter().filter(|f| known.iter().any(|k| found(p, k, f).is_none())).collect()
+}
+
+/// 動画編集のプロジェクトに、曲の映像のグループを作る（合わせる）仕事
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    /// 1 回で実行するコマンド（複製したグループがあれば、それも）。映すものがなく、前に作ったグループもなければ空
+    pub commands: Vec<core::Command>,
+    /// もうあるグループを、合わせる
+    pub again: bool,
+    /// 見つからない動画の名前（そのクリップは、前のまま）
+    pub lost: Vec<String>,
+    /// ロックしてあるので、合わせないトラックの数
+    pub locked: usize,
+}
+
+/// 新しく作るグループの設定。タイムライン全体の音声のエフェクトと、優先する音声ファイルは、外のタイムラインのもの。
+/// VR の空間には、平らな 1 枚の画面として置く
+fn inner(s: &SequenceSettings) -> SequenceSettings {
+    SequenceSettings { audio_plugins: Vec::new(), audio_priority: None, vr: Default::default(), ..s.clone() }
+}
+
+/// 曲の素材 `media_id` の、映像のグループを作る（もうあれば、今の曲に合わせる）。動画のファイルは、先に素材に足しておく。
+/// `settings` は、新しく作るときに写すタイムラインの設定
+pub fn plan(song: &Song, p: &core::Project, media_id: &str, name: &str, settings: &SequenceSettings) -> Plan {
+    let list = all(song);
+    let shown = list.iter().filter(|r| r.1).count();
+    let split = song.settings.screen == Screen::Split;
+    let mut out = Plan::default();
+    let mut make = |group: Option<&Sequence>| {
+        let settings = group.map_or_else(|| inner(settings), |s| s.settings.clone());
+        let known = group.map(core::song_film::files).unwrap_or_default();
+        let mut used: BTreeMap<String, String> = BTreeMap::new();
+        for m in list.iter().flat_map(|r| &r.0.shots).filter_map(|s| song.media(&s.media)) {
+            match found(p, &known, &m.path) {
+                Some(x) => drop(used.insert(m.path.clone(), x.id.clone())),
+                None if !out.lost.contains(&m.name().to_string()) => out.lost.push(m.name().into()),
+                None => {}
+            }
+        }
+        let picture = |m: &str| {
+            let x = p.media(used.get(&song.media(m)?.path)?)?;
+            x.stream_out(None).map(|v| Picture { id: x.id.clone(), width: v.width, height: v.height })
+        };
+        let mut i = 0;
+        let mut tracks: Vec<core::Track> = Vec::new();
+        for (r, on) in &list {
+            let mut t = track(r, if split && *on { cell(shown, i) } else { [0.0, 0.0, 1.0, 1.0] }, &settings, &picture, &mut |k| k.into());
+            t.muted = !on;
+            i += *on as usize;
+            if t.name.is_empty() {
+                t.name = core::TrackKind::Video.next_default_name(&tracks);
+            }
+            tracks.push(t);
+        }
+        // 前からないものは、動画の見つかったトラックだけを作る
+        if group.is_none() {
+            tracks.iter_mut().for_each(|t| t.clips.retain(|c| !matches!(&c.source, ClipSource::Media { media_id, .. } if media_id.is_empty())));
+            tracks.retain(|t| !t.muted && !t.clips.is_empty());
+        }
+        if let Some(g) = group {
+            out.locked += g.tracks.iter().filter(|t| t.locked && t.extra.contains_key(TRACK)).count();
+        }
+        if group.is_some() || !tracks.is_empty() {
+            out.commands.push(core::Command::SetSongFilm { media_id: media_id.into(), timeline_id: group.map(|g| g.id.clone()), name: name.into(), settings: group.is_none().then_some(settings), files: used, tracks });
+        }
     };
-    let tracks = sequence(song, &reels(song), name, SequenceKind::Group, settings.clone(), &picture, &mut |k| k.into()).tracks;
-    let any = tracks.iter().any(|t| !t.clips.is_empty());
-    (any || old.is_some()).then(|| core::Command::SetSongFilm { media_id: media_id.into(), name: name.into(), settings: Some(settings), tracks })
+    let groups: Vec<&Sequence> = p.song_films(media_id).collect();
+    if groups.is_empty() { make(None) } else { groups.iter().for_each(|g| make(Some(g))) }
+    out.again = !groups.is_empty();
+    out
 }
 
 #[cfg(test)]
@@ -373,13 +453,14 @@ mod tests {
         assert_eq!([cell(3, 1), cell(3, 2), cell(4, 3)], [[0.25, -0.25, 0.5, 0.5], [0.0, 0.25, 0.5, 0.5], [0.25, 0.25, 0.5, 0.5]]);
     }
 
-    fn made(s: &Song, fps: i64) -> Sequence {
+    fn made(s: &Song, fps: i64) -> Vec<core::Track> {
         let mut n = 0;
         let set = SequenceSettings { width: 1920, height: 1080, frame_rate: Rational::integer(fps), ..Default::default() };
-        sequence(s, &reels(s), "映像", SequenceKind::Group, set, &|m| (m == "m1").then(|| Picture { id: "x1".into(), width: 1280, height: 720 }), &mut |k| {
+        let mut id = |k: &str| {
             n += 1;
             format!("{k}{n}")
-        })
+        };
+        reels(s).iter().map(|r| track(r, [0.0, 0.0, 1.0, 1.0], &set, &|m| (m == "m1").then(|| Picture { id: "x1".into(), width: 1280, height: 720 }), &mut id)).collect()
     }
 
     /// クリップは隙間なく並び、スライスの外のコマは 1 つも映さない
@@ -401,12 +482,12 @@ mod tests {
             let n = s.tracks[0].clips[0].as_notes().unwrap().clone();
             s.tracks[0] = Arc::new(Track { clips: vec![Arc::new(Clip { id: "c0".into(), ..Clip::notes(0, at + 4000, n.list.to_vec()) })], ..s.tracks[0].as_ref().clone() });
             let q = made(&s, fps);
-            let (clips, f) = (&q.tracks[0].clips, 1.0 / fps as f64);
+            let (clips, f) = (&q[0].clips, 1.0 / fps as f64);
             assert!(clips.len() > 60, "{}", clips.len());
             assert!(clips.windows(2).all(|c| c[0].end() == c[1].start), "{long:?}");
             for c in clips {
                 let slice = p.slices.iter().find(|s| (s.from - 1e-3..s.end()).contains(&c.source_in.as_f64())).unwrap_or_else(|| panic!("{c:?}"));
-                let frames = c.duration.to_frames_round(q.settings.frame_rate);
+                let frames = c.duration.to_frames_round(Rational::integer(fps));
                 for k in 0..frames {
                     let t = c.media_time_f64(c.start.as_f64() + k as f64 * f, f);
                     assert!(t > slice.from - 1e-5 && t < slice.end() + 1e-5, "{long:?} {reverse} {t} {slice:?} {k}/{frames} {c:?}");
@@ -420,7 +501,7 @@ mod tests {
     fn notes_before_the_song_are_shown_from_its_head() {
         let mut s = song(vec![(kit(), vec![Note::new(0, TICKS * 2, FIRST + 1, 100), Note::new(TICKS * 2, TICKS, FIRST, 100)])]);
         Arc::make_mut(&mut Arc::make_mut(&mut s.tracks[0]).clips[0]).at = -TICKS;
-        let c = made(&s, 60).tracks[0].clips.clone();
+        let c = made(&s, 60)[0].clips.clone();
         assert_eq!(c.iter().map(|c| (c.start.as_f64(), c.source_in.as_f64(), c.duration.as_f64())).collect::<Vec<_>>()[..2], [(0.0, 2.5, 0.5), (0.5, 1.0, 0.25)]);
     }
 
@@ -431,8 +512,8 @@ mod tests {
         let c = Arc::make_mut(&mut Arc::make_mut(&mut s.tracks[0]).clips[0]);
         c.body = crate::Body::Notes(NotesClip { cycle: Some(TICKS * 2), ..c.as_notes().unwrap().clone() });
         let q = made(&s, 60);
-        let t = &q.tracks[0];
-        assert_eq!((t.kind, q.kind, t.clips[0].transform.as_ref().unwrap().scale), (core::TrackKind::Video, SequenceKind::Group, 1.5));
+        let t = &q[0];
+        assert_eq!((t.kind, t.clips[0].transform.as_ref().unwrap().scale), (core::TrackKind::Video, 1.5));
         // 1 つ目は 0.25 秒動いて、次の音まで静止。2 つ目は左右が逆
         let list: Vec<(f64, f64, bool, bool)> = t.clips[..4].iter().map(|c| (c.start.as_f64(), c.duration.as_f64(), c.freeze, !c.effects.is_empty())).collect();
         assert_eq!(list, [(0.0, 0.25, false, false), (0.25, 0.25, true, false), (0.5, 0.25, false, true), (0.75, 0.25, true, true)]);
@@ -442,27 +523,53 @@ mod tests {
         assert_eq!(t.clips.last().unwrap().end().as_f64(), 4.0);
         // 動画編集のプロジェクトとして、保存して開ける
         let v = serde_json::to_string(&q).unwrap();
-        assert_eq!(serde_json::from_str::<Sequence>(&v).unwrap(), q);
+        assert_eq!(serde_json::from_str::<Vec<core::Track>>(&v).unwrap(), q);
         assert!(matches!(s.tracks[0].source, Source::Slicer { .. }));
     }
 
-    /// 動画編集のプロジェクトに、グループとして入る。音符を動かして作り直すと、同じクリップが動く
+    fn info(v: serde_json::Value) -> Option<core::MediaInfo> {
+        Some(serde_json::from_value(v).unwrap())
+    }
+
+    fn media(id: &str, path: &str, i: Option<core::MediaInfo>) -> core::Media {
+        core::Media { info: i, ..serde_json::from_value(json!({ "id": id, "path": path })).unwrap() }
+    }
+
+    fn film(w: u32, h: u32) -> Option<core::MediaInfo> {
+        info(json!({ "duration": "10", "video": { "stream_index": 0, "codec": "h264", "width": w, "height": h, "frame_rate": "30", "pix_fmt": "yuv420p" } }))
+    }
+
+    /// 曲（m7）だけのプロジェクト
+    fn project() -> core::Project {
+        let mut p = core::Project::new("p", SequenceSettings { width: 1920, height: 1080, ..Default::default() });
+        p.media.push(media("m7", "曲.wv", info(json!({ "duration": "4" }))));
+        p.next_id = 20;
+        p
+    }
+
+    fn run(e: &mut core::Editor, s: &Song) -> Plan {
+        let set = e.project.settings.clone();
+        let p = plan(s, &e.project, "m7", "曲", &set);
+        for c in &p.commands {
+            e.apply(c.clone()).unwrap();
+        }
+        p
+    }
+
+    /// 動画編集のプロジェクトに、グループとして入る。音符を動かして作り直すと、同じクリップが動く。トラックを鳴らさなければ、隠れるだけ
     #[test]
     fn a_group_is_made_in_the_video_project() {
         let mut s = song(vec![(kit(), vec![Note::new(0, HALF, FIRST, 100), Note::new(TICKS, HALF, FIRST + 1, 100)])]);
         assert_eq!(files(&s), ["a.mp4"]);
-        let info = |v: serde_json::Value| Some(serde_json::from_value(v).unwrap());
-        let media = |id: &str, path: &str, i| core::Media { info: i, ..serde_json::from_value(json!({ "id": id, "path": path })).unwrap() };
-        let mut p = core::Project::new("p", SequenceSettings { width: 1920, height: 1080, ..Default::default() });
-        p.media.push(media("m7", "曲.wv", info(json!({ "duration": "4" }))));
-        let set = p.settings.clone();
+        let mut e = core::Editor::new(project());
         // 動画が、まだ素材になければ、作るものがない
-        assert!(command(&s, &p, "m7", "曲", &set).is_none());
-        let video = json!({ "stream_index": 0, "codec": "h264", "width": 1280, "height": 720, "frame_rate": "30", "pix_fmt": "yuv420p" });
-        p.media.push(media("m8", "A.MP4", info(json!({ "duration": "10", "video": video }))));
-        p.next_id = 20;
-        let mut e = core::Editor::new(p);
-        let id = e.apply(command(&s, &e.project, "m7", "曲", &set).unwrap()).unwrap().created[0].clone();
+        assert_eq!(run(&mut e, &s), Plan { lost: vec!["a.mp4".into()], ..Default::default() });
+        assert_eq!(needs(&s, &e.project, "m7"), ["a.mp4"]);
+        e.project.media.push(media("m8", "A.MP4", film(1280, 720)));
+        assert!(needs(&s, &e.project, "m7").is_empty());
+        let p = run(&mut e, &s);
+        assert_eq!((p.commands.len(), p.again, p.lost.len(), p.locked), (1, false, 0, 0));
+        let id = e.project.song_film("m7").unwrap().id.clone();
         let clips = |e: &core::Editor| e.project.sequence(&id).unwrap().tracks[0].clips.clone();
         let a = clips(&e);
         assert_eq!((a.len(), a[0].transform.as_ref().unwrap().scale, a[2].start.as_f64()), (4, 1.5, 0.5));
@@ -473,12 +580,72 @@ mod tests {
             list[1].at = TICKS * 2;
             n.set(list);
         }
-        e.apply(command(&s, &e.project, "m7", "曲", &set).unwrap()).unwrap();
+        assert!(run(&mut e, &s).again);
         let b = clips(&e);
         assert_eq!((b.len(), &b[2].id, b[2].start.as_f64()), (4, &a[2].id, 1.0));
-        // 映像をなくすと、グループの中が空になる
-        Arc::make_mut(&mut s.tracks[0]).channel.mute = true;
-        e.apply(command(&s, &e.project, "m7", "曲", &set).unwrap()).unwrap();
+        // ミュートにしたら隠れ、外すと、そのまま戻る
+        let muted = |e: &core::Editor| e.project.sequence(&id).unwrap().tracks[0].muted;
+        for on in [true, false] {
+            Arc::make_mut(&mut s.tracks[0]).channel.mute = on;
+            run(&mut e, &s);
+            assert_eq!((muted(&e), clips(&e)), (on, b.clone()));
+        }
+        // 自分で隠したものは、曲を直しても出さない
+        e.project.sequence_mut(&id).unwrap().tracks[0].muted = true;
+        run(&mut e, &s);
+        assert!(muted(&e));
+        // 曲からトラックをなくすと、消える。グループを消したことは、覚えている
+        s.tracks.clear();
+        run(&mut e, &s);
         assert!(e.project.sequence(&id).unwrap().tracks.iter().all(|t| t.kind == core::TrackKind::Audio));
+        assert!(!e.project.song_film_removed("m7"));
+        e.apply(core::Command::DeleteTimeline { timeline_id: id }).unwrap();
+        assert!(e.project.song_film_removed("m7"));
+    }
+
+    /// 動画をつなぎ直した・別のファイルに替えたあとも、同じ素材を使う。見つからない動画のクリップは、前のまま残す。区切りの書き方は問わない
+    #[test]
+    fn films_are_found_again() {
+        let mut s = song(vec![(kit(), vec![Note::new(0, HALF, FIRST, 100), Note::new(TICKS, HALF, FIRST + 1, 100)])]);
+        Arc::make_mut(&mut s.media[0]).path = "C:/v/a.mp4".into();
+        let mut e = core::Editor::new(project());
+        e.project.media.push(media("m8", r"C:\v\a.mp4", film(1280, 720)));
+        run(&mut e, &s);
+        let id = e.project.song_film("m7").unwrap().id.clone();
+        let of = |e: &core::Editor| e.project.sequence(&id).unwrap().tracks[0].clips.iter().map(|c| (c.source.clone(), c.transform.as_ref().map(|t| t.scale))).collect::<Vec<_>>();
+        let a = of(&e);
+        assert_eq!((a.len(), a[0].1), (4, Some(1.5)));
+        // 高画質版に替えた
+        let m = e.project.media.iter_mut().find(|m| m.id == "m8").unwrap();
+        (m.path, m.info) = (r"D:\new\big.mp4".into(), film(3840, 2160));
+        assert!(needs(&s, &e.project, "m7").is_empty());
+        assert!(run(&mut e, &s).lost.is_empty());
+        let b = of(&e);
+        assert_eq!((b.iter().map(|x| &x.0).eq(a.iter().map(|x| &x.0)), b[0].1), (true, Some(0.5)));
+        // 素材ごとなくなった
+        e.project.media.retain(|m| m.id != "m8");
+        assert_eq!(run(&mut e, &s).lost, ["a.mp4"]);
+        assert_eq!(of(&e), b);
+    }
+
+    /// VR のタイムラインから作っても、中は平らな画面。タイムライン全体のエフェクトは写さない。複製したグループも、一緒に合わせる
+    #[test]
+    fn the_inside_is_a_flat_picture() {
+        let mut s = song(vec![(kit(), vec![Note::new(0, HALF, FIRST, 100)]), (kit(), vec![Note::new(TICKS, HALF, FIRST, 100)])]);
+        s.settings.screen = Screen::Split;
+        let mut e = core::Editor::new(project());
+        e.project.media.push(media("m8", "a.mp4", film(1280, 720)));
+        let set = SequenceSettings { width: 1280, height: 720, vr: core::vr::Vr::Full, audio_priority: Some("m7".into()), ..Default::default() };
+        let p = plan(&s, &e.project, "m7", "曲", &set);
+        let core::Command::SetSongFilm { settings: Some(x), tracks, .. } = &p.commands[0] else { panic!() };
+        assert_eq!((x.vr.is_vr(), x.audio_priority.is_none(), x.width), (false, true, 1280));
+        // 名前のないトラックにも、名前を付ける
+        assert_eq!(tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Video 1", "Video 2"]);
+        run(&mut e, &s);
+        let id = e.project.song_film("m7").unwrap().id.clone();
+        e.apply(core::Command::DuplicateTimeline { timeline_id: id, name: "写し".into() }).unwrap();
+        s.settings.screen = Screen::Newest;
+        assert_eq!(run(&mut e, &s).commands.len(), 2);
+        assert!(e.project.song_films("m7").count() == 2 && e.project.song_films("m7").all(|g| g.tracks[0].clips[0].transform.as_ref().unwrap().scale == 1.5));
     }
 }
