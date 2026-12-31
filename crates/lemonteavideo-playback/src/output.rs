@@ -105,6 +105,30 @@ pub struct OutputSettings {
 
 impl OutputSettings {
     pub const DEVICE_KEY: &'static str = "audio_output_device";
+    /// 方式ごとに、最後に選んでいた機器
+    const LAST_KEY: &'static str = "audio_output_last";
+
+    /// ほかの方式に替える前に、選んでいた機器を覚える（`back` で戻す）
+    pub fn leave(device: &str) {
+        let mut all = lemonteavideo_media::ffmpeg_exe::read_setting(Self::LAST_KEY).filter(|v| v.is_object()).unwrap_or_default();
+        let kind = OutputMode::of_device(device).as_str();
+        if all[kind].as_str() != Some(device) {
+            all[kind] = device.into();
+            lemonteavideo_media::ffmpeg_exe::write_setting(Self::LAST_KEY, all);
+        }
+    }
+
+    /// 方式 `mode` で、最後に選んでいた機器（今はないものなら None）
+    pub fn back(mode: OutputMode) -> Option<String> {
+        let kind = if mode == OutputMode::Exclusive { OutputMode::Shared } else { mode };
+        let d = lemonteavideo_media::ffmpeg_exe::read_setting(Self::LAST_KEY)?[kind.as_str()].as_str()?.to_string();
+        let there = match mode {
+            OutputMode::Asio => asio::drivers().iter().any(|x| asio::device(&x.0) == d),
+            OutputMode::Plugin => plugin_outputs().iter().any(|(p, v)| v.as_ref().is_ok_and(|v| v.iter().any(|x| plugin_device(&p.id, &x.id) == d))),
+            _ => d.is_empty() || list_devices().iter().any(|x| x.id == d),
+        };
+        there.then_some(d)
+    }
 
     /// 設定ファイルから読む（無ければ既定: 共有モード・既定のデバイス）
     pub fn load() -> Self {

@@ -534,15 +534,22 @@ pub fn param_rows(ui: &mut egui::Ui, owner: &str, idx: usize, e: &PluginEffect, 
 // 音声の出力の設定
 // ---------------------------------------------------------------------------
 
-/// 出力の方式を変えたとき、デバイスの設定を方式に合わせる（プラグインの出力と ASIO なら最初のもの、WASAPI ならそれらの値を消す）
+/// 出力の方式を変えたとき、デバイスの設定を方式に合わせる（その方式で前に選んでいたもの。なければ、プラグインの出力と ASIO は最初のもの、WASAPI は既定のデバイス）
 pub fn normalize_output_device(mode: lemonteavideo_playback::output::OutputMode, device: &mut String) {
     use lemonteavideo_playback::output::{self as out, OutputMode};
-    let kind = OutputMode::of_device(device);
-    match mode {
-        OutputMode::Plugin if kind != mode => *device = out::plugin_outputs().into_iter().find_map(|(p, d)| d.ok().and_then(|d| d.first().map(|x| out::plugin_device(&p.id, &x.id)))).unwrap_or_default(),
-        OutputMode::Asio if kind != mode => *device = lemonteavideo_ui::asio::first(),
-        OutputMode::Shared | OutputMode::Exclusive if kind != OutputMode::Shared => device.clear(),
-        _ => {}
+    if OutputMode::of_device(device) == if mode == OutputMode::Exclusive { OutputMode::Shared } else { mode } {
+        return;
+    }
+    let first = || match mode {
+        OutputMode::Plugin => out::plugin_outputs().into_iter().find_map(|(p, d)| d.ok().and_then(|d| d.first().map(|x| out::plugin_device(&p.id, &x.id)))).unwrap_or_default(),
+        OutputMode::Asio => lemonteavideo_ui::asio::first(),
+        OutputMode::Shared | OutputMode::Exclusive => String::new(),
+    };
+    let to = out::OutputSettings::back(mode).unwrap_or_else(first);
+    // （選べるものが 1 つもない方式では、毎フレームここに来る）
+    if to != *device {
+        out::OutputSettings::leave(device);
+        *device = to;
     }
 }
 
@@ -555,7 +562,9 @@ pub fn output_methods(ui: &mut egui::Ui, mode: &mut lemonteavideo_playback::outp
     for (p, name) in &methods {
         let on = *mode == OutputMode::Plugin && out::parse_plugin_device(device).is_some_and(|x| x.0 == p.id);
         if ui.radio(on, name).on_hover_text(format!("{}  ({})", p.name, p.vendor)).clicked() && !on {
-            (*mode, *device) = (OutputMode::Plugin, lemonteavideo_ui::outputs::first(p));
+            out::OutputSettings::leave(device);
+            let back = out::OutputSettings::back(OutputMode::Plugin).filter(|d| out::parse_plugin_device(d).is_some_and(|x| x.0 == p.id));
+            (*mode, *device) = (OutputMode::Plugin, back.unwrap_or_else(|| lemonteavideo_ui::outputs::first(p)));
         }
         let note = if p.description.is_empty() { tr!("開けないときは共有モードで鳴らして理由を出します").to_string() } else { tf!("{} (開けないときは共有モードで鳴らして理由を出します)", p.description) };
         ui.label(RichText::new(note).small().weak());

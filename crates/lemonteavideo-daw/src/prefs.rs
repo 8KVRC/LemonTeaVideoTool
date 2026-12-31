@@ -70,27 +70,29 @@ impl Prefs {
                 let methods = output::plugin_output_methods();
                 let used = (now.mode == OutputMode::Plugin).then(|| output::parse_plugin_device(&now.device)).flatten().and_then(|(id, _)| methods.iter().find(|m| m.0.id == id));
                 let mut put = |mode: OutputMode, device: &str| {
+                    OutputSettings::leave(&now.device);
                     write_setting(OutputMode::KEY, mode.as_str().into());
                     write_setting(OutputSettings::DEVICE_KEY, device.into());
                     again = true;
                 };
                 ui.label(tr!("音声の出力"));
                 egui::ComboBox::from_id_salt("out-mode").width(300.0).selected_text(used.map_or(now.mode.label(), |m| m.1.as_str())).show_ui(ui, |ui| {
-                    // WASAPI の機器は、共有モードと排他モードで同じ
-                    let keep = if OutputMode::ALL.contains(&now.mode) { now.device.as_str() } else { "" };
+                    // WASAPI の機器は、共有モードと排他モードで同じ。ほかの方式からは、前に選んでいたもの
                     for m in OutputMode::ALL {
                         if ui.selectable_label(now.mode == m, m.label()).clicked() && now.mode != m {
-                            put(m, keep);
+                            let keep = if OutputMode::ALL.contains(&now.mode) { now.device.clone() } else { OutputSettings::back(m).unwrap_or_default() };
+                            put(m, &keep);
                         }
                     }
                     let m = OutputMode::Asio;
                     if asio::available() && ui.selectable_label(now.mode == m, m.label()).on_hover_text(output::asio_note()).clicked() && now.mode != m {
-                        put(m, &asio::first());
+                        put(m, &OutputSettings::back(m).unwrap_or_else(asio::first));
                     }
                     for m in &methods {
                         let on = used.is_some_and(|u| u.0.id == m.0.id);
                         if ui.selectable_label(on, &m.1).on_hover_text(format!("{} ({})", m.0.name, m.0.vendor)).clicked() && !on {
-                            put(OutputMode::Plugin, &outputs::first(&m.0));
+                            let back = OutputSettings::back(OutputMode::Plugin).filter(|d| output::parse_plugin_device(d).is_some_and(|x| x.0 == m.0.id));
+                            put(OutputMode::Plugin, &back.unwrap_or_else(|| outputs::first(&m.0)));
                         }
                     }
                 });
