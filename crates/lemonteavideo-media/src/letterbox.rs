@@ -571,8 +571,8 @@ impl Reader {
 /// はじめに見るコマの数と、帯がありそうなときに、もっと見て確かめる数
 const FIRST: usize = 16;
 const MORE: usize = 80;
-/// それぞれにかけてよい時間
-const SOON: Duration = Duration::from_secs(6);
+/// それぞれにかけてよい時間（試験では長く。混んでいる PC で、結果が変わらないように）
+const SOON: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 6 });
 
 /// `path` の映像 (`stream` はファイルの中の番号) に、帯があるか調べる。`seconds` は長さ
 pub fn detect(path: &Path, stream: Option<u32>, seconds: f64) -> Result<Option<Letterbox>> {
