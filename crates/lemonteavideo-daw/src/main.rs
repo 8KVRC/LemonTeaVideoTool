@@ -1295,7 +1295,8 @@ impl eframe::App for App {
             self.reels.refresh();
         }
         self.focused = focused;
-        self.midi.hide(ctx.input(|i| i.viewport().minimized) == Some(true) && !self.cx.player.playing());
+        // （本体をしまって、映像の窓やプラグインの画面だけを出しているなら、まだ使っている）
+        self.midi.hide(ctx.input(|i| i.viewport().minimized) == Some(true) && !self.cx.player.playing() && lemonteavideo_ui::midi::front(ctx) != lemonteavideo_ui::midi::Front::Me);
         if self.test.is_none() {
             self.close.logic(ctx, self.export.busy());
         }

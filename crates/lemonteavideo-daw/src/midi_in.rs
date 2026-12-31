@@ -128,9 +128,9 @@ impl Way {
 }
 
 impl Route {
-    /// 動画編集が前に出ているので、弾いたものは、そちらのもの（アングルの切り替えなど）
+    /// 動画編集か、もう 1 つの音声編集が前に出ているので、弾いたものは、そちらのもの（アングルの切り替えなど）
     fn theirs(&self) -> bool {
-        !self.state.lock().unwrap().keep && front(&self.ctx) == Front::Editor
+        !self.state.lock().unwrap().keep && front(&self.ctx) == Front::Theirs
     }
 
     /// 機器を、ほかのアプリに譲ってよい
@@ -142,7 +142,7 @@ impl Route {
         self.heard(device, m, self.theirs());
     }
 
-    /// `theirs` は、動画編集のものか
+    /// `theirs` は、前に出ているほかのアプリのものか
     fn heard(&self, device: &str, m: Message, theirs: bool) {
         let hands = self.hands.lock().unwrap().clone();
         let mut w = self.state.lock().unwrap();
@@ -207,6 +207,8 @@ pub struct MidiIn {
     told: Option<Instant>,
     /// 弾いたものを録っている間の、動画編集への印
     sign: Option<Sign>,
+    /// 鍵を使っている印（もう 1 つ開いた音声編集への）
+    keys: Option<Sign>,
 }
 
 impl MidiIn {
@@ -214,7 +216,7 @@ impl MidiIn {
     pub fn new(ctx: &egui::Context, hands: Hands, test: bool) -> MidiIn {
         let known = read_setting(KNOWN).filter(|_| !test).and_then(|v| Some(v.as_array()?.iter().filter_map(|n| n.as_str().map(String::from)).collect())).unwrap_or_default();
         let route = Arc::new(Route { hands: Mutex::new(hands), state: Mutex::new(Way { known, ..Default::default() }), ctx: ctx.clone() });
-        let mut m = MidiIn { test, hub: None, route, last: None, told: None, sign: None };
+        let mut m = MidiIn { test, hub: None, route, last: None, told: None, sign: None, keys: None };
         if !test {
             m.open();
         }
@@ -226,6 +228,7 @@ impl MidiIn {
         if self.hub.is_some() {
             return;
         }
+        self.keys = (!self.test).then(Sign::keys);
         let (told, away, ctx) = (self.route.clone(), self.route.clone(), self.route.ctx.clone());
         self.hub = Some(Hub::new(self.test.then(Settings::default), Arc::new(move |d, m| told.told(d, m)), move || ctx.request_repaint(), move || away.away()));
     }

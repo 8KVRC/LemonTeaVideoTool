@@ -41,8 +41,8 @@ pub fn settings(ui: &mut egui::Ui, devices: &[(String, State)], set: &Settings, 
 pub enum Front {
     /// このアプリ（プラグインの画面なども）
     Me,
-    /// MIDI の鍵を使っている動画編集（音声編集から見たとき。書き出しのキューの窓や、起動画面は違う）
-    Editor,
+    /// MIDI の鍵を使っている、ほかのアプリ（音声編集から見たとき。動画編集か、もう 1 つの音声編集。書き出しのキューの窓や、起動画面は違う）
+    Theirs,
     /// ほかのアプリか、分からない
     Other,
 }
@@ -59,7 +59,7 @@ pub fn front(ctx: &egui::Context) -> Front {
         match id {
             0 => Front::Other,
             id if id == std::process::id() => Front::Me,
-            id if Sign::seen(&editing(id)) => Front::Editor,
+            id if Sign::seen(&keys(id)) => Front::Theirs,
             _ => Front::Other,
         }
     }
@@ -67,12 +67,12 @@ pub fn front(ctx: &egui::Context) -> Front {
     if ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true))) { Front::Me } else { Front::Other }
 }
 
-/// 印の名前: プロセス `id` の動画編集が、鍵を使っている
-fn editing(id: u32) -> String {
+/// 印の名前: プロセス `id` のアプリが、鍵を使っている
+fn keys(id: u32) -> String {
     format!("keys-{id}")
 }
 
-/// 動画編集と音声編集の間の印。持っている間だけ、もう片方のアプリから見える（Windows だけ。ほかの OS では、いつも見えない）
+/// 動画編集と音声編集（2 つ開いた音声編集どうしも）の間の印。持っている間だけ、ほかのアプリから見える（Windows だけ。ほかの OS では、いつも見えない）
 pub struct Sign(#[cfg(windows)] windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: ミューテックスのハンドルは、どのスレッドで閉じてもよい
@@ -81,9 +81,9 @@ unsafe impl Send for Sign {}
 unsafe impl Sync for Sign {}
 
 impl Sign {
-    /// 動画編集が、鍵を使い始めた
-    pub fn editor() -> Sign {
-        Sign::new(&editing(std::process::id()))
+    /// このアプリが、鍵を使い始めた
+    pub fn keys() -> Sign {
+        Sign::new(&keys(std::process::id()))
     }
 
     /// 音声編集が、弾いたものを録っている
@@ -148,10 +148,10 @@ mod tests {
     #[test]
     fn a_sign_is_seen_while_it_is_held() {
         let id = std::process::id();
-        assert!(!Sign::seen(&editing(id)));
-        let s = Sign::editor();
-        assert!(Sign::seen(&editing(id)) && !Sign::seen(&editing(id + 1)));
+        assert!(!Sign::seen(&keys(id)));
+        let s = Sign::keys();
+        assert!(Sign::seen(&keys(id)) && !Sign::seen(&keys(id + 1)));
         drop(s);
-        assert!(!Sign::seen(&editing(id)));
+        assert!(!Sign::seen(&keys(id)));
     }
 }
