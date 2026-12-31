@@ -1031,7 +1031,7 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
         wait.push((key.clone(), new.clone()));
     }
     // 新しいもの
-    for ((key, new, clip), _) in list.iter().zip(&olds).filter(|x| x.1.is_none()) {
+    for (n, (key, new, clip)) in list.iter().enumerate().filter(|x| olds[x.0].is_none()) {
         if fixed.contains(key) || new.media.is_empty() {
             continue;
         }
@@ -1043,6 +1043,8 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
             continue;
         }
         let ([x, y, scale], flip) = look(clip);
+        // うしろに接していた音符の続きは、これからは、続きの方が接する
+        let tail = last.get(&note).is_some_and(|l| joined.contains(&l.1.id)) && flows(n + 1);
         let (i, mut c, by, to) = if let Some((i, near, by)) = last.get(&note) {
             // 前からある音符の続き: 見た目・トラック・ずれは、その音符のもの。キーフレームは、終わりの値のまま
             let mut c = near.clone();
@@ -1065,6 +1067,7 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
         if let Some(c) = v.first_mut() {
             c.id = id();
         }
+        joined.extend(v.last().filter(|_| tail).map(|c| c.id.clone()));
         to[i].extend(v.into_iter().map(|clip| Film { at: new.at, clip }));
         wait.push((key.clone(), new.clone()));
     }
