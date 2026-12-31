@@ -2,6 +2,7 @@
 //! 前の段と同じ素材・文字起こし・クリップは同じもの (`Arc`) を指し、変わったものだけを持つ
 use crate::plugin::PluginEffect;
 use crate::project::{Clip, Media, Project, Transcript};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,6 +15,8 @@ pub(crate) struct Snap {
     clips: Vec<Vec<Vec<Arc<Clip>>>>,
     /// タイムラインごとの、全体の音声のエフェクトと、トラックごとの音声のエフェクト (中に大きな状態を持つことがある)
     plugins: Vec<(Arc<Vec<PluginEffect>>, Vec<Arc<Vec<PluginEffect>>>)>,
+    /// タイムラインごとの、そのほかの項目 (スライサーの映像のグループでは、音符の数だけ大きい)
+    extras: Vec<Arc<Map<String, Value>>>,
     /// この段で新しく持ったものの大きさの目安 (バイト)
     pub(crate) bytes: usize,
     /// 積んだときの通し番号 (`Editor::rollback_to`。「やり直し」で積み直した段は 0)
@@ -31,6 +34,20 @@ fn plugin_bytes(list: &[PluginEffect]) -> usize {
         std::mem::size_of::<PluginEffect>() + e.state.as_ref().map_or(0, String::len) + text + e.params.len() * 48 + e.keyframes.values().map(|k| k.len() * KEY).sum::<usize>()
     };
     list.iter().map(of).sum()
+}
+
+fn json_bytes(v: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match v {
+            Value::String(s) => s.len(),
+            Value::Array(a) => a.iter().map(json_bytes).sum(),
+            Value::Object(m) => map_bytes(m),
+            _ => 0,
+        }
+}
+
+fn map_bytes(m: &Map<String, Value>) -> usize {
+    m.iter().map(|(k, v)| 48 + k.len() + json_bytes(v)).sum()
 }
 
 fn clip_bytes(c: &Clip) -> usize {
@@ -140,11 +157,26 @@ impl Snap {
                 (whole, tracks)
             })
             .collect();
+        let old_extras: HashMap<&str, &Arc<Map<String, Value>>> = near.iter().flat_map(|n| n.base.sequences.iter().zip(&n.extras)).map(|(s, x)| (s.id.as_str(), x)).collect();
+        let extras = p
+            .sequences
+            .iter_mut()
+            .map(|s| {
+                let now = std::mem::take(&mut s.extra);
+                match old_extras.get(s.id.as_str()) {
+                    Some(o) if ***o == now => Arc::clone(o),
+                    _ => {
+                        bytes += map_bytes(&now);
+                        Arc::new(now)
+                    }
+                }
+            })
+            .collect();
         // アニメーションの絵は、写しても同じものを指している（`animation::Items`）。前の段にないものだけを数える
         let old_cels: std::collections::HashSet<usize> = near.iter().flat_map(|n| cels(&n.base)).map(|i| i.place()).collect();
         let mut seen = std::collections::HashSet::new();
         bytes += cels(&p).map(|i| 64 + if old_cels.contains(&i.place()) || !seen.insert(i.place()) { 0 } else { i.bytes() }).sum::<usize>();
-        Snap { base: p, media, transcripts, clips, plugins, bytes, mark: 0, merged: false }
+        Snap { base: p, media, transcripts, clips, plugins, extras, bytes, mark: 0, merged: false }
     }
 
     pub(crate) fn next_id(&self) -> u64 {
@@ -166,6 +198,9 @@ impl Snap {
             for (t, x) in s.tracks.iter_mut().zip(tracks) {
                 t.audio_plugins = Arc::unwrap_or_clone(x);
             }
+        }
+        for (s, x) in p.sequences.iter_mut().zip(self.extras) {
+            s.extra = Arc::unwrap_or_clone(x);
         }
         p
     }
@@ -202,6 +237,29 @@ mod tests {
         assert!(ed.project.sequences.is_empty());
         while ed.redo() {}
         assert_eq!(ed.project, end);
+    }
+
+    /// スライサーの映像のグループの、音符の記録も、変えていない段では写さず、大きさにも数える
+    #[test]
+    fn records_of_song_films_are_shared_and_counted() {
+        let notes = |n: usize| -> serde_json::Value { (0..n).map(|i| (format!("[\"c1\",{i},0,0]"), serde_json::json!("1/2 0 1/2 1 - m2"))).collect::<Map<_, _>>().into() };
+        let mut p = Project::new("t", SequenceSettings::default());
+        let mut ed = Editor::new(p.clone());
+        ed.apply(Command::CreateTimeline { name: "tl".into(), settings: None }).unwrap();
+        p = ed.project.clone();
+        p.sequences[0].extra = [("a".to_string(), serde_json::json!(1)), ("song_film".to_string(), serde_json::json!({ "made": { "t1": notes(20_000) } })), ("b".to_string(), serde_json::json!(2))].into_iter().collect();
+        let a = Snap::new(p.clone(), None);
+        assert!(a.bytes > 2_500_000, "{}", a.bytes);
+        let mut later = p.clone();
+        later.name = "別の名前".into();
+        let b = Snap::new(later.clone(), Some(&a));
+        assert!(b.bytes < 10_000 && Arc::ptr_eq(&a.extras[0], &b.extras[0]), "{}", b.bytes);
+        later.sequences[0].extra["song_film"]["made"]["t1"] = notes(10_000);
+        let c = Snap::new(later.clone(), Some(&b));
+        assert!((1_250_000..2_000_000).contains(&c.bytes), "{}", c.bytes);
+        let (p2, later2) = (a.into_project(), c.into_project());
+        assert_eq!(serde_json::to_string(&p2).unwrap(), serde_json::to_string(&p).unwrap());
+        assert_eq!((p2, later2), (p, later));
     }
 
     /// トラック・タイムライン全体のプラグインの大きな状態は、変えていない段では写さず、大きさにも数える
