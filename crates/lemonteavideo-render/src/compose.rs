@@ -3762,7 +3762,7 @@ pub(crate) mod tests {
         let (max, mean) = diff(&side_flat, &side_bend);
         eprintln!("横: max {max} mean {mean:.4}");
         // 既定のフォントの太さで変わる (游ゴシックの太字と、Noto Sans CJK の標準)
-        assert!(mean > 0.7, "横の文字が曲がっていない: max {max} mean {mean}");
+        assert!(mean > if cfg!(windows) { 1.0 } else { 0.7 }, "横の文字が曲がっていない: max {max} mean {mean}");
     }
 
     #[track_caller]
@@ -4094,8 +4094,8 @@ pub(crate) mod tests {
     #[test]
     fn text_ink_center() {
         use lemonteavideo_core::TextVCenter;
-        // 行の高さの真ん中と、数字の見た目の真ん中がずれているフォントで確かめる
-        if !crate::text::font_available("yumin.ttf") {
+        // 行の高さの真ん中と、数字の見た目の真ん中がずれているフォントで確かめる（Windows の既定のフォントは、どれもずれている）
+        if !cfg!(windows) && !crate::text::font_available("yumin.ttf") {
             return lemonteavideo_core::testsupport::skip_optional("游明朝 (yumin.ttf)");
         }
         let (w, h) = (400u32, 300u32);

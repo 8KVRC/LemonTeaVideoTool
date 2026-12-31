@@ -37,6 +37,8 @@ cargo run -p lemonteavideo-editor --no-default-features
 - `--no-default-features` は、文字起こしを CPU だけにする指定です (付けないと CUDA Toolkit と Vulkan SDK が要ります)
 - アプリは 5 つの実行ファイルに分かれています: `lemonteavideo` (動画編集と起動の画面)・`lemonteavideo-daw` (音声編集)・`lemonteavideo-convert` (変換)・
   `lemonteavideo-fast` (高速編集)・`lemonteavideo-benchmark`。起動の画面のボタンは、同じフォルダの実行ファイルを開きます
+- 音声編集の GM の音色は、`pwsh scripts/fetch_gm.ps1` で `deps/gm` に置きます (約 38 MB)。なければ、macOS は OS に入っている音色で鳴り、Linux では GM の音色は鳴りません
+  (内蔵のシンセとドラムは鳴ります)
 - 設定と作業用のデータの場所は `crates/lemonteavideo-core/src/dirs.rs` に書いてあります (Linux は `~/.config` と `~/.local/share`、macOS は
   `~/Library/Application Support`)。環境変数 `APPDATA` と `LOCALAPPDATA` を設定すると、どの OS でもそちらを使うので、試すときに分けられます
 
@@ -50,6 +52,19 @@ cargo test --workspace --no-default-features
 - `scripts/gen_testmedia.ps1` は PowerShell (`pwsh`) で動きます。macOS は `brew install powershell`、Linux は Microsoft の案内のとおりに入れます
 - 画面の確かめは、各アプリの `--autotest <画像.png>` で行います (画面を開いて画像に撮り、閉じる)。例は `.github/workflows/unix.yml` の「画面の写真」
 - 音の試験で、使っている機器を鳴らしたくないときは、環境変数 `LEMONTEAVIDEO_AUDIO_DEVICE` に別の機器の名前を入れます
+
+### 実機で、最初に確かめてほしいこと
+
+GitHub の環境には、画面・音の機器・GPU がない (か、代わりのもの) ので、次のことは実機でしか分かりません。コードを書かなくても、結果を
+[issue](https://github.com/8KVRC/LemonTeaVideoTool/issues) で知らせていただけるだけで、とても助かります。OS の版・GPU・(Linux なら) デスクトップの種類と、X11 か Wayland かも書いてください。
+
+- 5 つのアプリが開くか。文字の大きさ・窓の大きさ・拡大率 (150 % など) が合っているか
+- 動画を読み込んで再生できるか。**音が鳴るか**。10 分ほど再生して、映像と音がずれないか
+- 書き出しとプロキシの作成ができるか (CPU と、あれば GPU のエンコーダー)
+- 日本語入力 (IME) で、文字のクリップやファイルの名前を打てるか
+- ファイルを選ぶ窓・ファイルのドラッグ & ドロップ
+- ダイアログや別窓が、メインの窓の後ろに隠れて困らないか
+- 「フォルダを開く」「場所を開く」、登録した自作のトランジションを消したときに、ごみ箱に入るか
 
 ## 決まっていること
 

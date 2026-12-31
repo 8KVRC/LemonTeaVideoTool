@@ -120,6 +120,9 @@ fn songs_mean_the_same() {
     for path in songs() {
         let want = std::fs::read_to_string(path.with_extension("expanded.txt")).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let got = expanded(&io::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap());
+        // Windows のほかでは、Windows の絶対パスの区切りを `/` にして持つ（`core::io::from_windows_path`）
+        let one = |s: String| if cfg!(windows) { s } else { s.replace("\\\\", "/") };
+        let (want, got) = (one(want), one(got));
         if let Err(at) = lines_kept(&want, &got) {
             panic!("{}: 開いた中身が、保存した版と違う (はじめの値・意味が変わった?): {at}", path.display());
         }

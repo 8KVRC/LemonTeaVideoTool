@@ -1621,7 +1621,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button(tr!("フォルダを開く")).on_hover_text(tr!("一番新しいレポートを選んだ状態でエクスプローラーを開きます")).clicked() {
-                        let _ = lemonteavideo_ui::os_shell::show_file(&list[0]);
+                        lemonteavideo_ui::os_shell::show_file(&list[0]);
                     }
                     if ui.button(tr!("閉じる")).on_hover_text(tr!("次からはこれらのレポートを知らせません (ファイルは残ります)")).clicked() {
                         close = true;

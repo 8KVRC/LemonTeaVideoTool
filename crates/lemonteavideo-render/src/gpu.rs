@@ -249,10 +249,12 @@ impl Gpu {
         self.device.features().contains(Self::FLOAT32)
     }
 
-    /// 合成に使える API か（CPU で動くソフトウェア描画は GPU ではないので使わない）。OpenGL は浮動小数の画像への描画が環境によって使えないので使わない（CPU で合成する）
+    /// 合成に使える API か（CPU で動くソフトウェア描画は GPU ではないので使わない。GPU のない CI で合成の試験をするときは、環境変数
+    /// `LEMONTEAVIDEO_SOFTWARE_GPU` で使う）。OpenGL は浮動小数の画像への描画が環境によって使えないので使わない（CPU で合成する）
     pub fn supported(info: &wgpu::AdapterInfo) -> bool {
         let bad = info.backend == wgpu::Backend::Vulkan && lemonteavideo_media::hw::vulkan_crashes(info.vendor, &info.name);
-        info.device_type != wgpu::DeviceType::Cpu && matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal) && !bad
+        let soft = info.device_type == wgpu::DeviceType::Cpu && std::env::var_os("LEMONTEAVIDEO_SOFTWARE_GPU").is_none();
+        !soft && matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal) && !bad
     }
 }
 

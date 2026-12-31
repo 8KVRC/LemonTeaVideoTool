@@ -909,10 +909,11 @@ mod tests {
         let a = thread_cpu_time().unwrap();
         let t = std::time::Instant::now();
         let mut x = 1u64;
-        while t.elapsed().as_millis() < 80 {
-            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        // ほかの仕事に CPU を取られている間は進まないので、進むまで
+        while thread_cpu_time().unwrap() <= a {
+            (0..10_000).for_each(|_| x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1)));
+            assert!(t.elapsed().as_secs() < 30, "CPU の時間が進まない ({x})");
         }
-        assert!(thread_cpu_time().unwrap() > a, "{x}");
     }
 
     fn core(kind: CoreKind, smt: bool, domain: usize, n: &mut u8) -> Core {

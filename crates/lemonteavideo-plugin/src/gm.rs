@@ -27,10 +27,14 @@ pub fn bundled() -> Option<PathBuf> {
     exe.ancestors().skip(1).take(4).flat_map(|d| [d.join("soundfonts").join(FILE), d.join("deps").join("gm").join(FILE)]).find(|p| p.is_file())
 }
 
-/// OS に入っているもの
+/// OS に入っているもの（Windows と macOS。どちらも DLS。Linux にはない）
 pub fn system() -> Option<PathBuf> {
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from)?;
-    Some(root.join("System32").join("drivers").join("gm.dls")).filter(|p| p.is_file())
+    let p = if cfg!(target_os = "macos") {
+        PathBuf::from("/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
+    } else {
+        PathBuf::from(std::env::var_os("SystemRoot")?).join("System32").join("drivers").join("gm.dls")
+    };
+    Some(p).filter(|p| p.is_file())
 }
 
 #[cfg(test)]

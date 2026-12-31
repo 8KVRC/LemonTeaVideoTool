@@ -32,6 +32,7 @@ impl Awake {
 /// スリープを止めておくコマンド（このプロセスが終わるまで続く）
 #[cfg(not(windows))]
 fn keeper(screen: bool) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
     let me = std::process::id().to_string();
     let mut c;
     if cfg!(target_os = "macos") {
@@ -42,6 +43,7 @@ fn keeper(screen: bool) -> std::process::Command {
         c = std::process::Command::new("systemd-inhibit");
         c.arg(if screen { "--what=sleep:idle" } else { "--what=sleep" }).args(["--mode=block", "--who=LemonTea Video Tool", "--why=書き出し・変換", "tail", "-f", "/dev/null"]).arg(format!("--pid={me}"));
     }
+    c.process_group(0);
     c
 }
 
@@ -55,7 +57,9 @@ impl Drop for Awake {
         }
         #[cfg(not(windows))]
         if let Some(c) = &mut self.0 {
-            let _ = c.kill();
+            // systemd-inhibit の動かしている tail も一緒に（`keeper` で、別のまとまりにしてある）
+            // SAFETY: まだ終わりを受け取っていない、自分の子のまとまりに、合図を送るだけ
+            unsafe { libc::killpg(c.id() as libc::pid_t, libc::SIGTERM) };
             let _ = c.wait();
         }
     }

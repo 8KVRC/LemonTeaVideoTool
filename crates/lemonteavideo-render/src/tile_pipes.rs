@@ -276,16 +276,31 @@ mod sys {
         Ok(name.into())
     }
 
-    /// 読む側（ffmpeg）が開くまで待つ。開いたあとは、名前は要らない
+    /// 読む側（ffmpeg）が開くまで待つ（その間に `release` されたら失敗）。開いたあとは、名前は要らない
     pub fn connect(p: PathBuf) -> std::io::Result<std::fs::File> {
-        let f = std::fs::OpenOptions::new().write(true).open(&p);
+        let f = loop {
+            // ふつうに開くと、だれも読まないときに待ち続けて、放せない
+            match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&p) {
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                r => break r?,
+            }
+        };
         let _ = std::fs::remove_file(&p);
-        f
+        // 書くときは、空くまで待つ形に戻す
+        // SAFETY: 開いているファイルの設定を読んで、書くだけ
+        unsafe {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+            let now = libc::fcntl(fd, libc::F_GETFL);
+            if now < 0 || libc::fcntl(fd, libc::F_SETFL, now & !libc::O_NONBLOCK) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(f)
     }
 
-    /// つながれるのを待っているスレッドを、自分でつないで放す（待っていなくても、止まらずに戻る）
+    /// つながれるのを待っているスレッドを放す（つながったあとなら、何も起きない）
     pub fn release(name: &str) {
-        let _ = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(name);
+        let _ = std::fs::remove_file(name);
     }
 
     /// 子のプロセスが終わるまで待つ（終わりは受け取らない。受け取るのは `Child::wait`）

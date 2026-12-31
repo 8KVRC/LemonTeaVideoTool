@@ -24,6 +24,7 @@ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = ".cargo/whisper-toolchai
 # CUDA 付きの whisper.cpp は Visual Studio ジェネレーターだと CUDA 拡張が必要になるため Ninja でビルドする
 CMAKE_GENERATOR = "Ninja"
 
-# Linux: exe と同じフォルダの .so (FFmpeg。lemonteavideo-media の build.rs が置く) を読む (Windows の DLL と同じ置き方)
+# Linux: exe と同じフォルダの .so (FFmpeg。lemonteavideo-media の build.rs が置く) を読む (Windows の DLL と同じ置き方)。
+# --disable-new-dtags: 読んだ .so が要る、別の .so (libavcodec が要る libswresample など) も、同じフォルダから探す
 [target.'cfg(target_os = "linux")']
-rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN,--disable-new-dtags"]

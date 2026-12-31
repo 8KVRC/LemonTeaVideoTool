@@ -208,7 +208,9 @@ fn v1_files_mean_the_same() {
         let snap = path.with_extension("expanded.txt");
         let want = std::fs::read_to_string(&snap).unwrap_or_else(|e| panic!("{}: {e}", snap.display()));
         let (p, _) = io::load_from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let got = expanded(&p);
+        // Windows のほかでは、Windows の絶対パスの区切りを `/` にして持つ（`io::from_windows_path`）
+        let one = |s: String| if cfg!(windows) { s } else { s.replace("\\\\", "/") };
+        let (want, got) = (one(want), one(expanded(&p)));
         if let Err(at) = lines_kept(&want, &got) {
             panic!("{}: 開いた中身が、保存した版と違う (既定値・意味が変わった?): {at}", path.display());
         }

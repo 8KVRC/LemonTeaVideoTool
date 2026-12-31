@@ -147,15 +147,18 @@ mod tests {
             println!("child={}", c.id());
             return;
         }
+        let began = std::time::Instant::now();
         let o = Command::new(std::env::current_exe().unwrap()).args(["--exact", "child::tests::a_tied_child_ends_with_the_app", "--nocapture"]).env(ROLE, "1").output().unwrap();
+        // Windows では、子が標準出力の口も受け継ぐので、残っていれば、自分で終わるまで (60 秒) 戻ってこない
+        assert!(began.elapsed().as_secs() < 30, "子が残っていて、戻ってこなかった");
         let text = String::from_utf8_lossy(&o.stdout);
         let pid: u32 = text.split("child=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("{text}"));
         let alive = || {
             let mut c = if cfg!(windows) { Command::new("tasklist") } else { Command::new("ps") };
             let o = if cfg!(windows) { c.args(["/nh", "/fi", &format!("PID eq {pid}")]) } else { c.args(["-o", "stat=,comm=", "-p", &pid.to_string()]) }.output().unwrap();
-            let s = String::from_utf8_lossy(&o.stdout).into_owned();
+            let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
             // 終わりを受け取られていないだけのもの (Z) は、終わっている
-            (s.contains("ping") || s.contains("sleep")) && !s.trim_start().starts_with('Z')
+            (s.contains("ping") || s.contains("sleep")) && !s.trim_start().starts_with('z')
         };
         let t = std::time::Instant::now();
         while alive() {
