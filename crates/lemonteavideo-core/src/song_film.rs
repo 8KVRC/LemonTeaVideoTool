@@ -1524,6 +1524,105 @@ mod tests {
         }
     }
 
+    /// 乱数で: トラックがいくつもあり、クリップをほかのトラックへ移す・ロックする・消す・曲の音を分けて動かす・グループを複製する・
+    /// フレームレートを変えるのも混ぜる。ロックしたトラックは変わらず、曲が同じなら、前からあるものは変わらない
+    #[test]
+    fn random_moves_between_tracks_stay_sane() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        for round in 0..std::env::var("LTV_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(300) {
+            let mut e = long_project();
+            let mut notes: Vec<Vec<Note>> = (0..2 + rnd(2)).map(|_| (0..2 + rnd(6) as i64).map(|i| (i + 1, rnd(24) as f64 / 2.0, 0.25 + rnd(6) as f64 / 4.0, rnd(4) as i64)).collect()).collect();
+            let (mut bpm, mut quiet) = (60.0 + rnd(140) as f64, 99);
+            let make = |notes: &[Vec<Note>], bpm: f64, quiet: usize| -> Vec<Track> {
+                notes.iter().enumerate().map(|(i, n)| Track { muted: i == quiet, ..track(&format!("t{i}"), plan(&format!("c{i}"), n, bpm)) }).collect()
+            };
+            let id = go(&mut e, make(&notes, bpm, quiet));
+            for step in 0..4 {
+                for _ in 0..1 + rnd(5) {
+                    let s = e.project.sequence(&id).unwrap().clone();
+                    if s.tracks.is_empty() {
+                        break;
+                    }
+                    let t = &s.tracks[rnd(s.tracks.len() as u64) as usize];
+                    let to = s.tracks[rnd(s.tracks.len() as u64) as usize].id.clone();
+                    let c = t.clips.get(rnd(t.clips.len().max(1) as u64) as usize).cloned();
+                    let timeline_id = id.clone();
+                    // 断られるものは、そのまま
+                    _ = match (rnd(12), c) {
+                        (0 | 1, Some(c)) => e.apply(Command::MoveClip { timeline_id, clip_id: c.id, start: (c.start + Rational::new(rnd(60) as i64 - 30, FPS)).max(ZERO), track_id: Some(to) }),
+                        (2, Some(c)) => e.apply(Command::MoveClip { timeline_id, clip_id: c.id, start: c.start, track_id: Some(to) }),
+                        (3, Some(c)) => e.apply(Command::DeleteClip { timeline_id, clip_id: c.id }),
+                        (4, Some(c)) => e.apply(Command::SplitClip { timeline_id, at: c.start + c.duration * Rational::new(1 + rnd(3) as i64, 4), clip_id: c.id }),
+                        (5, Some(c)) => e.apply(Command::InsertFreezeFrame { timeline_id, at: c.start + c.duration * Rational::new(rnd(4) as i64, 4), clip_id: c.id, duration: Rational::new(1 + rnd(50) as i64, FPS), placement: if rnd(2) == 0 { crate::command::FreezePlacement::Insert } else { crate::command::FreezePlacement::Above } }),
+                        (6, Some(c)) => e.apply(Command::RippleDelete { timeline_id, clip_ids: vec![c.id] }),
+                        (7, _) => e.apply(Command::SetTrackLock { timeline_id, track_id: to, locked: !t.locked }),
+                        (8, _) if rnd(4) == 0 => e.apply(Command::RemoveTrack { timeline_id, track_id: to }),
+                        (9, _) if rnd(4) == 0 => e.apply(Command::AddTrack { timeline_id, kind: TrackKind::Video, name: "手".into() }),
+                        (10, _) if rnd(4) == 0 => {
+                            let settings = SequenceSettings { frame_rate: Rational::integer(24 + rnd(40) as i64), ..s.settings.clone() };
+                            e.apply(Command::SetTimelineSettings { timeline_id, settings, adjust: None })
+                        }
+                        (11, _) if rnd(6) == 0 => e.apply(Command::DuplicateTimeline { timeline_id, name: "写し".into() }),
+                        _ => Ok(Default::default()),
+                    };
+                }
+                let what = format!("{round}-{step}");
+                sane(&e, &what);
+                let sync = |e: &mut Editor, v: &[Track]| {
+                    let groups: Vec<String> = e.project.song_films("m1").map(|s| s.id.clone()).collect();
+                    for g in groups {
+                        e.apply(Command::SetSongFilm { media_id: "m1".into(), timeline_id: Some(g), name: "x".into(), settings: None, files: Default::default(), tracks: v.to_vec() }).unwrap();
+                    }
+                };
+                let all = |e: &Editor| e.project.sequences.iter().flat_map(|s| &s.tracks).flat_map(|t| &t.clips).cloned().collect::<Vec<Clip>>();
+                let locked = |e: &Editor| e.project.sequences.iter().flat_map(|s| &s.tracks).filter(|t| t.locked).cloned().collect::<Vec<Track>>();
+                let (before, fixed) = (all(&e), locked(&e));
+                // ロックしている間に曲が変わった分は、外したあとに合わせる
+                let song: HashMap<String, Made> = make(&notes, bpm, quiet).iter().flat_map(|t| t.clips.iter().map(|c| (name(c).unwrap(), Made::of(owner(t).unwrap(), c))).collect::<Vec<_>>()).collect();
+                let late = e.project.song_films("m1").any(|s| serde_json::from_value::<Group>(s.extra[GROUP].clone()).unwrap().made.iter().any(|(k, m)| song.get(k) != Some(m)));
+                sync(&mut e, &make(&notes, bpm, quiet));
+                sane(&e, &what);
+                assert_eq!(locked(&e), fixed, "{what}: ロックしたトラック");
+                let now = all(&e);
+                let lost: Vec<_> = before.iter().filter(|c| !now.contains(c)).map(|c| rows(std::slice::from_ref(c))).collect();
+                assert!(late || lost.is_empty(), "{what}: 曲が同じなら、そのまま {lost:?}");
+                match rnd(5) {
+                    0 => bpm = 60.0 + rnd(140) as f64,
+                    1 => quiet = rnd(4) as usize,
+                    2 => {
+                        // 曲で、音符を別のトラックへ移す
+                        let (a, b) = (rnd(notes.len() as u64) as usize, rnd(notes.len() as u64) as usize);
+                        if a != b && notes[a].len() > 1 {
+                            let n = notes[a].pop().unwrap();
+                            notes[b].push((200 + step as i64 * 10 + round % 10, n.1, n.2, n.3));
+                        }
+                    }
+                    3 => notes.iter_mut().flatten().for_each(|n| n.1 += 1.0),
+                    _ => {
+                        let i = rnd(notes.len() as u64) as usize;
+                        notes[i].push((100 + step as i64, rnd(24) as f64 / 2.0, 0.5, rnd(4) as i64));
+                    }
+                }
+                let v = make(&notes, bpm, quiet);
+                sync(&mut e, &v);
+                sane(&e, &what);
+                assert_eq!(locked(&e), fixed, "{what}: ロックしたトラック");
+                let once = e.project.sequences.clone();
+                sync(&mut e, &v);
+                assert!(e.project.sequences == once, "{what}: 2 度目");
+                // 保存して開いても、同じに続く
+                let p: Project = serde_json::from_str(&serde_json::to_string(&e.project).unwrap()).unwrap();
+                assert!(p.sequences == once, "{what}: 保存");
+            }
+        }
+    }
+
     /// 音符がとても多くても、待たせない
     #[test]
     fn a_long_song_is_quick() {
