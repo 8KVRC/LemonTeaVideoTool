@@ -1264,7 +1264,8 @@ impl NotesClip {
     pub fn flat(&self) -> NotesClip {
         let mut n = NotesClip { cycle: None, ..self.clone() };
         if self.loops().1 > 1 {
-            n.set(self.unrolled().map(|(at, len, x)| Note { id: 0, at, len, ..x.clone() }).collect());
+            // 番号は、1 回目のものが、元のまま
+            n.set(self.unrolled().map(|(at, len, x)| Note { at, len, ..x.clone() }).collect());
             n.controls = self.controls.iter().map(|(k, p)| (k.clone(), Arc::new(self.moves(p)))).collect();
         }
         n

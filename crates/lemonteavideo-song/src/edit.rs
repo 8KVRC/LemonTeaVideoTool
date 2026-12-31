@@ -976,8 +976,8 @@ impl Song {
             let n = c.as_notes().ok_or(tr!("つなげるのは、音符のクリップだけです"))?;
             let off = c.at - start;
             let mute = c.mute && !silent;
-            // くり返しは、広げて音符にする
-            list.extend(n.unrolled().map(|(a, l, x)| Note { id: 0, at: off + a, len: l, mute: x.mute || mute, ..x.clone() }));
+            // くり返しは、広げて音符にする。番号は、重ならなければそのまま（重なったら、先のものが元の番号。スライサーの映像の手直しは、番号で見分ける）
+            list.extend(n.unrolled().map(|(a, l, x)| Note { at: off + a, len: l, mute: x.mute || mute, ..x.clone() }));
             len = len.max(off + n.len);
             for (k, p) in n.controls.iter().filter(|_| !mute) {
                 controls.entry(k.clone()).or_default().extend(n.moves(p).into_iter().map(|p| Point { at: p.at + off, ..p }));
@@ -1487,6 +1487,13 @@ mod tests {
         assert_eq!(e.song().clip(&b).unwrap().as_notes().unwrap().controls["cc1"][0].value, 40.0);
         e.apply(Op::JoinClips { ids: vec![b, c.clone()] }).unwrap();
         assert_eq!(of(&e, &c), (1000, 8000, vec![(0, 4000), (5000, 1000)]));
+        // 音符の番号は、分けても、つないでも、なるべくそのまま（スライサーの映像は、番号で見分けて手直しを残す）
+        let numbers = |e: &Editor, id: &str| e.song().clip(id).unwrap().as_notes().unwrap().list.iter().map(|n| (n.key, n.id)).collect::<Vec<_>>();
+        assert_eq!(numbers(&e, &c), [(60, 1), (64, 2)]);
+        let d = e.apply(op(json!({ "op": "add_clips", "track": t, "clips": [{ "id": "", "at": 20000, "notes": { "len": 200, "cycle": 100, "list": [[0, 0, 50, 70, 100], [0, 50, 50, 71, 100]] } }] }))).unwrap().created[0].clone();
+        assert_eq!(e.song().clip(&d).unwrap().as_notes().unwrap().flat().list.iter().map(|n| (n.at, n.id)).collect::<Vec<_>>(), [(0, 1), (50, 2), (100, 3), (150, 4)]);
+        e.apply(Op::JoinClips { ids: vec![d, c.clone()] }).unwrap();
+        assert_eq!(numbers(&e, &c), [(60, 1), (64, 2), (70, 3), (71, 4), (70, 5), (71, 6)]);
         // 音声: 120 bpm の 2 拍 = 1 秒。速さ 2 なら素材は 2 秒分
         let m = e.apply(op(json!({ "op": "add_media", "media": { "id": "", "path": "a.wav", "secs": 30.0, "rate": 48000 } }))).unwrap().created[0].clone();
         let x = e.apply(op(json!({ "op": "add_clips", "track": a, "clips": [{ "id": "", "at": 0, "audio": { "media": m, "from": 5.0, "secs": 10.0, "speed": 2.0, "fade_out": 1.0 } }] }))).unwrap().created[0].clone();
