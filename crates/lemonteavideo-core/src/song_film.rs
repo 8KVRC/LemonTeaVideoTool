@@ -3,17 +3,18 @@
 //! 並び（トラックとクリップ）は、曲の側（`lemonteavideo_song::film`）で作って渡す。曲を直して合わせ直すときは、前に曲から作ったときの置き方
 //! （`Made`）と、新しい置き方を、音符ごとに比べる:
 //! - 置き方の変わっていない音符は、動画編集で直したもの（分割・トリム・移動・速さ・消したことも）を、そのまま残す
-//! - 変わった音符は、曲の音とそろう所へ動かす。手でずらした分・縮めた分・伸ばした分と、エフェクト・色・位置は残す
+//! - 変わった音符は、曲の音とそろう所へ動かす。手でずらした分・縮めた分・伸ばした分と、エフェクト・色・位置は残す。接していた境目は、接したまま
 //! - 曲の時刻と、グループの中の時刻の対応は、置いてある曲の音のクリップから読む（`Clock`）。間を詰めた・足したグループでも、音とそろう
 //! - 重なった所は、あとから始まる音符の方を出す（曲の映し方と同じ）。手で置いたものは動かさない
+//! - 前からある音符に新しくできた部分（次の音までの、止まった絵など）は、その音符の続き: 見た目・トラックを写して、空いている所にだけ置く
 
-use crate::command::{CommandError, LayoutAdjust, cut_transitions, drop_broken_cuts, same_aspect, same_aspect_ratio, set_range};
+use crate::command::{CommandError, LayoutAdjust, same_aspect, same_aspect_ratio, set_range};
 use crate::effects::{EffectKind, VideoEffect};
 use crate::project::{Clip, ClipSource, Project, Sequence, SequenceKind, SequenceSettings, Track, TrackKind, Transform};
 use crate::time::Rational;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// グループが、どの曲のものか（`Sequence::extra`。中身は `Group`）。
 /// 曲の素材（`Media::extra`）には、グループを作ったことがあれば true（消したグループを、読み込み直すたびに作り直さないように）
@@ -30,6 +31,8 @@ const MADE: &str = "song_made";
 const SILENT: &str = "song_silent";
 const AUDIO: &str = "audio";
 const ZERO: Rational = Rational::ZERO;
+/// ほんの少しの間
+const TINY: Rational = Rational::new_const(1, 1_000_000);
 
 /// `Sequence::extra` の `GROUP`
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -42,10 +45,13 @@ struct Group {
     /// 映像のトラックを作ったことのある、曲のトラック（前に合わせたときの、曲の順）。グループにもうなければ、手で消したもの
     tracks: Vec<String>,
     /// 音符 → 前に曲から作ったときの置き方
-    made: BTreeMap<String, Made>,
-    /// ほかのものに隠れて、まだ置いていない音符（同じ形。空いたら置く）
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    hidden: BTreeMap<String, Made>,
+    made: Book,
+    /// `made` のうち、手で消したもの
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    gone: BTreeSet<String>,
+    /// 抜いた所にある・ほかのものに隠れているので、まだ置いていない音符（同じ形。出せるようになったら置く）
+    #[serde(skip_serializing_if = "Book::is_empty")]
+    hidden: Book,
     /// 曲の側の見た目（`Transform`）を作る広さと、それに掛ける倍率。グループの解像度を変えたときだけ（`resized_group`）
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<(u32, u32, f64)>,
@@ -53,9 +59,41 @@ struct Group {
     extra: Map<String, Value>,
 }
 
+/// 音符（`NOTE` の値の文字）→ その置き方
+type Notes = BTreeMap<String, Made>;
+
+/// `Notes` を、保存する形にしたもの: 曲のトラックごとに、音符 → 「始まり 素材の中の始まり 長さ 速さ 静止 (f)・逆再生 (r)・どちらでもない (-) 素材」。
+/// 音符は何万にもなるので、短い文字にする
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(from = "BTreeMap<String, BTreeMap<String, String>>", into = "BTreeMap<String, BTreeMap<String, String>>")]
+struct Book(Notes);
+
+impl From<BTreeMap<String, BTreeMap<String, String>>> for Book {
+    fn from(v: BTreeMap<String, BTreeMap<String, String>>) -> Book {
+        // 読めないものは、曲から作ったものではないとみなす（手で置いたものと同じく、触らない）
+        Book(v.into_iter().flat_map(|(track, list)| list.into_iter().filter_map(move |(k, v)| Some((k, Made::read(&track, &v)?)))).collect())
+    }
+}
+
+impl From<Book> for BTreeMap<String, BTreeMap<String, String>> {
+    fn from(b: Book) -> Self {
+        let mut v: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (k, m) in b.0 {
+            let text = m.text();
+            v.entry(m.track).or_default().insert(k, text);
+        }
+        v
+    }
+}
+
+impl Book {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// 曲から作ったときの、クリップの置き方（時刻は、曲の時刻）
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(from = "Row", into = "Row")]
+#[derive(Clone, Debug, PartialEq)]
 struct Made {
     /// 曲のトラック
     track: String,
@@ -69,23 +107,20 @@ struct Made {
     media: String,
 }
 
-type Row = (String, Rational, Rational, Rational, Rational, bool, bool, String);
-
-impl From<Row> for Made {
-    fn from((track, at, from, long, speed, freeze, reverse, media): Row) -> Made {
-        Made { track, at, from, long, speed, freeze, reverse, media }
-    }
-}
-
-impl From<Made> for Row {
-    fn from(m: Made) -> Row {
-        (m.track, m.at, m.from, m.long, m.speed, m.freeze, m.reverse, m.media)
-    }
-}
-
 impl Made {
     fn of(track: &str, c: &Clip) -> Made {
         Made { track: track.into(), at: c.start, from: c.source_in, long: c.duration, speed: c.speed, freeze: c.freeze, reverse: c.reverse, media: media(c).unwrap_or_default().into() }
+    }
+
+    fn text(&self) -> String {
+        format!("{} {} {} {} {} {}", self.at, self.from, self.long, self.speed, if self.freeze { "f" } else if self.reverse { "r" } else { "-" }, self.media)
+    }
+
+    fn read(track: &str, s: &str) -> Option<Made> {
+        let v: Vec<&str> = s.splitn(6, ' ').collect();
+        let n = |i: usize| v.get(i)?.parse::<Rational>().ok();
+        let (long, speed) = (n(2)?, n(3)?);
+        (long > ZERO && speed > ZERO).then_some(Made { track: track.into(), at: n(0)?, from: n(1)?, long, speed, freeze: *v.get(4)? == "f", reverse: *v.get(4)? == "r", media: v.get(5)?.to_string() })
     }
 
     fn end(&self) -> Rational {
@@ -105,6 +140,20 @@ fn media(c: &Clip) -> Option<&str> {
 /// もとの音符の名前（`Group::made` の鍵）
 fn name(c: &Clip) -> Option<String> {
     c.extra.get(NOTE).map(Value::to_string)
+}
+
+/// 同じ音符の部分どうし（動く所・止まった絵）で同じ名前: `name` から、終わりの 1 つ（何番目の部分か）を除いたもの
+fn stem(name: &str) -> &str {
+    &name[..name.rfind(',').unwrap_or(0)]
+}
+
+fn base(c: &Clip) -> Option<String> {
+    name(c).map(|k| stem(&k).to_string())
+}
+
+/// 音符の何番目の部分か
+fn part(c: &Clip) -> u64 {
+    c.extra.get(NOTE).and_then(Value::as_array).and_then(|v| v.last()?.as_u64()).unwrap_or(0)
 }
 
 /// 曲のどのトラックのものか
@@ -223,16 +272,20 @@ fn restyle(c: &mut Clip, new: &Clip) {
     c.extra.insert(LOOK.into(), json!([to[0], to[1], to[2], flip || removed]));
 }
 
-/// 頭を `to` まで縮める
+/// 頭を `to` にする（縮める・伸ばす）。伸ばすのは、素材の頭まで
 fn cut_head(c: &mut Clip, to: Rational) {
-    let from = if c.freeze || c.reverse { c.source_in } else { c.source_in + (to - c.start) * c.speed };
+    let still = c.freeze || c.reverse;
+    let to = if still { to } else { to.max(c.start - c.source_in / c.speed) };
+    let from = if still { c.source_in } else { c.source_in + (to - c.start) * c.speed };
     let long = c.end() - to;
     set_range(c, to, from, long);
 }
 
-/// 終わりを `to` まで縮める
+/// 終わりを `to` にする（縮める・伸ばす）。逆再生を伸ばすのは、素材の頭まで
 fn cut_end(c: &mut Clip, to: Rational) {
-    let from = if c.reverse && !c.freeze { c.source_in + (c.end() - to) * c.speed } else { c.source_in };
+    let back = c.reverse && !c.freeze;
+    let to = if back { to.min(c.end() + c.source_in / c.speed) } else { to };
+    let from = if back { c.source_in + (c.end() - to) * c.speed } else { c.source_in };
     let start = c.start;
     set_range(c, start, from, to - start);
 }
@@ -273,7 +326,7 @@ struct Span {
     lo: Option<Rational>,
     hi: Option<Rational>,
     by: Rational,
-    /// うしろに続きがあれば、音の切れ目（`hi` は、抜いたあとの空きの分だけ、先になることがある）
+    /// うしろに別の所が続くなら、音の切れ目（`hi` は、抜いたあとの空きの分だけ、先になることがある）
     cut: Option<Rational>,
 }
 
@@ -281,6 +334,8 @@ struct Span {
 struct Clock {
     /// 曲の時刻の順。間が空いていれば、そこは、グループから抜いてある
     spans: Vec<Span>,
+    /// グループの中の時刻の順: (始まり, `spans` の番号)
+    order: Vec<(Rational, usize)>,
     /// 曲の音が置いてあるか
     sound: bool,
 }
@@ -300,50 +355,85 @@ impl Clock {
     fn of(tracks: &[Track], media_id: &str) -> Clock {
         let song = |c: &&Clip| media(c) == Some(media_id) && c.speed == Rational::ONE && !c.reverse && !c.freeze;
         let list = || tracks.iter().filter(|t| t.kind == TrackKind::Audio && t.clips.iter().any(|c| song(&c)));
-        let mut v: Vec<(Rational, Rational, Rational)> = list().find(|t| owner(t) == Some(AUDIO)).or_else(|| list().next()).into_iter().flat_map(|t| &t.clips).filter(song).map(|c| (c.source_in, c.source_in + c.duration, c.start - c.source_in)).collect();
-        v.sort();
+        // グループの中の始まり・終わり・ずれ
+        let mut clips: Vec<[Rational; 3]> = list().find(|t| owner(t) == Some(AUDIO)).or_else(|| list().next()).into_iter().flat_map(|t| &t.clips).filter(song).map(|c| [c.start, c.end(), c.start - c.source_in]).collect();
+        clips.sort();
+        // 続いているもの・間の音だけを消したものは、1 つに
+        let mut runs: Vec<[Rational; 3]> = Vec::new();
+        for c in clips {
+            match runs.last_mut().filter(|p| p[2] == c[2]) {
+                Some(p) => p[1] = p[1].max(c[1]),
+                None => runs.push(c),
+            }
+        }
+        // 同じ所が 2 度鳴るなら、長く続いている方（サビを写して頭にも置いた、など）
+        let mut long: Vec<usize> = (0..runs.len()).collect();
+        long.sort_by_key(|i| runs[*i][0] - runs[*i][1]);
+        let mut list: Vec<(Rational, Rational, Rational)> = Vec::new();
+        for [start, end, by] in long.into_iter().map(|i| runs[i]) {
+            let mut left = vec![(start - by, end - by)];
+            for (lo, hi, _) in &list {
+                left = left.into_iter().flat_map(|(a, b)| [(a, b.min(*lo)), (a.max(*hi), b)]).filter(|(a, b)| a < b).collect();
+            }
+            list.extend(left.into_iter().map(|(a, b)| (a, b, by)));
+        }
+        list.sort();
         let mut spans: Vec<Span> = Vec::new();
-        let sound = !v.is_empty();
-        for (lo, hi, by) in v {
-            let Some(p) = spans.last_mut() else {
-                spans.push(Span { lo: None, hi: Some(hi), by, cut: None });
-                continue;
-            };
-            let end = p.hi.unwrap_or(lo);
-            // 同じ所が 2 度鳴るなら、先のもの
-            if hi <= end {
-                continue;
-            }
-            let lo = lo.max(end);
-            // 続き・音だけを消した所
-            if p.by == by {
-                p.hi = Some(hi);
-                continue;
-            }
-            // 抜いた所に、まだ空きがあれば、そこまで
-            let room = lo + by - end - p.by;
-            if room > ZERO {
-                p.hi = Some(lo.min(end + room));
-            }
-            p.cut = Some(end);
-            spans.push(Span { lo: Some(lo), hi: Some(hi), by, cut: None });
+        for (i, (lo, hi, by)) in list.iter().copied().enumerate() {
+            // グループの中で、すぐ前とうしろにある曲の音まで、空いている分は、音が続いているとみなす
+            let next = runs.iter().map(|r| r[0]).filter(|s| *s >= hi + by).min();
+            let end = next.map(|n| n - by);
+            let after = list.get(i + 1).map(|x| x.0);
+            let first = i == 0;
+            spans.push(Span {
+                lo: Some(if first { runs.iter().map(|r| r[1]).filter(|e| *e <= lo + by).max().unwrap_or(ZERO) - by } else { lo }),
+                hi: match (end, after) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
+                by,
+                cut: (next.is_some() || after.is_some()).then_some(hi),
+            });
         }
-        match spans.last_mut() {
-            Some(p) => p.hi = None,
-            None => spans.push(Span { lo: None, hi: None, by: ZERO, cut: None }),
+        let sound = !spans.is_empty();
+        if !sound {
+            spans.push(Span { lo: None, hi: None, by: ZERO, cut: None });
         }
-        Clock { spans, sound }
+        let mut order: Vec<(Rational, usize)> = spans.iter().enumerate().map(|(i, s)| (s.lo.map_or(ZERO, |lo| lo + s.by), i)).collect();
+        order.sort();
+        Clock { spans, order, sound }
     }
 
-    /// 曲の時刻 `t` のある所（抜いてある所は、その手前のもの）
-    fn at(&self, t: Rational) -> Span {
-        self.spans[self.spans.partition_point(|s| s.lo.is_none_or(|lo| lo <= t)).max(1) - 1]
+    /// 曲の時刻の `a` から `b` までにかかる所。`off` だけずらしてある映像では、切れ目も `off` だけ前になる
+    fn over(&self, a: Rational, b: Rational, off: Rational) -> impl Iterator<Item = &Span> {
+        let first = self.spans.partition_point(|s| s.hi.is_some_and(|hi| hi - off <= a));
+        self.spans[first..].iter().take_while(move |s| s.lo.is_none_or(|lo| lo - off < b))
     }
 
-    /// 曲の時刻の `a` から `b` までにかかる所
-    fn over(&self, a: Rational, b: Rational) -> impl Iterator<Item = &Span> {
-        let first = self.spans.partition_point(|s| s.hi.is_some_and(|hi| hi <= a));
-        self.spans[first..].iter().take_while(move |s| s.lo.is_none_or(|lo| lo < b))
+    /// グループの中の時刻 `g` に鳴っている所（なければ、その手前の）
+    fn under(&self, g: Rational) -> Span {
+        self.spans[self.order[self.order.partition_point(|x| x.0 <= g).max(1) - 1].1]
+    }
+
+    /// グループの中の時刻 `g` で終わるものの、曲の時刻
+    fn back(&self, g: Rational, off: Rational) -> Rational {
+        let s = &self.spans[self.order[self.order.partition_point(|x| x.0 < g).max(1) - 1].1];
+        s.hi.map_or(g - s.by, |hi| hi.min(g - s.by)) - off
+    }
+
+    /// 曲の時刻の `a` から `b` までのものが、グループの中で始まる時刻。全部が、抜いた所にあれば None
+    fn first(&self, a: Rational, b: Rational, off: Rational) -> Option<Rational> {
+        self.over(a, b, off).next().map(|s| s.lo.map_or(a, |lo| a.max(lo - off)) + s.by + off)
+    }
+
+    /// 同じく、終わる時刻
+    fn last(&self, a: Rational, b: Rational, off: Rational) -> Option<Rational> {
+        self.over(a, b, off).last().map(|s| s.hi.map_or(b, |hi| b.min(hi - off)) + s.by + off)
+    }
+
+    /// 曲の時刻の `a` から `b` までのもの（`off` だけずらした映像）が、少しでも、グループにあるはずか
+    fn heard(&self, a: Rational, b: Rational, off: Rational) -> bool {
+        self.over(a, b, off).any(|s| s.cut.is_none_or(|c| a < c - off))
     }
 
     /// 音符 `was` から作ったクリップ `c` の、今の置き方。手で動かした・分けた上に、中身からも分からなければ None
@@ -359,26 +449,23 @@ impl Clock {
         let starts = |s: &&Span| s.lo.is_none_or(|lo| lo <= at(s)) && s.hi.is_none_or(|hi| at(s) < hi);
         let ends = |s: &&Span| s.lo.is_none_or(|lo| lo < c.end() - s.by) && s.hi.is_none_or(|hi| c.end() - s.by <= hi);
         let inside = |s: &&Span| inner == Some(at(s));
-        let found = self.over(a, b).find(|s| inside(s) && starts(s)).or_else(|| self.over(a, b).find(inside)).or_else(|| self.over(a, b).find(|s| at(s) == a && starts(s) || c.end() - s.by == b && ends(s)));
+        let all = || self.over(a, b, ZERO);
+        let found = all().find(|s| inside(s) && starts(s)).or_else(|| all().find(inside)).or_else(|| all().find(|s| at(s) == a && starts(s) || c.end() - s.by == b && ends(s)));
         if let Some(s) = found {
             return Some(Seat { rel: at(s) - a, span: *s, off: ZERO });
         }
+        // 手でずらしたもの: 今ある所で鳴っている音からのずれ
         let t = if c.duration == was.long { a } else { inner.filter(|t| *t < b && a < *t + c.duration)? };
-        let span = self.at(t);
+        let span = self.under(c.start);
         Some(Seat { rel: t - a, span, off: c.start - t - span.by })
     }
 
     /// `seat` で分からないとき（分けた、止まった絵など）の、置き方の見当。`near` は、まわりの音符の、手でずらした分
     fn guess(&self, c: &Clip, was: &Made, near: Rational) -> Seat {
-        let a = was.at;
-        for s in self.over(a, was.end()) {
-            let t = c.start - s.by - near;
-            if a < t && t < was.end() && s.lo.is_none_or(|lo| lo <= t) && s.hi.is_none_or(|hi| t < hi) {
-                return Seat { rel: t - a, span: *s, off: near };
-            }
-        }
-        let span = self.at(a);
-        Seat { rel: ZERO, span, off: c.start - span.by - a }
+        let (a, span) = (was.at, self.under(c.start));
+        let t = c.start - span.by - near;
+        // 音符にかかっていれば端だけを動かしたもの、外にあれば全体を動かしたもの
+        if t < was.end() && a < t + c.duration { Seat { rel: t - a, span, off: near } } else { Seat { rel: ZERO, span, off: c.start - span.by - a } }
     }
 
     /// 曲の時刻で置いたクリップを、グループの中の時刻に直す（`off` は、曲の音からずらす分）。詰めた・足した所をまたぐものは、そこで分け、
@@ -386,12 +473,12 @@ impl Clock {
     fn put(&self, c: &Clip, off: Rational, id: &mut dyn FnMut() -> String) -> Vec<Clip> {
         let (a, b) = (c.start, c.end());
         let mut v: Vec<Clip> = Vec::new();
-        for s in self.over(a, b) {
+        for s in self.over(a, b, off) {
             let mut x = c.clone();
-            if let Some(hi) = s.hi.filter(|hi| *hi < b) {
+            if let Some(hi) = s.hi.map(|hi| hi - off).filter(|hi| *hi < b) {
                 cut_end(&mut x, hi);
             }
-            if let Some(lo) = s.lo.filter(|lo| *lo > a) {
+            if let Some(lo) = s.lo.map(|lo| lo - off).filter(|lo| *lo > a) {
                 cut_head(&mut x, lo);
             }
             x.start = x.start + s.by + off;
@@ -417,116 +504,218 @@ impl Clock {
     }
 }
 
-/// クリップ `c` を、音符 `new` の頭から `long` だけに置き直す（時刻は、曲の時刻。エフェクトなどは、そのまま）
-fn whole(mut c: Clip, new: &Made, made: &Clip, long: Rational) -> Clip {
-    let from = if new.reverse && !new.freeze { new.from + (new.long - long) * new.speed } else { new.from };
-    c.shift_keyframes(from - c.source_in);
+/// クリップ `c` を、音符 `new` の全体に置き直す（時刻は、曲の時刻。エフェクトなどは、そのまま）
+fn whole(mut c: Clip, new: &Made, made: &Clip) -> Clip {
+    c.shift_keyframes(new.from - c.source_in);
     c.source.clone_from(&made.source);
     (c.speed, c.freeze, c.reverse) = (new.speed, new.freeze, new.reverse);
-    (c.start, c.source_in, c.duration) = (new.at, from, long);
+    (c.start, c.source_in, c.duration) = (new.at, new.from, new.long);
     c
 }
 
-/// 曲の側で `was` から `new` に変わった音符のクリップ（分けてあれば、いくつも。どのトラックにあるかと一緒に）を、付いていかせる。
-/// `near` は、置き方の分からないものに使う、まわりの音符の、手でずらした分
-fn follow(mut list: Vec<(usize, Clip)>, was: &Made, new: &Made, made: &Clip, clock: &Clock, near: Rational, id: &mut dyn FnMut() -> String) -> Vec<(usize, Clip)> {
-    list.sort_by_key(|c| c.1.start);
-    let seat = |c: &Clip| clock.seat(c, was).unwrap_or_else(|| clock.guess(c, was, near));
-    // 曲の時刻で置いた `c` を、グループの中へ。抜いてある所に入ったら、出さない（手を加えたものは、なくさないように、前と同じずれのまま）
-    let hidden = std::cell::Cell::new(false);
-    let mut put = |(t, mut c): (usize, Clip), s: Seat| -> Vec<(usize, Clip)> {
-        let mut v = clock.put(&c, s.off, id);
-        if v.is_empty() {
-            c.start = c.start + s.span.by + s.off;
-            if touched(&c, made) && c.end() > ZERO {
-                if c.start < ZERO {
-                    cut_head(&mut c, ZERO);
-                }
-                v.push(c);
-            } else {
-                hidden.set(true);
-            }
-        }
-        v.into_iter().map(|c| (t, c)).collect()
-    };
-    let Some(first) = list.first().map(|(t, c)| (*t, c.clone(), seat(c))) else { return list };
-    // 速さ・向き・素材が変わった: いちばん前のものの、エフェクトなどを引き継ぐ
-    if !was.runs_like(new) {
-        let (t, c, s) = first;
-        return put((t, whole(c, new, made, new.long)), s);
-    }
-    let mut out = Vec::new();
-    for (t, mut c) in list {
-        let s = seat(&c);
-        // 今の終わり（曲の時刻で）と、音符の終わりより、どれだけ先まであるか
-        let end = c.end() - s.span.by - s.off;
-        let tail = end - was.end();
+/// 接しているうしろのもの
+enum Next {
+    /// ない
+    Gap,
+    /// 手で置いたもの
+    Hand,
+    /// 同じ音符の続き（手で分けたもの）。新しい始まり（グループの中の時刻）。映らなくなったら None
+    Same(Option<Rational>),
+    /// 別の音符・部分のもの。新しい始まり（グループの中の時刻）。なくなったら None
+    Other(Option<Rational>),
+}
+
+/// クリップの終わりの決め方
+#[derive(PartialEq)]
+enum Tail {
+    /// 音符の終わりより、これだけ先（0 なら、ちょうど）
+    Over(Rational),
+    /// 音の切れ目まで（曲の時刻）
+    Cut(Rational),
+    /// 手で縮めてある。長さがそのままなら、ここまで（曲の時刻）
+    Short(Rational),
+}
+
+/// 曲から作ったクリップ 1 つの、行き先（時刻は、曲の時刻）
+struct Move {
+    /// 今あるトラック
+    track: usize,
+    clip: Clip,
+    seat: Seat,
+    start: Rational,
+    /// 頭を、手で縮めた分（伸ばしたなら負）
+    head: Rational,
+    tail: Tail,
+}
+
+impl Move {
+    /// `was` から作ったクリップ `c` を、`new` に合わせる
+    fn of(track: usize, c: Clip, was: &Made, new: &Made, clock: &Clock, near: Rational) -> Move {
+        let seat = clock.seat(&c, was).unwrap_or_else(|| clock.guess(&c, was, near));
+        let (span, off) = (seat.span, seat.off);
+        // 今の終わり（曲の時刻で）
+        let end = c.end() - span.by - off;
         // 間を詰めた・足した所で分かれた端は、手で縮めたものではない: 新しい音符の、そこにある分まで。その向こうにも音符がかかっていたのなら、
         // 向こうの分は別のクリップ（なければ、手で消したもの）。抜いた所に隠れていただけなら、音符の端まで（`put` が分ける）
-        let split = |x: Option<Rational>, t: Rational| x.filter(|x| s.off == ZERO && *x == t);
-        let plain = new.at + s.rel;
-        let a = match split(s.span.lo, was.at + s.rel).filter(|_| s.rel > ZERO) {
-            Some(lo) if clock.over(was.at, lo).any(|x| *x != s.span && x.cut.is_none_or(|c| was.at < c)) => lo.max(new.at),
-            Some(_) => new.at,
-            None => plain,
+        let split = |x: Option<Rational>, t: Rational| x.map(|x| x - off).filter(|x| *x == t);
+        let (start, head) = match split(span.lo, was.at + seat.rel).filter(|_| seat.rel > ZERO) {
+            Some(lo) if clock.over(was.at, lo, off).any(|x| *x != span && x.cut.is_none_or(|c| was.at < c - off)) => (lo.max(new.at), ZERO),
+            Some(_) => (new.at, ZERO),
+            None => (new.at + seat.rel, seat.rel),
         };
-        let b = if tail >= ZERO {
-            // 終わりまであるもの・伸ばしたものは、新しい終わりに、伸ばした分を足した所まで
-            new.end() + tail
-        } else if let Some(hi) = split(s.span.cut, end) {
-            if clock.over(hi, was.end()).any(|x| *x != s.span) { hi.min(new.end()) } else { new.end() }
+        let tail = if end >= was.end() {
+            Tail::Over(end - was.end())
+        } else if let Some(hi) = split(span.cut, end) {
+            if clock.over(hi, was.end(), off).any(|x| *x != span) { Tail::Cut(hi.min(new.end())) } else { Tail::Over(ZERO) }
         } else {
-            (plain + c.duration).min(new.end())
+            Tail::Short(new.at + seat.rel + c.duration)
         };
-        if a >= b {
-            continue;
+        Move { track, clip: c, seat, start, head, tail }
+    }
+
+    /// 終わり（曲の時刻）
+    fn end(&self, new: &Made, clock: &Clock, next: &Next) -> Rational {
+        // 接していたもの: `Some(None)` は、なくなった・前へ移った
+        let after = |g: Rational| Some(clock.back(g, self.seat.off)).filter(|t| *t > self.start);
+        let next = match next {
+            Next::Gap | Next::Same(None) => None,
+            Next::Hand => Some(after(self.clip.end())),
+            Next::Same(Some(g)) if !matches!(self.tail, Tail::Cut(_)) => return clock.back(*g, self.seat.off),
+            Next::Same(g) | Next::Other(g) => Some(g.and_then(after)),
+        };
+        match (&self.tail, next) {
+            (Tail::Cut(t), _) => *t,
+            // 伸ばして、別のものに接していたら、接したまま
+            (Tail::Over(d), Some(Some(t))) if *d > ZERO => t,
+            (Tail::Over(d), _) => new.end() + *d,
+            // 縮めて接していたら（境目を動かしたもの）、接したまま。相手がなくなったら、音符の終わりまで
+            (Tail::Short(_), Some(t)) => t.unwrap_or(new.end()).min(new.end()),
+            (Tail::Short(t), None) => (*t).min(new.end()),
         }
-        let into = new.from - was.from;
+    }
+
+    /// 音符は変わっていないもの: 接していたうしろのものが動いた・なくなったときだけ、終わりを `end`（曲の時刻）に合わせる
+    fn reach(self, end: Rational, next: &Next) -> Clip {
+        let moved = match (&self.tail, next) {
+            (Tail::Over(d), Next::Other(Some(g))) => *d > ZERO && *g != self.clip.end(),
+            (Tail::Short(_), Next::Other(g)) => *g != Some(self.clip.end()),
+            _ => false,
+        };
+        let to = end + self.seat.span.by + self.seat.off;
+        let mut c = self.clip;
+        if moved && to > c.start {
+            cut_end(&mut c, to);
+        }
+        c
+    }
+
+    /// 終わりを `end` にして、グループの中へ。抜いてある所に入って見えなくなったら空（手を加えたものは、なくさないように、前と同じずれのまま）
+    fn go(self, was: &Made, new: &Made, made: &Clip, clock: &Clock, mut end: Rational, id: &mut dyn FnMut() -> String) -> Vec<Clip> {
+        let Move { clip: mut c, seat, mut start, .. } = self;
+        let before = c.end() - seat.span.by - seat.off;
+        let (into, plain) = (new.from - was.from, new.at + seat.rel);
         let from = if c.freeze {
             c.source_in + into
         } else if c.reverse {
-            c.source_in + into + (new.end() - b - (was.end() - end)) * c.speed
+            c.source_in + into + (new.end() - end - (was.end() - before)) * c.speed
         } else {
-            c.source_in + into + (a - plain) * c.speed
+            c.source_in + into + (start - plain) * c.speed
         };
+        // 素材の頭より前は、映せない
+        if from < ZERO && c.reverse && !c.freeze {
+            end = end + from / c.speed;
+        } else if from < ZERO && !c.freeze {
+            start = start - from / c.speed;
+        }
         let from = from.max(ZERO);
+        if start >= end {
+            return Vec::new();
+        }
         // キーフレームは、映っているものの同じ所に残す
-        c.shift_keyframes(from - c.source_in - if c.freeze { ZERO } else { (a - plain) * c.speed });
-        (c.start, c.source_in, c.duration) = (a, from, b - a);
-        out.extend(put((t, c), s));
+        c.shift_keyframes(from - c.source_in - if c.freeze { ZERO } else { (start - plain) * c.speed });
+        (c.start, c.source_in, c.duration) = (start, from, end - start);
+        let mut v = clock.put(&c, seat.off, id);
+        if v.is_empty() && touched(&c, made) {
+            c.start = c.start + seat.span.by + seat.off;
+            if c.start < ZERO && c.end() > ZERO {
+                cut_head(&mut c, ZERO);
+            }
+            v.extend(Some(c).filter(|c| c.end() > ZERO));
+        }
+        v
     }
-    // 音符が短くなって、全部が外に出たら、いちばん前のものを、頭から
-    if out.is_empty() && !hidden.get() {
-        let (t, c, s) = first;
-        let (long, speed) = (c.duration.min(new.long), c.speed);
-        out = put((t, Clip { speed, ..whole(c, new, made, long) }), s);
-    }
-    out
 }
 
-/// 手で置いたもの `hand` と、曲のもの `film`（優先する順の番号と一緒に）を、重ならないように並べる。曲のものどうしは、あとから始まる方を出す
-/// （同じ所から始まるなら、番号の小さい方）。`hand` は動かさず、その向こうに残りがあれば、続きを出す
-fn settle(mut hand: Vec<Clip>, film: Vec<(u8, Clip)>, id: &mut dyn FnMut() -> String) -> Vec<Clip> {
+/// 前のものに接しているクリップの、すき間のふさぎ方（`heal`）
+struct Touch {
+    /// 縮めてある頭の、もとの始まり（グループの中の時刻）。伸ばしてあるものは None（前のものまで、いくらでも伸ばす）
+    low: Option<Rational>,
+    /// 曲では、前の音符から、すき間なく続いているか
+    flow: bool,
+    /// 接していた音符（`flow` でないとき）
+    note: Option<String>,
+}
+
+/// 接していた所に、すき間ができていたら（手で消した音符が間に来た・相手がなくなった）、つなぐ: 縮めてあった頭を戻し、足りなければ、
+/// 前の音符を伸ばす。`heads` は、前のものに接していたもの、`tails` は、うしろのものに接していたもの（クリップの ID）
+fn heal(clips: &mut [Clip], heads: &HashMap<String, Touch>, tails: &HashSet<String>, made: &Notes) {
+    for i in 0..clips.len() {
+        let (a, b) = clips.split_at_mut(i);
+        let (mut p, c) = (a.last_mut(), &mut b[0]);
+        let end = p.as_ref().map(|p| p.end());
+        if end.is_some_and(|e| e >= c.start) {
+            continue;
+        }
+        let t = heads.get(&c.id);
+        if let Some(to) = t.and_then(|t| t.low.map(|low| low.max(end.unwrap_or(ZERO))).or(end)).filter(|to| *to < c.start) {
+            cut_head(c, to);
+        }
+        let near = |p: &Clip| name(p).is_some_and(|k| made.contains_key(&k)) && (tails.contains(&p.id) || t.is_some_and(|t| t.flow || base(p) == t.note));
+        if let Some(p) = p.as_mut().filter(|p| p.end() < c.start && near(p)) {
+            cut_end(p, c.start);
+        }
+    }
+}
+
+/// トラックに置く、曲のクリップと、音符（の部分）の曲の時刻
+struct Film {
+    at: Rational,
+    clip: Clip,
+}
+
+/// 手で置いたもの `hand` と、曲のもの `film` を、重ならないように並べる。曲のものどうしは、あとから始まる方を出す（音符の続きの部分は、
+/// あとの音符の上には出さない。手で順を入れ替えてあって、先の方に残りがあれば、そのあとに続ける）。`hand` は動かさず、その向こうに残りが
+/// あれば、続きを出す
+fn settle(mut hand: Vec<Clip>, film: Vec<Film>, id: &mut dyn FnMut() -> String) -> Vec<Clip> {
     hand.sort_by_key(|c| c.start);
-    let mut wait: BTreeMap<(Rational, u8, usize), Clip> = film.into_iter().enumerate().map(|(i, (rank, c))| ((c.start, rank, i), c)).collect();
-    let mut row: Vec<Clip> = Vec::new();
-    while let Some(((start, rank, i), mut c)) = wait.pop_first() {
-        if let Some(p) = row.last_mut().filter(|p| p.end() > start) {
-            if p.start == start {
+    let mut wait: BTreeMap<(Rational, Rational, usize), Clip> = film.into_iter().enumerate().map(|(i, f)| ((f.clip.start, f.at, i), f.clip)).collect();
+    let mut row: Vec<(Rational, usize, Clip)> = Vec::new();
+    while let Some(((start, at, i), mut c)) = wait.pop_first() {
+        if let Some((was, k, p)) = row.last_mut().filter(|p| p.2.end() > start) {
+            let (end, to) = (c.end(), p.end());
+            // 曲では、`p` の方があとの音符か
+            let later = *was > at;
+            if p.start == start || later && part(&c) > 0 {
                 // 先のもののあとに残りがあれば、そこから
-                if p.end() < c.end() {
-                    let to = p.end();
+                if to < end {
                     cut_head(&mut c, to);
-                    wait.insert((to, rank, i), c);
+                    wait.insert((to, at, i), c);
                 }
                 continue;
             }
+            if later && end < to {
+                let mut rest = p.clone();
+                cut_head(&mut rest, end);
+                (rest.id, rest.link, rest.transition_in, rest.audio_transition_in) = (id(), None, None, None);
+                (p.transition_out, p.audio_transition_out) = (None, None);
+                wait.insert((end, *was, *k), rest);
+            }
             cut_end(p, start);
         }
-        row.push(c);
+        row.push((at, i, c));
     }
     let mut out = Vec::with_capacity(row.len() + hand.len());
-    for mut c in row {
+    for mut c in row.into_iter().map(|f| f.2) {
         let first = hand.partition_point(|h| h.end() <= c.start);
         let end = c.end();
         let mut fresh = false;
@@ -561,18 +750,34 @@ fn settle(mut hand: Vec<Clip>, film: Vec<(u8, Clip)>, id: &mut dyn FnMut() -> St
 }
 
 /// 前に作ったときの音符 `old` と、今の曲の音符 `new` を組にする。返すのは、`new` ごとの、前の名前。
-/// 同じ時刻に同じ中身のあるものが先（曲でクリップを分けた・つないだときは、音は同じでも、名前が変わる）、残りは名前の同じもの
-fn pair<'a>(old: &'a BTreeMap<String, Made>, new: &[(String, Made, &Clip)]) -> Vec<Option<&'a str>> {
-    let at: HashMap<(&str, Rational), (&str, &Made)> = old.iter().map(|(k, m)| ((m.track.as_str(), m.at), (k.as_str(), m))).collect();
-    let mut used: HashSet<&str> = HashSet::new();
-    let mut out: Vec<Option<&str>> = Vec::with_capacity(new.len());
-    for (_, n, _) in new {
-        // 動画が見つからないもの（素材の ID が空）は、素材を見ない
-        let same = |m: &Made| m.from == n.from && (m.runs_like(n) || n.media.is_empty() && m.runs_like(&Made { media: m.media.clone(), ..n.clone() }));
-        out.push(at.get(&(n.track.as_str(), n.at)).filter(|x| same(x.1) && used.insert(x.0)).map(|x| x.0));
+/// 名前の同じものが先。名前の変わったもの（曲でクリップを分けた・つないだ・くり返しを広げた）は、トラックごとの残りどうしの並びが同じなら、
+/// その順に。違えば、同じ時刻に同じ中身のあるもの
+fn pair<'a>(old: &'a Notes, new: &[(String, Made, &Clip)]) -> Vec<Option<&'a str>> {
+    let mut out: Vec<Option<&str>> = new.iter().map(|(k, ..)| old.get_key_value(k).map(|x| x.0.as_str())).collect();
+    // 同じ音符がどちらにもあるものは、部分が増えた・減っただけ
+    let (was, now): (HashSet<&str>, HashSet<&str>) = (old.keys().map(|k| stem(k)).collect(), new.iter().map(|x| stem(&x.0)).collect());
+    let mut left: HashMap<&str, (Vec<(&str, &Made)>, Vec<usize>)> = HashMap::new();
+    for (k, m) in old.iter().filter(|(k, _)| !now.contains(stem(k))) {
+        left.entry(&m.track).or_default().0.push((k, m));
     }
-    for ((k, ..), o) in new.iter().zip(&mut out).filter(|x| x.1.is_none()) {
-        *o = old.get_key_value(k).map(|x| x.0.as_str()).filter(|k| used.insert(k));
+    for i in (0..new.len()).filter(|i| !was.contains(stem(&new[*i].0))) {
+        left.entry(&new[i].1.track).or_default().1.push(i);
+    }
+    for (mut a, mut b) in left.into_values().filter(|(a, b)| !a.is_empty() && !b.is_empty()) {
+        // 素材の中の始まりは、コマに合わせた丸めの分だけ違うことがある。動画が見つからないもの（素材の ID が空）は、素材を見ない
+        let like = |m: &Made, n: &Made| (m.from - n.from).as_f64().abs() < 0.05 && (m.speed, m.freeze, m.reverse) == (n.speed, n.freeze, n.reverse) && (m.media == n.media || n.media.is_empty());
+        a.sort_by_key(|x| x.1.at);
+        b.sort_by_key(|i| new[*i].1.at);
+        if a.len() == b.len() && a.iter().zip(&b).all(|(x, i)| like(x.1, &new[*i].1)) {
+            for ((k, _), i) in a.into_iter().zip(b) {
+                out[i] = Some(k);
+            }
+            continue;
+        }
+        let at: HashMap<Rational, (&str, &Made)> = a.into_iter().map(|(k, m)| (m.at, (k, m))).collect();
+        for i in b {
+            out[i] = at.get(&new[i].1.at).filter(|x| like(x.1, &new[i].1)).map(|x| x.0);
+        }
     }
     out
 }
@@ -591,104 +796,279 @@ fn drift(near: &[(Rational, Rational)], t: Rational, sound: bool) -> Rational {
     }
 }
 
+/// 切れ目（接している 2 つのクリップの間）にかかっているトランジション: うしろのクリップの ID → 前のクリップの ID と、音符
+struct Joints(HashMap<String, (String, Option<String>)>);
+
+impl Joints {
+    fn of(tracks: &[Track]) -> Joints {
+        let cut = |w: &[Clip]| w[0].end() == w[1].start && (w[1].transition_in.is_some() || w[1].audio_transition_in.is_some());
+        Joints(tracks.iter().flat_map(|t| t.clips.windows(2)).filter(|w| cut(w)).map(|w| (w[1].id.clone(), (w[0].id.clone(), base(&w[0])))).collect())
+    }
+
+    /// 前のものが離れた・別の音符に替わったトランジションを外す（そのままだと、頭のフェードインに変わってしまう）。同じ音符の、別の部分に
+    /// 替わっただけ（止まった絵ができた・なくなった）なら、残す
+    fn keep(&self, tracks: &mut [Track]) {
+        for t in tracks {
+            for i in 0..t.clips.len() {
+                let Some((id, note)) = self.0.get(&t.clips[i].id) else { continue };
+                let still = i.checked_sub(1).map(|k| &t.clips[k]).is_some_and(|p| p.end() == t.clips[i].start && (p.id == *id || note.is_some() && base(p) == *note));
+                if !still {
+                    (t.clips[i].transition_in, t.clips[i].audio_transition_in) = (None, None);
+                }
+            }
+        }
+    }
+}
+
 /// 曲の映像のトラックの中身を、今の曲から作った `plan` に合わせる。曲のクリップは、どのトラックへ移してあっても、付いていかせる。
-/// 返すのは、ほかのものに隠れて置けなかったものの数
-fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id: &mut dyn FnMut() -> String) -> usize {
+fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id: &mut dyn FnMut() -> String) {
     let clock = Clock::of(tracks, media_id);
-    let (made, hidden) = (std::mem::take(&mut g.made), std::mem::take(&mut g.hidden));
+    let (made, gone, hidden) = (std::mem::take(&mut g.made.0), std::mem::take(&mut g.gone), std::mem::take(&mut g.hidden.0));
     // 曲から作ったクリップを、音符ごとに取り出す。ロックしたトラックにあるものは、そのまま
     let mut fixed: HashSet<String> = HashSet::new();
     for t in tracks.iter().filter(|t| t.kind == TrackKind::Video && t.locked) {
         fixed.extend(t.clips.iter().filter_map(name).filter(|k| made.contains_key(k)));
     }
     let mut own: HashMap<String, Vec<(usize, Clip)>> = HashMap::new();
+    // 手で置いたものの、始まりと終わり（トラックと時刻）
+    let (mut begins, mut ends): (HashSet<(usize, Rational)>, HashSet<(usize, Rational)>) = Default::default();
     for (i, t) in tracks.iter_mut().enumerate().filter(|(_, t)| t.kind == TrackKind::Video && !t.locked) {
         for c in std::mem::take(&mut t.clips) {
             match name(&c).filter(|k| made.contains_key(k) && !fixed.contains(k)) {
                 Some(k) => own.entry(k).or_default().push((i, c)),
-                None => t.clips.push(c),
+                None => {
+                    begins.insert((i, c.start));
+                    ends.insert((i, c.end()));
+                    t.clips.push(c);
+                }
             }
         }
     }
     let home: HashMap<String, usize> = tracks.iter().enumerate().filter(|(_, t)| film(t) && !t.locked).filter_map(|(i, t)| Some((owner(t)?.to_string(), i))).collect();
     let list: Vec<(String, Made, &Clip)> = plan.iter().flat_map(|t| t.clips.iter().filter_map(|c| Some((name(c)?, Made::of(owner(t).unwrap_or_default(), c), c)))).collect();
-    let olds = pair(&made, &list);
-    // 同じ音符の部分どうし（動く所・止まった絵）を見る名前
-    let note = |c: &Clip| c.extra.get(NOTE).and_then(Value::as_array).map(|v| Value::from(v[..v.len().saturating_sub(1)].to_vec()).to_string()).unwrap_or_default();
-    // 音符 → 前からあって、残っているクリップがあるか
-    let mut alive: HashMap<String, bool> = HashMap::new();
-    // 曲のトラック → 音符の時刻と、手でずらした分
+    let mut olds = pair(&made, &list);
+    // 曲のトラック → 音符の時刻と、手でずらした分（音符ごとに 1 つ）
     let mut near: HashMap<&str, Vec<(Rational, Rational)>> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for ((_, new, c), old) in list.iter().zip(&olds) {
-        let Some(old) = old else { continue };
-        let clips = own.get(*old);
-        let live = alive.entry(note(c)).or_default();
-        let seen = std::mem::replace(live, *live || clips.is_some() || fixed.contains(*old));
-        if let Some(s) = clips.filter(|_| !seen).and_then(|v| v.iter().map(|x| &x.1).min_by_key(|c| c.start)).and_then(|c| clock.seat(c, &made[*old])) {
+        let Some((old, clips)) = old.and_then(|o| Some((o, own.get(o)?))) else { continue };
+        if seen.insert(base(c).unwrap_or_default())
+            && let Some(s) = clips.iter().map(|x| &x.1).min_by_key(|c| c.start).and_then(|c| clock.seat(c, &made[old]))
+        {
             near.entry(&new.track).or_default().push((new.at, s.off));
         }
     }
     near.values_mut().for_each(|v| v.sort());
     let off = |new: &Made| near.get(new.track.as_str()).map_or(ZERO, |v| drift(v, new.at, clock.sound));
+    // 音符 → 前からあって、残っているクリップがあるか
+    let mut alive: HashMap<String, bool> = HashMap::new();
+    for ((_, new, c), slot) in list.iter().zip(&mut olds) {
+        let Some(old) = *slot else { continue };
+        let there = own.contains_key(old) || fixed.contains(old);
+        let was = &made[old];
+        if !there && !gone.contains(old) && !clock.heard(was.at, was.end(), off(new)) {
+            // 音と一緒に抜いてある所にあった: 手で消したのではなく、まだ置いていないもの
+            *slot = None;
+            continue;
+        }
+        *alive.entry(base(c).unwrap_or_default()).or_default() |= there;
+    }
 
-    let mut rows: Vec<Vec<(u8, Clip)>> = tracks.iter().map(|_| Vec::new()).collect();
-    // 前に置けなかったもの（曲の側で変わっていなければ、空いている所にだけ置く。ほかのものは切らない）
-    let mut late = rows.clone();
+    // 行き先。動画が見つからないものは、前のまま
+    let mut goal: Vec<&Made> = list.iter().zip(&olds).map(|((_, new, _), old)| old.filter(|_| new.media.is_empty()).map_or(new, |o| &made[o])).collect();
+    let mut moves: Vec<Vec<Move>> = Vec::with_capacity(list.len());
+    for (new, old) in goal.iter().zip(&olds) {
+        let mut mine = old.and_then(|o| own.remove(o)).unwrap_or_default();
+        mine.sort_by_key(|c| c.1.start);
+        moves.push(old.map_or_else(Vec::new, |o| mine.into_iter().map(|(i, c)| Move::of(i, c, &made[o], new, &clock, off(new))).collect()));
+    }
+    // うしろに、曲からなくなったものも（接していた境目と、同じ音符のほかの部分に写す見た目に使う）
+    let mut rest: Vec<(String, Vec<(usize, Clip)>)> = own.into_iter().collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in rest {
+        let was = &made[&k];
+        moves.push(v.into_iter().map(|(i, c)| Move::of(i, c, was, was, &clock, ZERO)).collect());
+        goal.push(was);
+    }
+    let edges = |f: fn(&Clip) -> Rational| -> HashMap<(usize, Rational), (usize, usize)> { moves.iter().enumerate().flat_map(|(n, v)| v.iter().enumerate().map(move |(k, m)| ((m.track, f(&m.clip)), (n, k)))).collect() };
+    let (heads, tails) = (edges(|c| c.start), edges(Clip::end));
+    // 前のものに接しているもの: クリップの ID → 。うしろのものに接していて、曲でも続いているもの
+    let mut touch: HashMap<String, Touch> = HashMap::new();
+    let mut joined: HashSet<String> = HashSet::new();
+    let flows = |n: usize| n > 0 && n < list.len() && goal[n - 1].track == goal[n].track && goal[n - 1].end() == goal[n].at;
+    let mut attach: Vec<(usize, usize, Rational)> = Vec::new();
+    for (n, k, m) in moves.iter().enumerate().flat_map(|(n, v)| v.iter().enumerate().map(move |(k, m)| (n, k, m))) {
+        let (new, off, edge) = (goal[n], m.seat.off, (m.track, m.clip.start));
+        let natural = Tail::Over(ZERO);
+        let before = tails.get(&edge).map(|x| (x.0, &moves[x.0][x.1]));
+        joined.extend(before.filter(|(i, _)| *i != n && flows(i + 1)).map(|(_, p)| p.clip.id.clone()));
+        if n >= list.len() {
+            continue;
+        }
+        let edited = before.is_some_and(|(_, p)| m.head != ZERO || p.tail != natural && !matches!(p.tail, Tail::Cut(_)));
+        // 手で分けたものの続きも
+        let flow = before.is_some_and(|(i, _)| if i == n { edited } else { flows(n) });
+        if !edited && !flow && !(m.head > ZERO && ends.contains(&edge)) {
+            continue;
+        }
+        // 頭の映る所
+        let Some(s) = clock.over(m.start, new.end().max(m.start + TINY), off).next() else { continue };
+        let low = s.lo.map_or(new.at, |lo| new.at.max(lo - off)) + s.by + off;
+        let note = before.filter(|_| !flow).and_then(|(i, _)| base(list.get(i)?.2));
+        if m.head >= ZERO || flow {
+            touch.insert(m.clip.id.clone(), Touch { low: Some(low).filter(|_| m.head >= ZERO), flow, note });
+        }
+        // 間の音符を消して、そこまで頭を伸ばしてあるものは、消した所のすぐ前の新しい終わりから
+        if let Some((i, p)) = before.filter(|(i, p)| m.head < ZERO && p.tail == natural && goal[*i].track == new.track)
+            && let Some(j) = (i + 1..n).find(|j| olds[*j].is_some() && moves[*j].is_empty())
+            && let Some(g) = clock.last(goal[j - 1].at, goal[j - 1].end(), p.seat.off)
+        {
+            attach.push((n, k, g - off - clock.under(g).by));
+        }
+    }
+    for (n, k, start) in attach {
+        moves[n][k].start = start;
+    }
+    // 端が接しているものどうしは、始まりを先に決めておく: 音符と、その何番目 → グループの中の新しい始まり
+    let starts: Vec<Vec<Option<Rational>>> = moves
+        .iter()
+        .enumerate()
+        .map(|(n, v)| {
+            let (new, was) = (goal[n], olds.get(n).copied().flatten().map(|o| &made[o]));
+            v.iter().enumerate().map(|(k, m)| {
+                let (was, end) = (was?, m.end(new, &clock, &Next::Gap));
+                if was == new {
+                    Some(m.clip.start)
+                } else if was.runs_like(new) && m.start < end {
+                    clock.first(m.start, end, m.seat.off)
+                } else if k == 0 {
+                    // 中身の進み方が変わった・音符が短くなって外に出た: いちばん前のものだけを、音符の全体に
+                    clock.first(new.at, new.end(), m.seat.off)
+                } else {
+                    None
+                }
+            }).collect()
+        })
+        .collect();
+
+    let mut rows: Vec<Vec<Film>> = tracks.iter().map(|_| Vec::new()).collect();
+    // 空いている所にだけ置くもの（前に置けなかったもの・前からある音符の続き）
+    let mut late: Vec<Vec<Film>> = tracks.iter().map(|_| Vec::new()).collect();
     // 置けたら、記録するもの
     let mut wait: Vec<(String, Made)> = Vec::new();
     // 動かす前のもの（動かした先で、ほかのものに全部隠れたときのため）
     let mut kept: Vec<(usize, Clip, usize)> = Vec::new();
-    for (n, ((key, new, clip), old)) in list.iter().zip(&olds).enumerate() {
-        let lost = new.media.is_empty();
-        let Some(old) = old else {
-            if fixed.contains(key) || lost {
-                continue;
-            }
-            if alive.get(&note(clip)) == Some(&false) {
-                // 同じ音符の、ほかの部分が全部消してある: これも、消したことにする
-                g.made.insert(key.clone(), new.clone());
-            } else if let Some(i) = home.get(&new.track) {
-                let mut c = (*clip).clone();
-                let ([x, y, scale], flip) = look(&c);
-                c.extra.insert(LOOK.into(), json!([x, y, scale, flip]));
-                let mut v = clock.put(&c, off(new), id);
-                if let Some(c) = v.first_mut() {
-                    c.id = id();
-                }
-                let to = if hidden.get(key) == Some(new) { &mut late } else { &mut rows };
-                to[*i].extend(v.into_iter().map(|c| (2, c)));
-                wait.push((key.clone(), new.clone()));
-            }
-            continue;
-        };
-        let was = &made[*old];
-        if fixed.contains(*old) {
-            g.made.insert(old.to_string(), was.clone());
+    // 音符 → 置いたもののうち、いちばんうしろのもの（トラック・クリップ・ずれ）。なければ、なくなった部分
+    let mut last: HashMap<String, (usize, Clip, Rational)> = moves[list.len()..].iter().flatten().filter_map(|m| Some((base(&m.clip)?, (m.track, m.clip.clone(), m.seat.off)))).collect();
+    for (n, moves) in moves.into_iter().take(list.len()).enumerate() {
+        let ((key, _, clip), new) = (&list[n], goal[n]);
+        let Some(old) = olds[n] else { continue };
+        let was = &made[old];
+        if fixed.contains(old) {
+            g.made.0.insert(old.to_string(), was.clone());
             continue;
         }
-        // 動画が見つからなければ、前のまま
-        let now = if lost { was.clone() } else { new.clone() };
-        // 消してあれば、消したまま
-        let Some(mine) = own.remove(*old) else {
-            g.made.insert(key.clone(), now);
+        let Some(first) = moves.first() else {
+            // 消してあれば、消したまま
+            g.gone.insert(key.clone());
+            g.made.0.insert(key.clone(), new.clone());
             continue;
         };
-        let same = lost || was == new;
-        kept.extend(mine.first().filter(|_| !same).map(|(i, c)| (*i, c.clone(), n)));
-        for (mut i, mut c) in if same { mine } else { follow(mine, was, new, clip, &clock, off(new), id) } {
-            if !lost {
-                restyle(&mut c, clip);
+        // 終わり（曲の時刻）と、接しているうしろのもの
+        let mut tails: Vec<(Rational, Next)> = Vec::new();
+        for m in moves.iter().rev() {
+            let edge = (m.track, m.clip.end());
+            let next = match heads.get(&edge) {
+                Some((i, k)) if *i == n => Next::Same(starts[n][*k].filter(|_| tails.get(moves.len() - 1 - k).is_some_and(|t| moves[*k].start < t.0))),
+                // 曲で、この音符より前へ移ったものは、もう、うしろのものではない
+                Some((i, k)) => Next::Other(starts[*i][*k].filter(|_| !(goal[*i].at < new.at && olds[*i].is_some_and(|o| made[o].at > was.at)))),
+                None if begins.contains(&edge) => Next::Hand,
+                None => Next::Gap,
+            };
+            tails.push((m.end(new, &clock, &next), next));
+        }
+        let tails = tails.into_iter().rev();
+        let mut shift = moves.last().map_or(ZERO, |m| m.seat.off);
+        let tail = moves.last().is_some_and(|m| joined.contains(&m.clip.id));
+        let mut v: Vec<(usize, Clip)> = Vec::new();
+        if was == new {
+            v.extend(moves.into_iter().zip(tails).map(|(m, (end, next))| (m.track, m.reach(end, &next))));
+        } else {
+            let (track, c, seat) = (first.track, first.clip.clone(), first.seat);
+            kept.push((track, c.clone(), n));
+            let same = was.runs_like(new);
+            let mut lost = false;
+            for (m, (end, _)) in moves.into_iter().zip(tails).filter(|_| same) {
+                let track = m.track;
+                lost |= m.start < end && clock.first(m.start, end, m.seat.off).is_none();
+                v.extend(m.go(was, new, clip, &clock, end, id).into_iter().map(|c| (track, c)));
+            }
+            // 中身の進み方が変わった: いちばん前のものの、エフェクトなどを引き継ぐ。音符が短くなって全部が外に出たときも、1 つは残す
+            if v.is_empty() && !lost {
+                let speed = if same { c.speed } else { new.speed };
+                shift = seat.off;
+                v.extend(clock.put(&Clip { speed, ..whole(c, new, clip) }, seat.off, id).into_iter().map(|c| (track, c)));
+            }
+        }
+        for (i, c) in &mut v {
+            if !list[n].1.media.is_empty() {
+                restyle(c, clip);
             }
             c.extra.insert(NOTE.into(), clip.extra[NOTE].clone());
             // 曲で、別のトラックへ移した音符
-            if was.track != new.track && home.get(&was.track) == Some(&i) {
-                i = home.get(&new.track).copied().unwrap_or(i);
+            if was.track != new.track && home.get(&was.track) == Some(i) {
+                *i = home.get(&new.track).copied().unwrap_or(*i);
             }
-            rows[i].push((!same as u8, c));
         }
-        wait.push((key.clone(), now));
+        if let Some((i, c)) = v.last() {
+            // 分けたもののうしろがなくなったら、残ったものが、うしろに接する
+            joined.extend(Some(c.id.clone()).filter(|_| tail));
+            last.insert(base(clip).unwrap_or_default(), (*i, c.clone(), shift));
+        }
+        for (i, clip) in v {
+            rows[i].push(Film { at: new.at, clip });
+        }
+        wait.push((key.clone(), new.clone()));
     }
-    let arrange = |tracks: &mut [Track], rows: &mut [Vec<(u8, Clip)>], id: &mut dyn FnMut() -> String| -> HashSet<String> {
+    // 新しいもの
+    for ((key, new, clip), _) in list.iter().zip(&olds).filter(|x| x.1.is_none()) {
+        if fixed.contains(key) || new.media.is_empty() {
+            continue;
+        }
+        let note = base(clip).unwrap_or_default();
+        if alive.get(&note) == Some(&false) {
+            // 同じ音符の、ほかの部分が全部消してある: これも、消したことにする
+            g.gone.insert(key.clone());
+            g.made.0.insert(key.clone(), new.clone());
+            continue;
+        }
+        let ([x, y, scale], flip) = look(clip);
+        let (i, mut c, by, to) = if let Some((i, near, by)) = last.get(&note) {
+            // 前からある音符の続き: 見た目・トラック・ずれは、その音符のもの。キーフレームは、終わりの値のまま
+            let mut c = near.clone();
+            c.shift_keyframes(new.from - c.source_in - if c.freeze { ZERO } else { c.duration * c.speed });
+            c.source_in = new.from;
+            c = whole(c, new, clip);
+            c.trim_keyframes();
+            (c.transition_in, c.transition_out, c.audio_transition_in, c.audio_transition_out, c.link) = (None, None, None, None, None);
+            restyle(&mut c, clip);
+            (*i, c, *by, &mut late)
+        } else {
+            let Some(i) = home.get(&new.track) else { continue };
+            let mut c = (*clip).clone();
+            c.extra.insert(LOOK.into(), json!([x, y, scale, flip]));
+            // 曲では前からあったものは、あるものを切らない
+            (*i, c, off(new), if hidden.get(key) == Some(new) || made.contains_key(key) { &mut late } else { &mut rows })
+        };
+        c.extra.insert(NOTE.into(), clip.extra[NOTE].clone());
+        let mut v = clock.put(&c, by, id);
+        if let Some(c) = v.first_mut() {
+            c.id = id();
+        }
+        to[i].extend(v.into_iter().map(|clip| Film { at: new.at, clip }));
+        wait.push((key.clone(), new.clone()));
+    }
+    let arrange = |tracks: &mut [Track], rows: &mut [Vec<Film>], id: &mut dyn FnMut() -> String| -> HashSet<String> {
         for (t, row) in tracks.iter_mut().zip(rows).filter(|(t, row)| t.kind == TrackKind::Video && !t.locked && !row.is_empty()) {
             t.clips = settle(std::mem::take(&mut t.clips), std::mem::take(row), id);
         }
@@ -699,10 +1079,10 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
     for (i, c, n) in kept {
         let (key, new, clip) = &list[n];
         if !shown.contains(key) {
-            let mut c = whole(c, new, clip, new.long);
+            let mut c = whole(c, new, clip);
             restyle(&mut c, clip);
             c.extra.insert(NOTE.into(), clip.extra[NOTE].clone());
-            rows[i].extend(clock.put(&c, off(new), id).into_iter().map(|c| (2, c)));
+            rows[i].extend(clock.put(&c, off(new), id).into_iter().map(|clip| Film { at: new.at, clip }));
         }
     }
     for (row, late) in rows.iter_mut().zip(late) {
@@ -712,18 +1092,17 @@ fn renew(tracks: &mut [Track], g: &mut Group, media_id: &str, plan: &[Track], id
         shown = arrange(tracks, &mut rows, id);
     }
     let (there, left): (Vec<_>, Vec<_>) = wait.into_iter().partition(|(k, _)| shown.contains(k));
-    let left = {
-        g.made.extend(there);
-        g.hidden.extend(left);
-        g.hidden.len()
-    };
+    g.made.0.extend(there);
+    g.hidden.0.extend(left);
+    for t in tracks.iter_mut().filter(|t| t.kind == TrackKind::Video && !t.locked) {
+        heal(&mut t.clips, &touch, &joined, &g.made.0);
+    }
     // なくなった音符も、ロックしたトラックにあるうちは
     for k in fixed {
         if let Some(m) = made.get(&k) {
-            g.made.entry(k).or_insert_with(|| m.clone());
+            g.made.0.entry(k).or_insert_with(|| m.clone());
         }
     }
-    left
 }
 
 /// 曲の側で鳴らしているかを写す。変わったときだけ（手で隠した・出したものは、そのまま）
@@ -752,6 +1131,24 @@ fn reorder(tracks: &mut [Track], was: &[String], now: &[&str]) {
     }
 }
 
+/// 曲の音のトラック: 終わりまで置いてあるものを、曲の新しい長さ `long` に（分けてあれば最後のもの。うしろに別のクリップがあれば、その手前まで）
+fn stretch(t: &mut Track, media_id: &str, long: Rational) {
+    let was: Option<Rational> = t.extra.get(MADE).and_then(|v| serde_json::from_value(v.clone()).ok());
+    if t.locked {
+        return;
+    }
+    if let Some(was) = was.filter(|w| *w != long) {
+        let next: Vec<Option<Rational>> = t.clips.iter().map(|c| t.clips.iter().map(|x| x.start).filter(|s| *s > c.start).min()).collect();
+        for (c, next) in t.clips.iter_mut().zip(next) {
+            if media(c) == Some(media_id) && c.speed == Rational::ONE && !c.reverse && !c.freeze && c.source_in + c.duration == was && c.source_in < long {
+                let end = c.start + long - c.source_in;
+                c.duration = next.map_or(end, |n| end.min(n)) - c.start;
+            }
+        }
+    }
+    t.extra.insert(MADE.into(), json!(long));
+}
+
 /// グループの中身を、曲から作った `plan` に合わせる。`timeline_id` がなければ、新しく作る。グループの ID を返す。
 /// `plan` の ID は付け直す。`Track::muted` は、曲の側で鳴らしていないもの。素材の ID が空のクリップは、動画が見つからないもの
 pub(crate) fn set(p: &mut Project, media_id: &str, timeline_id: Option<&str>, name: &str, settings: Option<&SequenceSettings>, files: &BTreeMap<String, String>, plan: &[Track]) -> Result<String, CommandError> {
@@ -778,10 +1175,10 @@ pub(crate) fn set(p: &mut Project, media_id: &str, timeline_id: Option<&str>, na
     };
     let Some(at) = p.sequences.iter().position(|s| s.id == id) else { return Err(CommandError::NotFound(id)) };
     let s = &mut p.sequences[at];
-    let cuts = cut_transitions(s);
     let mut g: Group = s.extra.remove(GROUP).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     (g.media, g.files) = (media_id.into(), files.clone());
     let mut tracks = std::mem::take(&mut s.tracks);
+    let joints = Joints::of(&tracks);
 
     let names: Vec<&str> = plan.iter().filter_map(owner).collect();
     reorder(&mut tracks, &g.tracks, &names);
@@ -806,14 +1203,17 @@ pub(crate) fn set(p: &mut Project, media_id: &str, timeline_id: Option<&str>, na
     let there: HashSet<String> = tracks.iter().filter(|t| film(t)).filter_map(|t| owner(t).map(str::to_string)).collect();
     g.tracks = names.iter().filter(|o| there.contains(**o) || g.tracks.iter().any(|x| x == *o)).map(|o| o.to_string()).collect();
 
-    // 置けなかったものは、まわりが決まってから、もう 1 度（置けなくなるまで。2 度合わせても、同じになるように）
-    let mut left = usize::MAX;
-    for _ in 0..8 {
-        let n = renew(&mut tracks, &mut g, media_id, plan, &mut || p.alloc_id("c"));
-        if n == 0 || n == left {
+    // 置けなかったものなどを、まわりが決まってから、もう 1 度（変わらなくなるまで。2 度合わせても、同じになるように）
+    let mut was: Vec<(Rational, Rational, Rational)> = Vec::new();
+    for i in 0..8 {
+        renew(&mut tracks, &mut g, media_id, plan, &mut || p.alloc_id("c"));
+        if let Some(t) = tracks.iter_mut().find(|t| i == 0 && owner(t) == Some(AUDIO)) {
+            stretch(t, media_id, long);
+        }
+        let now = tracks.iter().flat_map(|t| &t.clips).map(|c| (c.start, c.duration, c.source_in)).collect();
+        if std::mem::replace(&mut was, now) == was {
             break;
         }
-        left = n;
     }
 
     // なくなった曲のトラックは、手で置いたものが残っていなければ、消す
@@ -822,34 +1222,18 @@ pub(crate) fn set(p: &mut Project, media_id: &str, timeline_id: Option<&str>, na
     for t in &mut tracks {
         t.matte.take_if(|m| gone.contains(&m.track_id));
     }
-    // 曲の音
-    match tracks.iter_mut().find(|t| owner(t) == Some(AUDIO)) {
-        Some(t) => {
-            // 作ったときのまま、頭から終わりまで置いてあれば、曲の新しい長さに
-            let was: Option<Rational> = t.extra.get(MADE).and_then(|v| serde_json::from_value(v.clone()).ok());
-            if let ([c], Some(was)) = (&mut t.clips[..], was)
-                && !t.locked
-                && media(c) == Some(media_id)
-                && (c.start, c.source_in, c.speed, c.duration) == (ZERO, ZERO, Rational::ONE, was)
-            {
-                c.duration = long;
-                t.extra.insert(MADE.into(), json!(long));
-            }
-        }
-        // 足すのは、グループを作るときだけ（消してあれば、消したまま）
-        None if timeline_id.is_none() => {
-            let mut t = Track::new(p.alloc_id("t"), TrackKind::Audio, TrackKind::Audio.default_name(1));
-            t.extra.insert(TRACK.into(), json!(AUDIO));
-            t.extra.insert(MADE.into(), json!(long));
-            t.clips.push(Clip::new(p.alloc_id("c"), ClipSource::Media { media_id: media_id.into(), stream_index: None }, ZERO, ZERO, long));
-            tracks.push(t);
-        }
-        None => {}
+    joints.keep(&mut tracks);
+    // 曲の音を足すのは、グループを作るときだけ（消してあれば、消したまま）
+    if timeline_id.is_none() {
+        let mut t = Track::new(p.alloc_id("t"), TrackKind::Audio, TrackKind::Audio.default_name(1));
+        t.extra.insert(TRACK.into(), json!(AUDIO));
+        t.extra.insert(MADE.into(), json!(long));
+        t.clips.push(Clip::new(p.alloc_id("c"), ClipSource::Media { media_id: media_id.into(), stream_index: None }, ZERO, ZERO, long));
+        tracks.push(t);
     }
     let s = &mut p.sequences[at];
     s.tracks = tracks;
     s.extra.insert(GROUP.into(), serde_json::to_value(g).unwrap_or_default());
-    drop_broken_cuts(s, &cuts);
     Ok(id)
 }
 
@@ -1032,6 +1416,14 @@ mod tests {
         assert_eq!(at(&e), [6.0, 7.0]);
         let long = |e: &mut Editor, v: i64| e.project.media.iter_mut().find(|m| m.id == "m1").unwrap().info.as_mut().unwrap().duration = Rational::integer(v);
         let sound = |e: &Editor| e.project.sequence(&id).unwrap().tracks[1].clips[0].duration.as_f64();
+        // うしろに止まった絵ができたら、動く所の終わりの値のまま
+        let mut still = clip(1, 1.0, 0.5, false);
+        (still.freeze, still.source_in) = (true, sec(6.9));
+        still.extra.insert(NOTE.into(), json!(["c1", 1, 0, 1]));
+        go(&mut e, vec![track("t1", vec![c.clone(), still])]);
+        let v = &e.project.sequence(&id).unwrap().tracks[0].clips;
+        assert_eq!((v.len(), v[1].value_at(crate::keyframe::Param::Opacity, v[1].local_time_f64(1.2)), v[1].keyframes[&crate::keyframe::Param::Opacity].len()), (2, 0.0, 1));
+        go(&mut e, vec![track("t1", vec![c.clone()])]);
         long(&mut e, 12);
         go(&mut e, vec![track("t1", vec![c.clone()])]);
         assert_eq!(sound(&e), 12.0);
@@ -1140,8 +1532,13 @@ mod tests {
         let t = &e.project.sequence(id).unwrap().tracks;
         let clock = Clock::of(t, "m1");
         let hand: Vec<Clip> = t[0].clips.iter().filter(|c| name(c).is_none()).cloned().collect();
-        let v = plan.iter().flat_map(|c| clock.put(c, ZERO, &mut || "n".into())).map(|c| (0, c)).collect();
+        let v = plan.iter().flat_map(|c| clock.put(c, ZERO, &mut || "n".into())).map(|clip| Film { at: clip.start, clip }).collect();
         rows(&settle(hand, v, &mut || "n".into()))
+    }
+
+    /// 読みやすくした並び
+    fn short(v: &[Row]) -> String {
+        v.iter().map(|r| format!("{} {:.4} {:.4} {:.4} {}", r.0, r.1.as_f64(), r.2.as_f64(), r.3.as_f64(), r.4)).collect::<Vec<_>>().join("\n  ")
     }
 
     fn sane(e: &Editor, what: &str) {
@@ -1198,10 +1595,8 @@ mod tests {
             let p = plan("c", &n, bpm);
             go(&mut e, p.clone());
             sane(&e, "抜いた");
-            // まるごと抜いた音符は、消したもの
-            let left: HashSet<String> = film_rows(&e, &id).into_iter().map(|r| r.0).collect();
-            let want: Vec<Row> = expected(&e, &id, &p).into_iter().filter(|r| left.contains(&r.0)).collect();
-            assert_eq!(film_rows(&e, &id), want, "{bpm}");
+            // まるごと抜いた所にあった音符も、外へ出たら映る
+            assert_eq!(film_rows(&e, &id), expected(&e, &id, &p), "{bpm}");
         }
     }
 
@@ -1428,6 +1823,235 @@ mod tests {
         assert_eq!(at(&e), [(1.0, 2.25, 0.75), (1.75, 2.0, 0.25)]);
     }
 
+    /// `n` 個の音符を、`gap` 拍ごとに、同じスライスで（0.4 秒までのスライス。120 BPM・0.8 拍ごとなら、すき間なく並ぶ）
+    fn beats(n: i64, gap: f64, slice: impl Fn(i64) -> i64) -> Vec<Note> {
+        (0..n).map(|i| (i + 1, i as f64 * gap, 4.0, slice(i))).collect()
+    }
+
+    /// 隙間なく映っている所（始まりと終わり）
+    fn covered(c: &[Clip]) -> Vec<(Rational, Rational)> {
+        c.iter().fold(Vec::new(), |mut v: Vec<(Rational, Rational)>, c| {
+            match v.last_mut().filter(|l| l.1 == c.start) {
+                Some(l) => l.1 = c.end(),
+                None => v.push((c.start, c.end())),
+            }
+            v
+        })
+    }
+
+    /// 境目を動かした・消して伸ばした映像は、テンポや音符が変わっても、黒い隙間なしに続く。前からある音符にできた止まった絵は、その音符の見た目で
+    #[test]
+    fn touching_clips_keep_touching() {
+        let mut e = long_project();
+        let n = beats(16, 0.8, |i| i % 3);
+        let id = go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+        let clips = |e: &Editor| e.project.sequence(&id).unwrap().tracks[0].clips.clone();
+        assert_eq!(clips(&e).len(), 17, "止まった絵は、最後の 1 つだけ");
+        // 境目を全部 2 コマ早める（前の終わりと、次の頭を一緒に）
+        let two = Rational::new(2, FPS);
+        for w in clips(&e).windows(2).filter(|w| !w[1].freeze) {
+            e.apply(Command::TrimClips { timeline_id: id.clone(), trims: vec![
+                crate::command::ClipTrim { clip_id: w[0].id.clone(), start: None, source_in: None, duration: Some(w[1].start - two - e.project.sequence(&id).unwrap().tracks[0].clips.iter().find(|c| c.id == w[0].id).unwrap().start) },
+                crate::command::ClipTrim { clip_id: w[1].id.clone(), start: Some(w[1].start - two), source_in: Some((w[1].source_in - two).max(ZERO)), duration: Some(w[1].duration + two) },
+            ] }).unwrap();
+        }
+        // 5 番を消して、4 番を半分の速さで、そこまで伸ばす。8 番に見た目。境目にトランジション
+        let v = clips(&e);
+        e.apply(Command::DeleteClip { timeline_id: id.clone(), clip_id: v[4].id.clone() }).unwrap();
+        e.apply(Command::SetClipSpeed { timeline_id: id.clone(), clip_ids: vec![v[3].id.clone()], speed: Rational::new(1, 2), change_pitch: false, ripple: false, keep_duration: false, linked: false }).unwrap();
+        {
+            let c = &mut e.project.sequence_mut(&id).unwrap().tracks[0].clips;
+            c[6].effects.push(VideoEffect::new(EffectKind::Invert, 3));
+            c[6].transform = Some(Transform { x: 5.0, y: 0.0, scale: 3.0, rotation_deg: 9.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+            for c in c.iter_mut().skip(1).filter(|c| !c.freeze) {
+                c.transition_in = Some(crate::Transition { kind: crate::TransitionKind::CrossDissolve, duration: Rational::new(1, 10) });
+            }
+        }
+        let joints = |e: &Editor| clips(e).iter().filter(|c| c.transition_in.is_some()).count();
+        assert_eq!((covered(&clips(&e)).len(), joints(&e)), (1, 14));
+        for bpm in [118.0, 120.0, 110.0, 125.0, 90.0, 119.0, 160.0, 120.0] {
+            go(&mut e, vec![track("t1", plan("c", &n, bpm))]);
+            sane(&e, "境目");
+            assert_eq!((covered(&clips(&e)).len(), joints(&e)), (1, 14), "{bpm} {:?}", rows(&clips(&e)));
+        }
+        // 9 番を曲で消すと、8 番の止まった絵が、8 番の見た目で続く。10 番を半拍あとへ動かしても、9 番までと同じに続く
+        let mut n = n;
+        n[9].1 += 0.4;
+        n.remove(8);
+        go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+        sane(&e, "消した");
+        let v = clips(&e);
+        let i = v.iter().position(|c| name(c).unwrap() == "[\"c\",8,0,1]").unwrap();
+        assert!(v[i].effects.len() == 1 && v[i].transform == v[i - 1].transform && v[i].transition_in.is_none() && v[i].id != v[i - 1].id, "{:?}", v[i]);
+        assert_eq!((covered(&v).len(), joints(&e)), (1, 12), "{}", short(&rows(&v)));
+        // 見た目の付いた音符を、別のトラックの別の時刻に移してあれば、止まった絵もそこに
+        let own = e.apply(Command::AddTrack { timeline_id: id.clone(), kind: TrackKind::Video, name: "上".into() }).unwrap().created[0].clone();
+        let c = v[2].clone();
+        e.apply(Command::MoveClip { timeline_id: id.clone(), clip_id: c.id.clone(), start: c.start + sec(0.2), track_id: Some(own.clone()) }).unwrap();
+        n.remove(3);
+        go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+        sane(&e, "移した");
+        let t = e.project.sequence(&id).unwrap().tracks.iter().find(|t| t.id == own).unwrap().clips.clone();
+        assert!(t.len() == 2 && t[1].freeze && t[0].end() == t[1].start, "{:?}", rows(&t));
+    }
+
+    /// 同じスライスのくり返す曲を、ずらしても・途中に足しても・テンポを変えても・分けてつないでも、手直しは同じ音符に付いたまま
+    #[test]
+    fn edits_stay_with_their_note_in_a_repeating_song() {
+        for slice in [1, 2, 4] {
+            for change in 0..6 {
+                let mut e = long_project();
+                let n = beats(24, 1.0, |i| i % slice);
+                let id = go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+                // どのクリップにも、音符の番号の印。3 番は消す
+                let c = &mut e.project.sequence_mut(&id).unwrap().tracks[0].clips;
+                let note = |c: &Clip| c.extra[NOTE][1].as_i64().unwrap();
+                c.iter_mut().for_each(|c| c.gain_db = note(c) as f64);
+                c.retain(|c| note(c) != 3);
+                let mut p = match change {
+                    0 => plan("c", &beats(24, 1.0, |i| i % slice).into_iter().map(|n| (n.0, n.1 + 4.0, n.2, n.3)).collect::<Vec<_>>(), 120.0),
+                    1 => plan("c", &beats(24, 1.0, |i| i % slice).into_iter().map(|n| (n.0, n.1 + if n.0 > 8 { 4.0 } else { 0.0 }, n.2, n.3)).collect::<Vec<_>>(), 120.0),
+                    2 => plan("c", &n, 125.0),
+                    3 => plan("c", &n, 60.0),
+                    _ => plan("c", &n, 120.0),
+                };
+                // 曲でクリップを分けた・一緒にずらした: 後ろは、新しいクリップの名前と番号
+                let mut names: HashMap<i64, i64> = (1..=24).map(|i| (i, i)).collect();
+                if change >= 4 {
+                    names = (1..=24).map(|i| (if i > 10 { i + 100 } else { i }, i)).collect();
+                    for c in p.iter_mut() {
+                        let v = c.extra[NOTE].as_array().unwrap().clone();
+                        if v[1].as_i64().unwrap() > 10 {
+                            c.extra.insert(NOTE.into(), json!(["d", v[1].as_i64().unwrap() + 100, 0, v[3]]));
+                            c.start = c.start + if change == 5 { sec(2.0) } else { ZERO };
+                        }
+                    }
+                }
+                go(&mut e, vec![track("t1", p)]);
+                sane(&e, "くり返し");
+                for c in &e.project.sequence(&id).unwrap().tracks[0].clips {
+                    assert_eq!(c.gain_db as i64, names[&note(c)], "{slice} {change}: {:?}", rows(std::slice::from_ref(c)));
+                    assert_ne!(names[&note(c)], 3, "{slice} {change}: 消したものが戻った");
+                }
+            }
+        }
+    }
+
+    /// 頭や途中を、映像も音も抜いて詰めたグループ: 抜いた所にあった音符も、外へ出たら映る。曲の音も、新しい終わりまで伸びる
+    #[test]
+    fn cut_out_notes_come_back_when_they_are_heard() {
+        let cut = |e: &mut Editor, id: &str, from: f64, to: f64| {
+            for i in [0, 1] {
+                for t in [from, to] {
+                    let hit = e.project.sequence(id).unwrap().tracks[i].clips.iter().find(|c| c.start < sec(t) && sec(t) < c.end()).map(|c| c.id.clone());
+                    if let Some(c) = hit {
+                        e.apply(Command::SplitClip { timeline_id: id.into(), clip_id: c, at: sec(t) }).unwrap();
+                    }
+                }
+            }
+            let ids = e.project.sequence(id).unwrap().tracks.iter().flat_map(|t| &t.clips).filter(|c| sec(from) <= c.start && c.end() <= sec(to)).map(|c| c.id.clone()).collect();
+            e.apply(Command::RippleDelete { timeline_id: id.into(), clip_ids: ids }).unwrap();
+        };
+        let long = |e: &mut Editor, v: f64| e.project.media.iter_mut().find(|m| m.id == "m1").unwrap().info.as_mut().unwrap().duration = sec(v);
+        for (from, to) in [(0.0, 8.0), (4.0, 6.0), (0.0, 0.75), (3.1, 7.3)] {
+            for change in 0..5 {
+                let mut e = long_project();
+                let n = beats(40, 1.0, |i| i % 3);
+                let id = go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+                cut(&mut e, &id, from, to);
+                let (n, bpm) = match change {
+                    0 => (n, 110.0),
+                    1 => (n, 100.0),
+                    2 => (n.into_iter().map(|n| (n.0, n.1 + 4.0, n.2, n.3)).collect(), 120.0),
+                    3 => (n, 140.0),
+                    _ => (n.into_iter().map(|n| (n.0, n.1 + 1.0, n.2, n.3)).collect(), 95.0),
+                };
+                long(&mut e, 70.0);
+                let p = plan("c", &n, bpm);
+                go(&mut e, vec![track("t1", p.clone())]);
+                sane(&e, "抜いた");
+                assert_eq!(film_rows(&e, &id), expected(&e, &id, &p), "{from}〜{to} {change}");
+                let sound = &e.project.sequence(&id).unwrap().tracks[1].clips;
+                assert_eq!(sound.last().map(|c| (c.source_in + c.duration, c.end())), Some((sec(70.0), sec(70.0 - to + from))), "{from}〜{to}");
+            }
+        }
+        // うしろに別のクリップがあれば、その手前まで。終わりを縮めてあれば、そのまま
+        let mut e = long_project();
+        let id = go(&mut e, vec![track("t1", plan("c", &eight(), 120.0))]);
+        let t = &mut e.project.sequence_mut(&id).unwrap().tracks[1].clips;
+        t.push(Clip::new("own".into(), ClipSource::Media { media_id: "m2".into(), stream_index: None }, sec(65.0), ZERO, sec(3.0)));
+        let end = |e: &Editor| e.project.sequence(&id).unwrap().tracks[1].clips[0].duration;
+        for (v, want) in [(70.0, 65.0), (50.0, 65.0)] {
+            long(&mut e, v);
+            go(&mut e, vec![track("t1", plan("c", &eight(), 120.0))]);
+            assert_eq!(end(&e), sec(want), "{v}");
+        }
+    }
+
+    /// 映像を全体に少しずらしたグループに、静止画を入れて・抜いて、曲を変える: どの音符も、音から同じだけずれた所に
+    #[test]
+    fn a_shifted_picture_follows_across_a_cut() {
+        for frames in [2, -2, 7] {
+            for (what, bpm) in [(0, 118.0), (0, 130.0), (1, 118.0), (1, 126.0)] {
+                let mut e = long_project();
+                let n: Vec<Note> = beats(20, 1.0, |i| i % 3).into_iter().map(|n| (n.0, n.1 + 1.0, n.2, n.3)).collect();
+                let id = go(&mut e, vec![track("t1", plan("c", &n, 120.0))]);
+                let by = Rational::new(frames, FPS);
+                let ids: Vec<String> = e.project.sequence(&id).unwrap().tracks[0].clips.iter().map(|c| c.id.clone()).collect();
+                e.apply(Command::MoveClips { timeline_id: id.clone(), clip_ids: ids, marker_ids: vec![], offset: by }).unwrap();
+                if what == 0 {
+                    let c = e.project.sequence(&id).unwrap().tracks[0].clips.iter().find(|c| c.start < sec(2.25) && sec(2.25) < c.end()).unwrap().id.clone();
+                    e.apply(Command::InsertFreezeFrame { timeline_id: id.clone(), clip_id: c, at: sec(2.25), duration: sec(1.0), placement: crate::command::FreezePlacement::Insert }).unwrap();
+                } else {
+                    for i in [0, 1] {
+                        for t in [2.1, 3.35] {
+                            let hit = e.project.sequence(&id).unwrap().tracks[i].clips.iter().find(|c| c.start < sec(t) && sec(t) < c.end()).map(|c| c.id.clone());
+                            if let Some(c) = hit {
+                                e.apply(Command::SplitClip { timeline_id: id.clone(), clip_id: c, at: sec(t) }).unwrap();
+                            }
+                        }
+                    }
+                    let ids = e.project.sequence(&id).unwrap().tracks.iter().flat_map(|t| &t.clips).filter(|c| sec(2.1) <= c.start && c.end() <= sec(3.35)).map(|c| c.id.clone()).collect();
+                    e.apply(Command::RippleDelete { timeline_id: id.clone(), clip_ids: ids }).unwrap();
+                }
+                let p = plan("c", &n, bpm);
+                go(&mut e, vec![track("t1", p.clone())]);
+                sane(&e, "ずらした");
+                let t = &e.project.sequence(&id).unwrap().tracks;
+                let clock = Clock::of(t, "m1");
+                let hand: Vec<Clip> = t[0].clips.iter().filter(|c| name(c).is_none()).cloned().collect();
+                let v = p.iter().flat_map(|c| clock.put(c, by, &mut || "n".into())).map(|clip| Film { at: clip.start, clip }).collect();
+                assert_eq!(film_rows(&e, &id), rows(&settle(hand, v, &mut || "n".into())), "{frames} {what} {bpm}");
+            }
+        }
+    }
+
+    /// 曲の音を写して 2 か所で鳴らす・前半と後半を入れ替えたグループ: 続いている方に合わせ、曲の終わりより先へは行かない
+    #[test]
+    fn the_clock_reads_copied_and_swapped_sound() {
+        let sound = |v: &[(f64, f64, f64)]| {
+            let mut t = Track::new("a".into(), TrackKind::Audio, "音");
+            t.extra.insert(TRACK.into(), json!(AUDIO));
+            t.clips = v.iter().map(|(at, from, long)| Clip::new(format!("{at}"), ClipSource::Media { media_id: "m1".into(), stream_index: None }, sec(*at), sec(*from), sec(*long))).collect();
+            Clock::of(&[t], "m1")
+        };
+        let at = |c: &Clock, t: f64| c.first(sec(t), sec(t + 0.1), ZERO).map(|g| g.as_f64());
+        // サビ（4〜6 秒）を頭にも置いて、もとは 2 秒うしろへ（サビの前後で分けてある）
+        let c = sound(&[(0.0, 4.0, 2.0), (2.0, 0.0, 4.0), (6.0, 4.0, 2.0), (8.0, 6.0, 2.0)]);
+        assert_eq!([0.5, 4.5, 6.5, 9.0].map(|t| at(&c, t)), [Some(2.5), Some(6.5), Some(8.5), Some(11.0)]);
+        // 前半と後半を入れ替えた: 後半の先は、前半の場所に入り込まない
+        let c = sound(&[(0.0, 4.0, 4.0), (4.0, 0.0, 4.0)]);
+        assert_eq!([0.5, 4.5, 7.9, 8.5].map(|t| at(&c, t)), [Some(4.5), Some(0.5), Some(3.9), None]);
+        assert_eq!((c.back(sec(4.0), ZERO), c.back(sec(8.0), ZERO), c.under(sec(4.0)).by, c.under(sec(3.9)).by), (sec(8.0), sec(4.0), sec(4.0), sec(-4.0)));
+        // 音の一部だけを消した所は、続いているのと同じ。頭を切って詰めた分は、グループにない
+        let c = sound(&[(0.0, 2.0, 1.0), (2.0, 4.0, 3.0)]);
+        assert_eq!([1.0, 2.5, 3.5, 4.5].map(|t| at(&c, t)), [None, Some(0.5), Some(1.5), Some(2.5)]);
+        assert!(!c.heard(sec(0.5), sec(1.9), ZERO) && c.heard(sec(1.5), sec(2.1), ZERO) && !c.heard(sec(1.5), sec(2.1), sec(-0.1)));
+        // 音がなければ、同じ時刻
+        let c = Clock::of(&[], "m1");
+        assert_eq!((at(&c, 3.0), c.back(sec(3.0), ZERO), c.sound), (Some(3.0), sec(3.0), false));
+    }
+
     /// 乱数で、編集と曲の変更をくり返す: 曲が同じなら何も変わらない・重ならない・2 度合わせても同じ・手を加えていなければ、作り直したものと同じ
     #[test]
     fn random_edits_and_songs_stay_sane() {
@@ -1502,7 +2126,6 @@ mod tests {
                 let p = plan("c", &notes, bpm);
                 go(&mut e, vec![track("t1", p.clone())]);
                 sane(&e, &what);
-                let f = |v: &[Row]| v.iter().map(|r| format!("{} {:.4} {:.4} {:.4} {}", r.0, r.1.as_f64(), r.2.as_f64(), r.3.as_f64(), r.4)).collect::<Vec<_>>().join("\n  ");
                 if kind < 2 {
                     // 抜くために分けて、抜けなかった所は、つないで比べる
                     let joined = |v: Vec<Row>| v.into_iter().fold(Vec::<Row>::new(), |mut v, r| {
@@ -1514,12 +2137,12 @@ mod tests {
                     });
                     let (now, want) = (joined(film_rows(&e, &id)), joined(expected(&e, &id, &p)));
                     let sp = |s: &Sequence| Clock::of(&s.tracks, "m1").spans.iter().map(|s| format!("{:?}..{:?} {:+}", s.lo.map(|x| x.as_f64()), s.hi.map(|x| x.as_f64()), s.by.as_f64())).collect::<Vec<_>>();
-                    assert!(now == want, "{what}: 作り直したものと同じ\n前\n  {}\n今\n  {}\n正\n  {}\n音 {:?}", f(&rows(&before.tracks[0].clips)), f(&now), f(&want), sp(&before));
+                    assert!(now == want, "{what}: 作り直したものと同じ\n前\n  {}\n今\n  {}\n正\n  {}\n音 {:?}", short(&rows(&before.tracks[0].clips)), short(&now), short(&want), sp(&before));
                 }
                 let once = clips(e.project.sequence(&id).unwrap());
                 go(&mut e, vec![track("t1", p)]);
                 let twice = clips(e.project.sequence(&id).unwrap());
-                assert!(twice == once, "{what}: 2 度目\n前\n  {}\n1 度目\n  {}\n2 度目\n  {}", f(&rows(&before.tracks[0].clips)), f(&rows(&once[0])), f(&rows(&twice[0])));
+                assert!(twice == once, "{what}: 2 度目\n前\n  {}\n1 度目\n  {}\n2 度目\n  {}", short(&rows(&before.tracks[0].clips)), short(&rows(&once[0])), short(&rows(&twice[0])));
             }
         }
     }
@@ -1585,7 +2208,7 @@ mod tests {
                 let (before, fixed) = (all(&e), locked(&e));
                 // ロックしている間に曲が変わった分は、外したあとに合わせる
                 let song: HashMap<String, Made> = make(&notes, bpm, quiet).iter().flat_map(|t| t.clips.iter().map(|c| (name(c).unwrap(), Made::of(owner(t).unwrap(), c))).collect::<Vec<_>>()).collect();
-                let late = e.project.song_films("m1").any(|s| serde_json::from_value::<Group>(s.extra[GROUP].clone()).unwrap().made.iter().any(|(k, m)| song.get(k) != Some(m)));
+                let late = e.project.song_films("m1").any(|s| serde_json::from_value::<Group>(s.extra[GROUP].clone()).unwrap().made.0.iter().any(|(k, m)| song.get(k) != Some(m)));
                 sync(&mut e, &make(&notes, bpm, quiet));
                 sane(&e, &what);
                 assert_eq!(locked(&e), fixed, "{what}: ロックしたトラック");
@@ -1615,10 +2238,116 @@ mod tests {
                 assert_eq!(locked(&e), fixed, "{what}: ロックしたトラック");
                 let once = e.project.sequences.clone();
                 sync(&mut e, &v);
+                if let Some((a, b)) = once.iter().zip(&e.project.sequences).flat_map(|(a, b)| a.tracks.iter().zip(&b.tracks)).find(|(a, b)| a != b) {
+                    panic!("{what}: 2 度目 {}\n1 度目\n  {}\n2 度目\n  {}", a.id, short(&rows(&a.clips)), short(&rows(&b.clips)));
+                }
+                for (a, b) in once.iter().zip(&e.project.sequences) {
+                    for (k, v) in a.extra.get(GROUP).and_then(Value::as_object).into_iter().flatten() {
+                        assert_eq!(Some(v), b.extra[GROUP].get(k), "{what}: 2 度目 {k} {:?}", a.tracks.iter().map(|t| (owner(t), t.locked, short(&rows(&t.clips)))).collect::<Vec<_>>());
+                    }
+                }
                 assert!(e.project.sequences == once, "{what}: 2 度目");
                 // 保存して開いても、同じに続く
                 let p: Project = serde_json::from_str(&serde_json::to_string(&e.project).unwrap()).unwrap();
                 assert!(p.sequences == once, "{what}: 保存");
+            }
+        }
+    }
+
+    /// 乱数で: すき間なく続く映像の境目を動かす・消して隣を伸ばす・分ける・見た目を付けるのを混ぜて、曲を変える。
+    /// 黒いすき間はできず、音とそろったまま、手直しは同じ音符に付いている
+    #[test]
+    fn random_rolls_never_leave_black() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        for round in 0..std::env::var("LTV_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(400) {
+            let mut e = long_project();
+            let mut notes: Vec<Note> = (0..3 + rnd(8) as i64).map(|i| (i + 1, 1.0 + i as f64 + rnd(4) as f64 / 4.0, 1.0, 2 + rnd(4) as i64)).collect();
+            // はじめと終わりの音符は、消さずに残す（消したものが端に来ると、覆うものがない）
+            notes.extend([(98, 0.0, 1.0, 3), (99, 38.0, 1.0, 2)]);
+            let mut bpm = 70.0 + rnd(130) as f64;
+            let id = go(&mut e, vec![track("t1", plan("c", &notes, bpm))]);
+            let clips = |e: &Editor| e.project.sequence(&id).unwrap().tracks[0].clips.clone();
+            let mark = |e: &mut Editor| e.project.sequence_mut(&id).unwrap().tracks[0].clips.iter_mut().for_each(|c| c.gain_db = c.extra[NOTE][1].as_i64().unwrap() as f64);
+            mark(&mut e);
+            for step in 0..4 {
+                for _ in 0..rnd(5) {
+                    let v = clips(&e);
+                    if v.len() < 3 {
+                        break;
+                    }
+                    let i = rnd(v.len() as u64 - 1) as usize;
+                    let (a, b) = (&v[i], &v[i + 1]);
+                    let t = || id.clone();
+                    let from = |c: &Clip, start: Rational| if c.freeze { c.source_in } else { c.source_in + (start - c.start) * c.speed };
+                    let trim = |e: &mut Editor, c: &Clip, start: Rational, end: Rational| {
+                        let from = from(c, start);
+                        e.apply(Command::TrimClip { timeline_id: id.clone(), clip_id: c.id.clone(), start: Some(start), source_in: Some(from), duration: Some(end - start) }).unwrap();
+                    };
+                    // 動く所だけを消して、止まった絵を残すことはしない（止まった絵は、テンポが上がるとなくなる）
+                    let whole = |x: &Clip| part(x) > 0 || x.extra[NOTE][1].as_i64() < Some(98) && !v.iter().any(|c| base(c) == base(x) && part(c) > 0) || x.extra[NOTE][1].as_i64() >= Some(100);
+                    match rnd(6) {
+                        0 | 1 => {
+                            // 境目を動かす
+                            let at = b.start + Rational::new(rnd(25) as i64 - 12, FPS);
+                            if a.start < at && at < b.end() && !from(b, at).is_negative() {
+                                let (first, then) = if at < b.start { ((a, a.start, at), (b, at, b.end())) } else { ((b, at, b.end()), (a, a.start, at)) };
+                                trim(&mut e, first.0, first.1, first.2);
+                                trim(&mut e, then.0, then.1, then.2);
+                            }
+                        }
+                        2 if whole(b) => {
+                            e.apply(Command::DeleteClip { timeline_id: t(), clip_id: b.id.clone() }).unwrap();
+                            trim(&mut e, a, a.start, b.end());
+                        }
+                        3 if whole(a) && !from(b, a.start).is_negative() => {
+                            e.apply(Command::DeleteClip { timeline_id: t(), clip_id: a.id.clone() }).unwrap();
+                            trim(&mut e, b, a.start, b.end());
+                        }
+                        4 => drop(e.apply(Command::SplitClip { timeline_id: t(), clip_id: a.id.clone(), at: a.start + a.duration * Rational::new(1 + rnd(3) as i64, 4) })),
+                        _ => e.project.sequence_mut(&id).unwrap().tracks[0].clips[i].effects.push(VideoEffect::new(EffectKind::Invert, 9)),
+                    }
+                }
+                let (what, before) = (format!("{round}-{step}"), clips(&e));
+                sane(&e, &what);
+                assert_eq!(covered(&before).len(), 1, "{what}: 試験の編集");
+                match rnd(6) {
+                    0 | 1 => bpm = 70.0 + rnd(130) as f64,
+                    2 => notes.iter_mut().for_each(|n| n.1 += 1.0),
+                    3 if notes.len() > 4 => drop(notes.remove(rnd(notes.len() as u64 - 2) as usize)),
+                    4 => notes.insert(0, (100 + step, 1.0 + rnd(40) as f64 / 4.0, 0.5, 2 + rnd(4) as i64)),
+                    _ => {
+                        let i = rnd(notes.len() as u64 - 2) as usize;
+                        notes[i].1 = (notes[i].1 + rnd(9) as f64 / 4.0 - 1.0).max(1.0);
+                    }
+                }
+                let p = plan("c", &notes, bpm);
+                go(&mut e, vec![track("t1", p.clone())]);
+                sane(&e, &what);
+                let now = clips(&e);
+                let show = || format!("{what}\n前\n  {}\n今\n  {}\n曲\n  {}", short(&rows(&before)), short(&rows(&now)), short(&rows(&p)));
+                // 途中の動きを見るときは、その回の番号を LTV_SHOW に
+                if std::env::var("LTV_SHOW").is_ok_and(|v| v == round.to_string()) {
+                    eprintln!("見る {}", show());
+                }
+                assert_eq!(covered(&now).len(), 1, "すき間 {}", show());
+                for c in &now {
+                    let note = |c: &Clip| c.extra[NOTE][1].as_i64().unwrap() as f64;
+                    let n = note(c);
+                    // 曲で、同じ時刻の同じ音符に替わったものは、引き継ぐ
+                    let same = !p.iter().any(|x| note(x) == c.gain_db);
+                    assert!(c.gain_db == n || same && !before.iter().any(|b| b.gain_db == n), "手直しの付いた音符 {:?} {} {}", rows(std::slice::from_ref(c)), c.gain_db, show());
+                    let x = p.iter().find(|x| x.extra[NOTE] == c.extra[NOTE]).unwrap();
+                    assert!(c.freeze || c.source_in == ZERO || c.source_in - x.source_in == c.start - x.start, "音とのずれ {:?} {}", rows(std::slice::from_ref(c)), show());
+                }
+                go(&mut e, vec![track("t1", p.clone())]);
+                assert!(clips(&e) == now, "2 度目 {}\n2 度目\n  {}", show(), short(&rows(&clips(&e))));
+                mark(&mut e);
             }
         }
     }
