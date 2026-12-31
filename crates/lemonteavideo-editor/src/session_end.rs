@@ -30,7 +30,7 @@ pub fn write_now() {
 
 fn write(p: Option<Pending>) {
     let Some(p) = p else { return };
-    if let Err(e) = crate::autosave::write(&p.project, p.source.as_deref(), &p.file) {
+    if let Err(e) = crate::autosave::write_last(&p.project, p.source.as_deref(), &p.file) {
         eprintln!("終了の前の自動保存に失敗しました: {} ({e})", p.file.display());
     }
 }

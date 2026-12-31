@@ -392,7 +392,23 @@ impl AutoSaver {
     }
 }
 
+/// 終わるときの自動保存を書いたか。書くのは 1 つずつ（裏の自動保存と、終わるときのものが重なると、同じ一時ファイルに混ざって書いて、両方とも読めなくなる）
+static ENDED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
 pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> std::io::Result<()> {
+    // 終わるときのものを書いたあとなら、それより古いので書かない
+    let ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    if *ended { Ok(()) } else { put(project, source, file) }
+}
+
+/// アプリが終わる前の、最後の自動保存（書いている途中の裏の自動保存があれば、終わるのを待つ）
+pub(crate) fn write_last(project: &Project, source: Option<&Path>, file: &Path) -> std::io::Result<()> {
+    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    *ended = true;
+    put(project, source, file)
+}
+
+fn put(project: &Project, source: Option<&Path>, file: &Path) -> std::io::Result<()> {
     let mut p = project.clone();
     p.extra.insert(
         KEY.into(),
