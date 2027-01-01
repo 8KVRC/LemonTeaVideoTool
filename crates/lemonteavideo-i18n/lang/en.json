@@ -6810,7 +6810,7 @@
   "ドライバーが受け付けない値です": "The driver does not accept this value",
   "機器が動いていません": "The device is not running",
   "理由は分かりません": "The reason is unknown",
-  "ASIO のドライバーで鳴らすプログラム (asio フォルダ) だけは、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。": "Only the program that plays through ASIO drivers (the asio folder) is under GPL 3.0. Its source code and the full license text are in that folder.",
+  "ASIO のドライバーで鳴らすプログラム (asio フォルダ) は、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。": "The program that plays through ASIO drivers (the asio folder) is under GPL 3.0. Its source code and the full license text are in that folder.",
   "途中までしか写せませんでした": "Only part of the file could be copied",
   "フォントを指定しない (その PC の標準のフォント)": "Do not specify a font (the standard font of each PC)",
   "再生位置が、開いているクリップより後ろです。クリップの中に置いてください": "The playhead is past the open clip. Place it inside the clip",

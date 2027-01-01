@@ -23,7 +23,7 @@
 
 画像の映像は VRChat で録画したものです。アバター「クロノス」(karekitsune)、衣装「メルティトルテ」(P_Store) など、使っているものの一覧は[素材のクレジット](scripts/benchmark/credit_ja.txt)にあります。
 
-ライセンス: [Unlicense](LICENSE) (パブリックドメイン)。ただし、ASIO® のドライバーを動かす小さな別のプログラム ([asio](asio) フォルダ) だけは、GNU GPL v3 です。使っているほかの部品はそれぞれのライセンスに従います ([THIRD_PARTY.md](THIRD_PARTY.md)。すべての一覧はアプリの「ライセンスと謝辞」)。
+ライセンス: [Unlicense](LICENSE) (パブリックドメイン)。ASIO® のドライバーを動かす小さな別のプログラム ([asio](asio) フォルダ) は GNU GPL v3 です。使っているほかの部品は、それぞれのライセンスに従います ([THIRD_PARTY.md](THIRD_PARTY.md)。すべての一覧はアプリの「ライセンスと謝辞」)。
 
 ## 動作環境とダウンロード
 
