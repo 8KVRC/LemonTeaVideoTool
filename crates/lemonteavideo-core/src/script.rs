@@ -45,6 +45,13 @@ pub fn thai_joined(p: char, c: char) -> bool {
     matches!(c, '\u{e2f}'..='\u{e3a}' | '\u{e45}'..='\u{e4e}') || matches!(p, '\u{e40}'..='\u{e44}')
 }
 
+/// `thai_joined` と、同じしくみの文字（ラオ文字・チベット文字・ビルマ文字・クメール文字）
+pub fn marks_joined(p: char, c: char) -> bool {
+    let mark = matches!(c, '\u{eb0}'..='\u{ebc}' | '\u{ec6}'..='\u{ece}' | '\u{f71}'..='\u{f84}' | '\u{f8d}'..='\u{fbc}' | '\u{102b}'..='\u{103e}' | '\u{17b4}'..='\u{17d3}');
+    // 後ろの字に付く母音と、次の字を下に重ねる記号
+    thai_joined(p, c) || mark || matches!(p, '\u{ec0}'..='\u{ec4}' | '\u{1039}' | '\u{17d2}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
