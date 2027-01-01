@@ -48,6 +48,7 @@ mod sheet_ui;
 mod slicer_ui;
 mod song_rec;
 mod sounds;
+mod strips;
 mod takes;
 mod tags_ui;
 mod takes_ui;
@@ -62,7 +63,7 @@ use crate::view::{Cx, Hand, Pane, Tool};
 use eframe::egui::{self, Key, RichText, vec2};
 use lemonteavideo_media::midi::State;
 use lemonteavideo_song::model::{Click, KeyAt};
-use lemonteavideo_song::{Meter, Op, Scale, Song, Tempo, Tick, Tonality, io, theory};
+use lemonteavideo_song::{Meter, Op, Scale, Song, Tempo, Tick, Tonality, io};
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::{Pal, primary_button};
 use std::path::{Path, PathBuf};
@@ -523,6 +524,9 @@ impl App {
                     ui.close();
                 }
                 if ui.checkbox(&mut self.lags, tr!("遅れの内訳")).on_hover_text(tr!("弾いてから聞こえるまでの長さと、トラック・エフェクトごとの遅れを出します")).clicked() {
+                    ui.close();
+                }
+                if ui.checkbox(&mut self.cx.view.scenes, tr!("場面の一覧")).on_hover_text(tr!("イントロ・サビなどの場面を並べて出します。押すと、そこへ移ります")).clicked() {
                     ui.close();
                 }
                 if ui.checkbox(&mut self.cx.view.film, tr!("スライサーの映像")).on_hover_text(tr!("鳴っているスライスの映像を、曲に合わせて別の窓に出します")).clicked() {
@@ -1036,6 +1040,7 @@ impl App {
         let (kind, id) = what.split_once(':').unwrap_or((&what, ""));
         let title = match kind {
             "chord" => tr!("コード"),
+            "section" => tr!("場面の名前"),
             "lyric" => tr!("歌詞"),
             _ => tr!("名前"),
         };
@@ -1047,6 +1052,7 @@ impl App {
             r.request_focus();
             match kind {
                 "chord" => drop(ui.label(RichText::new(tr!("例: C、Am7、F#m7b5、G/B。空にすると消します")).small().weak())),
+                "section" => drop(ui.label(RichText::new(tr!("例: サビ 2、語り、転調。空にすると、種類の名前 (A メロなど) に戻します")).small().weak())),
                 "lyric" => drop(ui.label(RichText::new(tr!("選んだ音符に、頭から順に割り当てます。空白で区切るか、続けて書くと 1 文字ずつになります (小さい「ゃ」などは前の文字と一緒)。「_」の所は、歌詞を付けません")).small().weak())),
                 _ => {}
             }
@@ -1086,19 +1092,13 @@ impl App {
             }
             "chord" => {
                 let Ok(at) = id.parse::<Tick>() else { return };
-                let song = self.cx.doc.song().clone();
-                let map = self.cx.doc.map();
-                let old = song.chords.iter().find(|c| c.at == at).cloned();
-                let len = old.as_ref().map_or_else(|| arrange::gap(&song, &map, at).1 - at, |c| c.len);
-                let chords = if text.is_empty() {
-                    vec![]
-                } else {
-                    match theory::Chord::parse(text) {
-                        Some(chord) => vec![lemonteavideo_song::ChordAt { at, len, chord }],
-                        None => return self.cx.complain(tf!("コード「{s}」が読めません", s = text)),
-                    }
-                };
-                self.cx.doc.apply(Op::SetChords { chords, from: Some(at), to: Some(at + len) });
+                if !strips::write_chord(&mut self.cx, at, text) {
+                    self.cx.complain(tf!("コード「{s}」が読めません", s = text));
+                }
+            }
+            "section" => {
+                let Ok(at) = id.parse::<Tick>() else { return };
+                strips::name_scene(&mut self.cx, at, text);
             }
             _ => {}
         }
@@ -1169,6 +1169,7 @@ impl App {
         self.sheet.show(ctx, &mut self.cx);
         self.plugs.show(ctx, &mut self.cx);
         lag_ui::show(ctx, &mut self.cx, &mut self.lags);
+        strips::list(ctx, &mut self.cx);
         self.export.show(ctx, &mut self.cx);
         if let Some(t) = self.batch.show(ctx, &mut self.cx) {
             self.export.open_clips(&self.cx, t);

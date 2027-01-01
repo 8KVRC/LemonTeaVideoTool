@@ -26,17 +26,30 @@ pub fn is_cyrillic_or_greek(c: char) -> bool {
 
 /// 句読点と閉じる括弧（行の頭に置かない）
 pub fn is_closing(c: char) -> bool {
-    "，。、！？；：,.!?;:）)」』”’》〉…—·%".contains(c)
+    "，。、！？；：,.!?;:）)」』”’»》〉…—·%".contains(c)
 }
 
 /// 開く括弧（行の終わりに置かない）
 pub fn is_opening(c: char) -> bool {
-    "（(「『“‘《〈".contains(c)
+    "（(「『“‘„«《〈".contains(c)
 }
 
-/// 続く 2 字の間で、タイ文字の字のまとまりが切れるか: `c` が前の字に付く（母音・声調などの記号と「ๆ」「ฯ」）か、`p` が後ろの字に付く（เ แ โ ใ ไ）
+/// 空白の後ろの `c` が、前の語に付く記号か（フランス語の「Ça va ?」「« oui »」、タイ語の「มาก ๆ」）。
+/// 次の字 `next` が字や数字なら、語の頭（「’Cause」「.NET」）
+pub fn joins_over_space(c: char, next: Option<char>) -> bool {
+    is_closing(c) && !next.is_some_and(char::is_alphanumeric) || thai_joined(' ', c)
+}
+
+/// 続く 2 字が、タイ文字の 1 つのまとまりで、間を分けられないか: `c` が前の字に付く（母音・声調などの記号と「ๆ」「ฯ」）か、`p` が後ろの字に付く（เ แ โ ใ ไ）
 pub fn thai_joined(p: char, c: char) -> bool {
     matches!(c, '\u{e2f}'..='\u{e3a}' | '\u{e45}'..='\u{e4e}') || matches!(p, '\u{e40}'..='\u{e44}')
+}
+
+/// `thai_joined` と、同じしくみの文字（ラオ文字・チベット文字・ビルマ文字・クメール文字）
+pub fn marks_joined(p: char, c: char) -> bool {
+    let mark = matches!(c, '\u{eb0}'..='\u{ebc}' | '\u{ec6}'..='\u{ece}' | '\u{f71}'..='\u{f84}' | '\u{f8d}'..='\u{fbc}' | '\u{102b}'..='\u{103e}' | '\u{17b4}'..='\u{17d3}');
+    // 後ろの字に付く母音と、次の字を下に重ねる記号
+    thai_joined(p, c) || mark || matches!(p, '\u{ec0}'..='\u{ec4}' | '\u{1039}' | '\u{17d2}')
 }
 
 #[cfg(test)]

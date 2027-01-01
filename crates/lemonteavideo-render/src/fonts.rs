@@ -478,9 +478,10 @@ mod tests {
             if cfg!(windows) && font_available(font) {
                 assert_eq!(chosen, font, "{lang}: {text}");
             }
-            // ほかの OS では、同梱のフォントに、タイ文字のほかは全部ある
+            // ほかの OS の同梱のフォントにないのは、タイ文字と、アクセントの付いたギリシャ文字だけ。OS のフォントにあれば、それを選ぶ
             let seen: String = text.chars().filter(|c| !"\u{200b}\u{fffd}".contains(*c)).collect();
-            assert!(cfg!(windows) || lang == "th" || r.covers(&seen, &chosen).unwrap(), "{lang}: {text} → {chosen}");
+            let nowhere = matches!(lang, "th" | "el") && !specs.iter().any(|s| r.covers(&seen, s).unwrap());
+            assert!(cfg!(windows) || nowhere || r.covers(&seen, &chosen).unwrap(), "{lang}: {text} → {chosen}");
         }
         // どのフォントにも字がなければ、その言葉のもの
         assert_eq!(r.covering("\u{10ffff}", &specs_for_line("\u{10ffff}", "ja")), "");

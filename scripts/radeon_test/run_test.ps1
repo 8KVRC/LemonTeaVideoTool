@@ -323,11 +323,14 @@ $clips = @(
     @{ Name = '4K AV1 (第 11 世代までの Intel・RX 5000 までの Radeon は CPU で読むはず)'; File = 'av1_4k.mp4'; W = 960; H = 540 },
     @{ Name = '1080 HEVC 4:4:4 (D3D12VA・Vulkan では CPU で読むはず)'; File = 'i444.mov'; W = 960; H = 540 }
 )
+# この PC では、その経路で 1 枚も読めないもの (下の 4 本同時のときに、失敗と数えない)
+$never = @{}
 foreach ($c in $clips) {
     foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $r = Run $decode @((Join-Path $media $c.File), "$($c.W)", "$($c.H)", 'yuv', '300') @{ LEMONTEAVIDEO_DECODE_PATH = $path }
         $name = "{0} → {1}x{2} / 設定 {3}" -f $c.Name, $c.W, $c.H, $path
         LogRun $name $r '経路|fps|飛び|失敗|panicked|error'
+        if ($r.Out -match '最後の経路 CPU / GPU で処理 0 枚') { $never["$($c.File) $path"] = $true }
         if ($path -eq 'd3d12va' -and $right[$c.File] -and $r.Out -match '最後の経路 DirectX 12') {
             if ($r.Out -match "要約 $($right[$c.File])") { Log '   絵: 開発用の PC と 1 ビットも違わない' } else { Mark $name '絵が、開発用の PC で読んだものと違います' }
         }
@@ -356,7 +359,7 @@ foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $e = [IO.File]::ReadAllText((Join-Path $work "par$i.err.txt"), [Text.Encoding]::UTF8)
         $name = "8K を 4 本同時に / 設定 $path / $i 本目"
         if ($ps[$i - 1].ExitCode -ne 0 -or -not $k.Success) { Mark $name "読めませんでした (終了コード $($ps[$i - 1].ExitCode))" }
-        elseif ("$t$e" -match 'でのデコードに失敗したので、CPU で開き直します') { Mark $name 'GPU のデコーダーが途中で失敗して、CPU で開き直しました' }
+        elseif ("$t$e" -match 'でのデコードに失敗したので、CPU で開き直します' -and -not $never["cam1.mov $path"]) { Mark $name 'GPU のデコーダーが途中で失敗して、CPU で開き直しました' }
     }
     Log ("-- 8K を 4 本同時に 960x540 / 設定 {0}: {1:N1} 秒 / 1 本ずつ {2}" -f $path, $sw.Elapsed.TotalSeconds, ($fps -join '、'))
 }
@@ -422,6 +425,7 @@ $pair = @('cam1.mov', 'cam3.mov')
 $seen = @{ new = @{}; old = @{} }
 $runs = @{ new = 0; old = 0 }
 $noOld = $false
+$fails = 0
 $sw = [Diagnostics.Stopwatch]::StartNew()
 for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     $way = if ($i % 4 -eq 0 -and -not $noOld) { 'old' } else { 'new' }
@@ -432,12 +436,16 @@ for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) {
         if ($way -eq 'old') { $noOld = $true; Log '   前の読み方では読めないので、今の読み方だけで続けます'; continue }
         LogRun "DirectX 12 で 2 本同時に ($i 回目)" $r '経路|frames|失敗|panicked|error'
-        if ($runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$i 回目で、DirectX 12 で読めなくなりました" } else { Log '   この GPU では、DirectX 12 で読めないので飛ばします' }
+        # たまに失敗するだけのこともあるので (アプリは CPU に切り替えて続ける)、3 回までは続ける
+        $fails++
+        if ($fails -lt 3) { continue }
+        if ($runs.new -eq 0) { Log '   この GPU では、DirectX 12 で読めないので飛ばします' }
         break
     }
     $runs[$way]++
     foreach ($m in $found) { $k = "$($m.Groups[3].Value) $($m.Groups[2].Value)"; $seen[$way][$k] = 1 + $seen[$way][$k] }
 }
+if ($fails -gt 0 -and $runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$($runs.new + $fails) 回のうち $fails 回、DirectX 12 で読めずに CPU に切り替わりました" }
 foreach ($way in @('new', 'old')) {
     $name = if ($way -eq 'new') { '今の読み方' } else { '前の読み方 (1.0.0。比べる用)' }
     $bad = 0

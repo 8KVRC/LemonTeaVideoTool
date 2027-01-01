@@ -15,7 +15,7 @@ use eframe::egui::{self, RichText};
 use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_core::command::Command;
 use lemonteavideo_core::lyrics::{self, LyricLine};
-use lemonteavideo_core::script::{is_closing, is_han, is_hangul, is_kana, is_opening, thai_joined};
+use lemonteavideo_core::script::{is_closing, is_han, is_hangul, is_kana, is_opening, joins_over_space, thai_joined};
 use lemonteavideo_core::transcript::{self, Filter, PlacedSegment};
 use lemonteavideo_core::{ClipSource, Rational, TextStyle, TrackKind, TranscriptSegment};
 use lemonteavideo_render::text::TextRenderer;
@@ -993,8 +993,7 @@ fn wrap(parts: &[(&str, f64)], max: f64) -> String {
 /// 句読点のあと → 字の間、ほかは語の間の空白
 fn breaks(text: &str) -> Vec<Vec<&str>> {
     if !text.chars().any(is_han) || text.chars().any(is_hangul) {
-        // 前の語に付く記号は、前に空白があっても（フランス語の「Ça va ?」、タイ語の「มาก ๆ」）、行の頭に置かない
-        return vec![cut(text, |p, c, _| p.is_whitespace() && !c.is_whitespace() && !is_closing(c) && !thai_joined(p, c))];
+        return vec![cut(text, |p, c, next| p.is_whitespace() && !c.is_whitespace() && !joins_over_space(c, next))];
     }
     // 英数字の途中（3.5・Beyoncé・It’s なども）では分けない
     let ends = |c: char| c.is_whitespace() || is_closing(c);
@@ -1464,7 +1463,8 @@ mod tests {
         if r.covers("あ", "").is_err() {
             return; // フォントのない環境
         }
-        let long = "Today we are going to talk about how to edit a live concert that was recorded with four cameras.";
+        // 同梱のフォント (ほかの OS の既定) は字の幅が狭いので、それでも 1 行に収まらない長さに
+        let long = "Today we are going to talk about how to edit a live concert that was recorded with four cameras in a small club last night.";
         let ja = "ビジュアルスタジオ2026で作り直したプログラムが 正しく動くかを確かめています。とても長い文ですが、折り返しません";
         let mut ui = TranscriptUi::default();
         finish(&mut ui, &mut d, &id, "en", vec![output("en", &[(1.0, 2.0, "Hello everyone"), (3.0, 8.0, long)]), output("ja", &[(21.0, 25.0, ja)]), output("ko", &[(41.0, 44.0, "오늘 와주셔서 정말 감사합니다")])]);
@@ -1498,13 +1498,14 @@ mod tests {
         let (t, st) = fit(zh, "zh");
         assert_eq!((t.replace('\n', "").as_str(), t.lines().count(), t.lines().next().is_some_and(|l| l.ends_with('，'))), (zh, 2, true), "{t}");
         assert!(st.y < base.y);
-        let t = fit(&"今天晚上的月亮很圆".repeat(5), "zh").0;
-        assert!(t.lines().count() == 2 && t.lines().all(|l| l.chars().count() <= 24), "{t}");
+        let t = fit(&"今天晚上的月亮很圆".repeat(6), "zh").0;
+        assert!(t.lines().count() == 2 && t.lines().all(|l| l.chars().count() <= 28), "{t}");
         // 自動で見分けた文字起こしの中の、ほかの言葉の行: 折り返しもフォントも、行の文字で決める
         let (t, st) = fit(long, "ja");
         assert_eq!((t.lines().count(), st.font.as_str()), (2, ""), "{t}");
         let (t, st) = fit(zh, "ja");
-        assert_eq!((t.lines().count(), &st.font), (2, &fit(zh, "zh").1.font), "{t}");
+        // (Windows の日本語のフォントには簡体字がない。ほかの OS の既定のフォントにはある)
+        assert!(t.lines().count() == 2 && (!cfg!(windows) || st.font == fit(zh, "zh").1.font), "{t} {}", st.font);
         let (t, st) = fit(ja, "zh");
         assert_eq!((t.as_str(), st.font.as_str()), (ja, ""));
         let ko = "오늘 와주셔서 정말 감사합니다 여러분을 만나서 너무 기뻐요 다음 곡 전에 밴드 멤버를 소개하고 싶습니다 大韓民國";
@@ -1525,6 +1526,10 @@ mod tests {
         let mut r = TextRenderer::default();
         if r.covers("あ", "").is_err() {
             return; // フォントのない環境
+        }
+        let font = r.covering("ที่", &lemonteavideo_render::fonts::specs_for_line("ที่", "th"));
+        if !r.covers("ที่", &font).unwrap() {
+            return lemonteavideo_core::testsupport::skip_optional("タイ文字のフォント");
         }
         let known = "ไฟล์ที่เลือกอ่านไม่ได้เพราะเสียหายและโฟลเดอร์ที่เลือกไว้บันทึกไม่ได้".repeat(2);
         let spoken = "วันนี้อากาศดีมากเลยค่ะพวกเราไปเดินเล่นที่สวนสาธารณะแล้วก็กินก๋วยเตี๋ยวเรือด้วยกันอร่อยมาก ๆ เลยนะคะ".repeat(2);
@@ -1574,6 +1579,7 @@ mod tests {
         assert_eq!(thai_clusters("https://example.invalid/"), ["https://example.invalid/"]);
         assert_eq!(breaks("อร่อยมาก ๆ เลย 3 จาน"), [["อร่อยมาก ๆ ", "เลย ", "3 ", "จาน"]]);
         assert_eq!(breaks("Ça va ? Oui, à 50 %"), [["Ça ", "va ? ", "Oui, ", "à ", "50 %"]]);
+        assert_eq!(breaks("’Cause .NET ’90s"), [["’Cause ", ".NET ", "’90s"]]);
     }
 
     /// 選べる言葉の名前は、画面のフォントで読める（タイ語は、OS のフォントを足している画面だけ）
