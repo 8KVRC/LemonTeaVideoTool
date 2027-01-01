@@ -61,6 +61,7 @@ unsafe extern "system" {
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+const CR_CALL_NOT_IMPLEMENTED: u32 = 0x34;
 
 /// 本物の関数。なければ 0 (一度調べたら覚える)
 fn real(slot: &AtomicUsize, dll: &CStr, name: &CStr) -> usize {
@@ -203,6 +204,8 @@ instead! {
     c"kernel32.dll" SetProcessDefaultCpuSets / 12 (_p: P, _ids: *const u32, _n: u32) -> i32 { missing() }
     c"shell32.dll" SHGetKnownFolderPath / 16 (id: *const [u8; 16], _flags: u32, token: P, out: *mut *mut u16) -> i32 { unsafe { known_folder(id, token, out) } }
     c"advapi32.dll" RegGetValueW / 28 (key: P, sub: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: P, len: *mut u32) -> i32 { unsafe { reg_get(key, sub, name, flags, kind, data, len) } }
+    // MIDI の機器を外した知らせ (Windows 8 から)。「この呼び方はない」と答える (本体は、知らせなしで続ける)
+    c"cfgmgr32.dll" CM_Register_Notification / 16 (_filter: P, _context: P, _callback: P, _out: *mut P) -> u32 { CR_CALL_NOT_IMPLEMENTED }
     // COM: `windows-sys` が combase.dll から取るもの。本物は ole32.dll にもある
     c"ole32.dll" CoTaskMemAlloc / 4 (_n: usize) -> P { core::ptr::null_mut() }
     c"ole32.dll" CoTaskMemRealloc / 8 (_p: P, _n: usize) -> P { core::ptr::null_mut() }

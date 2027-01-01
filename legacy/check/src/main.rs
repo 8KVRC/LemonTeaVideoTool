@@ -28,8 +28,9 @@ const PARTS: &[Part] = &[
     ("Direct3D 9", com::d3d9, 30),
     ("動画の再生支援 (DXVA 1)", com::dxva1, 30),
     ("音 (DirectSound)", com::dsound, 30),
+    ("WMV 9・VC-1 のエンコーダー", com::wmv, 20),
     ("DLL の版", parts::dlls, 30),
-    ("新しい Windows の関数 (互換レイヤーが代わりをするもの)", parts::functions, 20),
+    ("新しい Windows の関数 (互換レイヤーが代わりをするものと、あれば使いたいもの)", parts::functions, 20),
     ("フォント", parts::fonts, 20),
     ("画面に描く速さ (GDI)", parts::speed, 60),
 ];

@@ -1,4 +1,4 @@
-//! DirectDraw・Direct3D 9・DirectSound。どれも、DLL があるかを調べてから使う
+//! DirectDraw・Direct3D 9・DirectSound・Windows Media のエンコーダー。どれも、DLL があるかを調べてから使う
 use crate::parts::{find, text};
 use std::ffi::c_void;
 use std::mem::transmute;
@@ -217,4 +217,35 @@ pub fn dsound(o: &mut Vec<String>) {
         o.push(format!("「{}」: レート {}〜{} Hz・16 ビット {}・ステレオ {}・Windows の代わりのドライバー {}", dev.1, c[2], c[3], if c[1] & 8 != 0 { "○" } else { "×" }, if c[1] & 2 != 0 { "○" } else { "×" }, if c[1] & 0x20 != 0 { "はい (遅れが大きい)" } else { "いいえ" }));
         call!(d, 2, (),);
     }
+}
+
+/// 書き出しに使う、Windows Media のエンコーダー (media の wmv_encoder/dmo.rs と同じもの)
+pub fn wmv(o: &mut Vec<String>) {
+    const ENCODER: [u32; 4] = [0xd23b90d0, 0x46bd144f, 0xe4591d84, 0x59dc19eb];
+    const MEDIA_OBJECT: [u32; 4] = [0xd8ad0f58, 0x41025494, 0x79ecc597, 0xf4bc598e];
+    const PROPERTY_STORE: [u32; 4] = [0x886d8eeb, 0x44468cf2, 0xbacd028d, 0x99cfbd1d];
+    const PROPERTY_BAG: [u32; 4] = [0x55272a00, 0x11ce42cb, 0xaa003581, 0x51b84b00];
+    let (Some(init), Some(make)) = (find(c"ole32.dll", c"CoInitializeEx"), find(c"ole32.dll", c"CoCreateInstance")) else { return };
+    let mut p: This = null_mut();
+    // SAFETY: 型は objbase.h の宣言と同じ。1 は CLSCTX_INPROC_SERVER
+    let hr = unsafe {
+        transmute::<usize, unsafe extern "system" fn(This, u32) -> Hr>(init)(null_mut(), 0);
+        transmute::<usize, unsafe extern "system" fn(*const [u32; 4], This, u32, *const [u32; 4], *mut This) -> Hr>(make)(&ENCODER, null_mut(), 1, &MEDIA_OBJECT, &mut p)
+    };
+    if hr < 0 || p.is_null() {
+        o.push(format!("ありません ({hr:#010x})。Windows Media Player 9 以降と一緒に入ります"));
+        return;
+    }
+    let has = |id: &[u32; 4]| {
+        let mut q: This = null_mut();
+        // SAFETY: どの部品にもある関数。受け取れたら返す
+        unsafe {
+            if call!(p, 0, (*const [u32; 4], *mut This), id, &mut q) < 0 || q.is_null() {
+                return "×";
+            }
+            call!(q, 2, (),);
+        }
+        "○"
+    };
+    o.push(format!("あります。設定の渡し方: IPropertyStore {}・IPropertyBag {}", has(&PROPERTY_STORE), has(&PROPERTY_BAG)));
 }

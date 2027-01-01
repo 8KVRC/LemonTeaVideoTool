@@ -58,6 +58,8 @@ try {
     if ($LASTEXITCODE) { throw '組めません' }
     $out = Join-Path $root 'legacy\target\i686-rust9x-windows-msvc\release'
     $exe = Get-ChildItem $out -Filter *.exe
+    # 32 ビットの exe の形を、XP 以前の決まりに合わせる
+    & py -I (Join-Path $PSScriptRoot 'load_config.py') @($exe.FullName)
     & py -I (Join-Path $PSScriptRoot 'check_imports.py') @($exe.FullName)
     if ($LASTEXITCODE) { throw '古い Windows で読み込めないものがあります (legacy/compat に代わりを足してください)' }
     if ($Pack) {

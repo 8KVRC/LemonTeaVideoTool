@@ -1378,6 +1378,8 @@ WaitForDebugEventEx
 WerGetFlagsWorker
 WerSetFlagsWorker
 Wow64SetThreadDefaultGuestMachine
+[ntdll 500]
+RtlGetVersion
 [ntdll 600]
 wow64
 [ole32 510]
@@ -2347,3 +2349,249 @@ getnameinfo
 SystemFunction036
 [user32 510]
 PrintWindow
+[cfgmgr32 510]
+CM_Get_DevNode_Custom_PropertyA
+CM_Get_DevNode_Custom_PropertyW
+CM_Get_DevNode_Custom_Property_ExA
+CM_Get_DevNode_Custom_Property_ExW
+CM_Is_Version_Available
+CM_Is_Version_Available_Ex
+[cfgmgr32 600]
+CM_Delete_Device_Interface_KeyA
+CM_Delete_Device_Interface_KeyW
+CM_Delete_Device_Interface_Key_ExA
+CM_Delete_Device_Interface_Key_ExW
+CM_Get_Class_PropertyW
+CM_Get_Class_Property_ExW
+CM_Get_Class_Property_Keys
+CM_Get_Class_Property_Keys_Ex
+CM_Get_DevNode_PropertyW
+CM_Get_DevNode_Property_ExW
+CM_Get_DevNode_Property_Keys
+CM_Get_DevNode_Property_Keys_Ex
+CM_Get_Device_Interface_PropertyW
+CM_Get_Device_Interface_Property_ExW
+CM_Get_Device_Interface_Property_KeysW
+CM_Get_Device_Interface_Property_Keys_ExW
+CM_Open_Device_Interface_KeyA
+CM_Open_Device_Interface_KeyW
+CM_Open_Device_Interface_Key_ExA
+CM_Open_Device_Interface_Key_ExW
+CM_Set_Class_PropertyW
+CM_Set_Class_Property_ExW
+CM_Set_DevNode_PropertyW
+CM_Set_DevNode_Property_ExW
+CM_Set_Device_Interface_PropertyW
+CM_Set_Device_Interface_Property_ExW
+[cfgmgr32 610]
+CM_MapCrToWin32Err
+[cfgmgr32 620]
+CM_Register_Notification
+CM_Unregister_Notification
+[setupapi 510]
+CM_Get_DevNode_Custom_PropertyA
+CM_Get_DevNode_Custom_PropertyW
+CM_Get_DevNode_Custom_Property_ExA
+CM_Get_DevNode_Custom_Property_ExW
+CM_Is_Version_Available
+CM_Is_Version_Available_Ex
+[setupapi 600]
+CM_Delete_Device_Interface_KeyA
+CM_Delete_Device_Interface_KeyW
+CM_Delete_Device_Interface_Key_ExA
+CM_Delete_Device_Interface_Key_ExW
+CM_Open_Device_Interface_KeyA
+CM_Open_Device_Interface_KeyW
+CM_Open_Device_Interface_Key_ExA
+CM_Open_Device_Interface_Key_ExW
+[imm32 620]
+ImmDisableLegacyIME
+[comctl32 510]
+DefSubclassProc
+DrawShadowText
+GetWindowSubclass
+HIMAGELIST_QueryInterface
+ImageList_ReadEx
+ImageList_WriteEx
+RemoveWindowSubclass
+SetWindowSubclass
+[comctl32 600]
+DPA_GetSize
+DSA_Clone
+DSA_GetSize
+DSA_Sort
+ImageList_CoCreateInstance
+LoadIconMetric
+LoadIconWithScaleDown
+TaskDialog
+TaskDialogIndirect
+[wintrust 630]
+CryptSIPGetSealedDigest
+[crypt32 600]
+CryptHashCertificate2
+CryptImportPublicKeyInfoEx2
+CryptUpdateProtectedState
+[crypt32 610]
+CertFreeCertificateChainList
+CertSelectCertificateChains
+CryptExportPublicKeyInfoFromBCryptKeyHandle
+CryptRetrieveTimeStamp
+CryptVerifyTimeStampSignature
+[crypt32 630]
+CryptSIPGetSealedDigest
+[oleaut32 600]
+OaEnablePerUserTLibRegistration
+[mpr 1000]
+WNetAddConnection4A
+WNetAddConnection4W
+WNetUseConnection4A
+WNetUseConnection4W
+[secur32 510]
+LsaEnumerateLogonSessions
+LsaGetLogonSessionData
+[secur32 610]
+SspiCompareAuthIdentities
+SspiCopyAuthIdentity
+SspiEncodeStringsAsAuthIdentity
+SspiExcludePackage
+SspiGetTargetHostName
+SspiMarshalAuthIdentity
+SspiUnmarshalAuthIdentity
+SspiValidateAuthIdentity
+SspiZeroAuthIdentity
+[userenv 600]
+GenerateGPNotification
+[rpcrt4 510]
+I_RpcBindingHandleToAsyncHandle
+I_RpcBindingInqLocalClientPID
+I_RpcExceptionFilter
+I_RpcNegotiateTransferSyntax
+I_RpcServerCheckClientRestriction
+I_RpcServerInqLocalConnAddress
+I_RpcServerInqRemoteConnAddress
+I_RpcSessionStrictContextHandle
+I_RpcTurnOnEEInfoPropagation
+RpcBindingBind
+RpcBindingUnbind
+RpcErrorAddRecord
+RpcErrorClearInformation
+RpcErrorEndEnumeration
+RpcErrorGetNextRecord
+RpcErrorGetNumberOfRecords
+RpcErrorLoadErrorInfo
+RpcErrorResetEnumeration
+RpcErrorSaveErrorInfo
+RpcErrorStartEnumeration
+RpcFreeAuthorizationContext
+RpcGetAuthorizationContextForClient
+RpcServerInqCallAttributesA
+RpcServerInqCallAttributesW
+RpcServerUnregisterIfEx
+RpcSsContextLockExclusive
+RpcSsContextLockShared
+[rpcrt4 520]
+I_RpcBindingInqMarshalledTargetInfo
+I_RpcRecordCalloutFailure
+[rpcrt4 600]
+I_RpcBindingInqSecurityContextKeyInfo
+I_RpcOpenClientProcess
+RpcBindingCreateA
+RpcBindingCreateW
+RpcExceptionFilter
+RpcServerInqBindingHandle
+RpcServerSubscribeForNotification
+RpcServerUnsubscribeForNotification
+[rpcrt4 610]
+I_RpcBindingInqClientTokenAttributes
+I_RpcGetDefaultSD
+I_RpcMgmtEnableDedicatedThreadPool
+[rpcrt4 620]
+I_RpcBindingIsServerLocal
+I_RpcBindingSetPrivateOption
+RpcServerInterfaceGroupActivate
+RpcServerInterfaceGroupClose
+RpcServerInterfaceGroupCreateA
+RpcServerInterfaceGroupCreateW
+RpcServerInterfaceGroupDeactivate
+RpcServerInterfaceGroupInqBindings
+RpcServerRegisterIf3
+[rpcrt4 630]
+I_RpcServerDisableExceptionFilter
+I_RpcServerGetAssociationID
+I_RpcServerSubscribeForDisconnectNotification
+[rpcrt4 1000]
+I_RpcServerSubscribeForDisconnectNotification2
+I_RpcServerUnsubscribeForDisconnectNotification
+[wtsapi32 620]
+WTSSetRenderHint
+[wtsapi32 1000]
+WTSCloudAuthClose
+WTSCloudAuthConvertAssertionToSerializedUserCredential
+WTSCloudAuthDuplicateSerializedUserCredential
+WTSCloudAuthGetServerNonce
+WTSCloudAuthNetworkLogonWithSerializedCredential
+WTSCloudAuthOpen
+[netapi32 510]
+NetAddAlternateComputerName
+NetEnumerateComputerNames
+NetRemoveAlternateComputerName
+NetSetPrimaryComputerName
+[netapi32 610]
+NetProvisionComputerAccount
+NetRequestOfflineDomainJoin
+[netapi32 620]
+NetCreateProvisioningPackage
+NetRequestProvisioningPackageInstall
+[netapi32 1000]
+NetFreeAadJoinInformation
+NetGetAadJoinInformation
+[hid 510]
+HidD_GetInputReport
+HidD_GetMsGenreDescriptor
+HidD_SetOutputReport
+[winspool 510]
+IsValidDevmodeA
+IsValidDevmodeW
+RouterFreeBidiResponseContainer
+[winspool 600]
+AddPrinterConnection2A
+AddPrinterConnection2W
+CorePrinterDriverInstalledA
+CorePrinterDriverInstalledW
+CreatePrintAsyncNotifyChannel
+DeletePrinterDriverPackageA
+DeletePrinterDriverPackageW
+GetCorePrinterDriversA
+GetCorePrinterDriversW
+GetPrinterDriver2A
+GetPrinterDriver2W
+GetPrinterDriverPackagePathA
+GetPrinterDriverPackagePathW
+InstallPrinterDriverFromPackageA
+InstallPrinterDriverFromPackageW
+OpenPrinter2A
+OpenPrinter2W
+RegisterForPrintAsyncNotifications
+ReportJobProcessingProgress
+UnRegisterForPrintAsyncNotifications
+UploadPrinterDriverPackageA
+UploadPrinterDriverPackageW
+[winspool 610]
+GetPrintExecutionData
+[winspool 620]
+DeleteJobNamedProperty
+EnumJobNamedProperties
+FreePrintNamedPropertyArray
+FreePrintPropertyValue
+GetJobNamedPropertyValue
+GetPrintOutputInfo
+SetJobNamedProperty
+# 2000 より新しい関数がないもの
+[version 500]
+[comdlg32 500]
+[winmm 500]
+[wininet 500]
+[urlmon 500]
+[msacm32 500]
+[avifil32 500]
+[msvfw32 500]

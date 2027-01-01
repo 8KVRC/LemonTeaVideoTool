@@ -190,7 +190,7 @@ pub fn version(file: &str) -> Option<String> {
 pub fn dlls(o: &mut Vec<String>) {
     const LIST: &[&str] = &[
         "kernel32", "ntdll", "user32", "gdi32", "shell32", "comctl32", "comdlg32", "ole32", "msvcrt", "ddraw", "d3d8", "d3d9", "d3dx9_43", "dsound", "quartz", "qedit", "dxva2", "evr", "uxtheme", "gdiplus", "dwmapi", "ucrtbase",
-        "vcruntime140", "msvcp140", "winhttp", "wmvcore", "mfplat",
+        "vcruntime140", "msvcp140", "winhttp", "wmvcore", "wmvencod", "wmvdmoe2", "mfplat",
     ];
     let (mut have, mut none) = (Vec::new(), Vec::new());
     for d in LIST {
@@ -219,6 +219,8 @@ pub fn functions(o: &mut Vec<String>) {
         (c"advapi32.dll", &[c"RegGetValueW"]),
         (c"user32.dll", &[c"GetDpiForWindow", c"PrintWindow", c"UpdateLayeredWindow", c"GetRawInputData"]),
         (c"ntdll.dll", &[c"RtlGetVersion", c"NtCreateKeyedEvent"]),
+        (c"cfgmgr32.dll", &[c"CM_Register_Notification"]),
+        (c"d3d9.dll", &[c"Direct3DCreate9Ex"]),
     ];
     for (dll, names) in LIST {
         let (have, none): (Vec<&&CStr>, Vec<&&CStr>) = names.iter().partition(|n| find(dll, n).is_some());

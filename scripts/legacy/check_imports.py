@@ -6,10 +6,17 @@
 #   py scripts/legacy/check_imports.py --list a.exe           # 使っている関数を全部出す
 #   py scripts/legacy/check_imports.py --exports legacy-exports.txt a.exe   # 実機の本物の一覧 (legacy-check.exe が書く) と比べる
 #
+# 関数がどの版で入ったかは、api_since.txt と、この PC の Windows SDK の全部のヘッダー (版の指定に囲まれているか) の、両方から調べる
+# (一覧にない DLL の関数を見落とさないため。SDK がなければ、一覧だけ。--no-sdk で飛ばす)
+#
+# exe の形の決まり (サブシステムの版・32 ビットの読み込みの設定の大きさ) も一緒に見る。
+#
 # 古い Windows は、インポートテーブルに「ない関数」が 1 つでもあると、プログラムを始めもしない
 # (「プロシージャ エントリ ポイント ... が見つかりません」)。動かす前に、ここで見つける。
 # 分かるのは読み込めるかどうかだけで、動くかどうかは実機で確かめる。
+import glob
 import os
+import re
 import struct
 import sys
 
@@ -28,11 +35,13 @@ OLD = set("""kernel32 user32 gdi32 advapi32 shell32 ole32 oleaut32 comctl32 comd
 shlwapi psapi iphlpapi winspool mpr crypt32 wintrust secur32 userenv powrprof rpcrt4 msimg32 wtsapi32 netapi32 wininet dbghelp quartz avifil32 msacm32
 msvfw32 hid cfgmgr32 ddraw dsound dinput8 urlmon""".split())
 DIRECTX9 = {"d3d9", "d3dx9_43"}  # DirectX 9.0c を入れると入る (2000 も)
+WHOLE = {"kernel32", "advapi32", "msvcrt"}  # api_since.txt が、全部の版の一覧から作ったもの
 REDIST = {"vcruntime140", "vcruntime140_1", "msvcp140", "ucrtbase"}  # 14.27 までの再頒布パッケージなら XP SP3 でも入る。2000 には入らない
 
 
 def load_since():
-    since, key = {}, None
+    """{(DLL, 関数): 入った版} と、節のある DLL の集まり"""
+    since, sections, key = {}, set(), None
     with open(os.path.join(HERE, "api_since.txt"), encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -41,9 +50,56 @@ def load_since():
             if line.startswith("["):
                 dll, v = line[1:-1].split()
                 key = (dll, int(v))
+                sections.add(dll)
             else:
                 since[(key[0], line)] = key[1]
-    return since
+    return since, sections
+
+
+VERSIONS = {"WIN2K": 500, "WINXP": 510, "WS03": 520, "VISTA": 600, "WS08": 600, "LONGHORN": 600, "WIN6": 600, "WIN7": 610, "WIN8": 620, "WINBLUE": 630}
+
+
+def guard(s):
+    """ヘッダーの「_WIN32_WINNT >= ...」の値を、500 (2000)・510 (XP) のような数に"""
+    s = s.strip("() ")
+    if s.lower().startswith("0x"):
+        v = int(s, 16)
+        v = v >> 16 if v > 0xFFFF else v
+        return (v >> 8) * 100 + (v & 0xFF) * 10
+    m = re.match(r"(?:_WIN32_WINNT|NTDDI)_(WIN10|WIN11|WINTHRESHOLD|[A-Z]+[0-9]?K?[0-9]?)", s)
+    if not m:
+        return 0
+    return 1000 if m[1] in ("WIN10", "WIN11", "WINTHRESHOLD") else VERSIONS.get(m[1], VERSIONS.get(re.sub(r"SP?[0-9]?$", "", m[1]), 0))
+
+
+def sdk_since(wanted):
+    """使っている関数 (名前の集まり) が、SDK のヘッダーで、どの版の指定に囲まれているか。どこかで囲まれていなければ、古くからある"""
+    roots = sorted(glob.glob(os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Windows Kits", "10", "Include", "10.*")))
+    found = {}
+    version = re.compile(r"(?:WINVER|_WIN32_WINNT|NTDDI_VERSION)\s*>=\s*\(?\s*(0x[0-9a-fA-F]+|[A-Z0-9_]+)")
+    # 「名前 (」か、名前だけの行 (引数は次の行から)
+    call = re.compile(r"\b([A-Za-z_]\w{3,})\s*(?:\(|$)")
+    for h in glob.glob(roots[-1] + "/um/*.h") + glob.glob(roots[-1] + "/shared/*.h") if roots else []:
+        with open(h, encoding="latin-1") as f:
+            text = f.read()
+        if wanted.isdisjoint(re.findall(r"\w+", text)):
+            continue
+        stack = []
+        for line in text.split("\n"):
+            s = line.strip()
+            if s.startswith("#"):
+                s = s[1:].lstrip()
+                if s.startswith("if"):
+                    stack.append(max([guard(v) for v in version.findall(s)] or [0]))
+                elif s.startswith("el"):
+                    stack[-1:] = [0] if stack else []
+                elif s.startswith("endif"):
+                    stack[-1:] = []
+            elif s:
+                for fn in call.findall(s):
+                    if fn in wanted:
+                        found[fn] = min(found.get(fn, 9999), max(stack or [0]))
+    return found
 
 
 def load_exports(path):
@@ -114,7 +170,7 @@ def stem(dll):
     return dll[:-4] if dll.endswith((".dll", ".drv", ".exe")) else dll
 
 
-def verdict(dll, fn, v, since, mine):
+def verdict(dll, fn, v, since, mine, sdk):
     """読めない理由。読めるなら None"""
     s = stem(dll)
     if dll in mine:
@@ -127,7 +183,7 @@ def verdict(dll, fn, v, since, mine):
         return "DLL がない"
     if s not in DLLS and s not in OLD and s not in DIRECTX9:
         return "調べていない DLL" if s else "DLL の名前が空 (.lib の作り方の間違い)"
-    return "関数がない" if since.get((s, fn), 0) > v else None
+    return "関数がない" if max(since.get((s, fn), 0), sdk.get(fn, 0)) > v else None
 
 
 def main(argv):
@@ -144,7 +200,14 @@ def main(argv):
     if not args:
         print("使い方: check_imports.py [--os 2000|XP|XPx64] [--exports legacy-exports.txt] [--list] <exe か DLL>...")
         return 2
-    since, bad = load_since(), 0
+    (since, sections), bad = load_since(), 0
+    wanted = set()
+    for path in args if have is None and "--no-sdk" not in argv else []:
+        try:
+            wanted |= {f for late in (False, True) for d, fs in Pe(path).imports(late) for f in fs if not f.startswith("#") and stem(d) not in ("msvcrt",)}
+        except (OSError, ValueError, struct.error):
+            pass
+    sdk = sdk_since(wanted) if wanted else {}
     for path in args:
         try:
             pe = Pe(path)
@@ -159,17 +222,25 @@ def main(argv):
         if listing:
             for d, f, late in pairs:
                 print(f"    {d} {f}{' (遅延)' if late else ''}")
+        # 全部の歴史が分かっている DLL のほかは、表にも SDK のヘッダーにもない関数があれば、そう言う (SDK がなければ、表に節のない DLL だけ)
+        known = WHOLE if sdk else WHOLE | sections
+        unknown = sorted({f"{d} {f}" for d, f, _ in pairs if have is None and d not in here and stem(d) not in known and (stem(d), f) not in since and f not in sdk and not f.startswith("#")})
+        if unknown:
+            print(f"  未確認 (どの版からあるか、表にも SDK にもない): {', '.join(unknown[:12])}{' ...' if len(unknown) > 12 else ''}")
         for name in want:
             v, why = OSES.get(name, 9999), []
             if pe.machine == 0x8664 and name not in ("XPx64", "実機"):
                 why.append("64 ビットのプログラムは動かない")
+            # XP までの Windows のための決まり (load_config.py)
+            if pe.machine == 0x14C and name != "実機" and pe.directory(10)[0] and pe.directory(10)[1] != 64:
+                why.append(f"読み込みの設定の大きさが 64 でない ({pe.directory(10)[1]}。load_config.py で直す)")
             # 「5.01」は (5, 1) で入っている
             if pe.subsystem[0] * 100 + pe.subsystem[1] * 10 > v:
                 why.append(f"サブシステムの版が新しい ({pe.subsystem[0]}.{pe.subsystem[1]})")
             missing = {}
             for d, f, late in pairs:
                 if have is None:
-                    r = verdict(d, f, v, since, here)
+                    r = verdict(d, f, v, since, here, sdk)
                 elif d in here or d in have and (f in have[d] or f.startswith("#")):
                     r = None
                 else:
