@@ -353,6 +353,9 @@ mod tests {
             for (k, v) in a {
                 assert_eq!(k.matches('\n').count(), v.matches('\n').count(), "{}: 改行の数が違う: {k}", Lang::ALL[i + 1].code());
                 assert!(!v.chars().any(|c| matches!(c, 'ぁ'..='ゖ')) || k.contains("日本語"), "{}: 仮名が残っている: {v}", Lang::ALL[i + 1].code());
+                // 記号は半角 (中国語の、と。は全角のまま)。波線は、簡体字だけ ～ で、ほかは ~
+                let wide = ['（', '）', '：', '！', '？', '％', '＋', '／', '　', '〜'];
+                assert!(!v.contains(wide) && (Lang::ALL[i + 1].code() == "zh-Hans" || !v.contains('～')), "{}: 全角の記号: {v}", Lang::ALL[i + 1].code());
             }
         }
     }
