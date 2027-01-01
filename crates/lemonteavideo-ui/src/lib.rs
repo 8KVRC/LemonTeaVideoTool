@@ -17,6 +17,7 @@ pub mod asio;
 pub mod close_guard;
 pub mod codec_list;
 pub mod credits;
+pub mod dots;
 pub mod experience;
 pub mod gpu_errors;
 pub mod gpu_recover;

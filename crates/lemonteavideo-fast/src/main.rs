@@ -30,6 +30,9 @@ static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// プロキシで表示するときの読み込みの大きさ（プロキシは 640x360 なのでこれで十分）
 const PROXY_VIEW: (u32, u32) = (1280, 720);
 
+/// ドットバイドットで表示するかの設定の名前
+const DOTS: &str = "fast_dots";
+
 /// 開く動画の拡張子
 const VIDEO_EXT: &[&str] = &["mov", "mp4", "mkv", "webm", "avi", "mxf", "m4v", "ts", "m2ts", "flv", "wmv"];
 /// トラックとして足せる音声の拡張子
@@ -88,7 +91,7 @@ fn main() -> eframe::Result<()> {
                 lemonteavideo_media::crash::set_context(tr!("画面の描画"), tf!("{} ({:?}、ドライバー {})", info.name, info.backend, info.driver_info));
             }
             lemonteavideo_media::hw::warm_up_cuda();
-            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), play: autotest_mode.as_deref() == Some("play"), frames: 0, rev_from: 0.0 }), look, ..Default::default() };
+            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), play: autotest_mode.as_deref() == Some("play"), frames: 0, rev_from: 0.0 }), look, dots_on: lemonteavideo_media::ffmpeg_exe::read_setting(DOTS).and_then(|v| v.as_bool()).unwrap_or(false), ..Default::default() };
             match (autotest_mode.as_deref(), files.len()) {
                 (Some("concat"), _) => app.apply_open(files, OpenMode::Concat),
                 (Some("track"), _) | (Some("audio"), 2..) => app.apply_open(files, OpenMode::Tracks),
@@ -936,8 +939,11 @@ struct App {
     vr: Option<Vr>,
     /// VR の動画を、プレビューで見回す表示 (表示だけ)
     look: lemonteavideo_ui::look::Look,
-    /// 見回す表示で、止めている間の細かい絵
+    /// 見回す表示とドットバイドットで、止めている間の細かい絵
     still: still::Still,
+    /// ドットバイドットで表示するか (動画の 1 画素をモニターの 1 画素に) と、見ている位置
+    dots_on: bool,
+    dots: lemonteavideo_ui::dots::Dots,
     /// 区間と開始点の取り消し・やり直し (Ctrl+Z / Ctrl+Y)
     hist: History,
 }
@@ -1585,7 +1591,7 @@ impl App {
             println!("autotest: 書き出しの計画 {:?}", d.export_plan());
             println!("autotest: キーフレーム {} 個 / {}", d.keyframes.len(), d.source_label());
             println!("autotest: プロキシ {} / 「プロキシ」の印 {}", if d.use_proxy { "ON" } else { "OFF" }, if d.texture_proxy { "あり" } else { "なし" });
-            println!("autotest: 読み込みの大きさ {:?} / 表示中の映像 {:?}", d.stream_size, d.texture.as_ref().map(|t| t.resolution()));
+            println!("autotest: 読み込みの大きさ {:?} / 表示中の映像 {:?} / 細かい絵 {:?}", d.stream_size, d.texture.as_ref().map(|t| t.resolution()), self.still.size());
             at.done.store(true, std::sync::atomic::Ordering::Release);
             at.stage = 12;
         }
@@ -2212,6 +2218,12 @@ impl eframe::App for App {
                     let on = !d.use_proxy;
                     d.set_use_proxy(on);
                 }
+                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください");
+                if !d.sound_only() && ui.add(egui::Button::new(icons::atom(Icon::Dots)).selected(self.dots_on)).on_hover_text(tip).clicked() {
+                    self.dots_on = !self.dots_on;
+                    self.dots = Default::default();
+                    lemonteavideo_media::ffmpeg_exe::write_setting(DOTS, self.dots_on.into());
+                }
                 ui.label(egui::RichText::new(d.source_label()).small().weak());
             });
             // ツールボックス（シークバーのすぐ上に置いて、マウスの移動を短く）
@@ -2441,10 +2453,14 @@ impl eframe::App for App {
             // メタデータを付けると選んだ種類、選んでいなければ元のメタデータの種類で見回す
             let vr = self.vr.unwrap_or_else(|| d.main.get(d.cur).map_or(Vr::Flat, |s| s.vr));
             let look = self.look.active(vr);
+            // ドットバイドット: 動画の 1 画素をモニターの 1 画素に
+            let video = d.main.get(d.cur).and_then(|s| s.src_size).filter(|_| self.dots_on && !look);
+            let whole = video.map(lemonteavideo_ui::dots::Dots::size);
             // 見回す表示は絵の一部を広げて見るので、その分だけ大きく読む (縦は横に合わせる)。再生は 60 fps で流せる大きさまで
-            let need = (self.look.need_width(vr, avail.size() * ppp) / 512.0).ceil() * 512.0;
-            view_px = Some(if look { (need.min(still::PLAY_W), f32::INFINITY) } else { (avail.width() * ppp, avail.height() * ppp) });
-            let fine = d.main.get(d.cur).filter(|_| look && !d.playing && !d.showing_proxy()).and_then(|s| {
+            let need = whole.map_or((self.look.need_width(vr, avail.size() * ppp) / 512.0).ceil() * 512.0, |w| w.0.0 as f32);
+            let part = look || whole.is_some();
+            view_px = Some(if part { (need.min(still::PLAY_W), f32::INFINITY) } else { (avail.width() * ppp, avail.height() * ppp) });
+            let fine = d.main.get(d.cur).filter(|_| part && !d.playing && !d.showing_proxy()).and_then(|s| {
                 let (w, h) = s.src_size?;
                 let w = w.min(need as u32).min(ui.input(|i| i.max_texture_side) as u32);
                 (w as f32 > still::PLAY_W).then(|| still::Key { path: s.path.clone(), t: d.paused_pos - d.offsets[d.cur], size: (w, h) })
@@ -2452,11 +2468,20 @@ impl eframe::App for App {
             let fine = self.still.get(ui.ctx(), fine);
             // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
             ui.painter().rect_filled(avail, 0.0, Pal::of(ui).gray(20));
+            if let Some((size, _)) = whole {
+                self.dots.hands(ui, avail, size);
+                ui.set_clip_rect(avail.intersect(ui.clip_rect()));
+            }
             if let Some(t) = fine.as_ref().or(d.texture.as_ref()) {
                 let [w, h] = t.resolution();
                 let aspect = w as f32 / h as f32;
                 let ww = avail.width().min(avail.height() * aspect);
-                let r = if look { avail } else { egui::Rect::from_center_size(avail.center(), egui::vec2(ww, ww / aspect)) };
+                let r = match whole {
+                    _ if look => avail,
+                    Some((size, _)) => self.dots.place(avail, size, ppp),
+                    None => egui::Rect::from_center_size(avail.center(), egui::vec2(ww, ww / aspect)),
+                };
+                let seen = r.intersect(avail);
                 lemonteavideo_ui::paint_checker(ui, r);
                 if look {
                     self.look.show(ui, r, vr, Some((t.id(), [w, h])));
@@ -2468,10 +2493,15 @@ impl eframe::App for App {
                 if d.texture_proxy {
                     let painter = ui.painter();
                     let galley = painter.layout_no_wrap(tr!("プロキシ").into(), egui::FontId::proportional(13.0), egui::Color32::WHITE);
-                    let badge = egui::Rect::from_min_size(r.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(16.0, 6.0));
+                    let badge = egui::Rect::from_min_size(seen.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(16.0, 6.0));
                     painter.rect_filled(badge, 4.0, egui::Color32::from_rgba_unmultiplied(30, 100, 190, 220));
                     painter.galley(badge.min + egui::vec2(8.0, 3.0), galley, egui::Color32::WHITE);
                     ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(d.proxy_tip());
+                }
+                if let (Some(v), Some((size, by))) = (video, whole) {
+                    // 大きな動画は、再生中だけ粗く読む (`still`)
+                    let rough = !d.texture_proxy && (w as u32) < size.0;
+                    lemonteavideo_ui::dots::badge(ui, seen, v, by, if rough { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" });
                 }
             } else if d.main[d.cur].src_size.is_none() {
                 ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, tr!("映像のないファイルです"), egui::FontId::proportional(16.0), egui::Color32::GRAY);
