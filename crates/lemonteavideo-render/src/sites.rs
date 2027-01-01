@@ -107,7 +107,7 @@ pub fn export_profile(project: &Project, spec: &ExportSpec, p: &Profile, o: &Opt
     let src = source(project, &spec.timeline_id).context(tr!("書き出すタイムラインがありません"))?;
     let mut plan = plan(p, o, &src).map_err(anyhow::Error::msg)?;
     let Some(enc) = pick_encoder(&spec.ffmpeg, &plan, p.cq) else {
-        let codec = if lemonteavideo_core::edition::NEW_CODECS { "H.265/HEVC" } else { "H.264" };
+        let codec = if lemonteavideo_core::edition::HEVC { "H.265/HEVC" } else { "H.264" };
         bail!(tf!("この PC で使える {} のエンコーダーがありません ({} を試しました)", codec, Encoder::ORDER.iter().map(|e| e.name()).collect::<Vec<_>>().join(tr!("・"))));
     };
     let mut attempt = 1;

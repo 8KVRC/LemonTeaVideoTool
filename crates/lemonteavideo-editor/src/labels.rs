@@ -167,11 +167,16 @@ mod tests {
     }
 }
 
+/// H.265 で書き出せる版か（説明ですすめる形式が変わる）
+const HEVC: bool = lemonteavideo_core::edition::HEVC;
+
 /// 色差の間引きの説明（タイムライン設定・書き出しの選択肢の説明）
 pub fn chroma_hint(c: lemonteavideo_core::Chroma) -> &'static str {
     match c {
         lemonteavideo_core::Chroma::Yuv420 => tr!("一般的な配信・再生向け"),
+        lemonteavideo_core::Chroma::Yuv422 if !HEVC => tr!("色の横方向の精細さを残す (業務用カメラの 4:2:2 素材・放送や編集の受け渡し用)。ProRes か FFV1 (master) 推奨"),
         lemonteavideo_core::Chroma::Yuv422 => tr!("色の横方向の精細さを残す (業務用カメラの 4:2:2 素材・放送や編集の受け渡し用)。HEVC (master) 推奨。GPU でのエンコードは RTX 50 シリーズ以降など一部の GPU だけです (使えないときは、ほかのエンコーダーで 4:2:0 に間引いて書き出します)"),
+        lemonteavideo_core::Chroma::Yuv444 if !HEVC => tr!("色の精細さをすべて残す (I444 素材・色の再調整用)。ProRes 4444 か FFV1 (master) 推奨"),
         lemonteavideo_core::Chroma::Yuv444 => tr!("色の精細さをすべて残す (I444 素材・色の再調整用)。HEVC (master) 推奨"),
     }
 }
@@ -183,6 +188,7 @@ pub const HDR_8BIT_NOTE: &str = nt!("HDR を 8 bpc で書き出すと、暗い�
 pub fn depth_hint(d: lemonteavideo_core::BitDepth) -> &'static str {
     match d {
         lemonteavideo_core::BitDepth::Eight => tr!("一般的な配信・再生向け"),
+        lemonteavideo_core::BitDepth::Ten if !HEVC => tr!("10 bpc 以上の素材を 10 bpc のまま読み、10 bpc で書き出す (階調の段差が出にくい。HDR・色の再調整用)。ProRes か FFV1 (master) 推奨"),
         lemonteavideo_core::BitDepth::Ten => tr!("10 bpc 以上の素材を 10 bpc のまま読み、10 bpc で書き出す (階調の段差が出にくい。HDR・色の再調整用)。HEVC (master) 推奨。H.264 の GPU でのエンコードは RTX 50 シリーズ以降など一部の GPU だけです (使えないときは、ほかのエンコーダーで書き出します)"),
     }
 }

@@ -125,6 +125,11 @@ fn is_black(c: &Option<Rgba>) -> bool {
 }
 
 impl HtmlSettings {
+    /// まだ決めていないプロジェクトの、はじめの設定。CPU で作る版は、AV1 がとても遅いので VP9
+    pub fn fresh() -> Self {
+        HtmlSettings { video: if crate::edition::LEGACY { HtmlVideo::Vp9 } else { HtmlVideo::Av1 }, ..Default::default() }
+    }
+
     /// 選べる上限（画面に出す名前は、解像度の呼び名）
     pub const CAPS: [Cap; 6] = [1280, 1920, 2560, 3840, 7680, 0];
     pub const OPUS: [u32; 2] = [128, 192];

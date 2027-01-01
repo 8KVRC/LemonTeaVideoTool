@@ -268,7 +268,7 @@ impl ProxyUi {
             let all = (done as f64 + running.iter().map(|r| r.1.progress).sum::<f64>()) / n as f64;
             ui.label(tf!("{done} / {n} 個 完了"));
             ui.add(egui::ProgressBar::new(all as f32).show_percentage().desired_width(360.0));
-            if encoders.is_empty() {
+            if encoders.is_empty() && lemonteavideo_core::edition::GPU {
                 ui.label(RichText::new(tr!("使える GPU のエンコーダーを調べています…")).small().weak());
             }
             for (i, r) in &running {

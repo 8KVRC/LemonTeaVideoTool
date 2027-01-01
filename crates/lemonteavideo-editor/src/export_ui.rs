@@ -369,7 +369,7 @@ impl Default for ExportUi {
             use_gpu: false,
             preset: 0,
             legacy: Combo::Mp4,
-            web: Combo::Webm,
+            web: if lemonteavideo_core::edition::LEGACY { Combo::Vp9 } else { Combo::Webm },
             master: Master::default(),
             alpha: Alpha::Black,
             size: Size::Sequence,
@@ -389,8 +389,9 @@ impl Default for ExportUi {
             pending_loudness: None,
             exists: None,
             last_message: None,
-            backend: Backend::Nvenc,
-            vp9: Backend::Qsv,
+            // (使えるエンコーダーを確かめるまでの、はじめの表示)
+            backend: if lemonteavideo_core::edition::GPU { Backend::Nvenc } else { Backend::Cpu },
+            vp9: if lemonteavideo_core::edition::GPU { Backend::Qsv } else { Backend::Cpu },
             avail: Arc::default(),
             avail_started: false,
             audio: 0,
@@ -1111,7 +1112,7 @@ impl ExportUi {
                     ui.label(tr!("形式"));
                     let (prev, prev_size) = (self.preset, Size::default_for(self.preset_ref()));
                     egui::ComboBox::from_id_salt("preset").selected_text(Self::preset_id(self.preset)).width(300.0).show_ui(ui, |ui| {
-                        for (i, p) in presets::listed() {
+                        for (i, p) in PRESETS.iter().enumerate() {
                             ui.selectable_value(&mut self.preset, i, format!("{}  {}", p.id, lemonteavideo_i18n::tr(p.description)));
                         }
                         ui.selectable_value(&mut self.preset, CUSTOM, format!("{CUSTOM_ID}  {}", lemonteavideo_i18n::tr(CUSTOM_DESC)));

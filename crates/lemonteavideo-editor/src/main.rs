@@ -936,7 +936,10 @@ struct PendingImport {
 /// 基準 (16:00:00)・音声で合う cam2 (名前は 16:00:05 だが音声で 1.234 秒)・無音の音声 (16:00:12)・音声のない映像 (16:00:03)。
 /// 自動同期 (音声だけ) では無音と音声のないものは 0 秒。そのあと「時刻で置く」で 12 秒・3 秒に置かれるはず
 fn time_sync_files() -> Vec<PathBuf> {
+    #[cfg(not(ltv_legacy))]
     let tm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testmedia");
+    #[cfg(ltv_legacy)]
+    let tm = PathBuf::from("testmedia");
     let dir = std::env::temp_dir().join(format!("ltv_autotest_time_sync_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let files = vec![
@@ -2205,8 +2208,7 @@ impl App {
                     self.export.open = true;
                 }
                 if let Some(doc) = self.doc.as_mut() {
-                    // (動画は AV1・VP9、画像は AVIF などにするので、それを作れない版では出さない)
-                    if edition::NEW_CODECS && ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("今のタイムライン (描いているときは、そのアニメーション) を、ブラウザーで見られるページのフォルダにする")).clicked() {
+                    if ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("今のタイムライン (描いているときは、そのアニメーション) を、ブラウザーで見られるページのフォルダにする")).clicked() {
                         ui.close();
                         doc.open_html = Some(html_target(doc));
                     }

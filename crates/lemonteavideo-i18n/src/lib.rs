@@ -328,9 +328,10 @@ mod tests {
             }
             None
         }
-        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        // （legacy は、古い Windows 向けの版のブランチにだけある）
+        let crates = ["..", "../../legacy"].map(|d| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(d));
         let mut files = Vec::new();
-        for c in std::fs::read_dir(&crates).unwrap().flatten().map(|e| e.path()) {
+        for c in crates.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.path()) {
             let name = c.file_name().unwrap().to_string_lossy().into_owned();
             if !name.starts_with("lemonteavideo-i18n") && c.join("src").is_dir() {
                 walk(&c.join("src"), &mut files);

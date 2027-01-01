@@ -48,13 +48,17 @@ const LEGACY_ONLY: &[Component] = &[
     Component { name: "rust9x", role: nt!("古い Windows 向けの Rust"), license: "MIT / Apache-2.0", url: "https://github.com/rust9x/rust" },
     Component { name: "OpenH264", role: nt!("H.264 の書き出し"), license: "BSD-2-Clause", url: "https://github.com/cisco/openh264" },
     Component { name: "LAME", role: nt!("MP3 の書き出し"), license: "LGPL-2.0", url: "https://lame.sourceforge.io/" },
+    Component { name: "libopus / libvorbis / libogg", role: nt!("Opus と Vorbis の書き出し"), license: "BSD-3-Clause", url: "https://xiph.org/" },
+    Component { name: "libvpx", role: nt!("VP9 の書き出し"), license: "BSD-3-Clause", url: "https://github.com/webmproject/libvpx" },
+    Component { name: "libaom", role: nt!("AV1 の書き出し"), license: "BSD-2-Clause", url: "https://aomedia.googlesource.com/aom" },
+    Component { name: "dav1d", role: nt!("AV1 の読み込み"), license: "BSD-2-Clause", url: "https://code.videolan.org/videolan/dav1d" },
     Component { name: "zlib", role: nt!("PNG などの圧縮と展開"), license: "Zlib", url: "https://zlib.net/" },
     Component { name: "MinGW-w64", role: nt!("FFmpeg の中のスレッドと C の部品"), license: "MIT / BSD", url: "https://www.mingw-w64.org/" },
 ];
 
-/// その版には入っていないもの (GPU・文字起こし・音声編集・外部プラグインなどのため)
+/// その版には入っていないもの (GPU・文字起こし・外部プラグインなどのため。音声編集の GM の音色は、Windows の gm.dls を使う)
 const NOT_IN_LEGACY: &[&str] = &[
-    "whisper.cpp / ggml", "OpenAI Whisper (large-v3-turbo モデル)", "Silero VAD", "whisper-rs", "wgpu", "pollster", "cpal", "windows", "alsa", "libc", "MuseScore_General (SoundFont)", "ITA コーパス", "rfd", "ureq / sha2", "ron",
+    "whisper.cpp / ggml", "OpenAI Whisper (large-v3-turbo モデル)", "Silero VAD", "whisper-rs", "wgpu", "pollster", "cpal", "windows", "alsa", "libc", "MuseScore_General (SoundFont)", "rfd", "ureq / sha2", "ron",
     "OpenFX (ヘッダーの定義)", "CLAP (ヘッダーの定義)", "VST3 SDK pluginterfaces (定義)", "ARA API (ヘッダーの定義)", "rustls / ring / webpki-roots", "SVT-AV1 ほか FFmpeg に組み込まれたライブラリ", "NVIDIA CUDA / NVENC / NVDEC",
     "Vulkan-Headers / Vulkan-Hpp (Khronos)", "Microsoft Visual C++ ランタイム", "ASIO® SDK (Steinberg)",
 ];
@@ -150,7 +154,7 @@ pub fn full_list(ui: &mut egui::Ui) {
             .color(Pal::of(ui).gray(200)),
     );
     ui.label(
-        RichText::new(if edition::LEGACY { tr!("FFmpeg は LGPL 2.1 版を DLL のまま同梱しています (差し替え可能)。使ったソースと組み立て方は BUILD.txt にあります") } else { tr!("FFmpeg は LGPL 3.0 版を DLL のまま同梱しています (差し替え可能)。対応するソースコードの入手先は licenses/FFmpeg/SOURCE.txt にあります。別途インストールした FFmpeg (GPL 版など) を書き出しに使うこともできます (環境設定)。") })
+        RichText::new(if edition::LEGACY { tr!("FFmpeg は LGPL 2.1 版を DLL のまま同梱しています (差し替え可能)。使ったソースと組み立て方は licenses フォルダの FFmpeg/BUILD.txt にあります") } else { tr!("FFmpeg は LGPL 3.0 版を DLL のまま同梱しています (差し替え可能)。対応するソースコードの入手先は licenses/FFmpeg/SOURCE.txt にあります。別途インストールした FFmpeg (GPL 版など) を書き出しに使うこともできます (環境設定)。") })
             .small()
             .color(Pal::of(ui).text_weak()),
     );

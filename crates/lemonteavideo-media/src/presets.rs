@@ -162,9 +162,9 @@ static WEB_VP9: [Preset; 2] = [
     },
 ];
 
-/// 画面とコマンドラインの一覧に出すもの (番号は `PRESETS` の並び)。web (AV1・VP9) は、新しい形式を作れない版では出さない
-pub fn listed() -> impl Iterator<Item = (usize, &'static Preset)> {
-    PRESETS.iter().enumerate().filter(|(_, p)| edition::NEW_CODECS || p.id != "web")
+/// プリセット `p` の、はじめに選ぶ組み合わせ。CPU で作る版の web は、AV1 がとても遅いので VP9
+pub fn usual(p: &'static Preset) -> &'static Preset {
+    if edition::LEGACY { variant(p, Combo::Vp9) } else { p }
 }
 
 /// web の VP9 を CPU だけで作るものの名前 (`variant_by_name`)
@@ -402,7 +402,8 @@ impl Backend {
 /// コーデックを作れるエンコーダーの種類（試す順）。VP9 を作れる GPU は Intel だけ、libaom-av1 は AV1 だけ
 pub fn backends_for(codec: &str) -> &'static [Backend] {
     if !edition::GPU {
-        return &[Backend::Cpu];
+        // (SVT-AV1 は 64 ビットだけなので、AV1 は libaom で作る)
+        return if codec == "av1" { &[Backend::CpuAom] } else { &[Backend::Cpu] };
     }
     match codec {
         "av1" => &Backend::ALL,
@@ -509,7 +510,13 @@ pub fn encoder_name(p: &Preset, backend: Backend) -> &'static str {
     encoder_name_for(codec_of(p), backend)
 }
 
+/// SVT-AV1 のない版 (64 ビットだけなので) では、CPU の AV1 をいつも libaom で作る
+fn cpu_av1(codec: &str, backend: Backend) -> Backend {
+    if edition::LEGACY && codec == "av1" && backend == Backend::Cpu { Backend::CpuAom } else { backend }
+}
+
 pub fn encoder_name_for(codec: &str, backend: Backend) -> &'static str {
+    let backend = cpu_av1(codec, backend);
     match (codec, backend) {
         ("h264", Backend::Nvenc) => "h264_nvenc",
         ("hevc", Backend::Nvenc) => "hevc_nvenc",
@@ -536,6 +543,7 @@ fn video_args(p: &Preset, backend: Backend) -> Vec<String> {
 
 /// コーデック（h264 / hevc / av1 / vp9）と NVENC の -cq 相当の画質（VP9 は CRF）から、そのエンコーダーの映像の引数を作る
 pub fn video_args_for(codec: &str, cq: u32, backend: Backend) -> Vec<String> {
+    let backend = cpu_av1(codec, backend);
     let enc = encoder_name_for(codec, backend);
     match enc {
         "vp9_qsv" => return vp9_qsv_args(cq),
@@ -1301,8 +1309,8 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
                 Some((e, (w, h), (rw, rh))) => tf!("この PC の {e} は、{w}x{h} の動画を {rw}x{rh} にしてしまうので、{} で書き出しました", name),
                 None => tf!("映像のエンコーダー {enc} がこの PC では使えないので、{} で書き出しました", name),
             };
-            // GPU のエンコーダーがないのが当たり前の版では、知らせない
-            return (a, Some(note).filter(|_| !(edition::LEGACY && enc.ends_with("_nvenc"))));
+            // GPU のエンコーダーと x264 がないのが当たり前の版では、知らせない
+            return (a, Some(note).filter(|_| edition::GPU || !(enc.ends_with("_nvenc") || enc.ends_with("_qsv") || enc == "libx264")));
         }
     }
     (args.to_vec(), Some(tf!("映像のエンコーダー {enc} も、同じ形式のほかのエンコーダーも使えません")))

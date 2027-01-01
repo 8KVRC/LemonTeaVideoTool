@@ -485,7 +485,7 @@ impl App {
                         ui.horizontal(|ui| preset_combo(ui, now, presets, open_preset));
                         ui.end_row();
                     }
-                    if w.preset() == Some(Preset::Vp9) {
+                    if w.preset() == Some(Preset::Vp9) && lemonteavideo_core::edition::GPU {
                         ui.label(tr!("エンコーダー"));
                         ui.horizontal(|ui| {
                             choose(ui, &mut w.vp9_cpu, [(false, tr!("自動").to_string()), (true, "CPU".to_string())], 60.0);

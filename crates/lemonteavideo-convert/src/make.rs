@@ -46,12 +46,8 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    /// 画面に並べる順 (WebM の AV1・VP9 を作れない版には、「小さくして保存」がない)
-    pub const ALL: &[Purpose] = if edition::NEW_CODECS {
-        &[Purpose::Site, Purpose::Web, Purpose::Any, Purpose::Remux, Purpose::Audio, Purpose::Custom]
-    } else {
-        &[Purpose::Any, Purpose::Site, Purpose::Remux, Purpose::Audio, Purpose::Custom]
-    };
+    /// 画面に並べる順
+    pub const ALL: [Purpose; 6] = [Purpose::Site, Purpose::Web, Purpose::Any, Purpose::Remux, Purpose::Audio, Purpose::Custom];
 
     /// 設定ファイル・コマンドラインでの名前
     pub fn id(self) -> &'static str {
@@ -313,8 +309,10 @@ pub struct Want {
 
 impl Default for Want {
     fn default() -> Self {
-        let (purpose, any_size, codec) = if edition::NEW_CODECS { (Purpose::Web, Size::K2, Codec::Hevc) } else { (Purpose::Any, Size::P480, Codec::H264) };
-        Want { purpose, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, vp9_cpu: false, any_size, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
+        // 古い Windows 向けの版: 軽い「どこでも再生」から始める。「小さくして保存」は VP9 (AV1 はとても遅い)
+        let (purpose, any_size, codec) = if edition::LEGACY { (Purpose::Any, Size::P480, Codec::H264) } else { (Purpose::Web, Size::K2, Codec::Hevc) };
+        let web_preset = if edition::LEGACY { Preset::Vp9 } else { Preset::Webm };
+        Want { purpose, site: Default::default(), any_preset: Preset::Mp4, web_preset, vp9_cpu: edition::LEGACY, any_size, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
             custom: Custom { container: 0, video: VideoMode::Make(codec), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, vr: None, adjust: false }
     }
 }
@@ -615,7 +613,7 @@ impl Make {
                 Encoder::Amf => E::Amf,
                 Encoder::Qsv => E::Qsv,
                 Encoder::Cpu => E::X265,
-                Encoder::Spare if !edition::NEW_CODECS => E::OpenH264,
+                Encoder::Spare if !edition::HEVC => E::OpenH264,
                 Encoder::Spare => E::Kvazaar,
             };
             let mut a = sites::encoder_args(e, p, self.cq);
@@ -658,6 +656,10 @@ impl Make {
                 Encoder::Amf => s(&["-c:v", &enc, "-quality", "high_quality", "-rc", "vbr_peak", "-b:v", &target]),
                 _ => a,
             };
+            // libaom は -maxrate では頭打ちにならない。-crf と一緒に書いた -b:v が上限になる
+            if let Some(i) = a.iter().position(|x| x == "-b:v").filter(|_| enc == "libaom-av1") {
+                a[i + 1].clone_from(&target);
+            }
             // NVENC の H.265 は固定 QP (`presets`。書き出しの master) なので、頭打ちの効く VBR に
             if let Some(i) = a.iter().position(|x| x == "constqp") {
                 a.splice(i..i + 3, ["vbr", "-cq", &self.cq.to_string(), "-b:v", "0"].map(String::from));
@@ -1564,7 +1566,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             let m = Make {
                 qsv: false,
                 multipass: w.multipass,
-                codec: if edition::NEW_CODECS { Codec::Hevc } else { Codec::H264 },
+                codec: if edition::HEVC { Codec::Hevc } else { Codec::H264 },
                 ext: "mov",
                 size: plan.size,
                 fps,

@@ -170,7 +170,7 @@ impl HtmlUi {
         });
         let dir = place(&parent, name, true);
         self.made = None;
-        self.dialog = Some(Dialog { target, set: p.html.as_deref().cloned().unwrap_or_default(), dir, seen: None, asked: None });
+        self.dialog = Some(Dialog { target, set: p.html.as_deref().cloned().unwrap_or_else(HtmlSettings::fresh), dir, seen: None, asked: None });
         None
     }
 
@@ -322,7 +322,7 @@ impl HtmlUi {
         }
         let d = self.dialog.take().unwrap();
         // 選んだものは、書き出さずに閉じても、プロジェクトに残す
-        if p.html.as_deref().cloned().unwrap_or_default() != d.set {
+        if p.html.as_deref().cloned().unwrap_or_else(HtmlSettings::fresh) != d.set {
             if let Err(e) = doc.apply(Command::SetHtmlSettings { settings: Some(Box::new(d.set.clone())) }) {
                 *msg = e;
                 return;
@@ -427,7 +427,7 @@ impl Dialog {
                 let now = if plan.keep { tr!("そのまま").to_string() } else { format!("{} {}x{}", plan.ext.to_uppercase(), plan.size.0, plan.size.1) };
                 name_cell(ui, &media_name(p, id), &format!("{}x{} → {now}", size.0, size.1), own.format.is_rare().then(|| tr!("対応していないブラウザーあり")));
                 egui::ComboBox::from_id_salt(("html-image", id)).width(120.0).selected_text(own.format.label()).show_ui(ui, |ui| {
-                    for f in ImageFormat::ALL {
+                    for f in ImageFormat::ALL.into_iter().filter(|f| lemonteavideo_core::edition::WEBP_JXL || matches!(f, ImageFormat::Auto | ImageFormat::Avif)) {
                         let r = ui.selectable_value(&mut own.format, f, f.label());
                         match f {
                             ImageFormat::WebpLossless => drop(r.on_hover_text(tr!("ロゴや文字の入った絵など、にじませたくないものに"))),

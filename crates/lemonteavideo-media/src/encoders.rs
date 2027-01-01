@@ -67,7 +67,7 @@ pub fn parse_encoders(text: &str) -> (Vec<Encoder>, Vec<Encoder>) {
 /// 初期の映像のエンコーダー: AV1 の使えるエンコーダーのうち最初のもの（ハードウェア NVENC → AMF → QSV → CPU (SVT-AV1) の順。
 /// `avail` は AV1 のプリセット (web) で使えると確かめたもの）。どれも使えなければ SVT-AV1
 pub fn default_video(avail_av1: &[Backend]) -> &'static str {
-    if !lemonteavideo_core::edition::NEW_CODECS {
+    if lemonteavideo_core::edition::LEGACY {
         return "libopenh264";
     }
     let web = presets::find("web").expect("web のプリセット");
@@ -98,6 +98,10 @@ pub fn encoder_for(c: Codec, avail: Option<&[Backend]>) -> String {
     let Some(p) = preset_of(c) else {
         return standard(c, "", (640, 360), Rational::integer(30)).map(|a| a[1].clone()).unwrap_or_default();
     };
+    if lemonteavideo_core::edition::LEGACY {
+        // GPU も SVT-AV1 もない版
+        return if c == Codec::Av1 { "libaom-av1" } else { "libopenh264" }.into();
+    }
     match avail.map(|a| a.iter().find(|b| **b != Backend::CpuAom)) {
         None => presets::encoder_name(p, Backend::Nvenc),
         Some(Some(b)) => presets::encoder_name(p, *b),

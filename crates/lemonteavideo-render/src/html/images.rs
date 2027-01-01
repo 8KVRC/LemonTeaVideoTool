@@ -48,7 +48,8 @@ pub fn plan(path: &Path, size: (u32, u32), set: HtmlImage, cap: Cap) -> ImagePla
     }
     let k = if fits { 1.0 } else { most as f64 / long as f64 };
     let f = |v: u32| ((v as f64 * k).round() as u32).max(1);
-    let format = if set.format == ImageFormat::Auto { ImageFormat::Avif } else { set.format };
+    // (WebP と JPEG XL を作れない版では、本体で選んであっても AVIF に)
+    let format = if set.format == ImageFormat::Auto || !lemonteavideo_core::edition::WEBP_JXL { ImageFormat::Avif } else { set.format };
     ImagePlan { keep: false, format, size: (f(size.0), f(size.1)), ext: ext(format).into() }
 }
 

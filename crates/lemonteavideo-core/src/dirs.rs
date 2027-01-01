@@ -48,8 +48,12 @@ pub const BUNDLED_FONT: &str = "NotoSansCJK-Regular.ttc";
 /// 同梱のフォントのあるフォルダ: 実行ファイルと同じフォルダの `fonts`、なければリポジトリの `assets/fonts`（`cargo run`・試験）
 pub fn bundled_fonts() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("fonts")));
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-    exe.into_iter().chain([repo]).find(|d| d.join(BUNDLED_FONT).is_file())
+    #[cfg(not(ltv_legacy))]
+    let repo = Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
+    // （古い Windows 向けの版では、いつも exe の隣に置く。組んだ PC のフォルダの場所を、人に渡す exe に残さない）
+    #[cfg(ltv_legacy)]
+    let repo = None;
+    exe.into_iter().chain(repo).find(|d| d.join(BUNDLED_FONT).is_file())
 }
 
 /// 版ごとに分けるフォルダ (`edition::DATA_PARENT`)

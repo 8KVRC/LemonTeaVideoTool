@@ -20,8 +20,10 @@ pub const PLUGINS: bool = !LEGACY;
 /// 音声編集と録音 (古い Windows 向けの版にも入っている。外して組むときのために残す)
 pub const AUDIO_EDITOR: bool = true;
 pub const UPDATE_CHECK: bool = !LEGACY;
-/// H.265・AV1・VP9・Opus などの新しい形式で書き出す (この版の FFmpeg には、そのエンコーダーがない)
-pub const NEW_CODECS: bool = !LEGACY;
+/// H.265 で書き出す (この版の FFmpeg には、H.265 のエンコーダーがない)
+pub const HEVC: bool = !LEGACY;
+/// 画像を WebP・JPEG XL にする (同じく、エンコーダーがない)
+pub const WEBP_JXL: bool = !LEGACY;
 /// GPU での合成・デコード・書き出し
 pub const GPU: bool = !LEGACY;
 /// 排他モードと、音のドライバーを動かす別のプログラム

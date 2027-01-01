@@ -1208,7 +1208,7 @@ pub fn export_html(p: &Project, a: &Value) -> Result<String> {
     if is_ours(&dir) && !opt_bool(a, "overwrite") {
         bail!("{} には、前に書き出したページがあります。別のフォルダにするか、置き換えてよければ overwrite=true を指定してください", dir.display());
     }
-    let base = p.html.as_deref().cloned().unwrap_or_default();
+    let base = p.html.as_deref().cloned().unwrap_or_else(lemonteavideo_core::html::HtmlSettings::fresh);
     let set = a.get("settings").map_or(Ok(base.clone()), |c| merge_settings(p, &base, c))?;
     let mut spec = HtmlSpec::new(target, dir.clone(), lemonteavideo_media::builder::find_ffmpeg(), set);
     spec.use_proxy = opt_bool(a, "use_proxy");

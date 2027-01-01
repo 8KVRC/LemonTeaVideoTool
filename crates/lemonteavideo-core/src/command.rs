@@ -1502,7 +1502,8 @@ fn apply_cmd(p: &mut Project, cmd: &Command) -> CResult<Outcome> {
                 s.check().map_err(CommandError::Invalid)?;
             }
             // はじめの設定と同じなら、持たない
-            p.html = settings.clone().filter(|s| **s != crate::html::HtmlSettings::default());
+            // (はじめの設定が違う版では、いつもの設定と同じでも書いておく。書かないと、次に開いたときに、はじめの設定に戻る)
+            p.html = settings.clone().filter(|s| crate::edition::LEGACY || **s != crate::html::HtmlSettings::default());
         }
         Command::AddFolder { name, parent } => {
             if name.trim().is_empty() {

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use lemonteavideo_core::command::{Command, Editor};
 use lemonteavideo_core::{MulticamAudioMode, Rational, io};
+use lemonteavideo_core::edition::LEGACY;
 use lemonteavideo_media::proxy::{ProxyAudio, ProxyResolution, ProxySettings};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,16 @@ struct Cli {
     import_values: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// 説明の中の、既定のものの印
+fn usual(on: bool) -> &'static str {
+    if on { "既定。" } else { "" }
+}
+
+/// プロキシで選べる解像度の一覧（「360 / 480 / 720」の形）
+fn proxy_sizes(text: impl Fn(ProxyResolution) -> String) -> String {
+    ProxyResolution::ALL.map(text).join(" / ")
 }
 
 /// プロジェクトを読む。素材の読み込みのプラグインで変換した素材の中間ファイルがなければ、元のファイルから作り直す
@@ -84,8 +95,7 @@ enum Cmd {
         /// 既存のプロキシも作り直す（.mkv を作る。以前の .mov などは消さない）
         #[arg(long)]
         force: bool,
-        /// 解像度（360 / 480 / 720。長辺 640 / 854 / 1280）。省略時は環境設定
-        #[arg(long)]
+        #[arg(long, help = format!("解像度（{}。長辺 {}）。省略時は環境設定", proxy_sizes(|r| r.as_str().into()), proxy_sizes(|r| r.long_side().to_string())))]
         resolution: Option<String>,
         /// 音声（compressed / lossless）。省略時は環境設定
         #[arg(long)]
@@ -139,8 +149,7 @@ enum Cmd {
         /// 透過 (何も置いていない所・半透明の所) の書き出し方 (preset master か --args のとき): black（既定。黒い背景に重ねる）/ inside（動画の中に入れる。prores-4444・prores-4444xq・ffv1 だけ）/ matte（黒い背景に白いシルエットの動画「名前.alpha.mov」を同時に書き出す。本体の色は、透過を掛ける前のまま）/ matte-on-black（同じく。本体は、黒い背景に重ねた絵）
         #[arg(long, default_value = "black")]
         alpha: String,
-        /// master・legacy・web の形式。master: hevc（既定）/ prores-proxy / prores-lt / prores-422 / prores-hq / prores-4444 / prores-4444xq / ffv1（mkv に）。legacy: mp4（既定。H.264 + AAC、2K まで）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm（既定。AV1 + Opus）/ vp9（VP9 + Opus。AV1 を GPU で作れない古い PC 向け。Intel の GPU (QSV) で作り、作れなければ CPU で）/ vp9-cpu（VP9 を CPU だけで作る）
-        #[arg(long)]
+        #[arg(long, help = format!("master・legacy・web の形式。master: hevc（既定）/ prores-proxy / prores-lt / prores-422 / prores-hq / prores-4444 / prores-4444xq / ffv1（mkv に）。legacy: mp4（既定。H.264 + AAC、2K まで）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm（{av1}AV1 + Opus）/ vp9（{vp9}VP9 + Opus。AV1 を GPU で作れない古い PC 向け。Intel の GPU (QSV) で作り、作れなければ CPU で）/ vp9-cpu（VP9 を CPU だけで作る）", av1 = usual(!LEGACY), vp9 = usual(LEGACY)))]
         format: Option<String>,
         /// プリセットの代わりに使うエンコーダー引数（例: "-c:v hevc_nvenc -cq 20 -c:a pcm_s24le"）
         #[arg(long, allow_hyphen_values = true)]
@@ -405,7 +414,7 @@ fn main() -> Result<()> {
             }
             let mut settings = ProxySettings::load();
             if let Some(r) = resolution {
-                settings.resolution = ProxyResolution::ALL.into_iter().find(|x| x.as_str() == r).with_context(|| format!("解像度は 360 / 480 / 720: {r}"))?;
+                settings.resolution = ProxyResolution::ALL.into_iter().find(|x| x.as_str() == r).with_context(|| format!("解像度は {}: {r}", proxy_sizes(|x| x.as_str().into())))?;
             }
             if let Some(a) = audio {
                 settings.audio = ProxyAudio::ALL.into_iter().find(|x| x.as_str() == a).with_context(|| format!("音声は compressed / lossless: {a}"))?;
@@ -639,7 +648,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Presets => {
-            for (_, p) in lemonteavideo_render::presets::listed() {
+            for p in lemonteavideo_render::presets::PRESETS {
                 println!("{:<8} .{:<5} {}\n         {}", p.id, p.extension, p.description, p.args.join(" "));
                 // 種類を選べるもの (legacy の AVI・MPG)
                 for c in lemonteavideo_render::presets::combos(p) {
@@ -687,7 +696,7 @@ fn main() -> Result<()> {
                 (None, Some(_)) if preset == "master" => presets::find("master"),
                 (None, f) => {
                     let p = presets::find(&preset).with_context(|| format!("プリセット {preset} がありません (presets で一覧)"))?;
-                    Some(f.as_ref().map_or(Ok(p), |f| presets::variant_by_name(p, f)).map_err(|e| anyhow::anyhow!("--format: {e}"))?)
+                    Some(f.as_ref().map_or(Ok(presets::usual(p)), |f| presets::variant_by_name(p, f)).map_err(|e| anyhow::anyhow!("--format: {e}"))?)
                 }
             };
             let encoder_args = match (&args, pr) {
@@ -805,7 +814,7 @@ fn main() -> Result<()> {
             if is_ours(&output) && !overwrite {
                 bail!("{} には、前に書き出したページがあります。置き換えるなら --overwrite を付けてください", output.display());
             }
-            let base = p.html.as_deref().cloned().unwrap_or_default();
+            let base = p.html.as_deref().cloned().unwrap_or_else(lemonteavideo_core::html::HtmlSettings::fresh);
             let set = match settings {
                 Some(s) => merge_settings(&p, &base, &serde_json::from_str(&s).context("--settings の JSON を読めません")?)?,
                 None => base,

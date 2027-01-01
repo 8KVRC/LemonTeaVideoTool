@@ -612,13 +612,13 @@ pub enum Encoder {
     X265,
     /// CPU の kvazaar（同梱の ffmpeg。最大ビットレートで頭打ちにできないので平均ビットレート）
     Kvazaar,
-    /// CPU の OpenH264 (H.264)。H.265 のエンコーダーがない版 (`edition::NEW_CODECS`) だけが使う
+    /// CPU の OpenH264 (H.264)。H.265 のエンコーダーがない版 (`edition::HEVC`) だけが使う
     OpenH264,
 }
 
 impl Encoder {
     /// 試す順（GPU があれば GPU、なければ CPU）
-    pub const ORDER: &[Encoder] = if edition::NEW_CODECS { &[Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::X265, Encoder::Kvazaar] } else { &[Encoder::OpenH264] };
+    pub const ORDER: &[Encoder] = if edition::HEVC { &[Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::X265, Encoder::Kvazaar] } else { &[Encoder::OpenH264] };
 
     pub fn name(self) -> &'static str {
         match self {

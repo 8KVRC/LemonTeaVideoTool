@@ -315,9 +315,13 @@ impl Codec {
         }
     }
 
-    /// この PC で作れるか (VC-1 は、OS に入っているエンコーダーだけ。ほかの形式は、作るときに確かめる)
+    /// この PC で作れるか (VC-1 は、OS に入っているエンコーダーだけ。H.265・H.266 は、エンコーダーを入れていない版がある。ほかの形式は、作るときに確かめる)
     pub fn available(self) -> bool {
-        self != Codec::Vc1 || wmv_encoder::available(wmv_encoder::Kind::Vc1)
+        match self {
+            Codec::Vc1 => wmv_encoder::available(wmv_encoder::Kind::Vc1),
+            Codec::Hevc | Codec::Vvc => lemonteavideo_core::edition::HEVC,
+            _ => true,
+        }
     }
 
     /// キーフレームの間隔 (コマ。見込みの計算に使う)
