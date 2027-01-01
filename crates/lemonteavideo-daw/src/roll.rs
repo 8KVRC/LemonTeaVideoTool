@@ -310,7 +310,7 @@ fn toolbar(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, clip: &Cl
             }
         }
         ui.separator();
-        snap_picker(ui, "roll-snap", &mut cx.view.roll_snap);
+        snap_picker(ui, "roll-snap", &mut cx.view.roll_snap, tr!("動かすときに合わせる間隔。Ctrl を押している間は、合わせません"));
         ui.menu_button(tr!("そろえる"), |ui| {
             ui.label(egui::RichText::new(tr!("始まりを、上の「合わせる」の間隔 (自動なら 1/16) に近づけます (選んでいなければ全部)")).small().weak());
             for (k, t) in [(1.0, tr!("ぴったり (Q)")), (0.75, "75%"), (0.5, "50%")] {
