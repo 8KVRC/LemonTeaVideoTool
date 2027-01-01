@@ -2,6 +2,18 @@
 
 LemonTea Video Tool への issue・PR を歓迎します。作り方・試験のしかたは [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) にあります。
 
+## Windows 2000・XP 向けの版 (このブランチ)
+
+`legacy-win2000-xp` は、Windows 2000 SP4・XP SP3・XP x64 でも動かすための、実験的なブランチです。作者の手元には実機がないので、手伝っていただけると助かります。
+
+1. **はじめに読むもの**: [docs/LEGACY.md](docs/LEGACY.md) の「いまの状態」と「協力者への引き継ぎ」。全部を読む必要はありません
+2. **実機のある方** (コードは書かなくてよい): 引き継ぎの **T1** から。`legacy-check.exe` を動かして、できた 2 つのテキストを issue に付けてください。次に T2〜T6
+3. **コードを書く方**: 「組み立て方」のとおり、Windows 11 の PC で `.\scripts\legacy\build.ps1` を動かすと、32 ビットの exe ができます。Windows 11 でもそのまま動くので、実機がなくても始められます
+4. **選び方**: D (映像)・S (音)・W (OS の違い) の表から 1 つ選び、issue で「D1 をやります」のように知らせてください。迷ったら、手元で確かめられる **D1** (Direct3D 9 での描画) をすすめます
+5. **PR の向き先は、`main` ではなく `legacy-win2000-xp`** です。本体にも役立つ直しは、そう書いてもらえれば、作者が `main` に移します
+
+本体のソース (`crates`) は、なるべく変えません。この版だけのものは `legacy` フォルダに置き、どうしても要る所だけ `#[cfg(ltv_legacy)]` か `lemonteavideo_core::edition` の値で分けます。`crates` を変えたら、下の「ビルドと試験」の、本体の試験も流してください。
+
 ## 決まっている方針
 
 | | 方針 |

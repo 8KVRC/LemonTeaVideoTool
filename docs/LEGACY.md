@@ -15,16 +15,19 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 
 ## いまの状態 (2027-01-01)
 
-調査が終わり、最初の版に入れる範囲を決めるところです。アプリはまだできていません。
+**最初の版ができました。** この PC (Windows 11) では、32 ビットの 5 つのアプリと、PC の様子を調べるプログラムが動きます。**Windows 2000・XP の実機では、まだ誰も動かしていません。**
 
-| 確かめたこと | 結果 |
+| 確かめたこと (この PC で、32 ビットで) | 結果 |
 |---|---|
-| Rust (rust9x 1.100.1) で、32 ビットの exe を作る | **できた**。2024 edition・スレッド・パニックのアンワインド・子のプロセスが、この PC で動く |
-| その exe が、Windows 2000・XP で読み込めるか (インポートテーブルの検査) | **読み込めるはず**。古い Windows にない関数は 9 つで、70 行ほどの互換レイヤーで埋めた。実機では未確認 |
-| 本体のクレート core・i18n・sync・song | 直さずに組めた。32 ビットで、**単体試験 514 件が全部通る** |
-| egui の画面を、CPU だけで描く | **できた**。動画編集に似せた 1024x768 の画面が、この PC の 1 コアで 1 枚 約 5 ms (下の「[画面の速さ](#画面の速さ)」) |
-| FFmpeg n9.1 (本体と同じ版) を、XP 向けに組む | **組めた**。`ffmpeg.exe`・`ffprobe.exe` と 7 つの DLL が、全部「2000・XP・XP x64 で読み込めるはず」。この PC で、H.264 (OpenH264) と MPEG-2 の動画を作れて、H.265 の読み込みは本体と 1 ビットも違わない |
-| 映像を扱うクレート (media・render・playback など) と、変換・高速編集のアプリ | **組めた**。直したのは、型の書き方の 2 か所だけ。480 の素材を 32 ビットで読んで合成できる (下の「[合成と書き出しの速さ](#合成と書き出しの速さ)」)。画面の部品は今のもののままなので、アプリは XP ではまだ始まらない |
+| 動画編集 (`lemonteavideo.exe`) | 4 台のマルチカメラのプロジェクトを開き、再生しながらアングルを切り替え、文字を足し、分割と取り消しができた。音は DirectSound で鳴る |
+| 書き出しとプロキシ (`lemonteavideo-cli.exe`) | H.264 の 480 の MOV と、MPEG-2 の 240 のプロキシができた |
+| 変換 (`lemonteavideo-convert.exe`) | MPG を H.264 の MP4 にできた |
+| 高速編集 (`lemonteavideo-fast.exe`) | 区間を選んで、無劣化で切り出せた |
+| 音声編集 (`lemonteavideo-daw.exe`) | 曲を開いて鳴らせた。ミキサー・ピアノロール・スライサー・楽譜などの画面も出る。GM の音色は、Windows に昔から入っている `gm.dls` を使う |
+| 録音 (同じ exe の `--record`) | 仮想の音声ケーブルを通して、24-bit・48 kHz の WAV に録れた。伴奏との位置は、いつも 80〜90 ms ずれる (Windows 11 の DirectSound の遅れ。音声編集の「遅れ」の測定で直せる) |
+| ファイルを選ぶ窓 | 1 つ・いくつも・保存・フォルダの 4 つとも、選んだ場所が返る |
+| PC の様子を調べる (`legacy-check.exe`) | 2 つのテキストができた |
+| 古い Windows で読み込めるか (インポートテーブルの検査) | 6 つの exe と FFmpeg の全部が「2000・XP・XP x64 で読み込めるはず」 |
 
 ## 対象
 
@@ -55,6 +58,7 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 - やり方: リンカーが `kernel32.lib` へ取りに行く前に、同じ名前 (`__imp__関数@大きさ`) を自分で定義しておきます。**依存しているクレートが使う関数にも効きます** (`windows-sys` の `SHGetKnownFolderPath` を `SHGetFolderPathW` に替えられた。確かめた)。
   本体や依存のソースを直さなくてよいので、本体の更新を取り込みやすくなります
 - 作ったものが読み込めるかは、`scripts/legacy/check_imports.py` がインポートテーブルを調べて答えます (下の「[確かめ方](#確かめ方)」)
+- **注意**: exe を作るクレートの中に `#[link(name = "user32")]` と直に書くと、リンカーがそちらを先に見て、互換レイヤーが丸ごと効かなくなります (動画編集で起きた)。Windows の関数は `windows-sys` から使ってください
 
 ### 3. 画面は egui を残し、窓だけを自前にする
 
@@ -82,7 +86,7 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 - n9.1 を見ると、新しい Windows の関数を使うのは、スレッド・乱数・ネットワークと、GPU の部分だけでした。スレッドは GCC の winpthreads に替え、乱数とネットワークと GPU を外せば足ります。`configure` が Windows の版を Windows 7 に固定している所 (3 か所) を、2000 に下げます。実際に組んで、全部の DLL が 2000 で読み込める形になることを確かめました (組み立て方は `legacy/ffmpeg/build.sh`。この PC で 3 分半)
 - 直すのはほかに、`ffmpeg.exe` が起動のときに呼ぶ `SetDllDirectory` (2000 にない) と、Vista からの指定 `WC_ERR_INVALID_CHARS` (XP では、渡すと文字の変換に失敗する)
 - MPEG-2 の読み込みだけは、32 ビット用の速い計算の丸めで、本体の絵とごくわずかに違います (平均 100 dB。見て分からない大きさ。`-idct simple` なら同じ)
-- **まだ入れていないもの**: zlib (PNG と、当時の画面録画の TSCC・ZMBV などに要る)、LAME (MP3)、Opus、zimg (HDR)、dav1d (AV1 の読み込み)。最初の版では zlib と LAME を足す案です
+- zlib 1.4 (PNG と、当時の画面録画の TSCC・ZMBV など) と LAME 3.100 (MP3) も入れています。**入れていないもの**: libopus (FFmpeg の中の Opus は使える)、zimg (HDR)、dav1d (AV1 の読み込み)、libvpx (VP9 の書き出し)
 - **組むときは `-mstackrealign` を外さないでください。** 32 ビットの Windows は、関数を呼ぶときのスタックが 4 バイト単位ですが、GCC は 16 バイト単位のつもりで SSE の命令を使います。ないと、`ffmpeg.exe` は動くのに、アプリ (Rust) から呼んだとたんに落ちます (確かめた)。ほかの GCC の DLL を足すときも同じです
 - これで、コマンドの構文は本体と同じままです (20 年前の構文の違いを気にしなくて済みます)
 - コンパイラーは [w64devkit](https://github.com/skeeto/w64devkit) の x86 版 (GCC 16、64 MB)。「Windows XP 以降・SSE2」を対象にしていて、XP の上でもそのまま動きます (資料)
@@ -90,7 +94,10 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 ### 6. 音は DirectSound で鳴らす
 
 - 今の `cpal` は WASAPI (Vista から) だけです。`cpal` と同じ呼び方で、中が DirectSound のものに差し替えます
-- DirectSound は Windows 11 でも動くので、手元で作って試せます (未確認。最初の版で確かめる)
+- 16-bit・48 kHz・2ch で、200 ms の輪のバッファに、今鳴っている所の 100 ms 先まで書き続けます。Windows 11 でも動くので、手元で試せます (確かめた)
+- 録音は `DirectSoundCapture` です。排他モードはないので、Windows のミキサーが、頼んだ形式 (96・48・44.1 kHz、24-bit・16-bit) に直して渡します。機器がその形式で録れるときは、そのままのビットです
+- 試験では、環境変数 `LEMONTEAVIDEO_AUDIO_DEVICE` に機器の名前の一部 (仮想の音声ケーブルなら `CABLE`) を入れると、その機器だけを使います
+- 音声編集で鳴らすときは、先に書いておくのを 60 ms に縮めて、遅れを時計で差し引きます (録音と伴奏の位置合わせのため)
 - 排他モードと、`asio` フォルダのプログラムは外します
 
 ### 7. 映像のデコードは CPU から。DXVA は引き継ぎ
@@ -101,12 +108,16 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 
 ### 8. 既定値
 
+決めているのは、`crates/lemonteavideo-core/src/edition.rs` の 1 か所です (書き出しの引数だけは media の `presets.rs`・`proxy.rs`)。
+
 | | 本体 | この版 |
 |---|---|---|
-| 新しいタイムラインの解像度 | 4K | **480** (854x480) |
+| 新しいタイムライン | 4K (16:9)・60 fps | **480 の 4:3 (640x480)**・60 fps |
 | 書き出しの master の映像 | H.265 (NVENC など) | **H.264** (CPU) |
 | プロキシの映像 | H.265 | **H.262 (MPEG-2)**。シークが速いように、キーフレームは 0.5 秒ごと |
-| プロキシの解像度 | 360 | **240** |
+| プロキシの解像度 | 360 | **240** (4:3 の素材は 320x240) |
+| 書き出しの web (AV1・VP9)、変換の「小さくして保存」 | ある | ない (エンコーダーを入れていない)。変換は「どこでも再生」から始まる |
+| 設定などを置くフォルダ | `lemonteavideo` | `lemonteavideo-legacy` の中 (同じ PC で本体と両方動かしても、設定を取り合わない) |
 
 プロジェクトファイルの形式は変えません。この版で作ったものは本体で開け、本体で作ったものもこの版で開けます (使っている機能が外してあれば、その部分は出ません)。
 
@@ -115,18 +126,18 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 | 本体 | この版 | 状態 |
 |---|---|---|
 | Rust 1.100.1 (x86_64-pc-windows-msvc) | rust9x 1.100.1 (i686-rust9x-windows-msvc) | 確かめた |
-| winit + eframe | Win32 API の窓 (`CreateWindowExW`・`WM_*`・IMM32) | 最初の版で作る |
-| wgpu で画面を描く | CPU + GDI → Direct3D 9 | CPU は試作で確かめた |
-| wgpu で合成 | CPU で合成 (本体にあるもの) | コードで確かめた |
+| winit + eframe | Win32 API の窓 (`CreateWindowExW`・`WM_*`・IMM32) | できた |
+| wgpu で画面を描く | CPU + GDI → Direct3D 9 | CPU + GDI ができた。Direct3D 9 は引き継ぎ |
+| wgpu で合成 | CPU で合成 (本体にあるもの) | できた |
 | プレビューの映像 (wgpu の画像) | 画面の中に描く → オーバーレイ・VMR7・VMR9・Direct3D 9 | 引き継ぎ |
 | CUDA・D3D12VA・Vulkan のデコード | CPU → DXVA 1 | 引き継ぎ |
-| NVENC・QSV・AMF | CPU のエンコーダー | |
-| H.265 の書き出し・プロキシ | H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの) | H.264 と MPEG-2 を作れることは確かめた |
-| WASAPI (cpal) | DirectSound | 最初の版で作る |
-| ファイルを選ぶ窓 (rfd。`IFileDialog`) | `GetOpenFileNameW`・`GetSaveFileNameW`・`SHBrowseForFolderW` | 最初の版で作る |
+| NVENC・QSV・AMF | CPU のエンコーダー | できた |
+| H.265 の書き出し・プロキシ | H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの) | できた |
+| WASAPI (cpal) | DirectSound (再生と録音) | できた |
+| ファイルを選ぶ窓 (rfd。`IFileDialog`) | `GetOpenFileNameW`・`GetSaveFileNameW`・`SHBrowseForFolderW` | できた |
 | `SHGetKnownFolderPath` | `SHGetFolderPathW` | 確かめた |
-| `%LOCALAPPDATA%` | `SHGetFolderPathW` の `CSIDL_LOCAL_APPDATA` (2000・XP には、この環境変数がない。未確認) | 最初の版で直す |
-| 使う言語 (sys-locale) | `GetUserDefaultUILanguage` | 最初の版で作る |
+| `%LOCALAPPDATA%` | `SHGetFolderPathW` の `CSIDL_LOCAL_APPDATA` (2000・XP には、この環境変数がない。未確認) | 直した |
+| 使う言語 (sys-locale) | `GetUserDefaultUILanguage` | できた |
 | 乱数 (`ProcessPrng`) | 使うクレートを外す | |
 | DirectWrite のフォントの一覧 | 使わない (同梱の Noto Sans CJK を読む) | |
 | 文字起こし (whisper.cpp。AVX2) | 外す | |
@@ -137,20 +148,23 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 本体のソースは、なるべく変えません。この版だけのものは、`legacy` フォルダの**別のワークスペース**に置きます。本体の `Cargo.toml`・`Cargo.lock` とは別なので、本体の組み立てと試験には影響しません。
 
 ```
-crates/                      本体 (そのまま使う。外す機能は Cargo の feature で)
+crates/                      本体 (そのまま使う。この版の分かれ道は、cfg の印 ltv_legacy と core の edition.rs)
 legacy/
   Cargo.toml                 組むアプリと、差し替えるクレート ([patch.crates-io])
-  .cargo/config.toml         target とリンクの指定
+  .cargo/config.toml         target とリンクの指定、印 ltv_legacy
+  apps/                      アプリごとの Cargo.toml (ソースは crates/ の main.rs をそのまま使い、依存だけを替える)
   compat/                    互換レイヤー: 古い Windows にない関数の代わり
-  frame/                     eframe と同じ呼び方の入り口。下の 3 つを組み合わせる
+  frame/                     eframe と同じ呼び方の入り口。下の 2 つを組み合わせる
   window/                    部品 1: 窓と入力 (Win32 API)
-  paint/                     部品 2: 画面の描画 (CPU + GDI、Direct3D 9)
-  video/                     部品 3: 映像の表示 (画面の中・オーバーレイ・VMR)
+  paint/                     部品 2: 画面の描画 (CPU + GDI)。Direct3D 9 もここに足す
   dialogs/                   ファイルを選ぶ窓 (rfd と同じ呼び方)
   sound/                     DirectSound (cpal と同じ呼び方)
+  locale/                    表示の言語 (sys-locale と同じ呼び方)
+  transcribe/                文字起こしの代わり (いつも「この版では使えません」と答える)
+  mcp/                       本体の MCP の部品を、文字起こしなしで組む (自動保存の持ち主の確かめなどに使う)
   check/                     PC の様子を調べて、テキストに書くプログラム
-  ffmpeg/                    FFmpeg の組み立て (できている)
-scripts/legacy/              インポートテーブルの検査 (できている)
+  ffmpeg/                    FFmpeg の組み立て
+scripts/legacy/              組み立て (build.ps1) と、インポートテーブルの検査
 ```
 
 **窓と入力・画面の描画・映像の表示は、1 つずつ独立したクレートにします。** 本体にも 1 つずつ差し込めるようにするためで、Windows 11 の 64 ビットでも組めて動くようにし、今の本体と並べて測れるようにします (起動の時間・メモリ・待機中の負荷・再生のコマ落ち)。
@@ -161,10 +175,11 @@ scripts/legacy/              インポートテーブルの検査 (できてい�
 | 画面の描画 | 三角形の列 (egui の `ClippedPrimitive`) と窓のハンドル | なし | CPU + GDI / Direct3D 9 / (本体) wgpu |
 | 映像の表示 | 映像の 1 枚と、出す場所 | 下に塗っておく色 (オーバーレイのカラーキー) | 画面の中に描く / オーバーレイ / VMR |
 
-- 3 つをつなぐのは `frame` だけで、部品どうしは互いを知りません
+- **できているのは、窓と入力・画面の描画の 2 つです。** 映像の表示は、まだ部品にしていません。今は映像も、画面の絵の 1 枚 (egui のテクスチャー) として描いていて、分けるものがないためです。オーバーレイ (D2) を作る人が `legacy/video` を始めてください。手を入れる所は 2 つです: 合成のできた絵を受け取る `App::take_preview` (`crates/lemonteavideo-editor/src/main.rs`) と、窓のハンドルを持つ `legacy/frame`
+- つなぐのは `frame` だけで、部品どうしは互いを知りません
 - 分けきれないのは、オーバーレイの 1 か所です。画面の側が、映像の場所を決まった色 (カラーキー) で塗っておく必要があるので、「塗っておく色」だけを映像の表示から受け取ります
 - **優先するのは、Windows 2000・XP で動くことと、手伝いやすいことです。** 分けると複雑になりすぎる所は分けずに、ここに理由を書きます
-- 部品は、ふつうの Rust (`x86_64-pc-windows-msvc`) でも組めるようにします。古い Windows にだけあるもの (オーバーレイなど) と、新しい Windows にだけあるものは、**あるかどうかを調べてから使う**ようにし、なければ使わずに動くようにします
+- 部品は、ふつうの Rust (`x86_64-pc-windows-msvc`) でも組めます。古い Windows にだけあるもの (オーバーレイなど) と、新しい Windows にだけあるものは、**あるかどうかを調べてから使う**ようにし、なければ使わずに動くようにします
 - 本体のための機能 (DirectComposition での表示など) は、ここでは作りません
 
 本体に取り入れるかは、Windows 11 で今の本体と並べて測って決めます (速くならなければ、取り入れません)。いちばん期待しているのは、映像の表示です。測れる形になったら、本体の側で次のものを測ります。測り方は、本体の `--autotest` に合わせます。
@@ -174,55 +189,77 @@ scripts/legacy/              インポートテーブルの検査 (できてい�
 - 何もしないときの、CPU と GPU の使用率
 - 再生のコマ落ちと、遅れ
 
-## 最初の版 (案)
+## 最初の版
 
-**まだ決まっていません。** 作者に確かめてから始めます。
+入れたもの:
 
-入れるもの:
-
-- 動画編集・変換・高速編集と、コマンドライン版
+- 動画編集・変換・高速編集・音声編集・録音と、コマンドライン版
 - 窓と入力 (Win32)、CPU + GDI の描画、画面の中の映像の表示
-- DirectSound での再生、CPU のデコードと合成、H.264 と MPEG-2 の書き出し
-- 既定値の変更 (480・H.264・H.262 の 240)
+- DirectSound での再生と録音、CPU のデコードと合成、H.264 と MPEG-2 の書き出し
+- 既定値の変更 (「[既定値](#8-既定値)」)
 - XP 向けの FFmpeg、PC の様子を調べるプログラム (`legacy-check.exe`)、インポートテーブルの検査
 
-外すもの (コードは残し、組み立てのときに外す):
+外したもの (コードは残し、組み立てのときに外す。画面にも出ない):
 
 - GPU での合成・デコード・書き出し、8K より大きいものの部品
 - 自動文字起こし、AI からの操作 (MCP)、外部プラグイン
-- 音声編集と録音 (WASAPI の録音とプラグインに頼る所が多い。次の段階で)
 - 排他モード、`asio` フォルダのプログラム、ベンチマーク、新しい版のお知らせ、WMV・VC-1 の書き出し (Media Foundation)
+- HTML への書き出し (動画を AV1・VP9、画像を AVIF などにするため)
 
-できたと言える条件:
-
-1. この PC (Windows 11) で、32 ビットの 4 つのアプリが動く。素材の読み込み → マルチカメラの切り替え → 再生 → 書き出しまで通る
-2. インポートテーブルの検査で、全部の exe と DLL が「2000・XP で読み込めるはず」になる
-3. 本体の全部の試験が、今までどおり通る
+外す所の印は、ソースの中の `#[cfg(ltv_legacy)]` と `lemonteavideo_core::edition` の値 (`TRANSCRIBE`・`PLUGINS` など) です。戻すときは、そこから探してください。
 
 ## 組み立て方
 
-(最初の版ができたら、ここに書きます。要るものの見込み)
+Windows 11 の PC で組んで、できたものを古い PC に写します (rust9x のコンパイラーは、古い Windows の上では動きません)。
 
-| 要るもの | 大きさ | 入手元 |
-|---|---|---|
-| Visual Studio 2022 か 2026 の「C++ によるデスクトップ開発」(x86 のライブラリーを含む) | 数 GB | Microsoft |
-| rust9x 1.100.1-v1 (組み立て済み。`deps/legacy/rust9x` に展開するだけ。`rustup` の設定は要らない) | 152 MB (展開すると約 1 GB) | [rust9x/rust](https://github.com/rust9x/rust/releases/tag/rust9x-1.100.1-v1) |
-| LLVM (bindgen の libclang) | | 本体と同じ |
-| XP 向けの FFmpeg | | 自分で組む (w64devkit x86 と NASM)。組み立て済みを配るかは、決めていない |
+先に置いておくもの (rust9x と FFmpeg は、フォルダに展開するだけです。PATH や `rustup` の設定は変えません):
 
-組むのは Windows 11 の PC で、できたものを古い PC に写します (rust9x のコンパイラーは、古い Windows の上では動きません)。
+| 要るもの | 大きさ | 入手元 | 置き場所 |
+|---|---|---|---|
+| Visual Studio 2022 か 2026 の「C++ によるデスクトップ開発」 | 数 GB | Microsoft | インストール |
+| LLVM (bindgen の libclang) | | 本体と同じ ([CONTRIBUTING.md](../CONTRIBUTING.md)) | インストール |
+| Python 3 (`py`) | | python.org | インストール |
+| rust9x 1.100.1-v1 (組み立て済み) | 152 MB (展開すると約 1 GB) | [rust9x/rust](https://github.com/rust9x/rust/releases/tag/rust9x-1.100.1-v1) | `deps\legacy\rust9x` |
+| XP 向けの FFmpeg | 約 60 MB | 下の手順で、1 回だけ組む | `deps\legacy\ffmpeg` |
+
+**1. FFmpeg を組む** (この PC で約 3 分)。要るソースと道具 (w64devkit・NASM など) は、[legacy/ffmpeg/build.sh](../legacy/ffmpeg/build.sh) の初めに書いてあります。Git Bash で:
+
+```sh
+sh legacy/ffmpeg/build.sh
+```
+
+**2. アプリを組む** (初めは約 3 分)。終わりに、できた exe が古い Windows で読み込めるかも調べます:
+
+```powershell
+.\scripts\legacy\build.ps1
+```
+
+**3. 古い PC へ写す一式をまとめる** (`dist\legacy` にできる。インストールは要らず、フォルダごと写して使います):
+
+```powershell
+.\scripts\legacy\build.ps1 -Pack
+```
 
 ## 確かめ方
 
+- **読み込めるか**: 古い Windows は、exe や DLL が使う関数のうち 1 つでも足りないと、始めもしません (「プロシージャ エントリ ポイントが見つかりません」)。`build.ps1` の終わりに、`check_imports.py` がインポートテーブル (使っている関数の表) を読んで、2000・XP・XP x64 のそれぞれで足りないものを出します。分かるのは**読み込めるかどうかだけ**で、動くかどうかは実機で確かめます
+- **実機の一覧と比べる**: `legacy-check.exe` が書いた `legacy-exports.txt` があれば、その PC の本物の関数の一覧と比べられます
+
 ```powershell
-py scripts/legacy/check_imports.py legacy\target\i686-rust9x-windows-msvc\release\lemonteavideo.exe
+py -I scripts\legacy\check_imports.py --exports legacy-exports.txt legacy\target\i686-rust9x-windows-msvc\release\lemonteavideo.exe
 ```
 
-古い Windows は、exe や DLL が使う関数のうち 1 つでも足りないと、始めもしません (「プロシージャ エントリ ポイントが見つかりません」)。この道具は、exe と DLL のインポートテーブル (使っている関数の表) を読んで、2000・XP・XP x64 のそれぞれで足りないものを並べます。
+- **部品の試験**: `.\scripts\legacy\build.ps1 -Test` (互換レイヤー・窓・描画・音・ダイアログ)
+- **64 ビットで組む**: `.\scripts\legacy\build.ps1 -X64`。同じ窓と描画のまま、ふつうの Rust で組みます。Windows 11 で、今の本体と並べて測るためのものです
+- **画面の自己テスト**: 本体と同じ `--autotest` が使えます。マルチカメラのプロジェクトを開いて、再生・切り替え・文字・分割・取り消しをして、画面の絵を撮って終わります
 
-- 分かるのは、**読み込めるかどうかだけ**です。動くかどうかは、実機で確かめます
-- 関数の一覧は `scripts/legacy/api_since.txt`。kernel32・advapi32 は Geoff Chappell 氏の一覧、msvcrt は mingw-w64 の定義、ほかは Windows SDK のヘッダーの版の指定から、「どの版で入ったか」だけを表にしたものです。サービスパックごとの違いは入っていません
-- 実機で「読み込めるはず」と違う結果になったら、そのまま知らせてください。表を直します
+```powershell
+.\lemonteavideo.exe 作品.ltvproj --autotest 画面.png --window 1024x768
+```
+
+- **本体の試験**: 共通のクレート (`crates/`) を直したら、本体の試験も全部通してください ([CONTRIBUTING.md](../CONTRIBUTING.md))
+
+関数の一覧は `scripts/legacy/api_since.txt`。kernel32・advapi32 は Geoff Chappell 氏の一覧、msvcrt は mingw-w64 の定義、ほかは Windows SDK のヘッダーの版の指定から、「どの版で入ったか」だけを表にしたものです。サービスパックごとの違いまでは分からないので、実機で「読み込めるはず」と違う結果になったら、そのまま知らせてください。表を直します。
 
 ## 協力者への引き継ぎ
 
@@ -234,7 +271,7 @@ py scripts/legacy/check_imports.py legacy\target\i686-rust9x-windows-msvc\releas
 
 | 番号 | すること | 試し方 | 報告してほしいこと |
 |---|---|---|---|
-| T1 | **PC の様子を調べる** | `legacy-check.exe` を動かす。同じフォルダに `legacy-check.txt` ができる | そのテキスト。Direct3D 9・オーバーレイ・DirectSound の能力と、使える関数が分かり、下の D・S の設計が決まる |
+| T1 | **PC の様子を調べる** | `legacy-check.exe` を動かす (1 分ほど)。同じフォルダに `legacy-check.txt` と `legacy-exports.txt` ができる | その 2 つのテキスト。オーバーレイ・Direct3D 9・DirectSound の能力、画面に描く速さ、OS が持つ関数の本物の一覧が分かり、下の D・S の設計が決まる。ユーザー名・PC の名前・ファイルの場所は書かない |
 | T2 | コマンドライン版が動くか | `lemonteavideo-cli --version`、`probe 動画`、`export 作品.ltvproj -o 出力.mov --duration 10` | 動いたか、かかった時間、できた動画が再生できるか |
 | T3 | 画面が出るか | `lemonteavideo.exe` を開き、動画編集を選ぶ | 窓が出るか、文字が化けないか、マウス・ホイール・日本語入力・ファイルを選ぶ窓・ドラッグ & ドロップが動くか |
 | T4 | 再生 | 480 の動画を 4 本読み込み、マルチカメラにして、プロキシを作り、10 分再生する | コマ落ちの割合、音と映像のずれ、CPU の使用率 |
@@ -283,7 +320,8 @@ T1 がすべての始まりです。**まず T1 だけでも、とても助か�
 | 番号 | すること | 大きさ | 触る所 |
 |---|---|---|---|
 | S1 | DirectSound の遅れを測って、映像とそろえる | 小 | `legacy/sound`。既定の長さで音が切れないか、音と映像がずれないか |
-| S2 | 録音 (`DirectSoundCapture`) | 中 | 音声編集を入れるときに |
+| S2 | 録音を実機で確かめる | 小 | 録音の窓で、形式ごと (24-bit・16-bit、48・96 kHz) に録れるか、音が抜けないか、伴奏と録音の位置が合うか。直すなら `legacy/sound` の `Capture` と playback の `input_dsound.rs` |
+| S3 | 鍵盤で弾いたときの遅れを減らす | 中 | playback の `speaker_dsound.rs`。今は、先に 60 ms 分を書いている。ドライバーによって、どこまで縮められるか |
 
 ### W. OS の違い
 
@@ -297,7 +335,7 @@ T1 がすべての始まりです。**まず T1 だけでも、とても助か�
 
 ### F. 外したものを戻す
 
-音声編集 (DirectSound の録音・32 ビットのプラグイン)、外部プラグイン、AI からの操作。動画編集が実機で動いてから、相談させてください。
+外部プラグイン (32 ビットの VST3・CLAP など)、AI からの操作、文字起こし。動画編集が実機で動いてから、相談させてください。
 
 ## 拡張カーネル
 
@@ -322,11 +360,11 @@ XP x64 (NT 5.2) で、32 ビットの XP より増える関数のうち、関わ
 
 | 所 | 何が違うか | どうするか |
 |---|---|---|
-| メモリ | 32 ビットのアプリが使えるのは 2 GB (`/LARGEADDRESSAWARE` で、XP x64 と 11 では 4 GB)。本体は、取り消しの記録だけで 1 GB まで使う (`UNDO_BYTES`) | 上限を 32 ビットでは小さくする |
-| exe の版の印 | exe の「サブシステムの版」が 6.0 だと、XP は「有効な Win32 アプリケーションではありません」と断る | 5.0 にする (リンカーは rust-lld。確かめた) |
+| メモリ | 32 ビットのアプリが使えるのは 2 GB (`/LARGEADDRESSAWARE` で、XP x64 と 11 では 4 GB)。本体は、取り消しの記録だけで 1 GB まで使う (`UNDO_BYTES`) | 32 ビットでは 128 MB までにした |
+| exe の版の印 | exe の「サブシステムの版」が 6.0 だと、XP は「有効な Win32 アプリケーションではありません」と断る | 5.0 にした (リンカーは rust-lld。確かめた) |
 | DLL の静的な TLS | Vista より前は、あとから読み込む DLL の中の静的な TLS が動かない | rust9x は使わない設定 (資料)。FFmpeg は、起動のときに読み込む |
 | ファイルの圧縮と展開 | 「プロジェクトをまとめる」の展開の確かめで、Windows 10 からの `tar.exe` を使っている | 試験だけなので、飛ばす |
-| 新しい版のお知らせ | Windows の `curl.exe` を使う (XP にはない) | 外す |
+| 新しい版のお知らせ | Windows の `curl.exe` を使う (XP にはない) | 外した |
 | 終わったらシャットダウン | `shutdown.exe` は、2000 には入っていない (未確認) | `ExitWindowsEx` を使う |
 | 子のプロセスを一緒に終わらせる | ジョブの「閉じたら終わらせる」が、2000 でも使えるか (未確認) | 使えなければ、終わるときに止める |
 | コアの種類・電源の設定 | `GetLogicalProcessorInformationEx`・`SetThreadSelectedCpuSets` などがない | 「分からない」と答える (本体は、分からなければ何もしない作り) |

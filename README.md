@@ -1,5 +1,7 @@
 # LemonTea Video Tool — マルチカメラ編集ソフト
 
+> **このブランチは、Windows 2000・XP 向けの実験的な版 (LemonTea Video Tool for Legacy) です。** ふだん使う Windows 11 用の版は、[main ブランチ](https://github.com/8KVRC/LemonTeaVideoTool) にあります。この版の説明と、手伝ってくださる方への案内は [docs/LEGACY.md](docs/LEGACY.md) へ。下の説明は、本体のものです。
+
 複数のカメラで撮った映像を音声で自動的にそろえ、再生しながら切り替えて編集できる、Windows 用の無料の動画編集ソフトです。
 4K・8K の素材も軽い映像 (プロキシ) で編集し、書き出しは元の素材から行います。
 
