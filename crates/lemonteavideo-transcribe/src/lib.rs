@@ -657,15 +657,27 @@ struct Word {
 }
 
 impl Word {
-    /// 文の終わりか。略語・頭文字・序数の「.」（Dr.・p.m.・J.・3.）は、文の終わりとみない
-    fn ends_sentence(&self) -> bool {
-        const SHORT: [&str; 12] = ["Mr", "Mrs", "Ms", "Dr", "Prof", "St", "Mt", "vs", "Nr", "Sr", "Sra", "Sig"];
+    /// 後ろの引用符・括弧・空白を除いた文と、そのいちばん後ろの語（「p.m.」なら「m」。「.」のほかで終わるなら空）
+    fn bare(&self) -> (&str, &str) {
         let s = self.text.trim_end_matches(|c: char| c.is_whitespace() || "\"”“’»」』)）".contains(c));
-        let Some(w) = s.strip_suffix('.').filter(|w| !w.ends_with('.')) else { return s.ends_with(['.', '!', '?', '。', '！', '？', '…']) };
-        let last = w.rsplit(|c: char| !c.is_alphanumeric() && !"'’".contains(c)).next().unwrap_or("");
+        let last = s.strip_suffix('.').filter(|w| !w.ends_with('.')).and_then(|w| w.rsplit(|c: char| !c.is_alphanumeric() && !"'’".contains(c)).next());
+        (s, last.unwrap_or(""))
+    }
+
+    /// 文の終わりの句読点で終わるか。後ろに必ず名前などの続く略語（Dr. など）は別
+    fn stops(&self) -> bool {
+        const SHORT: [&str; 12] = ["Mr", "Mrs", "Ms", "Dr", "Prof", "St", "Mt", "vs", "Nr", "Sr", "Sra", "Sig"];
+        let (s, last) = self.bare();
+        s.ends_with(['.', '!', '?', '。', '！', '？', '…']) && !SHORT.contains(&last)
+    }
+
+    /// はっきりした文の終わりか。略語・頭文字・序数かもしれない「.」（p.m.・J.・3.）は、文の終わりとみない
+    fn ends_sentence(&self) -> bool {
+        let last = self.bare().1;
         // 大文字と小文字のある字だけ（韓国語の「네.」は、1 字で文）
-        let initial = last.chars().count() < 2 && last != "I" && last.chars().all(|c| c.is_uppercase() || c.is_lowercase());
-        !initial && !last.chars().all(|c| c.is_ascii_digit()) && !SHORT.contains(&last)
+        let initial = last.chars().count() == 1 && last != "I" && last.chars().all(|c| c.is_uppercase() || c.is_lowercase());
+        let number = !last.is_empty() && last.chars().all(|c| c.is_ascii_digit());
+        self.stops() && !initial && !number
     }
 
     /// 小文字で始まるか（文の頭ではない）
@@ -734,8 +746,9 @@ fn places(words: &[Word], gaps: &[(usize, usize)], end: usize) -> Vec<usize> {
     for (i, (a, _)) in gaps.iter().enumerate() {
         let Some(first) = v.iter().position(|p| *p > i) else { break };
         let near = |k: &usize| *k == first || v[*k] == i && at(words[*k].said.0) + PAD + EARLY >= *a;
-        // 文の終わりも同じ区間のもの（1 つ前の区間のものなら、間にはさまれた一言が、そっくり後ろへ移ってしまう）
-        let ends = |k: &usize| v[k - 1] == i && words[k - 1].ends_sentence() && !words[*k].starts_lower();
+        // 文の終わりも同じ区間のもの（1 つ前の区間のものなら、間にはさまれた一言が、そっくり後ろへ移ってしまう）。
+        // 間のすぐ前が句読点で終わっていれば、そこでよい（「So...」「10.」のような短い文を、その前の文の終わりまでさかのぼって動かさない）
+        let ends = |k: &usize| v[k - 1] == i && if *k == first { words[k - 1].stops() } else { words[k - 1].ends_sentence() && !words[*k].starts_lower() };
         if let Some(k) = (1..=first).rev().take_while(near).find(ends) {
             v[k..first].fill(i + 1);
         }
@@ -940,6 +953,19 @@ mod tests {
             let mut tokens: Vec<Token> = before.split('|').enumerate().map(|(i, t)| tok(t.as_bytes(), 40 * i as i64 / n, 40 * (i as i64 + 1) / n)).collect();
             tokens.push(tok(moved.as_bytes(), 45, 75));
             tokens.extend(after_gap.split('|').enumerate().map(|(i, t)| tok(t.as_bytes(), after + 20 + 40 * i as i64, after + 60 + 40 * i as i64)));
+            assert_eq!(en(&tokens, after + 120).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), want);
+        }
+        // 間のすぐ前の短い文は、数字や 1 文字で終わっていても、後ろが小文字で始まっていても、そのまま間の前に
+        for (before, last, after_gap, want) in [
+            (" Yeah|.", " So|...", " the| thing", ["Yeah. So...", "the thing"]),
+            (" How| many|?", " 10|.", " Okay", ["How many? 10.", "Okay"]),
+            (" Okay|.", " Plan| B|.", " Next| one", ["Okay. Plan B.", "Next one"]),
+            (" Ah| oui|.", " Bon|...", " on| y", ["Ah oui. Bon...", "on y"]),
+            (" Oui|.", " «| Bon|.| »", " Je| pense", ["Oui. « Bon. »", "Je pense"]),
+            (" Hello|.", " Dr|.", " Lee| is", ["Hello.", "Dr. Lee is"]),
+        ] {
+            let spread = |t: &str, from: i64, len: i64| t.split('|').enumerate().map(|(i, w)| tok(w.as_bytes(), from + len * i as i64 / t.split('|').count() as i64, from + len * (i as i64 + 1) / t.split('|').count() as i64)).collect::<Vec<_>>();
+            let tokens: Vec<Token> = [spread(before, 0, 40), spread(last, 45, 33), spread(after_gap, after + 20, 80)].into_iter().flatten().collect();
             assert_eq!(en(&tokens, after + 120).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), want);
         }
         // ちょうど区間の境目で終わる・始まる行も、無音の間に出たままにしない
