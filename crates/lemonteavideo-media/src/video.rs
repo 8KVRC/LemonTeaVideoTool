@@ -2218,6 +2218,10 @@ mod tests {
         let cpu = read(&[]).1;
         for k in kinds {
             let opened = VideoDecoder::open_kinds(&p, 640, 360, OutFormat::Rgba, false, &[k]).unwrap().hw_kind();
+            if crate::hw::crashes(ff::ffi::AVCodecID::AV_CODEC_ID_AV1, k, crate::hw::gpu_name(k).as_deref()) {
+                assert_eq!(opened, None, "{} で AV1 を開いた", k.label());
+                continue;
+            }
             assert_eq!(opened, Some(k), "{} で AV1 を開いていない", k.label());
             let (kind, v) = read(&[k]);
             eprintln!("AV1: {} → {}", k.label(), kind.map(|k| k.label()).unwrap_or("CPU"));

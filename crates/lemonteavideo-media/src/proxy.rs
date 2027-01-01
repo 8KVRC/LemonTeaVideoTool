@@ -766,7 +766,9 @@ pub fn build_args(
     let turn = crate::source_fx::lookup(input).and_then(|f| crate::turn::filter(f.turn));
     let tail = turn.map_or_else(|| backend.upload_filter().to_string(), |t| format!("{t},{}", backend.upload_filter()));
     // 素材の映像の処理（インターレース解除・クロップ。`source_fx`）を先に掛けるときは CPU でデコードする
-    let hw_decode = hw_decode && backend.hw_decode() && pre.is_none() && alpha.is_none();
+    // 幅か高さが奇数のものも（GPU は偶数に切り上げて渡し、右と下の端に黒い線が 1 本足される）
+    let even = src_size.0 % 2 == 0 && src_size.1 % 2 == 0;
+    let hw_decode = hw_decode && backend.hw_decode() && pre.is_none() && alpha.is_none() && even;
     if hw_decode {
         a.extend(backend.decode_args());
     }
@@ -2147,6 +2149,11 @@ mod tests {
         let a = build_args(Path::new("in.mov"), Path::new("out.mkv"), &ProxySettings { resolution: ProxyResolution::R720, ..s }, &Backend::Nvenc { gpu: 0, steps: 0 }, false, (1080, 1920), None, &[], &enc(), None, None);
         assert!(!a.contains(&"-hwaccel".to_string()));
         assert!(a.iter().any(|x| x == "scale=w=720:h=1280:flags=lanczos,format=yuv420p"));
+        // 幅か高さが奇数のものも CPU で読む
+        for (size, gpu) in [((1280, 720), true), ((1281, 720), false), ((1280, 721), false)] {
+            let a = build_args(Path::new("in.webm"), Path::new("out.mkv"), &ProxySettings::default(), &Backend::Nvenc { gpu: 0, steps: 0 }, true, size, None, &[], &enc(), None, None);
+            assert_eq!(a.contains(&"-hwaccel".to_string()), gpu, "{size:?}");
+        }
     }
 
     #[test]
