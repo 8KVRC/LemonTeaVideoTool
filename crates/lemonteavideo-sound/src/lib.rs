@@ -30,6 +30,7 @@ pub mod src;
 pub mod stretch;
 pub mod synth;
 pub mod tags;
+pub mod team;
 pub mod listen;
 pub mod tempo;
 

@@ -555,10 +555,15 @@ fn build_cpal<T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static>(dev
     use std::sync::atomic::Ordering::Relaxed;
     let mut buf: Vec<f32> = Vec::new();
     let (h, rate) = (health.clone(), config.sample_rate as f64);
+    let mut first = true;
     device
         .build_output_stream(
             config.clone(),
             move |data: &mut [T], info| {
+                // cpal は、このスレッドの優先度を上げない（通常のままだと、CPU が混んでいるときに取りに来るのが遅れて、音が途切れる）
+                if std::mem::take(&mut first) {
+                    lemonteavideo_media::cpu::pro_audio();
+                }
                 h.beat.fetch_add(1, Relaxed);
                 let t = info.timestamp();
                 h.wait.store((t.playback.saturating_duration_since(t.callback).as_secs_f64().min(1.0) * rate) as u32, Relaxed);
