@@ -2357,7 +2357,7 @@ fn text_image(src: &mut Sources, text: &str, st: &lemonteavideo_core::TextStyle,
 }
 
 /// 覚えておく文字の画像の大きさの合計の上限（バイト。GPU の合成のテクスチャも同じ）
-pub(crate) const TEXT_CACHE_BYTES: usize = 512 << 20;
+pub(crate) const TEXT_CACHE_BYTES: usize = if cfg!(target_pointer_width = "32") { 128 << 20 } else { 512 << 20 };
 
 /// 毎フレーム変わる文字の画像の鍵の頭（使い回さない。`Sources::text_xy`）
 pub(crate) const LIVE_TEXT: &str = "~live\u{0}";

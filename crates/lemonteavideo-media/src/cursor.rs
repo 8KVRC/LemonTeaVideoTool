@@ -121,7 +121,7 @@ const SEEK_THRESHOLD: f64 = 3.0;
 const BACK_JUMP: f64 = 1.5;
 /// まとめてデコードする長さの上限（秒）と、覚えておくフレームの大きさの合計の上限
 const BACK_SPAN: f64 = 1.0;
-const BACK_BYTES: usize = 768 << 20;
+const BACK_BYTES: usize = if cfg!(target_pointer_width = "32") { 192 << 20 } else { 768 << 20 };
 /// 先に作っておくフレームの数の上限
 const AHEAD_FRAMES: usize = 16;
 /// 先に作っておくフレームの大きさの合計の上限（8K の RGBA 16 ビットは 1 枚 265 MB。それでも 1 枚は先に作る）
