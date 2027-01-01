@@ -431,7 +431,7 @@ for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     $way = if ($i % 4 -eq 0 -and -not $noOld) { 'old' } else { 'new' }
     $e = @{ LEMONTEAVIDEO_DECODE_PATH = 'd3d12va'; LEMONTEAVIDEO_BENCH_FILES = (($pair | ForEach-Object { Join-Path $media $_ }) -join ';') }
     if ($way -eq 'old') { $e['LEMONTEAVIDEO_D3D12_READ'] = 'ffmpeg' }
-    $r = Run $decode @((Join-Path $media 'cam1.mov'), '3840', '2160', 'yuv', '300', '2') $e
+    $r = Run $decode @((Join-Path $media 'cam1.mov'), '3840', '2160', 'yuv', '300', '2') $e 180
     $found = [regex]::Matches($r.Out, '\d+: (\d+) frames .*経路 DirectX 12 .*要約 ([0-9a-f]{16}) (\S+)')
     if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) {
         if ($way -eq 'old') { $noOld = $true; Log '   前の読み方では読めないので、今の読み方だけで続けます'; continue }
@@ -445,6 +445,7 @@ for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     $runs[$way]++
     foreach ($m in $found) { $k = "$($m.Groups[3].Value) $($m.Groups[2].Value)"; $seen[$way][$k] = 1 + $seen[$way][$k] }
 }
+if ($fails -gt 0 -and $fails -lt 3 -and $runs.new -eq 0) { Log "   $fails 回とも、DirectX 12 では読めませんでした" }
 if ($fails -gt 0 -and $runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$($runs.new + $fails) 回のうち $fails 回、DirectX 12 で読めずに CPU に切り替わりました" }
 foreach ($way in @('new', 'old')) {
     $name = if ($way -eq 'new') { '今の読み方' } else { '前の読み方 (1.0.0。比べる用)' }

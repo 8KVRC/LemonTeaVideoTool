@@ -8,6 +8,7 @@
 //! - `*.expanded.txt`: そのファイルをその版で開いた中身（`{:#?}`。省略した項目の既定値も入る）
 //! - `catalog.json`: エフェクトの種類・値・選択肢・既定値、キーフレームの名前、文字の値の一覧
 //! - `every_struct.*`・`catalog_more.json`: 上にない構造体・選ぶ値・値の範囲（あとから足した。`freeze_v1_added`）
+//! - `song_film.*`: 作曲プロジェクトのスライサーの映像のグループ（1.1.1 から。`freeze_v1_added`）
 //! - `*.ltvanim`・`*.ltvtrans`・`*.ltvtext`: アニメーション 1 つだけのファイル（1.1.0 から）
 //!
 //! 作曲プロジェクト（`.ltvsong`）の方は、`lemonteavideo-song` の `tests/compat.rs`
@@ -115,10 +116,13 @@ fn lines_kept(old: &str, new: &str) -> Result<(), String> {
 /// この版が知らない項目（要素の `extra`。読まずに持っているだけのもの）。1.0.0 のファイルにあってはいけない
 /// （項目を読まなくなったのに、試験が通ってしまわないように）
 fn unknown_fields(p: &Project) -> Vec<String> {
+    // 型の項目でなく `extra` に持つ決まりのもの: プラグインで読み込んだ素材の記録と、作曲プロジェクトのスライサーの映像（`song_film`。1.1.1 から）
+    const KEPT: [&str; 7] = [io::IMPORTED_FROM, song_film::GROUP, song_film::TRACK, song_film::NOTE, song_film::LOOK, "song_made", "song_silent"];
     let mut out = Vec::new();
     let mut note = |what: String, m: &Map<String, Value>| {
-        if !m.is_empty() {
-            out.push(format!("{what}: {:?}", m.keys().collect::<Vec<_>>()));
+        let keys: Vec<&String> = m.keys().filter(|k| !KEPT.contains(&k.as_str())).collect();
+        if !keys.is_empty() {
+            out.push(format!("{what}: {keys:?}"));
         }
     };
     note("プロジェクト".into(), &p.extra);
@@ -127,9 +131,7 @@ fn unknown_fields(p: &Project) -> Vec<String> {
         note("HTML への書き出しの設定".into(), &h.extra);
     }
     for m in &p.media {
-        // プラグインで読み込んだ素材の記録は、型の項目でなく `extra` に持つ決まり
-        let extra: Map<String, Value> = m.extra.iter().filter(|(k, _)| *k != io::IMPORTED_FROM).map(|(k, v)| (k.clone(), v.clone())).collect();
-        note(format!("素材 {}", m.id), &extra);
+        note(format!("素材 {}", m.id), &m.extra);
     }
     for t in &p.transcripts {
         note(format!("文字起こし {}", t.id), &t.extra);
@@ -873,6 +875,89 @@ fn check_catalog_more(want: &Value) {
     }
 }
 
+/// 作曲プロジェクトのスライサーの映像のグループ（1.1.1 から。`core::song_film`）の見本のもとになる曲。`step` 0 = はじめ、1 = 直した曲。
+/// 凍結した見本と比べるので、変えない
+fn film_command(p: &Project, step: usize) -> Command {
+    let sec = |v: f64| Rational::from_seconds_f64(v, 1000);
+    let clip = |note: i64, media: &str, start: f64, len: f64, flip: bool| {
+        let mut c = Clip::new("x".into(), ClipSource::Media { media_id: media.into(), stream_index: None }, sec(start), sec(note as f64), sec(len));
+        c.transform = Some(Transform { x: 0.0, y: 0.0, scale: 1.5, rotation_deg: 0.0, opacity: 1.0, aspect_x: 1.0, aspect_y: 1.0 });
+        c.extra.insert("slice".into(), json!(["c1", note, 0, 0]));
+        if flip {
+            let mut e = VideoEffect::new(EffectKind::Transform3d, 1);
+            e.set("rot_y", 180.0);
+            c.effects.push(e);
+        }
+        c
+    };
+    let track = |id: &str, muted: bool, clips: Vec<Clip>| {
+        let mut t = Track::new("y".into(), TrackKind::Video, id);
+        t.extra.insert("song_track".into(), json!(id));
+        (t.clips, t.muted) = (clips, muted);
+        t
+    };
+    let tracks = if step == 0 {
+        vec![
+            track("t1", false, vec![clip(1, "m2", 0.0, 0.5, false), clip(2, "m2", 0.5, 0.5, true), clip(3, "m2", 1.0, 0.5, false), clip(4, "m3", 1.5, 0.5, true)]),
+            track("t2", false, vec![clip(6, "m3", 0.0, 1.0, false)]),
+            track("t3", true, vec![clip(8, "m2", 1.0, 1.0, false)]),
+        ]
+    } else {
+        // 2 番が抜いた所 (2〜3 秒) に動き、4 番が消え、5 番と 7 番 (抜いた所) が増え、2 本目のトラックを鳴らさなくした
+        vec![
+            track("t1", false, vec![clip(1, "m2", 0.0, 0.5, false), clip(3, "m2", 1.0, 0.5, false), clip(2, "m2", 2.25, 0.25, true), clip(7, "m3", 2.5, 0.25, false), clip(5, "m2", 3.0, 0.5, false)]),
+            track("t2", true, vec![clip(6, "m3", 0.0, 1.0, false)]),
+            track("t3", true, vec![clip(8, "m2", 1.0, 1.0, false)]),
+        ]
+    };
+    // Windows のほかでは、開いたプロジェクトの中のパスの区切りが `/` になっている
+    let path = |f: &str| if cfg!(windows) { f.to_string() } else { io::from_windows_path(f).unwrap() };
+    let files = [(r"C:\v\a.mp4", "m2"), (r"C:\v\b.mp4", "m3")].map(|(f, m)| (path(f), m.to_string())).into();
+    Command::SetSongFilm { media_id: "m1".into(), timeline_id: p.song_film("m1").map(|s| s.id.clone()), name: "曲 の映像".into(), settings: None, files, tracks }
+}
+
+/// はじめの曲から作って、手を加え、直した曲に合わせたもの
+fn film() -> Project {
+    let mut p = Project::new("スライサーの映像", Default::default());
+    for (id, path) in [("m1", r"C:\v\曲.ltvsong"), ("m2", r"C:\v\a.mp4"), ("m3", r"C:\v\b.mp4")] {
+        p.media.push(serde_json::from_value(json!({ "id": id, "path": path, "info": { "duration": "10" } })).unwrap());
+    }
+    p.next_id = 10;
+    let mut e = Editor::new(p);
+    let c = film_command(&e.project, 0);
+    let id = e.apply(c).unwrap().created[0].clone();
+    let t = &mut e.project.sequence_mut(&id).unwrap().tracks;
+    // 1 番に色のエフェクト、2 番に不透明度、3 番を消す、2 本目のトラックの 6 番を大きく、曲の 2〜3 秒の所を抜いて詰める
+    t[0].clips[0].effects.push(VideoEffect::new(EffectKind::Invert, 7));
+    t[0].clips[1].transform.as_mut().unwrap().opacity = 0.5;
+    t[0].clips.remove(2);
+    let sound = t.iter_mut().find(|t| t.kind == TrackKind::Audio).unwrap();
+    let mut rest = sound.clips[0].clone();
+    sound.clips[0].duration = Rational::integer(2);
+    (rest.id, rest.start, rest.source_in, rest.duration) = ("c_rest".into(), Rational::integer(2), Rational::integer(3), Rational::integer(7));
+    sound.clips.push(rest);
+    t[1].clips[0].transform.as_mut().unwrap().scale = 3.0;
+    let c = film_command(&e.project, 1);
+    e.apply(c).unwrap();
+    e.project
+}
+
+/// 見本のグループを、同じ曲にもう 1 度合わせても、何も変わらない（前に作ったときの控えを、同じ意味で読めている。手を加えた所・消した所も残る）
+#[test]
+fn song_films_mean_the_same() {
+    let list: Vec<PathBuf> = fixtures().into_iter().filter(|p| p.ends_with("song_film.ltvproj")).collect();
+    let saved = list.iter().map(|p| std::fs::read_to_string(p).unwrap());
+    for text in saved.chain([io::to_string(&film())]) {
+        let (p, _) = io::load_from_str(&text).unwrap();
+        let g = p.song_film("m1").unwrap();
+        assert!(["made", "gone", "hidden", "stash", "files"].iter().all(|k| g.extra["song_film"].get(k).is_some()), "{}", g.extra["song_film"]);
+        let mut e = Editor::new(p.clone());
+        let c = film_command(&p, 1);
+        e.apply(c).unwrap();
+        assert!(e.project.sequences == p.sequences, "合わせ直すと変わる");
+    }
+}
+
 /// 足した控え（`every_struct.*`・`catalog_more.json`）を作る。ふだんは飛ばす。あるファイルは `LTV_FREEZE_V1_FORCE=1` のときだけ上書きする
 #[test]
 #[ignore]
@@ -888,6 +973,9 @@ fn freeze_v1_added() {
     write("every_struct.ltvproj", &text);
     write("every_struct.expanded.txt", &expanded(&q));
     write("catalog_more.json", &(serde_json::to_string_pretty(&catalog_more()).unwrap() + "\n"));
+    let (film, _) = io::load_from_str(&io::to_string(&film())).unwrap();
+    write("song_film.ltvproj", &io::to_string(&film));
+    write("song_film.expanded.txt", &expanded(&film));
     for (name, text) in animation_files(&q) {
         write(&format!("{}.expanded.txt", name.split('.').next().unwrap()), &format!("{:#?}\n", file::from_file(&text).unwrap()));
         write(&name, &text);

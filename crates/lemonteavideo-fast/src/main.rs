@@ -2460,11 +2460,18 @@ impl eframe::App for App {
             // 見回す表示は絵の一部を広げて見るので、その分だけ大きく読む (縦は横に合わせる)。再生は 60 fps で流せる大きさまで
             let need = whole.map_or((self.look.need_width(vr, avail.size() * ppp) / 512.0).ceil() * 512.0, |w| w.0.0 as f32);
             let part = look || whole.is_some();
-            view_px = Some(if part { (need.min(still::PLAY_W), f32::INFINITY) } else { (avail.width() * ppp, avail.height() * ppp) });
+            view_px = Some(if whole.is_some() {
+                // 長い辺が、再生で流せる大きさまで (小さい動画は、`want_size` が動画の大きさで抑える)
+                (still::PLAY_W, still::PLAY_W)
+            } else if look {
+                (need.min(still::PLAY_W), f32::INFINITY)
+            } else {
+                (avail.width() * ppp, avail.height() * ppp)
+            });
             let fine = d.main.get(d.cur).filter(|_| part && !d.playing && !d.showing_proxy()).and_then(|s| {
                 let (w, h) = s.src_size?;
                 let w = w.min(need as u32).min(ui.input(|i| i.max_texture_side) as u32);
-                (w as f32 > still::PLAY_W).then(|| still::Key { path: s.path.clone(), t: d.paused_pos - d.offsets[d.cur], size: (w, h) })
+                (if look { w } else { w.max(h) } as f32 > still::PLAY_W).then(|| still::Key { path: s.path.clone(), t: d.paused_pos - d.offsets[d.cur], size: (w, h) })
             });
             let fine = self.still.get(ui.ctx(), fine);
             // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
@@ -2502,7 +2509,7 @@ impl eframe::App for App {
                 if let (Some(v), Some((size, by))) = (video, whole) {
                     // 大きな動画は、再生中だけ粗く読む (`still`)
                     let rough = !d.texture_proxy && (w as u32) < size.0;
-                    lemonteavideo_ui::dots::badge(ui, seen, v, by, if rough { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" });
+                    lemonteavideo_ui::dots::badge(ui, seen, v, by, vr.is_vr(), if rough { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" });
                 }
             } else if d.main[d.cur].src_size.is_none() {
                 ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, tr!("映像のないファイルです"), egui::FontId::proportional(16.0), egui::Color32::GRAY);

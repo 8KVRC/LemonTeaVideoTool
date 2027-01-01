@@ -69,6 +69,7 @@ mod probe {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
     use windows::Win32::System::Performance::*;
     use windows::Win32::UI::HiDpi::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -175,6 +176,19 @@ mod probe {
         let (f, t0) = (freq(), qpc());
         let sent = std::sync::Mutex::new(Vec::<(i64, i32)>::new());
         let seen = std::thread::scope(|s| {
+            // 小さな窓は、GPU が重ねて出す (オーバーレイ) ことがある。すると画面の写しでは、窓の絵だけが縮んで見えて、測れない
+            // (RTX 5090 と UHD 630 で。横に 0.6 倍)。GDI で画面を読んでいる間は重ねないので、ときどき 1 画素だけ読む
+            s.spawn(|| {
+                while (qpc() - t0) as f64 / f < SECS {
+                    // SAFETY: 画面の 1 画素を読んで、すぐ返すだけ
+                    unsafe {
+                        let d = GetDC(None);
+                        let _ = GetPixel(d, 0, 0);
+                        ReleaseDC(None, d);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
             s.spawn(|| {
                 // 1 秒に 500 画素
                 let mut next = qpc();

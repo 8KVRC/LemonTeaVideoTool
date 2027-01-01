@@ -1,0 +1,390 @@
+{
+ "format": "lemonteavideo.song",
+ "schema_version": 1,
+ "app_version": "1.1.1",
+ "min_app_version": "1.1.1",
+ "name": "全部の種類",
+ "next_id": 50,
+ "settings": {
+  "sample_rate": 96000,
+  "audio_processing": "float64",
+  "end": 245760,
+  "tail": 3.5,
+  "tuning": 442.0,
+  "screen": "split"
+ },
+ "tempo": [
+  {"at":0,"bpm":120.0,"ramp":true},
+  {"at":30720,"bpm":140.5}
+ ],
+ "meter": [
+  {"bar":0,"num":4,"den":4},
+  {"bar":4,"num":6,"den":8}
+ ],
+ "keys": [
+  {"at":0,"tonic":9,"scale":"harmonic_minor"},
+  {"at":30720,"tonic":3,"scale":"major"}
+ ],
+ "chords": [
+  {"at":0,"len":15360,"chord":"Am7/G"},
+  {"at":15360,"len":7680,"chord":"F#m7b5"}
+ ],
+ "sections": [
+  {"at":0,"kind":"intro"},
+  {"at":15360,"kind":"chorus","name":"ラストサビ"}
+ ],
+ "markers": [
+  {"at":7680,"name":"ここ"}
+ ],
+ "media": [
+  {
+   "id": "m1",
+   "path": "D:\\rec\\歌.wav",
+   "relative_path": "歌.wav",
+   "home_path": "E:\\歌.wav",
+   "fingerprint": {"size":1234,"sample_hash":"abcd"},
+   "secs": 30.5,
+   "rate": 48000,
+   "channels": 2,
+   "codec": "pcm_s24le",
+   "video": {"width":1920,"height":1080,"rate":"60000/1001"}
+  }
+ ],
+ "ara": [
+  {"archive":"com.example.archive.1","source":"m1:1","name":"s1","stamp":"0123","data":"eJwDAAAAAAE="}
+ ],
+ "tracks": [
+  {
+   "id": "t1",
+   "name": "ピアノ",
+   "kind": "notes",
+   "color": "#112233",
+   "source": {"type":"gm","program":4,"bank":8,"drums":true},
+   "clips": [
+    {
+     "id": "c1",
+     "at": 15360,
+     "name": "A メロ",
+     "color": "#ff8800",
+     "mute": true,
+     "notes": {
+      "len": 61440,
+      "cycle": 15360,
+      "list": [
+       [1,0,1920,60,100],
+       [
+        2,
+        1920,
+        1920,
+        64,
+        80,
+        {"lyric":"ら","mute":true,"cents":12.5}
+       ]
+      ],
+      "controls": {
+       "bend": [[0,-1.5]],
+       "cc1": [[0,0.0],[1920,64.0,"hold"],[3840,127.0,0.5]],
+       "pressure": [[0,10.0]]
+      },
+      "top": 90
+     },
+     "made": {"style":"pop","part":"chords","seed":7,"edited":true}
+    }
+   ],
+   "channel": {},
+   "part": "chords"
+  },
+  {
+   "id": "t2",
+   "name": "ギター",
+   "kind": "notes",
+   "source": {
+    "type": "file",
+    "path": "D:\\rec\\guitar.sf2",
+    "relative_path": "guitar.sf2",
+    "home_path": "E:\\guitar.sf2",
+    "bank": 1,
+    "program": 27,
+    "name": "クリーン",
+    "drums": true,
+    "values": {"attack":0.5}
+   },
+   "channel": {}
+  },
+  {
+   "id": "t3",
+   "name": "シンセ",
+   "kind": "notes",
+   "source": {
+    "type": "synth",
+    "preset": "bell",
+    "values": {"cutoff":4000.0}
+   },
+   "channel": {}
+  },
+  {
+   "id": "t4",
+   "name": "音源",
+   "kind": "notes",
+   "source": {
+    "type": "plugin",
+    "plugin": {
+     "id": "vst3:inst",
+     "name": "プラグイン",
+     "enabled": false,
+     "params": {"12":0.25},
+     "text": {"path":"D:\\rec\\ir.wav"},
+     "keyframes": {
+      "12": [
+       {"time":"1","value":0.0,"interp":"bezier","handles":[0.25,0.1,0.75,0.9]}
+      ]
+     },
+     "state": "AAEC",
+     "channel_mode": "pairs"
+    }
+   },
+   "channel": {}
+  },
+  {
+   "id": "t8",
+   "name": "スライサー",
+   "kind": "notes",
+   "source": {
+    "type": "slicer",
+    "slicer": {
+     "slices": [
+      {"id":1,"media":"m1","from":1.25,"secs":0.5,"keys":[36,36],"gain_db":-3.0,"name":"あ","reverse":true},
+      {"id":2,"media":"m1","from":2.0,"secs":0.75,"keys":[48,72],"root":57.25}
+     ],
+     "stretch": "tape",
+     "flat": true,
+     "long": "hold",
+     "whole": true,
+     "film": {"on":false,"flip":true,"after":"clear"}
+    }
+   },
+   "channel": {}
+  },
+  {
+   "id": "t5",
+   "name": "歌",
+   "kind": "audio",
+   "clips": [
+    {
+     "id": "c2",
+     "at": 0,
+     "audio": {
+      "media": "m1",
+      "stream": 1,
+      "from": 0.5,
+      "secs": 2.0,
+      "gain_db": -3.0,
+      "fade_in": 0.1,
+      "fade_out": 0.2,
+      "pad": [0.25,0.5],
+      "speed": 1.25,
+      "bpm": 128.0,
+      "pitch": -2.0,
+      "stretch": "voice",
+      "reverse": true,
+      "voice": {
+       "notes": [
+        {
+         "id": 1,
+         "from": 0.75,
+         "to": 1.25,
+         "found": 60.12,
+         "pitch": 62.0,
+         "shift": 0.05,
+         "scale": 1.2,
+         "drift": 0.5,
+         "vibrato": 0.25,
+         "formant": -1.0,
+         "gain_db": 2.0,
+         "mute": true
+        },
+        {"id":2,"from":1.25,"to":1.75,"found":64.5,"pitch":64.5}
+       ]
+      },
+      "ara": {"archive":"com.example.archive.1","source":"m1:1","name":"c9","data":"eJwDAAAAAAE="},
+      "takes": [
+       {
+        "media": "m1",
+        "stream": 1,
+        "base": 0.5,
+        "speed": 1.25,
+        "gain_db": 1.0,
+        "pitch": 1.0,
+        "voice": {
+         "notes": [
+          {
+           "id": 1,
+           "from": 0.75,
+           "to": 1.25,
+           "found": 60.12,
+           "pitch": 62.0,
+           "shift": 0.05,
+           "scale": 1.2,
+           "drift": 0.5,
+           "vibrato": 0.25,
+           "formant": -1.0,
+           "gain_db": 2.0,
+           "mute": true
+          },
+          {"id":2,"from":1.25,"to":1.75,"found":64.5,"pitch":64.5}
+         ]
+        },
+        "ara": {"archive":"com.example.archive.1","source":"m1:1","name":"c9","data":"eJwDAAAAAAE="}
+       },
+       {
+        "media": "m1",
+        "stream": 1,
+        "base": 0.5,
+        "speed": 1.25,
+        "gain_db": -3.0,
+        "pitch": -2.0,
+        "voice": {
+         "notes": [
+          {
+           "id": 1,
+           "from": 0.75,
+           "to": 1.25,
+           "found": 60.12,
+           "pitch": 62.0,
+           "shift": 0.05,
+           "scale": 1.2,
+           "drift": 0.5,
+           "vibrato": 0.25,
+           "formant": -1.0,
+           "gain_db": 2.0,
+           "mute": true
+          },
+          {"id":2,"from":1.25,"to":1.75,"found":64.5,"pitch":64.5}
+         ]
+        },
+        "ara": {"archive":"com.example.archive.1","source":"m1:1","name":"c9","data":"eJwDAAAAAAE="}
+       }
+      ],
+      "take": 1
+     }
+    }
+   ],
+   "channel": {
+    "gain_db": -6.0,
+    "pan": -30.0,
+    "width": 0.5,
+    "mute": true,
+    "solo": true,
+    "invert": true,
+    "inserts": [
+     {
+      "id": 1,
+      "plugin": {
+       "id": "vst3:pitch",
+       "name": "プラグイン",
+       "enabled": false,
+       "params": {"12":0.25},
+       "text": {"path":"D:\\rec\\ir.wav"},
+       "keyframes": {
+        "12": [
+         {"time":"1","value":0.0,"interp":"bezier","handles":[0.25,0.1,0.75,0.9]}
+        ]
+       },
+       "state": "AAEC",
+       "channel_mode": "pairs"
+      },
+      "ara": true
+     },
+     {
+      "id": 3,
+      "on": false,
+      "kind": "eq",
+      "values": {"high_db":-2.5,"low_db":3.0}
+     }
+    ],
+    "sends": [
+     {"to":"t7","gain_db":-12.0,"pre":true,"on":false}
+    ],
+    "output": "t6",
+    "cue": true
+   },
+   "lanes": [
+    {
+     "param": "gain",
+     "on": false,
+     "points": [[0,-60.0],[3840,0.0,"hold"],[7680,-6.0,-0.5]]
+    },
+    {
+     "param": "send:0",
+     "points": [[0,-12.0]]
+    },
+    {
+     "param": "fx:3:low_db",
+     "points": [[0,1.0]]
+    }
+   ],
+   "fixed": true,
+   "mic": {"id":"{0.0.1.00000000}.{abc}","name":"マイク","only":1}
+  },
+  {
+   "id": "t6",
+   "name": "歌のバス",
+   "kind": "bus",
+   "channel": {"gain_db":1.5}
+  },
+  {
+   "id": "t7",
+   "name": "リバーブ",
+   "kind": "bus",
+   "channel": {
+    "inserts": [
+     {
+      "id": 1,
+      "kind": "reverb",
+      "values": {"mix":100.0}
+     }
+    ]
+   }
+  }
+ ],
+ "master": {
+  "gain_db": -1.0,
+  "inserts": [
+   {
+    "id": 1,
+    "kind": "limiter",
+    "values": {"ceiling":-1.0}
+   }
+  ]
+ },
+ "master_lanes": [
+  {
+   "param": "gain",
+   "points": [[0,0.0],[3840,-60.0]]
+  }
+ ],
+ "cue": {
+  "gain_db": -3.0,
+  "click": {"on":true,"gain_db":-9.0,"accent":false,"count_in":2,"divide":3}
+ },
+ "tags": {
+  "album": "アルバム",
+  "album_artist": "アルバムアーティスト",
+  "artist": "アーティスト",
+  "comment": "コメント",
+  "composer": "作曲",
+  "date": "2026",
+  "genre": "Pop",
+  "lyricist": "作詞",
+  "title": "曲名",
+  "track": "1"
+ },
+ "cover": {
+  "path": "D:\\rec\\cover.png",
+  "relative_path": "cover.png",
+  "home_path": "E:\\cover.png"
+ },
+ "view": {
+  "open": "c1"
+ }
+}

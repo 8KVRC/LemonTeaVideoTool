@@ -1,7 +1,7 @@
 //! エンジン: 曲から、音をブロックごとに作る。
 //!
 //! - **つなぎ方**: トラック（音源・音声）→ インサート → 音量・左右 → 出力先（バスかマスター）と、センド。前の段が全部できてから次の段を計算し、
-//!   同じ段のものは同時に計算する
+//!   同じ段のものは同時に計算する（聞くときは `Team`、書き出しなどでは rayon）
 //! - **遅れの補正**: 音源とエフェクトの遅れを足していき、音が集まる所で、早く届いた方を遅らせてそろえる。全体の遅れは `latency`
 //! - **自分だけの音**（`Out::cue`）: `cue` のトラックとメトロノーム。マスターには入らない
 //! - 曲の差し替え（`set_song`）は、鳴らしながらできる。音源・エフェクトの実体は、同じものならそのまま使う
@@ -12,6 +12,7 @@ use crate::event::{Event, HAND, Instrument, Kind};
 use crate::ftz::Flush;
 use crate::fx::{Ctx, Effect, Param, Smooth, db, pole};
 use crate::pcm::Pcm;
+use crate::team::Team;
 use crate::{ara, plug, synth};
 use lemonteavideo_song::edit::MIN_DB;
 use lemonteavideo_song::model::{Channel, Fx, Insert, Lane, Processing, Shape, Source, Track, TrackKind, gain_at, value_at};
@@ -748,6 +749,9 @@ pub struct Core<S> {
     nodes: Vec<Node<S>>,
     taps: Vec<Tap<S>>,
     levels: Vec<(usize, usize)>,
+    /// 段ごとの重さ（`Team::zip`）と、同時に計算するスレッドの組（なければ rayon）
+    costs: Vec<f64>,
+    team: Option<Arc<Team>>,
     master: Strip<S>,
     master_edges: Vec<Edge<S>>,
     cue_edges: Vec<Edge<S>>,
@@ -776,6 +780,8 @@ impl<S: Float> Core<S> {
             nodes: Vec::new(),
             taps: Vec::new(),
             levels: Vec::new(),
+            costs: Vec::new(),
+            team: None,
             master: Strip::new("master"),
             master_edges: Vec::new(),
             cue_edges: Vec::new(),
@@ -943,6 +949,7 @@ impl<S: Float> Core<S> {
             }
             nodes.push(n);
         }
+        self.costs.resize(self.levels.len(), f64::INFINITY);
         self.master.set(&song.master, &song.master_lanes, &[], !song.master.mute, parts, self.rate);
         self.connect(song, nodes);
         self.meters = self.nodes.iter().map(|n| (n.track.id.clone(), n.strip.meter.clone())).chain([("master".to_string(), self.master.meter.clone())]).collect();
@@ -1152,13 +1159,14 @@ impl<S: Float> Core<S> {
         let map = self.map.clone();
         let tick = map.tick(self.pos as f64 / self.rate);
         let ctx = Ctx { rate: self.rate, pos: self.pos, bpm: map.bpm(tick), playing: self.playing, map: &map, cycle: self.cycle };
-        for &(a, b) in &self.levels {
+        for (&(a, b), cost) in self.levels.iter().zip(&mut self.costs) {
             let (done, rest) = self.taps.split_at_mut(a);
             let (level, taps) = (&mut self.nodes[a..b], &mut rest[..b - a]);
-            if level.len() > 1 {
-                level.par_iter_mut().zip(taps).for_each(|(x, t)| x.run(done, t, n, &ctx, &map));
-            } else {
-                level.iter_mut().zip(taps).for_each(|(x, t)| x.run(done, t, n, &ctx, &map));
+            let run = |x: &mut Node<S>, t: &mut Tap<S>| x.run(done, t, n, &ctx, &map);
+            match &self.team {
+                _ if level.len() < 2 => level.iter_mut().zip(taps).for_each(|(x, t)| run(x, t)),
+                Some(team) => team.zip(cost, n as f64 / self.rate, level, taps, run),
+                None => level.par_iter_mut().zip(taps).for_each(|(x, t)| run(x, t)),
             }
         }
         let _flush = Flush::new();
@@ -1213,6 +1221,11 @@ impl Engine {
 
     pub fn set_song<P: Parts<f32> + Parts<f64>>(&mut self, song: &Arc<Song>, parts: &P) {
         each!(self, e => e.set_song(song, parts))
+    }
+
+    /// 聞くときの、同時に計算するスレッドの組
+    pub fn set_team(&mut self, team: Arc<Team>) {
+        each!(self, e => e.team = Some(team))
     }
 
     /// 別の曲を開く前に: 前の曲のトラックの音源・残った音・手で動かした値を、全部捨てる（すぐあとに `set_song` をする）
@@ -1576,6 +1589,26 @@ pub(crate) mod tests {
         assert_eq!(edge, [24000 + 1050, 48000 + 1050], "どの音も同時に始まって終わる");
         assert!((at(&v[0], 0.7) - (0.10 + 0.05 + 0.20 + 0.40)).abs() < 1e-6, "{}", at(&v[0], 0.7));
         assert_eq!(x.lags().iter().map(|l| (l.source, l.total)).collect::<Vec<_>>(), [(0, 123), (700, 700), (0, 0), (0, 1000), (0, 123), (0, 1050)]);
+    }
+
+    /// スレッドの組で作っても、1 サンプルも変わらない
+    #[test]
+    fn a_team_makes_the_same_sound() {
+        let (e, _) = song((0..9).map(|i| track(&i.to_string(), &[(0.0, 0.3, 48 + i * 3), (0.25, 0.5, 52 + i * 3), (0.9, 0.2, 60)])).collect());
+        for p in [Processing::Float32, Processing::Float64] {
+            let make = |team: Option<Team>| {
+                let mut x = Engine::new(RATE, p);
+                x.set_song(e.song(), &Test);
+                if let Some(t) = team {
+                    x.set_team(Arc::new(t));
+                }
+                x.play(true);
+                play(&mut x, 1.5)
+            };
+            let plain = make(None);
+            assert!(plain[0].iter().any(|v| v.abs() > 0.01));
+            assert!(plain == make(Some(Team::eager(3))) && plain == make(Some(Team::new(3, || ()))) && plain == make(Some(Team::new(0, || ()))));
+        }
     }
 
     /// 遅れのある音源やエフェクトが前後にあっても、エフェクトの値とセンドの量は、鳴っている音の時刻で動く

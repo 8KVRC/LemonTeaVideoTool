@@ -747,7 +747,7 @@ fn stopped(key: &str, weight: u32) {
 
 /// 頼まれた分の音を作って渡し、知らせを受け取る。相手が終わるまで続ける
 fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, String>>) {
-    pro_audio();
+    crate::cpu::pro_audio();
     let mut from = BufReader::new(from);
     let (mut line, mut sound, mut bytes) = (String::new(), Vec::<f32>::new(), Vec::<u8>::new());
     let (mut facts, mut now, mut why, mut started, mut calm) = (Facts::default(), Opened::default(), None, false, false);
@@ -835,16 +835,6 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
         }
         next += Duration::from_secs_f64(block as f64 / now.rate as f64);
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
-    }
-}
-
-/// このスレッドを、音のために優先してもらう
-fn pro_audio() {
-    #[cfg(windows)]
-    {
-        let mut task = 0;
-        // SAFETY: task は書き込める
-        unsafe { windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows_sys::core::w!("Pro Audio"), &mut task) };
     }
 }
 

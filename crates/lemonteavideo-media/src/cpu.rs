@@ -335,6 +335,25 @@ pub enum Priority {
     Low,
     Normal,
     High,
+    /// 遅れると音が途切れるもの。待ちが終わったスレッドを Windows が一時的に上げる分（通常 + 数段）よりも上
+    Audio,
+}
+
+/// このプロセスが使ってよい論理プロセッサの数（タスク マネージャーの「関係の設定」などで絞られていれば、その数）
+pub fn allowed_count() -> usize {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut mine, mut system) = (0, 0);
+        // SAFETY: 今のプロセスのマスクを、上の 2 つに読むだけ
+        let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mine, &mut system) } != 0;
+        // 論理プロセッサが 64 個を超える PC のマスクは、全部を表さない
+        if ok && mine != 0 && all <= usize::BITS as usize {
+            return all.min(mine.count_ones() as usize);
+        }
+    }
+    all
 }
 
 /// 今のスレッドの ID（`set_priority` に渡す）
@@ -375,14 +394,19 @@ pub fn set_priority(tid: u32, p: Priority) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL, THREAD_SET_LIMITED_INFORMATION};
         let v = match p {
             Priority::Low => THREAD_PRIORITY_BELOW_NORMAL,
             Priority::Normal => THREAD_PRIORITY_NORMAL,
             Priority::High => THREAD_PRIORITY_ABOVE_NORMAL,
+            Priority::Audio => THREAD_PRIORITY_TIME_CRITICAL,
         };
-        // SAFETY: 開いたハンドルを使って閉じるだけ
+        // SAFETY: 今のスレッドか、開いたハンドルを使って閉じるだけ
         unsafe {
+            if tid == this_thread() {
+                SetThreadPriority(GetCurrentThread(), v);
+                return;
+            }
             let h = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid);
             if !h.is_null() {
                 SetThreadPriority(h, v);
@@ -392,6 +416,20 @@ pub fn set_priority(tid: u32, p: Priority) {
     }
     #[cfg(not(windows))]
     let _ = (tid, p);
+}
+
+/// 今のスレッドを、音を機器に渡すものとして、いちばん優先する（Windows の MMCSS の「Pro Audio」。使えなければ `Priority::Audio`。
+/// ほかの OS では何もしない）
+pub fn pro_audio() {
+    #[cfg(windows)]
+    {
+        let mut task = 0;
+        // SAFETY: 今のスレッドを MMCSS に登録するだけ。登録は、スレッドが終わるときに消える
+        let on = unsafe { windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows_sys::core::w!("Pro Audio"), &mut task) };
+        if on.is_null() {
+            set_priority(this_thread(), Priority::Audio);
+        }
+    }
 }
 
 /// FFmpeg のフィルタのグラフ 1 つが使うスレッドの数（`AVFilterGraph::nb_threads`。0 = FFmpeg の自動 = 論理数 + 1）。
