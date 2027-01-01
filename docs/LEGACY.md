@@ -20,8 +20,8 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 | 確かめたこと (この PC で、32 ビット版と 64 ビット版の両方) | 結果 |
 |---|---|
 | 動画編集 (`lemonteavideo.exe`) | 4 台のマルチカメラのプロジェクトを開き、再生しながらアングルを切り替え、文字を足し、分割と取り消しができた。音は DirectSound で鳴る |
-| 書き出しとプロキシ (`lemonteavideo-cli.exe`) | H.264 の 480 の MOV、VP9 と AV1 の WebM、HTML のフォルダ、MPEG-2 の 240 のプロキシができた。AV1 の動画も読めた |
-| 変換 (`lemonteavideo-convert.exe`) | MPG を、H.264・VP9・AV1・WMV 9・VC-1 の動画と、Opus・Vorbis・AAC・MP3・MP2・FLAC の音声にできた |
+| 書き出しとプロキシ (`lemonteavideo-cli.exe`) | H.264 の 480 の MOV、VP9 と AV1 の WebM、HTML のフォルダ、MPEG-2 の 240 のプロキシができた。AV1 と H.265 (10-bit も) の動画も読めた |
+| 変換 (`lemonteavideo-convert.exe`) | MPG を、H.264・H.265・VP9・AV1・WMV 9・VC-1 の動画と、Opus・Vorbis・AAC・MP3・MP2・FLAC の音声にできた |
 | 高速編集 (`lemonteavideo-fast.exe`) | 区間を選んで、無劣化で切り出せた |
 | 音声編集 (`lemonteavideo-daw.exe`) | 曲を開いて鳴らせた。ミキサー・ピアノロール・スライサー・楽譜などの画面も出る。GM の音色は、Windows に昔から入っている `gm.dls` を使う |
 | 録音 (同じ exe の `--record`) | 仮想の音声ケーブルを通して、24-bit・48 kHz の WAV に録れた。伴奏との位置は、いつも 70〜90 ms ずれる (Windows 11 の DirectSound の遅れ。音声編集の「遅れ」の測定で直せる) |
@@ -88,12 +88,13 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 - n9.1 を見ると、新しい Windows の関数を使うのは、スレッド・乱数・ネットワークと、GPU の部分だけでした。スレッドは GCC の winpthreads に替え、乱数とネットワークと GPU を外せば足ります。`configure` が Windows の版を Windows 7 に固定している所 (3 か所) を、2000 に下げます。実際に組んで、全部の DLL が 2000 で読み込める形になることを確かめました (組み立て方は `legacy/ffmpeg/build.sh`)
 - 直すのはほかに、`ffmpeg.exe` が起動のときに呼ぶ `SetDllDirectory` (2000 にない) と、Vista からの指定 `WC_ERR_INVALID_CHARS` (XP では、渡すと文字の変換に失敗する)
 - MPEG-2 の読み込みだけは、32 ビット用の速い計算の丸めで、本体の絵とごくわずかに違います (平均 100 dB。見て分からない大きさ。`-idct simple` なら同じ)
-- 一緒に組むもの: zlib 1.4 (PNG と、当時の画面録画の TSCC・ZMBV など)・LAME 3.100 (MP3)・libopus 1.6.1 (Opus)・libvorbis 1.3.7 (Vorbis)・libvpx 1.17.0 (VP9 の書き出し)・libaom 3.15.3 (AV1 の書き出し)・dav1d 1.6.0 (AV1 の読み込み)。どれもスレッドは winpthreads を使うように組みます (Windows 用のものは、Vista からの関数を使うため)
-- **入れていないもの**: zimg (HDR)、H.265 のエンコーダー、SVT-AV1 (64 ビットだけ)、libwebp・libjxl (HTML の画像の WebP・JPEG XL。AVIF は使える)
+- 一緒に組むもの: zlib 1.4 (PNG と、当時の画面録画の TSCC・ZMBV など)・LAME 3.100 (MP3)・libopus 1.6.1 (Opus)・libvorbis 1.3.7 (Vorbis)・libvpx 1.17.0 (VP9 の書き出し)・libaom 3.15.3 (AV1 の書き出し)・dav1d 1.6.0 (AV1 の読み込み)・Kvazaar 2.3.2 (H.265 の書き出し)。どれもスレッドは winpthreads を使うように組みます (Windows 用のものは、Vista からの関数を使うため)
+- **入れていないもの**: zimg (HDR)、H.266 のエンコーダー、SVT-AV1 (64 ビットだけ)、libwebp・libjxl (HTML の画像の WebP・JPEG XL。AVIF は使える)
 - **32 ビットで組むときは `-mstackrealign` を外さないでください。** 32 ビットの Windows は、関数を呼ぶときのスタックが 4 バイト単位ですが、GCC は 16 バイト単位のつもりで SSE の命令を使います。ないと、`ffmpeg.exe` は動くのに、アプリ (Rust) から呼んだとたんに落ちます (確かめた)。ほかの GCC の DLL を足すときも同じです
+- **H.265 (Kvazaar) は、幅と高さが 8 の倍数の動画だけ**を受け取ります。854x480 などでは、いちばん近い 856x480 にするフィルターを、標準の引数に付けます (変換も、自動で合わせます)
 - これで、コマンドの構文は本体と同じままです (20 年前の構文の違いを気にしなくて済みます)
 - コンパイラーは [w64devkit](https://github.com/skeeto/w64devkit) の x86 版 (GCC 16、64 MB)。「Windows XP 以降・SSE2」を対象にしていて、XP の上でもそのまま動きます (資料)
-- 64 ビット版は、同じ手順 (`build.sh x64`) で、w64devkit の x64 版 (68 MB) で組みます。64 ビットだけで直したのは 1 か所で、MinGW の `mkstemp` が、XP x64 の `msvcrt.dll` にない `_time32` を使うので、FFmpeg の別の道 (`tempnam`) に替えました。w64devkit の説明では、x64 版の対象は Windows 7 以降ですが、できたものの関数の一覧では、XP x64 で読み込める形になっています (確かめた。動くかは未確認)
+- 64 ビット版は、同じ手順 (`build.sh x64`) で、w64devkit の x64 版 (68 MB) で組みます。64 ビットだけで変えたのは 2 つです。1 つは、MinGW の `mkstemp` が、XP x64 の `msvcrt.dll` にない `_time32` を使うので、FFmpeg の別の道 (`tempnam`) に替えました。もう 1 つは、そろっていないスタックでも落ちない命令で組むこと (`-Wa,-muse-unaligned-vector-move`) です。64 ビットの Windows の GCC には、AVX の命令のためにスタックをそろえない不具合 (54412) があり、ないと、AVX2 のある CPU で H.265 の書き出しが落ちます (確かめた)。w64devkit の説明では、x64 版の対象は Windows 7 以降ですが、できたものの関数の一覧では、XP x64 で読み込める形になっています (確かめた。動くかは未確認)
 
 ### 6. 音は DirectSound で鳴らす
 
@@ -145,12 +146,13 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 | CUDA・D3D12VA・Vulkan のデコード | CPU → DXVA 1 (使える PC では DXVA 2 も。T7・D5) | 引き継ぎ |
 | NVENC・QSV・AMF | CPU のエンコーダー | できた |
 | WMV 9・VC-1 の書き出し (Media Foundation) | 同じエンコーダーを、DMO として使う (Windows Media Player 9 以降と一緒に入る) | できた。XP の実機では未確認 |
-| H.265 の書き出し・プロキシ | H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの) | できた |
+| H.265 の書き出し・プロキシ | 主な形式は H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの)。H.265 (Kvazaar) は「カスタム」で選べる | できた |
 | WASAPI (cpal) | DirectSound (再生と録音) | できた |
 | ファイルを選ぶ窓 (rfd。`IFileDialog`) | `GetOpenFileNameW`・`GetSaveFileNameW`・`SHBrowseForFolderW` | できた |
 | `SHGetKnownFolderPath` | `SHGetFolderPathW` | 確かめた |
 | `%LOCALAPPDATA%` | `SHGetFolderPathW` の `CSIDL_LOCAL_APPDATA` (2000・XP には、この環境変数がない。未確認) | 直した |
 | 使う言語 (sys-locale) | `GetUserDefaultUILanguage` | できた |
+| タイ文字のフォント (Leelawadee UI) | Tahoma (2000・XP に入っている) | できた (この PC では Leelawadee UI で確かめた。Tahoma は未確認) |
 | 乱数 (`ProcessPrng`) | 使うクレートを外す | |
 | DirectWrite のフォントの一覧 | 使わない (同梱の Noto Sans CJK を読む) | |
 | 文字起こし (whisper.cpp。AVX2) | 外す | |
@@ -210,7 +212,7 @@ scripts/legacy/              組み立て (build.ps1) と、インポートテ�
 - 動画編集・変換・高速編集・音声編集・録音と、コマンドライン版
 - 窓と入力 (Win32)、CPU + GDI の描画、画面の中の映像の表示
 - DirectSound での再生と録音、CPU のデコードと合成
-- H.264・VP9・AV1・WMV 9・VC-1・MPEG-2 などの書き出し、HTML への書き出し
+- H.264・H.265・VP9・AV1・WMV 9・VC-1・MPEG-2 などの書き出し、HTML への書き出し。読み込みは H.265 (10-bit も)・AV1・VP9 なども
 - 既定値の変更 (「[既定値](#8-既定値)」)
 - XP 向けの FFmpeg、PC の様子を調べるプログラム (`legacy-check.exe`)、インポートテーブルの検査
 
@@ -219,12 +221,12 @@ scripts/legacy/              組み立て (build.ps1) と、インポートテ�
 - GPU での合成・デコード・書き出し、8K より大きいものの部品
 - 自動文字起こし、AI からの操作 (MCP)、外部プラグイン
 - 排他モード、`asio` フォルダのプログラム、ベンチマーク、新しい版のお知らせ
-- H.265・H.266 の書き出し (エンコーダーを入れていない。読み込みはできる)。形式を選ぶ一覧には、「この PC では作れません」と出る
+- H.266 の書き出し (エンコーダーを入れていない。読み込みはできる)。形式を選ぶ一覧には、「この PC では作れません」と出る
 
 できないこと:
 
 - アニメーションの作画での、ペンの筆圧 (マウスと同じ扱いになる)
-- 10-bit・HDR の H.264 (OpenH264 が 8-bit だけ)。10-bit は ProRes か FFV1 で
+- 10-bit・HDR の H.264・H.265・VP9 の書き出し (この版のエンコーダーが 8-bit だけ)。10-bit は ProRes・FFV1・AV1 で
 - MIDI の鍵盤を抜いたことに、自動で気付く (知らせを受け取る関数が Windows 8 から。弾く・録るには影響しない。S4)
 
 外す所の印は、ソースの中の `#[cfg(ltv_legacy)]` と `lemonteavideo_core::edition` の値 (`TRANSCRIBE`・`PLUGINS` など) です。戻すときは、そこから探してください。
@@ -306,9 +308,9 @@ py -I scripts\legacy\check_imports.py --exports legacy-exports.txt legacy\target
 
 番号を選んで、[issue](https://github.com/8KVRC/LemonTeaVideoTool/issues) で「これをやります」と知らせてください。重ならないようにするためです。
 
-**exe がほしいとき**: 組み立てには Windows 11 の PC が要ります。実機だけをお持ちの方は、issue に「試したい」と書いてください。組んだ一式をお渡しする方法を、作者がお返事します。
+**exe がほしいとき**: 組んだ一式は、[このブランチ](https://github.com/8KVRC/LemonTeaVideoTool/tree/legacy-win2000-xp) と一緒に GitHub で公開します。自分で組むには、Windows 11 の PC が要ります。
 
-報告には、いつも次のことを書いてください: Windows の版とサービスパック、CPU、メモリ、GPU とドライバーの版、音の機器、拡張カーネルと非公式の更新パックの有無と版。**エラーの文は、そのまま** (写真でもかまいません)。
+報告には、いつも次のことを書いてください: Windows の版とサービスパック、CPU、メモリ、GPU とドライバーの版、音の機器、拡張カーネルと非公式の更新パックの有無と版。**エラーの文は、そのまま** (写真でもかまいません)。アプリが落ちたときは、クラッシュレポート (ユーザーのフォルダの `Local Settings\Application Data\lemonteavideo-legacy\lemonteavideo\crash` にできるテキスト) も付けてください。
 
 ### T. 試す (コードは書かなくてよい)
 
@@ -459,16 +461,18 @@ XP x64 (NT 5.2) で、32 ビットの XP より増える関数のうち、関わ
 - 余地はあります: プレビューをプロキシと同じ大きさにして伸び縮みを省く (今は 426x238 に縮めていて、ここに時間がかかっている)、変わった所だけ描き直す、映像だけオーバーレイで出す (W4・D1・D2)
 - H.264 の書き出しとプロキシの作成は、当時の CPU でも、動画の長さより短く終わる見込みです (未確認)
 
-書き出しの形式ごとの速さも、同じように 1 コアだけで測りました。素材は、カメラで撮った映像を 640x480・30 FPS に縮めたものです (ほかの作業も動いていたので、幅があります)。
+書き出しの形式ごとの速さも、同じように 1 コアだけで測りました。素材は、カメラで撮った映像を 640x480・30 FPS に縮めたものです。**古い CPU にない命令 (SSE3 から AVX2 まで) は使わないように制限しています** (H.264 と、AV1 の読み込みだけは、制限できていません)。
 
-| 640x480 の書き出し | 1 枚 (32 ビット版) | 当時の CPU で、1 分の動画に (見積もり) |
-|---|---|---|
-| H.264 (OpenH264) | 約 1 ms | 15〜20 秒 |
-| VP9 (web・HTML・「小さくして保存」の標準) | 20〜30 ms | 5〜9 分 |
-| AV1 (libaom) | 約 90 ms | 20〜30 分 |
+| 640x480 | 書き出し 1 枚 | 当時の CPU で、1 分の動画に (見積もり) | 読み込み 1 枚 |
+|---|---|---|---|
+| H.264 (OpenH264) | 約 1 ms | 10〜20 秒 | 0.4 ms |
+| VP9 (web・HTML・「小さくして保存」の標準) | 約 26 ms | 5〜8 分 | 0.7 ms |
+| H.265 (Kvazaar) | 約 75 ms | 15〜25 分 | 1.2 ms |
+| AV1 (libaom) | 約 160 ms | 35〜50 分 | 0.8 ms |
 
-- 64 ビット版は、同じ CPU で 2〜4 割速く書き出せました
-- 読み込みは、H.264・VP9・AV1 のどれも 1 枚 1 ms ほどです。当時の CPU でも、480 なら再生できる見込みです (未確認)
+- 新しい命令も使うと、VP9 で 1.4 倍、H.265 で 1.6 倍、AV1 で 2 倍ほど速くなります。SSSE3 や SSE4.1 のある CPU (Core 2 など) では、この間になる見込みです (未確認)
+- 64 ビット版との差は、命令をそろえると 1 割ほどでした (新しい命令も使うと、H.265 は 2 倍)
+- 読み込みは、どれも 1 枚 1 ms ほどです。当時の CPU でも、480 なら再生できる見込みです (未確認)
 
 ## 資料
 

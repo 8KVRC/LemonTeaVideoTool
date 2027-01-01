@@ -23,6 +23,8 @@ Windows 2000 SP4・Windows XP SP3・Windows XP x64 SP2 のための版です。S
 ■ 動かないとき
   出たエラーの文をそのまま (写真でもかまいません)、次のことと一緒に知らせてください:
   Windows の版とサービスパック、CPU、メモリ、GPU とドライバーの版、音の機器、拡張カーネルや非公式の更新パックの有無と版
+  アプリが落ちたときは、ユーザーのフォルダの Local Settings\Application Data\lemonteavideo-legacy\lemonteavideo\crash に
+  できるテキスト (クラッシュレポート) も付けてください
 
   手引き: https://github.com/8KVRC/LemonTeaVideoTool/blob/legacy-win2000-xp/docs/LEGACY.md
   報告先: https://github.com/8KVRC/LemonTeaVideoTool/issues
