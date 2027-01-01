@@ -2336,6 +2336,7 @@ impl App {
                 }
                 let Some(doc) = self.doc.as_mut() else { return };
                 if doc.editor.project.media.iter().any(|m| m.proxy.is_some()) && ui.checkbox(&mut doc.use_proxy, tr!("プレビューをプロキシで表示")).on_hover_text(tr!("プレビューの下の「プロキシ ON / OFF」のボタンと同じです (起動のたびに ON に戻ります)")).changed() {
+                    doc.dots_proxy.picked(doc.use_proxy);
                     self.shown = None;
                 }
                 if ui.button(tr!("タイムライン全体を表示")).clicked() {
@@ -3069,7 +3070,15 @@ impl App {
         let look = self.look.active(s.vr);
         // ドットバイドット: 動画の 1 画素をモニターの 1 画素に。はみ出す分は、ドラッグかホイールで動かして見る
         let dots = self.prefs.preview_dots && !look;
-        let (whole, by) = lemonteavideo_ui::dots::Dots::size((s.width, s.height));
+        let free = self.prefs.dots_unlimited.then(|| ui.input(|i| i.max_texture_side));
+        let (whole, by) = lemonteavideo_ui::dots::Dots::size((s.width, s.height), free);
+        // その間は、プロキシを使わない (やめたら元に戻す)。大きな素材があると 32 ビット版ではメモリが足りずに終わるので、そのときは自動では OFF にしない
+        let heavy = doc.editor.project.media.iter().filter_map(|m| m.info.as_ref()?.video.as_ref()).any(|v| lemonteavideo_ui::dots::too_big(v.width.max(v.height)));
+        let use_proxy = doc.dots_proxy.update(dots && !heavy, doc.use_proxy);
+        if use_proxy != doc.use_proxy {
+            doc.use_proxy = use_proxy;
+            self.shown = None;
+        }
         // はみ出している間は、ドラッグを見る位置に使う
         let moving = dots && lemonteavideo_ui::dots::Dots::is_over(area, whole, ppp);
         if moving {
@@ -3143,6 +3152,13 @@ impl App {
             let c = ui.ctx().clone();
             doc.preview.set_waker(std::sync::Arc::new(move || c.request_repaint()));
         }
+        // 制限をなくした大きな絵で GPU の合成に失敗していたら、ふつうの大きさに戻ったあとで、1 回だけもう一度 GPU で試す (失敗は、遅れて分かることがある)
+        if rw.max(rh) > 8192 {
+            doc.big_preview = true;
+        } else if doc.big_preview && doc.preview.gpu_error().is_some() {
+            doc.big_preview = false;
+            doc.preview.set_gpu(None);
+        }
         doc.preview.set_gpu(if self.prefs.gpu_compose { self.gpu.as_ref() } else { None });
         // カラー・スコープのパネル: 見えている間だけ読み戻しを頼み、比べる設定（バイパスなど）をプレビューに渡す
         let nr = ui.ctx().cumulative_frame_nr();
@@ -3194,7 +3210,8 @@ impl App {
             ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(tip);
         }
         if dots {
-            lemonteavideo_ui::dots::badge(ui, seen, (s.width, s.height), by, s.vr.is_vr(), "");
+            let note = lemonteavideo_ui::dots::hint(by, false, free.is_some());
+            lemonteavideo_ui::dots::badge(ui, seen, (s.width, s.height), by, s.vr.is_vr(), note);
         }
         // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットで絵がはみ出している間は、ドラッグは見る位置を動かすのに使うので、出さない
         let mut tmsg = None;
@@ -3286,7 +3303,7 @@ impl App {
                 if sp != doc.speed {
                     doc.set_speed(sp);
                 }
-                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください");
+                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\nこの表示の間は、プロキシを OFF にします (やめると、元に戻します)");
                 let tip = format!("{tip}\n{}", tr!("絵がはみ出している間は、クリップを動かす枠は出ません"));
                 if button(ui, Icon::Dots, self.prefs.preview_dots, &tip).clicked() {
                     self.prefs.preview_dots = !self.prefs.preview_dots;
@@ -3307,6 +3324,7 @@ impl App {
                     .clicked()
                 {
                     doc.use_proxy = !doc.use_proxy;
+                    doc.dots_proxy.picked(doc.use_proxy);
                     self.shown = None;
                 }
                 ui.separator();
@@ -4381,9 +4399,16 @@ impl App {
                 }
                 2 if at.script_done(0.6) => {
                     println!("autotest: [ドットバイドット] 左へ 150・上へ 60 ドラッグ → {:?}", self.preview_place);
+                    println!("autotest: [ドットバイドット] の間のプロキシ: {}", if doc.use_proxy { "ON" } else { "OFF" });
+                    self.prefs.preview_dots = false;
+                    at.start = Some(Instant::now());
+                    at.stage = 3;
+                }
+                3 if el > 1.0 => {
+                    println!("autotest: [ドットバイドット] をやめたあとのプロキシ: {}", if doc.use_proxy { "ON" } else { "OFF" });
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    at.stage = 3;
+                    at.stage = 4;
                 }
                 _ => {}
             }
@@ -11161,6 +11186,14 @@ impl App {
                         ui.add_space(8.0);
                         ui.checkbox(&mut self.prefs.preview_over_timeline, tr!("プレビューを、タイムライン設定を超えた高解像度で表示する"));
                         ui.label(RichText::new(tr!("プレビューをタイムライン設定の解像度より大きく表示しているときも、表示の大きさに合わせて描きます。文字などの輪郭がくっきりしますが、書き出した動画より細かく見えることがあり、大きく表示するほど重くなります。オフのときは、タイムライン設定の解像度までで描きます (書き出した動画と同じ細かさ)。書き出しには影響しません")).small().weak());
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.prefs.dots_unlimited, tr!("ドットバイドット表示の、解像度の制限をなくす"));
+                        let about = if cfg!(target_pointer_width = "32") {
+                            tr!("ふだんは、なめらかに動くように、横か縦が 2048 を超える動画は縦横 1/2 か 1/4 で、高速編集の再生中は粗めに表示します。オンにすると、長い辺 4096 までは、動画の画素のとおりに表示します。メモリを多く使うので、再生が遅くなったり、メモリが足りずにアプリが終わったりすることがあります。高速編集では、次にファイルを開いたときから効きます")
+                        } else {
+                            tr!("ふだんは、なめらかに動くように、横か縦が 8192 を超える動画を縦横 1/2 か 1/4 で、高速編集の再生中は粗めに表示します。オンにすると、いつも動画の画素のとおりに表示します。メモリを多く使い、再生が遅くなることがあります。GPU が扱える大きさ (多くは 16384) を超える動画は、オンでも縮めます。高速編集では、次にファイルを開いたときから効きます")
+                        };
+                        ui.label(RichText::new(about).small().weak());
                         ui.add_space(8.0);
                         if edition::UPDATE_CHECK {
                             ui.checkbox(&mut self.prefs.update_check, tr!("起動時に新しい版を確かめる"));

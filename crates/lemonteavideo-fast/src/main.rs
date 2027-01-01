@@ -92,7 +92,7 @@ fn main() -> eframe::Result<()> {
                 lemonteavideo_media::crash::set_context(tr!("画面の描画"), tf!("{} ({:?}、ドライバー {})", info.name, info.backend, info.driver_info));
             }
             lemonteavideo_media::hw::warm_up_cuda();
-            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), play: autotest_mode.as_deref() == Some("play"), frames: 0, rev_from: 0.0 }), look, dots_on: lemonteavideo_media::ffmpeg_exe::read_setting(DOTS).and_then(|v| v.as_bool()).unwrap_or(false), ..Default::default() };
+            let mut app = App { autotest: autotest.map(|out| AutoTest { out, start: None, stage: 0, done: Default::default(), keep_proxy: autotest_proxy, early_shot: false, wav: autotest_mode.as_deref() == Some("wav"), each: autotest_mode.as_deref() == Some("each"), reverse: autotest_mode.as_deref() == Some("reverse"), audio: autotest_mode.as_deref() == Some("audio"), play: autotest_mode.as_deref() == Some("play"), dots: autotest_mode.as_deref() == Some("dots"), frames: 0, rev_from: 0.0 }), look, dots_on: lemonteavideo_media::ffmpeg_exe::read_setting(DOTS).and_then(|v| v.as_bool()).unwrap_or(false), ..Default::default() };
             match (autotest_mode.as_deref(), files.len()) {
                 (Some("concat"), _) => app.apply_open(files, OpenMode::Concat),
                 (Some("track"), _) | (Some("audio"), 2..) => app.apply_open(files, OpenMode::Tracks),
@@ -129,6 +129,7 @@ struct AutoTest {
     audio: bool,
     /// 再生して、届いたフレームの数を数える（`--autotest-mode play`）
     play: bool,
+    dots: bool,
     /// 表示したフレームの数（再生・巻き戻しの確認用）
     frames: u32,
     /// 巻き戻しを始めた位置・数え始めた時刻
@@ -945,6 +946,10 @@ struct App {
     /// ドットバイドットで表示するか (動画の 1 画素をモニターの 1 画素に) と、見ている位置
     dots_on: bool,
     dots: lemonteavideo_ui::dots::Dots,
+    /// その間だけ、プロキシを OFF にする
+    no_proxy: lemonteavideo_ui::dots::NoProxy,
+    /// 環境設定で、解像度の制限をなくしてあるか (ファイルを開いたときに読む)
+    dots_free: bool,
     /// 区間と開始点の取り消し・やり直し (Ctrl+Z / Ctrl+Y)
     hist: History,
 }
@@ -1097,6 +1102,7 @@ impl App {
         }
         let n = main.len() + extras.len();
         let d = Doc::new(main, extras, keep, self.use_proxy);
+        self.dots_free = lemonteavideo_ui::dots::unlimited();
         if fresh {
             // 前のファイルのために選んだメタデータを、違うファイルに付けない
             self.vr = None;
@@ -1145,6 +1151,7 @@ impl App {
             extras.remove(j);
         }
         self.doc = Some(Doc::new(main, extras, keep, self.use_proxy));
+        self.dots_free = lemonteavideo_ui::dots::unlimited();
     }
 
     fn start_export(&mut self, merge: bool, to: Option<PathBuf>) {
@@ -1448,6 +1455,23 @@ impl App {
             }
             if at.done.load(std::sync::atomic::Ordering::Acquire) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        // ドットバイドットの間だけプロキシが OFF になるか (開き直すのが 1 回ずつかは、`LEMONTEAVIDEO_DEBUG_VIEW` の記録で)
+        if at.dots {
+            if el > at.rev_from + 1.2 {
+                at.rev_from = el;
+                let what = ["はじめ", "プロキシ ON", "ドットバイドット", "やめたあと"][at.stage.min(3) as usize];
+                println!("autotest: [ドットバイドット] {what}: プロキシ {} / {:?}", if d.use_proxy { "ON" } else { "OFF" }, d.stream_size);
+                match at.stage {
+                    0 => d.set_use_proxy(true),
+                    1 => self.dots_on = true,
+                    2 => self.dots_on = false,
+                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                }
+                at.stage += 1;
             }
             ctx.request_repaint();
             return;
@@ -2218,8 +2242,9 @@ impl eframe::App for App {
                 if r.clicked() {
                     let on = !d.use_proxy;
                     d.set_use_proxy(on);
+                    self.no_proxy.picked(on);
                 }
-                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください");
+                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\nこの表示の間は、プロキシを OFF にします (やめると、元に戻します)");
                 if !d.sound_only() && ui.add(egui::Button::new(icons::atom(Icon::Dots)).selected(self.dots_on)).on_hover_text(tip).clicked() {
                     self.dots_on = !self.dots_on;
                     self.dots = Default::default();
@@ -2443,6 +2468,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new(if sound_only { tr!("Space 再生/停止 ・ J 巻き戻し ・ K 停止 ・ L 再生 ・ I 開始点 ・ O 終了点 ・ Delete 最後の区間を削除 ・ Ctrl+Z 元に戻す ・ Ctrl+Y やり直し ・ ←→ 0.01 秒 (Shift で 1 秒) ・ Home / End 先頭 / 末尾") } else { tr!("Space 再生/停止 ・ J 巻き戻し ・ K 停止 ・ L 再生 ・ I 開始点 ・ O 終了点 ・ Delete 最後の区間を削除 ・ Ctrl+Z 元に戻す ・ Ctrl+Y やり直し ・ [ ] キーフレーム移動 ・ ←→ フレーム (Shift で 1 秒) ・ Home / End 先頭 / 末尾") }).small().weak());
         });
         let mut view_px: Option<(f32, f32)> = None;
+        let mut dotted = false;
         egui::CentralPanel::default().show(root, |ui| {
             if let Some(mut v) = d.sound.take() {
                 seek_to = v.show(ui, d, pos).or(seek_to);
@@ -2456,13 +2482,18 @@ impl eframe::App for App {
             let look = self.look.active(vr);
             // ドットバイドット: 動画の 1 画素をモニターの 1 画素に
             let video = d.main.get(d.cur).and_then(|s| s.src_size).filter(|_| self.dots_on && !look);
-            let whole = video.map(lemonteavideo_ui::dots::Dots::size);
+            let free = self.dots_free.then(|| ui.input(|i| i.max_texture_side));
+            let whole = video.map(|v| lemonteavideo_ui::dots::Dots::size(v, free));
+            // 再生で読む長い辺: 流せる大きさまで (ドットバイドットで制限をなくしてあれば、動画の大きさのまま)
+            let play = free.filter(|_| whole.is_some()).map_or(still::PLAY_W, lemonteavideo_ui::dots::play_side);
+            dotted = whole.is_some();
             // 見回す表示は絵の一部を広げて見るので、その分だけ大きく読む (縦は横に合わせる)。再生は 60 fps で流せる大きさまで
             let need = whole.map_or((self.look.need_width(vr, avail.size() * ppp) / 512.0).ceil() * 512.0, |w| w.0.0 as f32);
             let part = look || whole.is_some();
-            view_px = Some(if whole.is_some() {
-                // 長い辺が、再生で流せる大きさまで (小さい動画は、`want_size` が動画の大きさで抑える)
-                (still::PLAY_W, still::PLAY_W)
+            view_px = Some(if let Some(((w, h), _)) = whole {
+                // (縦と横の動画を結合した境目で開き直さないように、長い辺だけで決める)
+                let side = play.min(w.max(h) as f32);
+                (side, side)
             } else if look {
                 (need.min(still::PLAY_W), f32::INFINITY)
             } else {
@@ -2471,7 +2502,7 @@ impl eframe::App for App {
             let fine = d.main.get(d.cur).filter(|_| part && !d.playing && !d.showing_proxy()).and_then(|s| {
                 let (w, h) = s.src_size?;
                 let w = w.min(need as u32).min(ui.input(|i| i.max_texture_side) as u32);
-                (if look { w } else { w.max(h) } as f32 > still::PLAY_W).then(|| still::Key { path: s.path.clone(), t: d.paused_pos - d.offsets[d.cur], size: (w, h) })
+                (if look { w } else { w.max(h) } as f32 > play).then(|| still::Key { path: s.path.clone(), t: d.paused_pos - d.offsets[d.cur], size: (w, h) })
             });
             let fine = self.still.get(ui.ctx(), fine);
             // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
@@ -2509,7 +2540,12 @@ impl eframe::App for App {
                 if let (Some(v), Some((size, by))) = (video, whole) {
                     // 大きな動画は、再生中だけ粗く読む (`still`)
                     let rough = !d.texture_proxy && (w as u32) < size.0;
-                    lemonteavideo_ui::dots::badge(ui, seen, v, by, vr.is_vr(), if rough { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" });
+                    let mut note = if rough { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" }.to_string();
+                    let more = lemonteavideo_ui::dots::hint(by, rough, free.is_some());
+                    if !more.is_empty() {
+                        note = format!("{note}\n{more}").trim_start().to_string();
+                    }
+                    lemonteavideo_ui::dots::badge(ui, seen, v, by, vr.is_vr(), &note);
                 }
             } else if d.main[d.cur].src_size.is_none() {
                 ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, tr!("映像のないファイルです"), egui::FontId::proportional(16.0), egui::Color32::GRAY);
@@ -2527,6 +2563,12 @@ impl eframe::App for App {
             }
         });
         // 表示する大きさに合わせて読み込みの大きさを変える（元素材の画質を粗くしない）
+        // ドットバイドットの間は、プロキシを使わない (やめたら元に戻す)。大きさも一緒に変わるので、先に入れて、開き直すのを 1 回にする
+        if let Some(v) = view_px {
+            d.view_px = v;
+        }
+        let on = self.no_proxy.update(dotted, d.use_proxy);
+        d.set_use_proxy(on);
         if let Some((w, h)) = view_px {
             d.fit_view(w, h);
         }

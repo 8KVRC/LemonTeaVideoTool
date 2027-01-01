@@ -946,6 +946,9 @@ impl MediaUi {
                     let text = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
                     if text.size().x <= ui.available_width() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
+                    } else {
+                        // 見出しへのドロップの範囲を、右の端までにする
+                        ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
                     }
                 }
             });

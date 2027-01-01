@@ -283,7 +283,8 @@ impl Painter for Soft {
     }
 
     fn max_texture_side(&self) -> usize {
-        4096
+        // (CPU で描くので、上限はメモリだけ)
+        if cfg!(target_pointer_width = "64") { 16384 } else { 4096 }
     }
 
     fn set_textures(&mut self, delta: &TexturesDelta) {

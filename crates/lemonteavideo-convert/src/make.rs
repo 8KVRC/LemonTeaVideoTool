@@ -1265,7 +1265,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
     if let (Purpose::Custom, VideoMode::Raw(enc)) = (w.purpose, w.custom.fitting()) {
         let f = &VIDEO_FORMATS[w.custom.container];
         let size = w.custom.size.class().map_or(even((sw, sh)), |c| lemonteavideo_media::codecs::fit(c, (sw, sh), 2));
-        // Kvazaar は、幅と高さが 8 の倍数のものだけ。ここで合わせる (標準の引数に合わせるフィルターが付くと、下の -vf の直しが効かなくなる)
+        // Kvazaar は、幅と高さが 8 の倍数でないと開けないので、いちばん近い大きさに (下の、ほかの直しと同じ 1 つの -vf で合わせる)
         let size = if enc == "libkvazaar" { lemonteavideo_media::proxy::kvazaar_size(size) } else { size };
         // コンテナに入れられるかは、ffmpeg に任せる (音声・字幕の扱いは、いつもの映像を入れるつもりで決める)
         // (H.265 を写すつもりにすると、その印まで付いてしまうので、H.264 か、入れられるもの)
@@ -1280,7 +1280,8 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
         // 画素の縦横比の直しは、フィルターには入っていない (`lavfi_chain`) ので、実際の画素の数と比べて、大きさを変える
         let (pw, ph, _) = shape(v, &SourceFx { pixel_aspect: None, ..fx.clone() });
         chain.extend((size != (pw, ph) || v.rgb()).then(|| format!("scale=w={}:h={}:flags=lanczos{matrix}", size.0, size.1)));
-        chain.extend(fx.pixel_aspect.is_some().then(|| "setsar=1".to_string()));
+        // 近い大きさに丸めた分の、わずかに正方形でない画素のメタデータ (427:428 など) も残さない
+        chain.extend((fx.pixel_aspect.is_some() || size != (pw, ph) && !v.stretched()).then(|| "setsar=1".to_string()));
         for o in &mut p.outputs {
             if let Some(i) = o.args.iter().position(|x| x == "-i") {
                 o.args.splice(i..i, v.input_args());
@@ -2068,14 +2069,14 @@ mod tests {
 
     /// Kvazaar の大きさ (8 の倍数) は、ほかの直しと同じ 1 つの -vf で合わせる。2 つ書くと、ffmpeg は後ろの 1 つしか使わない
     #[test]
-    fn kvazaar_keeps_the_other_fixes() {
+    fn kvazaar_gets_a_size_it_can_open() {
         let mut l = file("avi", "dvvideo", (720, 486), 30, &[], 60.0, 200.0);
         l.video.as_mut().unwrap().scan.tag = Some(Scan::Interlaced(Some(lemonteavideo_core::FieldOrder::Bff)));
         let w = Want { custom: Custom { video: VideoMode::Raw("libkvazaar"), ..Want::default().custom }, ..want(Purpose::Custom) };
         let d = go(&l, w);
         let a = &d.plan.outputs[0].args;
         let vf: Vec<&String> = a.iter().enumerate().filter(|(i, _)| *i > 0 && a[i - 1] == "-vf").map(|(_, x)| x).collect();
-        assert!(vf.len() == 1 && vf[0].contains("bwdif=") && vf[0].contains("scale=w=720:h=488:"), "{a:?}");
+        assert!(vf.len() == 1 && vf[0].contains("bwdif=") && vf[0].contains("scale=w=720:h=488:") && vf[0].ends_with("setsar=1"), "{a:?}");
         assert_eq!(d.kind, Kind::Raw("libkvazaar", (720, 488)));
         // ほかのエンコーダーの大きさは、そのまま
         let w = Want { custom: Custom { video: VideoMode::Raw("libopenh264"), ..w.custom }, ..w };
