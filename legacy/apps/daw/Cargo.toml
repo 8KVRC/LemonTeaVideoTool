@@ -1,0 +1,38 @@
+# 音声編集と録音。ソースは本体のもの (crates/lemonteavideo-daw) をそのまま使い、依存だけを差し替える
+[package]
+name = "legacy-daw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "lemonteavideo-daw"
+path = "../../../crates/lemonteavideo-daw/src/main.rs"
+
+[dependencies]
+lemonteavideo-i18n = { path = "../../../crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-link = { path = "../../../crates/lemonteavideo-link" }
+lemonteavideo-song = { path = "../../../crates/lemonteavideo-song" }
+lemonteavideo-sound = { path = "../../../crates/lemonteavideo-sound" }
+lemonteavideo-ui = { path = "../../../crates/lemonteavideo-ui" }
+lemonteavideo-media = { path = "../../../crates/lemonteavideo-media" }
+lemonteavideo-playback = { path = "../../../crates/lemonteavideo-playback" }
+lemonteavideo-plugin = { path = "../../../crates/lemonteavideo-plugin" }
+lemonteavideo-render = { path = "../../../crates/lemonteavideo-render" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+eframe = "0.38"
+egui = "0.38"
+png = "0.18"
+rfd = "0.18"
+rayon = "1"
+
+[build-dependencies]
+legacy-build = { path = "../build" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

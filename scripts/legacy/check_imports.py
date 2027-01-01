@@ -4,6 +4,7 @@
 #   py scripts/legacy/check_imports.py target/.../lemonteavideo-cli.exe [もっと...]
 #   py scripts/legacy/check_imports.py --os 2000 *.dll        # 1 つの OS だけ
 #   py scripts/legacy/check_imports.py --list a.exe           # 使っている関数を全部出す
+#   py scripts/legacy/check_imports.py --exports legacy-exports.txt a.exe   # 実機の本物の一覧 (legacy-check.exe が書く) と比べる
 #
 # 古い Windows は、インポートテーブルに「ない関数」が 1 つでもあると、プログラムを始めもしない
 # (「プロシージャ エントリ ポイント ... が見つかりません」)。動かす前に、ここで見つける。
@@ -43,6 +44,19 @@ def load_since():
             else:
                 since[(key[0], line)] = key[1]
     return since
+
+
+def load_exports(path):
+    """legacy-check.exe が書いた一覧: {DLL: 関数の名前}"""
+    have, now = {}, None
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("["):
+                now = have.setdefault(line[1:-1].split()[0].lower(), set())
+            elif line and not line.startswith("#") and now is not None:
+                now.add(line)
+    return have
 
 
 class Pe:
@@ -122,8 +136,13 @@ def main(argv):
     if "--os" in argv:
         want = [argv[argv.index("--os") + 1]]
         args.remove(want[0])
+    have = None
+    if "--exports" in argv:
+        e = argv[argv.index("--exports") + 1]
+        args.remove(e)
+        have, want = load_exports(e), ["実機"]
     if not args:
-        print("使い方: check_imports.py [--os 2000|XP|XPx64] [--list] <exe か DLL>...")
+        print("使い方: check_imports.py [--os 2000|XP|XPx64] [--exports legacy-exports.txt] [--list] <exe か DLL>...")
         return 2
     since, bad = load_since(), 0
     for path in args:
@@ -141,15 +160,20 @@ def main(argv):
             for d, f, late in pairs:
                 print(f"    {d} {f}{' (遅延)' if late else ''}")
         for name in want:
-            v, why = OSES[name], []
-            if pe.machine == 0x8664 and name != "XPx64":
+            v, why = OSES.get(name, 9999), []
+            if pe.machine == 0x8664 and name not in ("XPx64", "実機"):
                 why.append("64 ビットのプログラムは動かない")
             # 「5.01」は (5, 1) で入っている
             if pe.subsystem[0] * 100 + pe.subsystem[1] * 10 > v:
                 why.append(f"サブシステムの版が新しい ({pe.subsystem[0]}.{pe.subsystem[1]})")
             missing = {}
             for d, f, late in pairs:
-                r = verdict(d, f, v, since, here)
+                if have is None:
+                    r = verdict(d, f, v, since, here)
+                elif d in here or d in have and (f in have[d] or f.startswith("#")):
+                    r = None
+                else:
+                    r = "関数がない" if d in have else "DLL がない"
                 if r and not late:
                     missing.setdefault((d, r), []).append(f)
             for (d, r), fs in sorted(missing.items()):

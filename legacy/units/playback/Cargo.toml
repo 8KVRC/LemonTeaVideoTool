@@ -1,0 +1,32 @@
+# 本体の playback の単体試験を、この版の設定 (DirectSound・32 ビット) で流す。ソースは crates/lemonteavideo-playback
+#   cargo test --release -p legacy-units-playback
+# 音の入力と出力の時計の確かめは、仮想オーディオデバイス (CABLE) が要る:
+#   cargo test --release -p legacy-units-playback virtual_cable -- --ignored --nocapture --test-threads 1
+[package]
+name = "legacy-units-playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../../crates/lemonteavideo-playback/src/lib.rs"
+# (文書の中の例の試験は、印 ltv_legacy が渡らないので流さない)
+doctest = false
+
+[dependencies]
+lemonteavideo-i18n = { path = "../../../crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-media = { path = "../../../crates/lemonteavideo-media" }
+lemonteavideo-plugin = { path = "../../../crates/lemonteavideo-plugin" }
+anyhow = "1"
+cpal = "0.18"
+lemonteavideo-render = { path = "../../../crates/lemonteavideo-render" }
+
+[dev-dependencies]
+ltv-samples = { path = "../../../plugins/ltv-samples" }
+lemonteavideo-plugin-testkit = { path = "../../../crates/lemonteavideo-plugin-testkit" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

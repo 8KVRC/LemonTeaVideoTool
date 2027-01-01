@@ -1,0 +1,11 @@
+# rfd と同じ呼び方の代わり (legacy/Cargo.toml の [patch.crates-io])。本家の IFileDialog は Vista から
+[package]
+name = "rfd"
+description = "ファイルとフォルダを選ぶ窓・知らせる窓 (Windows 2000 からある関数だけ)"
+version = "0.18.0"
+edition = "2024"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Ole", "Win32_System_Com", "Win32_System_Threading"] }

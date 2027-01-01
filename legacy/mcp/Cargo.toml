@@ -1,0 +1,27 @@
+# AI からの操作の中身。この版では受け付けない (edition::AI_CONTROL) が、動画編集が、自動保存の持ち主の確かめなどに一部を使う。
+# ソースは本体のもので、文字起こしだけを「使えません」のものに差し替える
+[package]
+name = "lemonteavideo-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../crates/lemonteavideo-mcp/src/lib.rs"
+
+[dependencies]
+lemonteavideo-core = { path = "../../crates/lemonteavideo-core" }
+lemonteavideo-link = { path = "../../crates/lemonteavideo-link" }
+lemonteavideo-song = { path = "../../crates/lemonteavideo-song" }
+lemonteavideo-sound = { path = "../../crates/lemonteavideo-sound" }
+lemonteavideo-media = { path = "../../crates/lemonteavideo-media" }
+lemonteavideo-render = { path = "../../crates/lemonteavideo-render" }
+lemonteavideo-playback = { path = "../../crates/lemonteavideo-playback" }
+lemonteavideo-plugin = { path = "../../crates/lemonteavideo-plugin" }
+lemonteavideo-transcribe = { path = "../transcribe" }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+anyhow = "1"

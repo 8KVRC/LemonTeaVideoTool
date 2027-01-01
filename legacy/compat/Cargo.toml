@@ -1,0 +1,10 @@
+[package]
+name = "legacy-compat"
+description = "互換レイヤー: 古い Windows (2000・XP) にない関数の代わり"
+version = "0.0.0"
+edition = "2024"
+license = "Unlicense"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_family, values("rust9x"))'] }

@@ -1,0 +1,24 @@
+# Legacy (Windows 2000・XP 向け) の組み立ての設定。`legacy` フォルダの中で cargo を動かしたときに効く (docs/LEGACY.md)。
+# リポジトリの .cargo/config.toml も一緒に読まれ、同じ項目はこちらが勝つ。
+
+[build]
+target = "i686-rust9x-windows-msvc"
+
+[env]
+# XP 向けの FFmpeg (legacy/ffmpeg/build.sh)。64 ビットで測るときは、環境変数 FFMPEG_DIR で本体のもの (deps/ffmpeg) を指す
+FFMPEG_DIR = { value = "../deps/legacy/ffmpeg", relative = true }
+# ffmpeg-sys-next の中の、Vulkan の型の大きさの確かめ (64 ビットの値で書いてある) を飛ばす。この型は使わない
+BINDGEN_EXTRA_CLANG_ARGS_i686_rust9x_windows_msvc = "-D_Static_assert(a,b)="
+
+# ltv_legacy: 本体のソースの中で、この版だけの分かれ道 (外す機能・既定値) を選ぶ印
+[target.'cfg(windows)']
+rustflags = ["--cfg", "ltv_legacy"]
+
+[target.i686-rust9x-windows-msvc]
+rustflags = [
+    # Windows 9x 用の Unicode の層 (unicows) は使わない
+    "-Zunicows=no",
+    "-Ctarget-feature=+crt-static",
+    # exe の中の版。サブシステムの版 (5.0) は、legacy/apps の build.rs が、コンソールか窓かと一緒に書く
+    "-Clink-arg=/OSVERSION:5.0",
+]

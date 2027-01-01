@@ -1,0 +1,29 @@
+# 変換。ソースは本体のもの (crates/lemonteavideo-convert) をそのまま使い、依存だけを差し替える
+[package]
+name = "legacy-convert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "lemonteavideo-convert"
+path = "../../../crates/lemonteavideo-convert/src/main.rs"
+
+[dependencies]
+lemonteavideo-i18n = { path = "../../../crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-media = { path = "../../../crates/lemonteavideo-media" }
+lemonteavideo-ui = { path = "../../../crates/lemonteavideo-ui" }
+eframe = "0.38"
+png = "0.18"
+rfd = "0.18"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[build-dependencies]
+legacy-build = { path = "../build" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

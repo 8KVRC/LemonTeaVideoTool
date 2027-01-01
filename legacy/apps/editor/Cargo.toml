@@ -1,0 +1,41 @@
+# 動画編集。ソースは本体のもの (crates/lemonteavideo-editor) をそのまま使い、依存だけを差し替える
+[package]
+name = "legacy-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "lemonteavideo"
+path = "../../../crates/lemonteavideo-editor/src/main.rs"
+
+[dependencies]
+lemonteavideo-i18n = { path = "../../../crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-ui = { path = "../../../crates/lemonteavideo-ui" }
+lemonteavideo-media = { path = "../../../crates/lemonteavideo-media" }
+lemonteavideo-render = { path = "../../../crates/lemonteavideo-render" }
+lemonteavideo-playback = { path = "../../../crates/lemonteavideo-playback" }
+lemonteavideo-plugin = { path = "../../../crates/lemonteavideo-plugin" }
+lemonteavideo-song = { path = "../../../crates/lemonteavideo-song" }
+lemonteavideo-transcribe = { path = "../../transcribe" }
+lemonteavideo-mcp = { path = "../../mcp" }
+anyhow = "1"
+eframe = "0.38"
+png = "0.18"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+egui_dock = { version = "0.23", features = ["serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi"] }
+
+[build-dependencies]
+legacy-build = { path = "../build" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

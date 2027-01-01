@@ -1,0 +1,12 @@
+[package]
+name = "legacy-paint"
+description = "画面の描画: egui の三角形の列を、窓に描く (CPU + GDI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+egui = { version = "0.38", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }

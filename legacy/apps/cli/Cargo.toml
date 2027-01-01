@@ -1,0 +1,29 @@
+# コマンドライン版。ソースは本体のもの (crates/lemonteavideo-cli) をそのまま使い、依存だけを差し替える
+[package]
+name = "legacy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "lemonteavideo-cli"
+path = "../../../crates/lemonteavideo-cli/src/main.rs"
+
+[dependencies]
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-media = { path = "../../../crates/lemonteavideo-media" }
+lemonteavideo-render = { path = "../../../crates/lemonteavideo-render" }
+lemonteavideo-plugin = { path = "../../../crates/lemonteavideo-plugin" }
+lemonteavideo-transcribe = { path = "../../transcribe" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+[build-dependencies]
+legacy-build = { path = "../build" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

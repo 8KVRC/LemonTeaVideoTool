@@ -1,0 +1,11 @@
+# cpal と同じ呼び方の代わり (legacy/Cargo.toml の [patch.crates-io])。本家は WASAPI (Vista から) だけ
+[package]
+name = "cpal"
+description = "DirectSound で音を鳴らす"
+version = "0.18.2"
+edition = "2024"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Media"] }

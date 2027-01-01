@@ -1,0 +1,32 @@
+# LemonTea Video Tool for Legacy (Windows 2000・XP 向けの実験的な版) のワークスペース。docs/LEGACY.md
+#
+# 本体のワークスペース (1 つ上の Cargo.toml) とは別なので、本体の組み立て・試験・Cargo.lock には影響しない。
+# 本体のクレートは path で、そのまま使う。古い Windows で動かないクレートは、同じ呼び方の代わりに差し替える。
+
+[workspace]
+resolver = "3"
+members = ["compat", "locale", "transcribe", "window", "paint", "frame", "dialogs", "sound", "apps/build", "apps/cli", "mcp", "apps/convert", "apps/fast", "apps/editor", "apps/daw", "check", "units/playback"]
+
+[workspace.package]
+version = "1.1.1"
+edition = "2024"
+license = "Unlicense"
+authors = ["LemonKaju"]
+publish = false
+
+[patch.crates-io]
+# OS の表示言語 (本家は Vista からの関数を使う)。互換レイヤーも、ここから必ずリンクされる
+sys-locale = { path = "locale" }
+
+# 窓と描画 (本家は winit と wgpu)
+eframe = { path = "frame" }
+# ファイルを選ぶ窓 (本家の IFileDialog は Vista から)
+rfd = { path = "dialogs" }
+# 音の出力 (本家の WASAPI は Vista から)
+cpal = { path = "sound" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = false

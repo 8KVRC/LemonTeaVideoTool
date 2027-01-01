@@ -4,3 +4,4 @@
 *.log
 /.mcp.json
 /dist/
+/legacy/target/

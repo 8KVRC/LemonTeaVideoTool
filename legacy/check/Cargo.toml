@@ -1,0 +1,17 @@
+# PC の様子を調べるプログラム。実機を持っている協力者に動かしてもらい、できた 2 つのテキストを送ってもらう
+[package]
+name = "legacy-check"
+description = "PC の様子 (Windows の版・CPU・画面・DirectX・音・使える関数) を調べて、テキストに書く"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+legacy-compat = { path = "../compat" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_Security"] }
+
+[build-dependencies]
+legacy-build = { path = "../apps/build" }

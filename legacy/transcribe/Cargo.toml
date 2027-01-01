@@ -1,0 +1,14 @@
+# lemonteavideo-transcribe と同じ呼び方の、何もしない代わり。whisper.cpp は AVX2 が要るので、この版には入れない (docs/LEGACY.md)
+[package]
+name = "lemonteavideo-transcribe"
+version = "0.0.0"
+edition = "2024"
+license = "Unlicense"
+publish = false
+
+[features]
+cuda = []
+vulkan = []
+
+[dependencies]
+thiserror = "2"

@@ -1,0 +1,31 @@
+# 高速編集。ソースは本体のもの (crates/lemonteavideo-fast) をそのまま使い、依存だけを差し替える
+[package]
+name = "legacy-fast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "lemonteavideo-fast"
+path = "../../../crates/lemonteavideo-fast/src/main.rs"
+
+[dependencies]
+lemonteavideo-i18n = { path = "../../../crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-ui = { path = "../../../crates/lemonteavideo-ui" }
+lemonteavideo-media = { path = "../../../crates/lemonteavideo-media" }
+lemonteavideo-playback = { path = "../../../crates/lemonteavideo-playback" }
+anyhow = "1"
+eframe = "0.38"
+egui = "0.38"
+png = "0.18"
+rfd = "0.18"
+
+[build-dependencies]
+legacy-build = { path = "../build" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }
