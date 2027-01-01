@@ -613,7 +613,9 @@ fn shutdown_command() -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let exe = std::env::var_os("SystemRoot").map(|r| std::path::PathBuf::from(r).join("System32").join("shutdown.exe")).unwrap_or_else(|| "shutdown.exe".into());
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["/s", "/t", "0"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // (XP の shutdown.exe の資料にあるのは「-s -t」の形だけ。今の Windows は、どちらでもよい)
+    let args = if lemonteavideo_core::edition::LEGACY { ["-s", "-t", "0"] } else { ["/s", "/t", "0"] };
+    cmd.args(args).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
 }
 

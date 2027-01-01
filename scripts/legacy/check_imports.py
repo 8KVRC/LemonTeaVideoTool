@@ -222,21 +222,29 @@ def main(argv):
         if listing:
             for d, f, late in pairs:
                 print(f"    {d} {f}{' (遅延)' if late else ''}")
+        # 番号だけで指す関数は、名前が分からない。ws2_32.dll の 151 までは、昔から同じ
+        numbered = sorted({f"{d} {f}" for d, f, _ in pairs if d not in here and f.startswith("#") and not (stem(d) == "ws2_32" and int(f[1:]) <= 151)})
+        # 遅延読み込みは、呼ぶまで探さないので、足りなくても始まる。呼んだ所で落ちるので、知らせておく
+        lazy = sorted({f"{d} {f}" for d, f, late in pairs if late and have is None and any(verdict(d, f, OSES[o], since, here, sdk) for o in want)})
+        if lazy:
+            print(f"  遅延読み込みで、ない OS があるもの (呼ぶと落ちる): {', '.join(lazy[:12])}{' ...' if len(lazy) > 12 else ''}")
         # 全部の歴史が分かっている DLL のほかは、表にも SDK のヘッダーにもない関数があれば、そう言う (SDK がなければ、表に節のない DLL だけ)
         known = WHOLE if sdk else WHOLE | sections
         unknown = sorted({f"{d} {f}" for d, f, _ in pairs if have is None and d not in here and stem(d) not in known and (stem(d), f) not in since and f not in sdk and not f.startswith("#")})
+        unknown += numbered
         if unknown:
-            print(f"  未確認 (どの版からあるか、表にも SDK にもない): {', '.join(unknown[:12])}{' ...' if len(unknown) > 12 else ''}")
+            print(f"  未確認 (どの版からあるか分からない。資料で確かめて、api_since.txt に足す): {', '.join(unknown[:12])}{' ...' if len(unknown) > 12 else ''}")
+            bad += 1
         for name in want:
             v, why = OSES.get(name, 9999), []
             if pe.machine == 0x8664 and name not in ("XPx64", "実機"):
                 why.append("64 ビットのプログラムは動かない")
             # XP までの Windows のための決まり (load_config.py)
             if pe.machine == 0x14C and name != "実機" and pe.directory(10)[0] and pe.directory(10)[1] != 64:
-                why.append(f"読み込みの設定の大きさが 64 でない ({pe.directory(10)[1]}。load_config.py で直す)")
+                why.append(f"Load Configuration の大きさが 64 でない ({pe.directory(10)[1]}。load_config.py で直す)")
             # 「5.01」は (5, 1) で入っている
             if pe.subsystem[0] * 100 + pe.subsystem[1] * 10 > v:
-                why.append(f"サブシステムの版が新しい ({pe.subsystem[0]}.{pe.subsystem[1]})")
+                why.append(f"サブシステムのバージョンが新しい ({pe.subsystem[0]}.{pe.subsystem[1]})")
             missing = {}
             for d, f, late in pairs:
                 if have is None:
@@ -249,7 +257,7 @@ def main(argv):
                     missing.setdefault((d, r), []).append(f)
             for (d, r), fs in sorted(missing.items()):
                 why.append(f"{d}: {r} ({len(fs)}): {', '.join(sorted(fs)[:12])}{' ...' if len(fs) > 12 else ''}")
-            print(f"  {name}: {'読み込めるはず' if not why else '読み込めない'}")
+            print(f"  {name}: {'読み込めない' if why else '読み込めるはず (未確認のものを除く)' if unknown else '読み込めるはず'}")
             for w in why:
                 print(f"    - {w}")
             bad += bool(why)

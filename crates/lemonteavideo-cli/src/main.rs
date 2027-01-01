@@ -732,7 +732,7 @@ fn main() -> Result<()> {
                 let (w, h) = size.unwrap_or(seq_size);
                 // エンコーダーを自分で指定したとき (--args): H.264 の NVENC は幅 4096 までしか扱えない
                 if (w > 4096 || h > 4096) && encoder_args.iter().any(|a| a.contains("h264_nvenc")) {
-                    bail!("H.264 (NVENC) は 4096 px を超える解像度に対応していません。8K は master (HEVC) か web (AV1) で書き出してください");
+                    bail!("H.264 ({}) は 4096 px を超える解像度に対応していません。8K は master ({}) か web (AV1) で書き出してください", if LEGACY { "OpenH264" } else { "NVENC" }, if LEGACY { "ProRes・FFV1" } else { "HEVC" });
                 }
             }
             // フレームレート (タイムラインより高い値は断る)

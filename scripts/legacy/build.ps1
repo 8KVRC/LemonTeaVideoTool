@@ -7,7 +7,7 @@
 #   pwsh scripts/legacy/build.ps1 -Pack                古い PC へ写す一式を dist\legacy にまとめる (前の中身は消して、作り直す)
 #   pwsh scripts/legacy/build.ps1 -XpX64               XP x64 向けの 64 ビット版。上の 3 つと一緒に使える (まとめる先は dist\legacy-x64)
 #   pwsh scripts/legacy/build.ps1 -Unlock              依存のクレートを足した・変えたときに、1 回だけ付ける (legacy\Cargo.lock を直す)
-#   pwsh scripts/legacy/build.ps1 -X64                 同じものを、ふつうの Rust で 64 ビットに組む (Windows 11 で、本体と並べて測る)
+#   pwsh scripts/legacy/build.ps1 -X64                 同じものを、本体用の Rust と FFmpeg で 64 ビットに組む (Windows 11 で、本体と並べて測る)
 #
 # rust9x は deps\legacy\rust9x に、FFmpeg は deps\legacy\ffmpeg (64 ビット版は ffmpeg-x64) に置いておく。どちらも PATH や rustup の設定は変えない
 param([string[]]$Package = @(), [switch]$Test, [switch]$Pack, [switch]$X64, [switch]$XpX64, [switch]$Unlock, [int]$Jobs = [Environment]::ProcessorCount)
@@ -26,6 +26,7 @@ foreach ($n in $names) { if (-not $file.Contains($n)) { throw "-Package に使�
 [string[]]$lock = if ($Unlock) { @() } else { @('--locked') }
 
 if ($X64) {
+    if (-not (Test-Path (Join-Path $root 'deps\ffmpeg\bin\ffmpeg.exe'))) { throw '本体用の FFmpeg がありません。pwsh scripts/fetch_ffmpeg.ps1 を動かしてください' }
     # GPU で描かず、CPU と GDI で描く窓のまま。互換レイヤーは空になる
     Push-Location (Join-Path $root 'legacy')
     $ff = $env:FFMPEG_DIR
@@ -33,6 +34,11 @@ if ($X64) {
         $env:FFMPEG_DIR = Join-Path $root 'deps\ffmpeg'
         & cargo build --release @lock -j $Jobs --target x86_64-pc-windows-msvc @which
         if ($LASTEXITCODE) { throw '組めません' }
+        # 組んだ場所のままで動くように、本体用の FFmpeg と画面のフォントを exe の隣に置く
+        $out = Join-Path $root 'legacy\target\x86_64-pc-windows-msvc\release'
+        New-Item -ItemType Directory -Force (Join-Path $out 'fonts') | Out-Null
+        Copy-Item (Join-Path $root 'deps\ffmpeg\bin\*') $out -Include *.dll, *.exe -Force
+        Copy-Item (Join-Path $root 'assets\fonts\*') (Join-Path $out 'fonts') -Force
     } finally {
         if ($ff) { $env:FFMPEG_DIR = $ff } else { Remove-Item Env:FFMPEG_DIR }
         Pop-Location
@@ -100,7 +106,7 @@ try {
     [string[]]$files = @($exe) + @($parts | ForEach-Object { $_.FullName })
     [string[]]$os = if ($XpX64) { '--os', 'XPx64' } else { @() }
     & py -I (Join-Path $PSScriptRoot 'check_imports.py') @os @files
-    if ($LASTEXITCODE) { throw '古い Windows で読み込めないものがあります (legacy/compat に代わりを足してください)' }
+    if ($LASTEXITCODE) { throw '古い Windows で読み込めないものか、未確認のものがあります (上の一覧。ない関数は legacy/compat に代わりを足し、未確認のものは資料で確かめて api_since.txt に足してください)' }
     if ($Pack) {
         $dist = Join-Path $root $(if ($XpX64) { 'dist\legacy-x64' } else { 'dist\legacy' })
         # 前にまとめたもの (古い DLL や、そこで動かしてできたファイル) が混ざらないように、作り直す
