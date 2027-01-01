@@ -28,10 +28,14 @@ rfd = "0.18"
 # ごみ箱へ移す (os_shell)・どのアプリが前に出ているかと、アプリの間の印 (midi)・画面の更新の時刻 (pace)
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance", "Win32_System_Threading", "Win32_Security"] }
 # 描き直しの知らせを先に受け取る (pace。eframe と同じ版)
-winit = { version = "0.30", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 # 試験用に、画面の DirectX 12 の装置を取り外されたことにする (gpu_recover。wgpu-hal と同じ版)
 windows = { version = "0.62", features = ["Win32_Graphics_Direct3D12"] }
 
 [dev-dependencies]
 # gpu_errors のテストで GPU の装置を作る
 pollster = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+# 画面に出るまでの時間を測る (examples/latency_check.rs)
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Performance", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

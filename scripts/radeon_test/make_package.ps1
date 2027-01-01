@@ -4,7 +4,7 @@
 #
 # 必要なもの:
 #   - リリースビルド: cargo build --release --workspace --exclude lemonteavideo-mcp
-#     と例 (decode_bench・hw_check・seek_check・compose_bench・pipe_bench): cargo build --release --workspace --exclude lemonteavideo-mcp --examples
+#     と例 (decode_bench・hw_check・seek_check・compose_bench・pipe_bench・latency_check): cargo build --release --workspace --exclude lemonteavideo-mcp --examples
 #   - 合成と、読んだ絵の場所の試験のプログラム: cargo test --workspace --no-run (target\debug の lemonteavideo_render-*.exe と hw_paths-*.exe の
 #     いちばん新しいもの。元のファイルより古ければ止まる)
 #   - deps/ffmpeg (FFmpeg の共有ビルド)、deps/gm (音声編集の GM の音色)、testmedia/ (scripts/gen_testmedia.ps1 で作った素材と compose_test.ltvproj)
@@ -63,7 +63,7 @@ $media = Join-Path $pkg 'testmedia'
 $exes = @('lemonteavideo.exe', 'lemonteavideo-cli.exe', 'examples\pipe_bench.exe') | ForEach-Object { Join-Path $rel $_ }
 if (-not $Shaders) {
     $exes += @('lemonteavideo-fast.exe', 'lemonteavideo-convert.exe', 'lemonteavideo-daw.exe') | ForEach-Object { Join-Path $rel $_ }
-    $exes += @('decode_bench.exe', 'hw_check.exe', 'compose_bench.exe', 'seek_check.exe') | ForEach-Object { Join-Path $rel "examples\$_" }
+    $exes += @('decode_bench.exe', 'hw_check.exe', 'compose_bench.exe', 'seek_check.exe', 'latency_check.exe') | ForEach-Object { Join-Path $rel "examples\$_" }
 }
 foreach ($f in $exes) { Need $f; Copy-Item $f $bin }
 # 試験のプログラム。元のファイルより古ければ止まる

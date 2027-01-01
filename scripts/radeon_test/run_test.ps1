@@ -18,6 +18,7 @@
 #      音声編集と録音の画面・100 トラックの曲の重さ。コアが 1 種類だけの CPU では「CPU の使い分け」を飛ばす
 #   9. (2027-01-01 に追加) 読んだ絵が伸びたりずれたりしないか (place_check.exe。読み方ごとに、CPU で読んだ絵と比べる)、
 #      Vulkan での、GPU とメモリの間の写し方の比べ (読むときと、ProRes を作るとき)。できた動画の大きさ (MB) も書く
+#   10. (2027-01-01 に追加) 操作してから画面に出るまでの遅れ (latency_check.exe。前の順と新しい順)
 #
 # 結果は RESULT.txt（と画像の RESULT_images.zip）にまとめる。
 # この PC の設定は変えない: ソフトの設定・キャッシュは展開したフォルダの work の中に作る（APPDATA / LOCALAPPDATA / TEMP をこのスクリプトの中だけ差し替える）。
@@ -212,6 +213,7 @@ $projVr = Join-Path $media 'compose_vr.ltvproj'
 $song = Join-Path $media 'song_100.ltvsong'
 $seek = Join-Path $bin 'seek_check.exe'
 $place = Join-Path $bin 'place_check.exe'
+$latency = Join-Path $bin 'latency_check.exe'
 $ffprobe = Join-Path $bin 'ffprobe.exe'
 if ($Shaders) { . (Join-Path $PSScriptRoot 'shader_check.ps1'); return }
 # DirectX 12 で読んで縮めた絵は、どの会社の GPU でも 1 ビットも違わない (縮小は自前のシェーダー)。開発用の PC で読んだ絵の要約 (d3d12.txt) と比べる
@@ -1011,6 +1013,15 @@ foreach ($p in @(@{ Name = '飾りのあるトランジション'; Proj = $projN
 LogRun '再生中のシークの反応' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_seek.png'), '--autotest-play-seek', '--at', '1', '--autotest-seek-to', '11') @{} 180) 'autotest|シーク|押して|ms|panicked|サーフェス|GPU のエラー'
 
 # ---------------------------------------------------------------------------
+Section '操作してから画面に出るまでの遅れ (画面の右下に小さな窓が出て、自動で閉じます。20 秒ほど)'
+Log '前の順は 1.1.0 までの描き方、新しい順は今の描き方 (小さいほど速い。モニターそのものの遅れは入らない)。マウスは動かさず、窓の中の 1 行だけを読む'
+$r = Run $latency @() @{} 120
+LogRun '画面の遅れ' $r
+if ($r.Out -match '新しい順: 真ん中 ([\d.]+) ms') {
+    $new = [double]$Matches[1]
+    if ($r.Out -match '前の順: 真ん中 ([\d.]+) ms' -and $new -gt [double]$Matches[1] + 2) { Mark '画面の遅れ' '新しい順のほうが遅い' }
+} elseif ($r.Out -notmatch 'この画面では測れません') { Mark '画面の遅れ' '測れませんでした' }
+
 Section '音声の出力 (WASAPI の排他モード → 共有モード、無音で 2 秒ずつ。音は出ません)'
 # 既定の出力デバイスを排他モードで開けるか (Windows の設定で排他モードを許可していなければ共有モードに戻るのが正しい)。この PC の設定は変えない
 LogRun '既定のデバイス' (Run $editor @($proj, '--autotest', (Join-Path $shots 'audio_output.png'), '--autotest-audio-output') @{} 180) 'autotest|出力|排他|共有|kHz|途切れ|注意|失敗|panicked'
