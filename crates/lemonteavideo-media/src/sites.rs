@@ -612,7 +612,7 @@ pub enum Encoder {
     X265,
     /// CPU の kvazaar（同梱の ffmpeg。最大ビットレートで頭打ちにできないので平均ビットレート）
     Kvazaar,
-    /// CPU の OpenH264 (H.264)。H.265 のエンコーダーがない版 (`edition::HEVC`) だけが使う
+    /// CPU の OpenH264 (H.264)。主な形式が H.264 の版 (`edition::HEVC` が false) だけが使う
     OpenH264,
 }
 

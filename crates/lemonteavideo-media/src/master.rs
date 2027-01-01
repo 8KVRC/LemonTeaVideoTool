@@ -22,7 +22,7 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
-            // (H.265 のエンコーダーがない版では、同じ場所が H.264)
+            // (主な形式が H.264 の版では、同じ場所が H.264)
             Kind::Hevc => if lemonteavideo_core::edition::HEVC { "H.265/HEVC" } else { "H.264/AVC" },
             Kind::Prores => "ProRes",
             Kind::Ffv1 => "FFV1",

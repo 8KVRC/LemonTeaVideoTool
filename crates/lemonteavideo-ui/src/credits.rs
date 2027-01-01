@@ -47,6 +47,7 @@ pub const ESSENTIAL: &[Component] = &[
 const LEGACY_ONLY: &[Component] = &[
     Component { name: "rust9x", role: nt!("古い Windows 向けの Rust"), license: "MIT / Apache-2.0", url: "https://github.com/rust9x/rust" },
     Component { name: "OpenH264", role: nt!("H.264 の書き出し"), license: "BSD-2-Clause", url: "https://github.com/cisco/openh264" },
+    Component { name: "Kvazaar", role: nt!("H.265 の書き出し"), license: "BSD-3-Clause", url: "https://github.com/ultravideo/kvazaar" },
     Component { name: "LAME", role: nt!("MP3 の書き出し"), license: "LGPL-2.0", url: "https://lame.sourceforge.io/" },
     Component { name: "libopus / libvorbis / libogg", role: nt!("Opus と Vorbis の書き出し"), license: "BSD-3-Clause", url: "https://xiph.org/" },
     Component { name: "libvpx", role: nt!("VP9 の書き出し"), license: "BSD-3-Clause", url: "https://github.com/webmproject/libvpx" },

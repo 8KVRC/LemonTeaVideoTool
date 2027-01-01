@@ -20,7 +20,7 @@ pub const PLUGINS: bool = !LEGACY;
 /// 音声編集と録音 (古い Windows 向けの版にも入っている。外して組むときのために残す)
 pub const AUDIO_EDITOR: bool = true;
 pub const UPDATE_CHECK: bool = !LEGACY;
-/// H.265 で書き出す (この版の FFmpeg には、H.265 のエンコーダーがない)
+/// 書き出しの主な形式 (master・動画サイト向け) を H.265 にする。CPU だけの版では重すぎるので、H.264 に (H.265 は、カスタムで選べる)
 pub const HEVC: bool = !LEGACY;
 /// 画像を WebP・JPEG XL にする (同じく、エンコーダーがない)
 pub const WEBP_JXL: bool = !LEGACY;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# FFmpeg (本体と同じ n9.1) と、OpenH264 (H.264)・zlib (PNG など)・LAME (MP3)・Opus・Vorbis・VP9・AV1 を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
+# FFmpeg (本体と同じ n9.1) と、OpenH264 (H.264)・zlib (PNG など)・LAME (MP3)・Opus・Vorbis・VP9・AV1・H.265 を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
 #
 #   sh legacy/ffmpeg/build.sh            Git Bash か MSYS2 で。できたものは deps/legacy/ffmpeg
 #   sh legacy/ffmpeg/build.sh x64        XP x64 向けの 64 ビット版 (仮のもの)。できたものは deps/legacy/ffmpeg-x64。w64devkit の x64 版を deps/legacy/w64devkit-x64 に
@@ -15,6 +15,7 @@
 #   deps/legacy/download/ogg.tar.gz         libogg 1.3.6 (Vorbis が使う) https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz
 #   deps/legacy/download/dav1d.tar.xz       dav1d 1.6.0 (AV1 の読み込み) https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz
 #   deps/legacy/download/libaom.tar.gz      libaom 3.15.3 (AV1 の書き出し) https://storage.googleapis.com/aom-releases/libaom-3.15.3.tar.gz
+#   deps/legacy/download/kvazaar.tar.gz     Kvazaar 2.3.2 (H.265 の書き出し) https://github.com/ultravideo/kvazaar/releases/download/v2.3.2/kvazaar-2.3.2.tar.gz
 #   deps/legacy/download/libvpx.tar.gz      libvpx 1.17.0 (VP9 の書き出し) https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
 #   nasm (PATH か C:\Program Files\NASM)、perl (Git Bash に入っている)、cmake と ninja (本体の組み立てにも要る)
 #
@@ -25,9 +26,11 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 L=$root/deps/legacy
 # (work のパスが長いと、ヘッダーを写す命令が途中で切れるので、短くする)
 case "${1:-x86}" in
-    # -mstackrealign を外せないわけは、下の FFmpeg の所に
+    # -mstackrealign を外せないわけは、下の FFmpeg の所に。
+    # 64 ビットの Windows の GCC は、AVX の命令を使うときにスタックを 32 バイトにそろえない (GCC の不具合 54412)。そのまま組むと、
+    # Kvazaar などの AVX2 の部分が、対応している CPU で落ちる (手元の Windows 11 で確かめた)。そろっていなくてもよい命令に置き換える
     x86) dev=$L/w64devkit/w64devkit/bin out=$L/ffmpeg work=$L/build/ff machine=i686 bits=32 realign=-mstackrealign ;;
-    x64) dev=$L/w64devkit-x64/w64devkit/bin out=$L/ffmpeg-x64 work=$L/build/ff64 machine=x86_64 bits=64 realign= ;;
+    x64) dev=$L/w64devkit-x64/w64devkit/bin out=$L/ffmpeg-x64 work=$L/build/ff64 machine=x86_64 bits=64 realign=-Wa,-muse-unaligned-vector-move ;;
     *) die "使えるのは x86 (何も付けないとき) か x64 です: $1" ;;
 esac
 export bits realign
@@ -53,17 +56,18 @@ ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e  lame.tar.gz
 83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638  ogg.tar.gz
 bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7  dav1d.tar.xz
 1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a  libvpx.tar.gz
-12c01dc731ed7b5a999e28120b45bf58a002ba3435a4ba2cfbc1e084a27c9c04  libaom.tar.gz"
+12c01dc731ed7b5a999e28120b45bf58a002ba3435a4ba2cfbc1e084a27c9c04  libaom.tar.gz
+b95d2e20f2b0d8d7ed320055740be2e7a730abe28b153b5a788cfca371cc38b2  kvazaar.tar.gz"
 (cd "$L/download" && echo "$sums" | sha256sum -c --quiet -) || die "ソースがないか、確かめた版と違います (上の入手元から取り直してください)"
 
 rm -rf "$work"
-mkdir -p "$work/ffmpeg" "$work/openh264" "$work/zlib" "$work/lame" "$work/opus" "$work/vorbis" "$work/ogg" "$work/dav1d" "$work/libaom" "$work/libvpx" "$work/ext/lib" "$work/ext/include/lame" "$TMPDIR"
+mkdir -p "$work/ffmpeg" "$work/openh264" "$work/zlib" "$work/lame" "$work/opus" "$work/vorbis" "$work/ogg" "$work/dav1d" "$work/libaom" "$work/libvpx" "$work/kvazaar" "$work/ext/lib" "$work/ext/include/lame" "$TMPDIR"
 tar -xzf "$L/download/ffmpeg-src.tar.gz" -C "$work/ffmpeg" --strip-components=1
 tar -xzf "$L/download/openh264.tar.gz" -C "$work/openh264" --strip-components=1 --exclude='*/res/*' --exclude='*/testbin/*'
 
 tar -xzf "$L/download/zlib.tar.gz" -C "$work/zlib" --strip-components=1
 tar -xzf "$L/download/lame.tar.gz" -C "$work/lame" --strip-components=1
-for n in opus vorbis ogg libaom libvpx; do tar -xzf "$L/download/$n.tar.gz" -C "$work/$n" --strip-components=1; done
+for n in opus vorbis ogg libaom libvpx kvazaar; do tar -xzf "$L/download/$n.tar.gz" -C "$work/$n" --strip-components=1; done
 tar -xJf "$L/download/dav1d.tar.xz" -C "$work/dav1d" --strip-components=1
 
 # C のソース (標準入力に 1 行ずつ) を obj に組む。$1 はできるファイルの名前の頭、残りは gcc への指定
@@ -201,6 +205,19 @@ cmake --build b --target aom -j "$jobs" >> "$work/libaom.log" 2>&1 || { grep -E 
 cp b/libaom.a ../ext/lib/ && mkdir -p ../ext/include/aom && cp aom/*.h ../ext/include/aom/
 package aom 3.15.3 -laom ""
 
+echo "== Kvazaar (H.265 の書き出し)"
+cd "$work/kvazaar"
+# configure は通さず、ライブラリーのソースだけを組む。AVX2・SSE4.1 の部分は、CPU と OS が対応しているときだけ使われる
+k="-std=gnu99 -DKVZ_DLL_EXPORTS -Isrc -Isrc/extras"
+{ ls src/*.c | grep -vE '/(encmain|cli|yuv_io)\.c$'; find src/strategies -name '*.c'; echo src/extras/libmd5.c; } > sources
+rm -rf obj && mkdir obj
+grep -vE '/(avx2|sse41)/' sources | compile "" $k || die "Kvazaar"
+grep '/sse41/' sources | compile "" $k -msse4.1 || die "Kvazaar (SSE4.1)"
+grep '/avx2/' sources | compile "" $k -mavx2 -mbmi -mbmi2 -mpopcnt -mlzcnt || die "Kvazaar (AVX2)"
+ar rcs ../ext/lib/libkvazaar.a obj/*.o
+cp src/kvazaar.h ../ext/include/
+package kvazaar 2.3.2 -lkvazaar " -DKVZ_STATIC_LIB"
+
 echo "== OpenH264 (H.264 のエンコーダー)"
 cd "$work/openh264"
 make -j"$jobs" OS=mingw_nt ARCH="$([ "$bits" = 32 ] && echo i386 || echo x86_64)" CFLAGS_OPT="-O3 $realign" libopenh264.a > "$work/openh264.log" 2>&1 || { tail -20 "$work/openh264.log"; die "OpenH264"; }
@@ -241,7 +258,7 @@ PKG_CONFIG_PATH="$work/h264/lib/pkgconfig" ./configure \
     --disable-debug --disable-doc --disable-ffplay --disable-network --disable-autodetect \
     --disable-w32threads --enable-pthreads \
     --disable-indevs --enable-indev=lavfi --disable-outdevs \
-    --enable-libopenh264 --enable-zlib --enable-libmp3lame --enable-libopus --enable-libvorbis --enable-libdav1d --enable-libvpx --enable-libaom --disable-decoder=libaom_av1 --pkg-config=pkg-config --pkg-config-flags=--static \
+    --enable-libopenh264 --enable-zlib --enable-libmp3lame --enable-libopus --enable-libvorbis --enable-libdav1d --enable-libvpx --enable-libaom --enable-libkvazaar --disable-decoder=libaom_av1 --pkg-config=pkg-config --pkg-config-flags=--static \
     --extra-ldflags=-L../ext/lib \
     --extra-cflags="-I../ext/include -D_WIN32_WINNT=0x0500 -DPSAPI_VERSION=1 -DWC_ERR_INVALID_CHARS=0 $realign" \
     > "$work/configure.log" 2>&1 || { tail -20 "$work/configure.log"; die "configure (くわしくは $work/ffmpeg/ffbuild/config.log)"; }
@@ -263,6 +280,7 @@ cp "$work/opus/COPYING" "$new/licenses/Opus.txt"
 cp "$work/vorbis/COPYING" "$new/licenses/Vorbis.txt"
 cp "$work/ogg/COPYING" "$new/licenses/Ogg.txt"
 cp "$work/dav1d/COPYING" "$new/licenses/dav1d.txt"
+cp "$work/kvazaar/LICENSE" "$new/licenses/Kvazaar.txt"
 cat "$work/libvpx/LICENSE" "$work/libvpx/PATENTS" > "$new/licenses/libvpx.txt"
 cat "$work/libaom/LICENSE" "$work/libaom/PATENTS" > "$new/licenses/libaom.txt"
 cp "$dev/../COPYING.MinGW-w64-runtime.txt" "$new/licenses/"

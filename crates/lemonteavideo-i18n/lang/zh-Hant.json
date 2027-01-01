@@ -248,6 +248,7 @@
   "FFmpeg を Rust から使う": "在 Rust 中使用 FFmpeg",
   "古い Windows 向けの Rust": "適用於舊版 Windows 的 Rust",
   "H.264 の書き出し": "H.264 匯出",
+  "H.265 の書き出し": "H.265 匯出",
   "MP3 の書き出し": "MP3 匯出",
   "Opus と Vorbis の書き出し": "Opus 與 Vorbis 匯出",
   "VP9 の書き出し": "VP9 匯出",

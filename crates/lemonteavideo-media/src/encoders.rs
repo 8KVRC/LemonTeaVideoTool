@@ -100,7 +100,12 @@ pub fn encoder_for(c: Codec, avail: Option<&[Backend]>) -> String {
     };
     if lemonteavideo_core::edition::LEGACY {
         // GPU も SVT-AV1 もない版
-        return if c == Codec::Av1 { "libaom-av1" } else { "libopenh264" }.into();
+        return match c {
+            Codec::Av1 => "libaom-av1",
+            Codec::Hevc => "libkvazaar",
+            _ => "libopenh264",
+        }
+        .into();
     }
     match avail.map(|a| a.iter().find(|b| **b != Backend::CpuAom)) {
         None => presets::encoder_name(p, Backend::Nvenc),
@@ -136,7 +141,12 @@ pub fn video_args_for(enc: &str, ext: &str, size: (u32, u32), rate: Rational) ->
     let kbps = crate::sites::enough_bps(size.0, size.1, rate.as_f64()) / 1000;
     match enc {
         "libopenh264" => return format!("-profile:v high -b:v {}k -maxrate {}k", kbps * 17 / 10, kbps * 34 / 10),
-        "libkvazaar" => return format!("-b:v {kbps}k"),
+        // 幅と高さが 8 の倍数でないと開けないので、いちばん近い大きさにするフィルターも付ける（`presets::kvazaar_fit` と同じ）
+        "libkvazaar" => {
+            let (w, h) = crate::proxy::kvazaar_size(size);
+            let fit = if (w, h) == size { String::new() } else { format!(" -vf scale=w={w}:h={h}:flags=lanczos") };
+            return format!("-b:v {kbps}k{fit}");
+        }
         _ => {}
     }
     match Codec::from_encoder(enc).filter(|c| c.on_cpu()).and_then(|c| standard(c, ext, size, rate)) {
@@ -200,5 +210,18 @@ impl Encoder {
     /// 一覧の表示（試験的なものは印を付ける）
     pub fn label(&self) -> String {
         format!("{}  {}{}", self.name, self.long_name, if self.experimental { tr!(" (試験的)") } else { "" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kvazaar は、幅と高さが 8 の倍数のものだけを受け取る
+    #[test]
+    fn kvazaar_gets_a_size_it_can_open() {
+        let a = |w, h| video_args_for("libkvazaar", "mp4", (w, h), Rational::integer(30));
+        assert!(a(854, 480).ends_with("k -vf scale=w=856:h=480:flags=lanczos") && a(426, 240).contains("scale=w=424:h=240"), "{}", a(854, 480));
+        assert!(!a(640, 480).contains("-vf") && !a(1920, 1080).is_empty());
     }
 }
