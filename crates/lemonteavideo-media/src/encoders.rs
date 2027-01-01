@@ -67,6 +67,9 @@ pub fn parse_encoders(text: &str) -> (Vec<Encoder>, Vec<Encoder>) {
 /// 初期の映像のエンコーダー: AV1 の使えるエンコーダーのうち最初のもの（ハードウェア NVENC → AMF → QSV → CPU (SVT-AV1) の順。
 /// `avail` は AV1 のプリセット (web) で使えると確かめたもの）。どれも使えなければ SVT-AV1
 pub fn default_video(avail_av1: &[Backend]) -> &'static str {
+    if !lemonteavideo_core::edition::NEW_CODECS {
+        return "libopenh264";
+    }
     let web = presets::find("web").expect("web のプリセット");
     avail_av1.iter().find(|b| **b != Backend::CpuAom).map(|b| presets::encoder_name(web, *b)).unwrap_or("libsvtav1")
 }

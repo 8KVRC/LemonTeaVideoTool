@@ -3,6 +3,7 @@
 
 use crate::codecs::Codec;
 use crate::formats::Combo;
+use lemonteavideo_core::edition;
 
 pub struct Preset {
     pub id: &'static str,
@@ -22,8 +23,14 @@ pub struct Preset {
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "master",
+        #[cfg(ltv_legacy)]
+        description: nt!("マスター品質 (H.264・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用"),
+        #[cfg(not(ltv_legacy))]
         description: nt!("マスター品質 (H.265/HEVC・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用"),
         extension: "mov",
+        #[cfg(ltv_legacy)]
+        args: &["-c:v", "h264_nvenc", "-profile:v", "high", "-rc", "constqp", "-qp", "14", "-bf", "2", "-c:a", "pcm_s16le"],
+        #[cfg(not(ltv_legacy))]
         args: &[
             // 基本の設定 (docs/PLAN.md)。固定 QP (constqp) の画質は -qp で決める (-cq は VBR の目標の画質で、constqp では効かない)
             "-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "constqp", "-qp", "14", "-multipass", "fullres", "-rc-lookahead", "29",
@@ -65,12 +72,18 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "draft",
+        #[cfg(ltv_legacy)]
+        description: nt!("確認用の下書き (H.264 + AAC、240)"),
+        #[cfg(not(ltv_legacy))]
         description: nt!("確認用の下書き (H.265/HEVC 高速 + AAC、720)"),
         extension: "mp4",
         // 基本の設定から。速さ優先 (p4・先読みや 2 パスなし)
+        #[cfg(ltv_legacy)]
+        args: &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-bf", "2", "-c:a", "aac", "-b:a", "192k"],
+        #[cfg(not(ltv_legacy))]
         args: &["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-bf", "2", "-c:a", "aac", "-b:a", "192k"],
         split_encode: true,
-        default_size: Some((1280, 720)),
+        default_size: Some(if edition::LEGACY { (426, 240) } else { (1280, 720) }),
         max_size: None,
         combo: None,
     },
@@ -148,6 +161,11 @@ static WEB_VP9: [Preset; 2] = [
         combo: Some(Combo::Vp9),
     },
 ];
+
+/// 画面とコマンドラインの一覧に出すもの (番号は `PRESETS` の並び)。web (AV1・VP9) は、新しい形式を作れない版では出さない
+pub fn listed() -> impl Iterator<Item = (usize, &'static Preset)> {
+    PRESETS.iter().enumerate().filter(|(_, p)| edition::NEW_CODECS || p.id != "web")
+}
 
 /// web の VP9 を CPU だけで作るものの名前 (`variant_by_name`)
 const VP9_CPU: &str = "vp9-cpu";
@@ -383,6 +401,9 @@ impl Backend {
 
 /// コーデックを作れるエンコーダーの種類（試す順）。VP9 を作れる GPU は Intel だけ、libaom-av1 は AV1 だけ
 pub fn backends_for(codec: &str) -> &'static [Backend] {
+    if !edition::GPU {
+        return &[Backend::Cpu];
+    }
     match codec {
         "av1" => &Backend::ALL,
         "vp9" => &[Backend::Qsv, Backend::Cpu],
@@ -1225,6 +1246,8 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
     let mut cands: Vec<Vec<String>> = order.map(|b| video_args_for(family, cq, b)).collect();
     // 同梱の ffmpeg（LGPL 版）には x264 / x265 がないので、ほかの CPU のエンコーダーも
     let kbps = ((w as u64 * h as u64 * 4) / 1000).max(2000);
+    // 古い Windows 向けの版の master は、ここで OpenH264 になる (QP で決められない)。480 で 8 Mbps
+    let kbps = if edition::LEGACY && cq <= 16 { kbps.max(w as u64 * h as u64 / 50) } else { kbps };
     match family {
         "h264" => cands.push(s(&["-c:v", "libopenh264", "-profile:v", "high", "-b:v", &format!("{kbps}k"), "-maxrate", &format!("{}k", kbps * 2)])),
         "hevc" => cands.push(s(&["-c:v", "libkvazaar", "-kvazaar-params", &format!("preset=medium,qp={}", cq.saturating_sub(2))])),
@@ -1278,7 +1301,8 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
                 Some((e, (w, h), (rw, rh))) => tf!("この PC の {e} は、{w}x{h} の動画を {rw}x{rh} にしてしまうので、{} で書き出しました", name),
                 None => tf!("映像のエンコーダー {enc} がこの PC では使えないので、{} で書き出しました", name),
             };
-            return (a, Some(note));
+            // GPU のエンコーダーがないのが当たり前の版では、知らせない
+            return (a, Some(note).filter(|_| !(edition::LEGACY && enc.ends_with("_nvenc"))));
         }
     }
     (args.to_vec(), Some(tf!("映像のエンコーダー {enc} も、同じ形式のほかのエンコーダーも使えません")))

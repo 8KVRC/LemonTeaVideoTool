@@ -164,9 +164,9 @@ struct Inner {
 const LIVE: usize = 512;
 
 /// 使っていない波形を残しておく量（バイト）。取り消し・やり直しで、すぐに戻せるように
-const SPARE: usize = 1 << 30;
+const SPARE: usize = if cfg!(target_pointer_width = "32") { 1 << 27 } else { 1 << 30 };
 /// 作り直すために、メモリーに置いておく素材の量
-const WHOLES: usize = 1 << 30;
+const WHOLES: usize = if cfg!(target_pointer_width = "32") { 1 << 27 } else { 1 << 30 };
 
 /// 音源と波形の置き場（サンプリングレートと「音声の内部処理」の組につき 1 つ）
 #[derive(Clone)]

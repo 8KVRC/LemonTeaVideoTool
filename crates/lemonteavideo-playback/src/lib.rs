@@ -1,7 +1,7 @@
 //! 再生エンジン（プレイヤー・高速編集共通）: 映像デコードスレッドと音声出力。
 
 // ほかの OS では、Windows でだけ使う部品が余る (docs/PORTING.md)
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(any(not(windows), ltv_legacy), allow(dead_code))]
 
 #[macro_use]
 extern crate lemonteavideo_i18n;

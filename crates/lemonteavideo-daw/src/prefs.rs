@@ -78,7 +78,7 @@ impl Prefs {
                 ui.label(tr!("音声の出力"));
                 egui::ComboBox::from_id_salt("out-mode").width(300.0).selected_text(used.map_or(now.mode.label(), |m| m.1.as_str())).show_ui(ui, |ui| {
                     // WASAPI の機器は、共有モードと排他モードで同じ。ほかの方式からは、前に選んでいたもの
-                    for m in OutputMode::ALL {
+                    for m in OutputMode::ALL.iter().copied() {
                         if ui.selectable_label(now.mode == m, m.label()).clicked() && now.mode != m {
                             let keep = if OutputMode::ALL.contains(&now.mode) { now.device.clone() } else { OutputSettings::back(m).unwrap_or_default() };
                             put(m, &keep);
@@ -214,7 +214,7 @@ impl Prefs {
                 ui.end_row();
             });
             let mut on = *ai;
-            if ui.checkbox(&mut on, tr!("MCP からの操作を受け付ける (この PC の中だけ)")).on_hover_text(tr!("オンにすると、AI (MCP サーバー) が、この画面で開いている曲を直接編集できます。AI の編集も、Ctrl+Z で取り消せます")).changed() {
+            if lemonteavideo_core::edition::AI_CONTROL && ui.checkbox(&mut on, tr!("MCP からの操作を受け付ける (この PC の中だけ)")).on_hover_text(tr!("オンにすると、AI (MCP サーバー) が、この画面で開いている曲を直接編集できます。AI の編集も、Ctrl+Z で取り消せます")).changed() {
                 *ai = on;
                 write_setting(crate::ai_host::KEY, on.into());
                 // AI が、確かめていないプラグインを信頼に足すことも、一緒に（動画編集の環境設定と同じ）

@@ -10,6 +10,8 @@
 //! エンコーダー設定はプリセット（計画書のコマンド）か、ユーザー指定の引数をそのまま使う。
 //! 音声が `-c:a aac_at`（CoreAudio AAC）のときは、音声だけ先に CoreAudio で符号化し、ffmpeg では `-c:a copy` で多重化する
 //! （`apply_coreaudio_aac`。Mac 版の ffmpeg と同じ書き方）。
+// GPU の部品だけが使うもの (帯に分ける計算など) が余る
+#![cfg_attr(ltv_legacy, allow(dead_code))]
 
 #[macro_use]
 extern crate lemonteavideo_i18n;
@@ -54,6 +56,11 @@ mod eyes;
 pub mod fonts;
 pub mod fx;
 pub mod finish;
+#[cfg(not(ltv_legacy))]
+pub mod gpu;
+/// 古い Windows 向けの版 (docs/LEGACY.md): GPU で合成する部品を入れない。いつも「使えない」と答える
+#[cfg(ltv_legacy)]
+#[path = "gpu_none.rs"]
 pub mod gpu;
 pub mod hdr;
 pub mod html;
@@ -63,11 +70,12 @@ pub mod mixer;
 pub mod presets;
 pub mod tile_pipes;
 pub mod sphere;
+#[cfg(not(ltv_legacy))]
 mod wgsl;
 mod vrview;
 pub mod wide;
 pub mod scopes;
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 pub mod share;
 pub mod shatter;
 pub mod stage;

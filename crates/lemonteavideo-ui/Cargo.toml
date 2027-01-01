@@ -27,9 +27,15 @@ rfd = "0.18"
 [target.'cfg(windows)'.dependencies]
 # ごみ箱へ移す (os_shell)・どのアプリが前に出ているかと、アプリの間の印 (midi)
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security"] }
+
+[target.'cfg(all(windows, not(ltv_legacy)))'.dependencies]
 # 試験用に、画面の DirectX 12 の装置を取り外されたことにする (gpu_recover。wgpu-hal と同じ版)
 windows = { version = "0.62", features = ["Win32_Graphics_Direct3D12"] }
 
 [dev-dependencies]
 # gpu_errors のテストで GPU の装置を作る
 pollster = "1"
+
+# ltv_legacy: 古い Windows 向けの版 (docs/LEGACY.md) を組むときだけ付く印
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

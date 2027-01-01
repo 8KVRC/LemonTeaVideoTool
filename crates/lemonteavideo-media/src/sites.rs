@@ -23,6 +23,7 @@
 //! X は 16-bit・24-bit・32-bit float・64-bit float で 96 kHz 以下の素材だけ (176.4・192 kHz は投稿に失敗する)。
 //! niconico は 64-bit float の素材を断る (投稿に失敗する。YouTube・X は 64-bit float でも投稿できることを確かめた)）。
 
+use lemonteavideo_core::edition;
 use crate::pcm_reader::PcmSample;
 use lemonteavideo_core::{BitDepth, Chroma, ColorSpace};
 
@@ -611,11 +612,13 @@ pub enum Encoder {
     X265,
     /// CPU の kvazaar（同梱の ffmpeg。最大ビットレートで頭打ちにできないので平均ビットレート）
     Kvazaar,
+    /// CPU の OpenH264 (H.264)。H.265 のエンコーダーがない版 (`edition::NEW_CODECS`) だけが使う
+    OpenH264,
 }
 
 impl Encoder {
     /// 試す順（GPU があれば GPU、なければ CPU）
-    pub const ORDER: [Encoder; 5] = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::X265, Encoder::Kvazaar];
+    pub const ORDER: &[Encoder] = if edition::NEW_CODECS { &[Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::X265, Encoder::Kvazaar] } else { &[Encoder::OpenH264] };
 
     pub fn name(self) -> &'static str {
         match self {
@@ -624,7 +627,13 @@ impl Encoder {
             Encoder::Amf => "hevc_amf",
             Encoder::X265 => "libx265",
             Encoder::Kvazaar => "libkvazaar",
+            Encoder::OpenH264 => "libopenh264",
         }
+    }
+
+    /// 画面に出す形式の名前
+    pub fn codec_label(self) -> &'static str {
+        if self == Encoder::OpenH264 { "H.264" } else { "H.265" }
     }
 }
 
@@ -650,10 +659,11 @@ pub fn encoder_args(e: Encoder, plan: &Plan, cq: u32) -> Vec<String> {
         Encoder::X265 => vec!["-c:v", "libx265", "-preset", "slow", "-crf", &crf, "-maxrate", &max, "-bufsize", &buf],
         // kvazaar は平均ビットレートだけ (書き出したあとの確かめで、超えていれば下げて書き直す)
         Encoder::Kvazaar => vec!["-c:v", "libkvazaar", "-b:v", &target],
+        Encoder::OpenH264 => vec!["-c:v", "libopenh264", "-profile:v", "high", "-b:v", &target, "-maxrate", &max],
     };
     let mut a: Vec<String> = v.into_iter().map(String::from).collect();
     // タイムコードのトラック (tmcd) は入れない (投稿には要らない。書き出しが付ける -timecode を MOV に書かない)
-    a.extend(["-tag:v", "hvc1", "-write_tmcd", "0"].map(String::from));
+    a.extend(["-tag:v", if e == Encoder::OpenH264 { "avc1" } else { "hvc1" }, "-write_tmcd", "0"].map(String::from));
     a.extend(color_args(plan));
     match plan.audio {
         Audio::None => a.push("-an".to_string()),
@@ -707,7 +717,7 @@ pub fn fitted_args(e: Encoder, plan: &Plan, cq: u32) -> Vec<String> {
 pub fn pick_encoder(ffmpeg: &std::path::Path, plan: &Plan, cq: u32) -> Option<Encoder> {
     let pix_fmt = Chroma::Yuv420.pix_fmt_depth(plan.bit_depth);
     // AMF の画質の段階を下げれば使えるときも含める（書き出しの `ensure_encoder` が同じように下げる）
-    Encoder::ORDER.into_iter().find(|e| {
+    Encoder::ORDER.iter().copied().find(|e| {
         let works = |a: &[String]| crate::presets::encoder_works(ffmpeg, a, plan.size.0, plan.size.1, pix_fmt);
         crate::presets::working_args(fitted_args(*e, plan, cq), works).is_some()
     })

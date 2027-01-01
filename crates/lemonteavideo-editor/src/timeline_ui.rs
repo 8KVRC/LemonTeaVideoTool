@@ -364,13 +364,9 @@ pub fn place_time(snaps: &[f64], enabled: bool, raw: f64, pps: f64, fps: f64) ->
 /// Alt キーを押しているか（OS から取る。ファイルをウィンドウへドラッグしている間はキーの状態がウィンドウに届かないため）
 #[cfg(windows)]
 fn os_alt_down() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vk: i32) -> i16;
-    }
-    const VK_MENU: i32 = 0x12;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
     // SAFETY: 引数は仮想キーコードだけ
-    (unsafe { GetAsyncKeyState(VK_MENU) } as u16 & 0x8000) != 0
+    (unsafe { GetAsyncKeyState(VK_MENU as i32) } as u16 & 0x8000) != 0
 }
 
 #[cfg(not(windows))]

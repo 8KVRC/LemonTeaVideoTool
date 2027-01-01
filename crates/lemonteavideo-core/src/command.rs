@@ -4234,9 +4234,9 @@ pub const SPEED_MIN: Rational = Rational::new_const(1, 10);
 /// クリップの速度の上限（1000%）
 pub const SPEED_MAX: Rational = Rational::new_const(10, 1);
 
-/// 「元に戻す」の段の数と、大きさの目安の上限
+/// 「元に戻す」の段の数と、大きさの目安の上限 (32 ビットの版は、アプリ全体で 2 GB ほどしか使えない)
 const UNDO_MAX: usize = 500;
-const UNDO_BYTES: usize = 1 << 30;
+const UNDO_BYTES: usize = if cfg!(target_pointer_width = "32") { 1 << 27 } else { 1 << 30 };
 
 /// Undo/Redo 付きの編集セッション。
 pub struct Editor {

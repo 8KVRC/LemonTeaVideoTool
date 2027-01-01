@@ -503,7 +503,9 @@ impl Plugs {
     pub fn poll(&mut self, ctx: &egui::Context, cx: &mut Cx) {
         // 曲にプラグインがあれば、変わったファイルを 1 度だけ調べる（新しいものは、信頼するかを聞く）
         if !self.test && cx.player.bank().rack().is_some() {
-            self.manager.start_once();
+            if lemonteavideo_core::edition::PLUGINS {
+                self.manager.start_once();
+            }
         }
         // 一覧が変わったら（信頼した・使わないようにした）、曲のプラグインを見直す
         let now = registry::generation();
@@ -587,7 +589,9 @@ impl Plugs {
             self.manager.open = true;
         }
         if !self.test && (self.manager.open || cx.view.plugs.pick.is_some()) {
-            self.manager.start_once();
+            if lemonteavideo_core::edition::PLUGINS {
+                self.manager.start_once();
+            }
         }
         self.manager.window(ctx);
         if let Some(e) = self.manager.save_error() {

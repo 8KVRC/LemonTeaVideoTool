@@ -27,10 +27,10 @@ fn memory() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATU
     }
 }
 
-/// 今から取れるメモリ（バイト。ページファイルも入れた、これから確保できる量）
+/// 今から取れるメモリ（バイト。ページファイルも入れた、これから確保できる量。32 ビットの版では、このアプリの 2〜4 GB の範囲の残りまで）
 pub fn free_commit() -> Option<u64> {
     #[cfg(windows)]
-    return memory().map(|m| m.ullAvailPageFile);
+    return memory().map(|m| m.ullAvailPageFile.min(m.ullAvailVirtual));
     // 空いている分（すぐに空けられるキャッシュも入る）と、スワップの空き
     #[cfg(target_os = "linux")]
     {

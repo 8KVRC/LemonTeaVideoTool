@@ -31,7 +31,11 @@ pub enum Panel {
 
 impl Panel {
     /// いつもレイアウトのどこかにあるパネル（マルチカメラは分けたときだけ）
-    pub const CORE: [Panel; 7] = [Panel::Preview, Panel::Timeline, Panel::Project, Panel::Effects, Panel::Inspector, Panel::Transcript, Panel::Meter];
+    pub const CORE: &[Panel] = if lemonteavideo_core::edition::TRANSCRIBE {
+        &[Panel::Preview, Panel::Timeline, Panel::Project, Panel::Effects, Panel::Inspector, Panel::Transcript, Panel::Meter]
+    } else {
+        &[Panel::Preview, Panel::Timeline, Panel::Project, Panel::Effects, Panel::Inspector, Panel::Meter]
+    };
     /// すべてのパネル
     pub const ALL: [Panel; 10] = [Panel::Preview, Panel::Timeline, Panel::Project, Panel::Effects, Panel::Inspector, Panel::Transcript, Panel::Meter, Panel::Multicam, Panel::Scopes, Panel::Color];
 
@@ -112,7 +116,9 @@ pub fn default_dock() -> DockState<Panel> {
     let s = d.main_surface_mut();
     let [top, timeline] = s.split_below(NodeIndex::root(), 0.62, vec![Panel::Timeline]);
     let _ = s.split_right(timeline, 0.96, vec![Panel::Meter]);
-    let [center, _] = s.split_left(top, 0.19, vec![Panel::Project, Panel::Effects]);
+    // 古い Windows 向けの版は 1024x768 の画面が多いので、素材の名前が切れないように、左を広めに
+    let side = if lemonteavideo_core::edition::LEGACY { 0.25 } else { 0.19 };
+    let [center, _] = s.split_left(top, side, vec![Panel::Project, Panel::Effects]);
     let _ = s.split_right(center, 0.725, vec![Panel::Inspector, Panel::Transcript]);
     named(d)
 }
@@ -140,8 +146,12 @@ pub fn color_dock() -> DockState<Panel> {
     named(d)
 }
 
-/// タブの右クリックの「別窓に出す」の表記
+/// タブの右クリックの「別窓に出す」の表記。文字起こしのない版では、そのパネルを外す
+/// (どの配置でも、ほかのパネルと同じ区画にあるので、区画は空にならない。空になるときの注意は `remove_one`)
 fn named(mut d: DockState<Panel>) -> DockState<Panel> {
+    if !lemonteavideo_core::edition::TRANSCRIBE {
+        d.retain_tabs(|t| *t != Panel::Transcript);
+    }
     d.translations.tab_context_menu.eject_button = tr!("別窓に出す").into();
     d
 }
@@ -282,7 +292,7 @@ impl Layout {
             *self = Layout { locked: self.locked, ..Default::default() };
             return;
         }
-        for p in Panel::CORE {
+        for p in Panel::CORE.iter().copied() {
             if !self.contains(p) {
                 self.dock_back(p);
             }
@@ -641,7 +651,7 @@ mod tests {
         l.merge_multicam();
         assert_tree_ok(&l);
         // 最後の 1 つは別窓にしない
-        for p in Panel::CORE {
+        for p in Panel::CORE.iter().copied() {
             l.float(p);
         }
         assert_tree_ok(&l);

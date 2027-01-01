@@ -18,7 +18,11 @@ pub mod close_guard;
 pub mod codec_list;
 pub mod credits;
 pub mod experience;
+#[cfg(not(ltv_legacy))]
 pub mod gpu_errors;
+#[cfg(ltv_legacy)]
+mod gpu_none;
+#[cfg(not(ltv_legacy))]
 pub mod gpu_recover;
 pub mod icons;
 pub mod labels;
@@ -37,6 +41,8 @@ pub mod vr;
 pub mod wave;
 
 use eframe::egui;
+#[cfg(ltv_legacy)]
+pub use gpu_none::{gpu_errors, gpu_recover};
 
 /// デコードした映像のフレーム (RGBA、行間の余白なし、アルファは乗算前) を画像にする。
 /// 映像はほとんど不透明なので、不透明なら画素を 1 つずつ作らずにまとめて写す。
@@ -145,6 +151,7 @@ mod window_tests {
 /// 設定を変えたら、次に起動したときから効く。
 /// 確認用: 環境変数 `LEMONTEAVIDEO_SCREEN_GPU` に GPU の名前の一部 (例 `UHD`) を入れると、その GPU を先に選ぶ
 /// (単体の GPU のある PC で、内蔵 GPU で描いたときの動きを確かめる)
+#[cfg(not(ltv_legacy))]
 pub fn wgpu_backend(options: &mut eframe::NativeOptions) {
     use eframe::egui_wgpu::{WgpuSetup, wgpu};
     window_size_override(options);
@@ -194,8 +201,15 @@ pub fn wgpu_backend(options: &mut eframe::NativeOptions) {
     }
 }
 
+/// 古い Windows 向けの版は、画面を GPU の装置で描かないので、窓の大きさの確認用の指定だけを見る
+#[cfg(ltv_legacy)]
+pub fn wgpu_backend(options: &mut eframe::NativeOptions) {
+    window_size_override(options);
+}
+
 /// 確認用: 画面の描画のテクスチャの上限を環境変数 `LEMONTEAVIDEO_MAX_TEXTURE` (画素) で下げる。
 /// 窓をこれより大きくすると、大きなモニターで上限を超えたときと同じ状態を手元のモニターで作れる
+#[cfg(not(ltv_legacy))]
 fn texture_limit_override() -> Option<u32> {
     std::env::var("LEMONTEAVIDEO_MAX_TEXTURE").ok()?.trim().parse().ok()
 }
@@ -214,9 +228,12 @@ fn window_size_override(options: &mut eframe::NativeOptions) {
 }
 
 /// ソフトの名前（画面に出す）
-pub const APP_NAME: &str = "LemonTea Video Tool";
+pub const APP_NAME: &str = if lemonteavideo_core::edition::LEGACY { "LemonTea Video Tool for Legacy" } else { "LemonTea Video Tool" };
 
 /// 窓のタイトルバーに出す、ソフトの名前と版（「LemonTea Video Tool 1.0.0」。版は Cargo.toml の `workspace.package.version`）
+#[cfg(ltv_legacy)]
+pub const APP_TITLE: &str = concat!("LemonTea Video Tool for Legacy ", env!("CARGO_PKG_VERSION"));
+#[cfg(not(ltv_legacy))]
 pub const APP_TITLE: &str = concat!("LemonTea Video Tool ", env!("CARGO_PKG_VERSION"));
 
 /// ウィンドウのアイコン（assets/icon/lemontea-256.png。元は lemontea.svg）
@@ -264,8 +281,10 @@ pub fn install_ui_font(ctx: &egui::Context) {
         ctx.set_fonts(fonts);
         return;
     }
-    for c in ["C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"] {
-        if let Ok(bytes) = std::fs::read(c) {
+    // (2000 の Windows のフォルダは、ふつう C:\WINNT)
+    let dir = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from).join("Fonts");
+    for c in ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"] {
+        if let Ok(bytes) = std::fs::read(dir.join(c)) {
             fonts.font_data.insert("jp".into(), Arc::new(egui::FontData::from_owned(bytes)));
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts.families.entry(fam).or_default().push("jp".into());

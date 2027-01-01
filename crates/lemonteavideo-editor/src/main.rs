@@ -37,6 +37,7 @@ mod fps_ui;
 mod fx_ui;
 mod import_ui;
 mod font_picker;
+use lemonteavideo_core::edition;
 use lemonteavideo_ui::{icons, install_ui_font, launch_sibling};
 mod prefs;
 mod prefs_search;
@@ -476,6 +477,12 @@ impl SeqAdjust {
     }
 }
 
+/// 画面を描いている装置。古い Windows 向けの版 (docs/LEGACY.md) は GPU で描かないので、いつもない
+#[cfg(not(ltv_legacy))]
+type ScreenGpu = eframe::egui_wgpu::RenderState;
+#[cfg(ltv_legacy)]
+type ScreenGpu = std::convert::Infallible;
+
 #[derive(Default)]
 struct App {
     /// 文字のフォントを選ぶ画面（インスペクターから開く）
@@ -550,10 +557,11 @@ struct App {
     preview_place: Option<egui::Rect>,
     vr_cameras: Option<vr_ui::Cameras>,
     /// 環境設定でデコードの経路を確かめ始めたか
+    #[cfg(not(ltv_legacy))]
     decode_probing: bool,
     monitor_gpu_img: Option<Arc<lemonteavideo_render::gpu::OutImage>>,
     /// 画面の描画の装置（GPU で合成した画像を貼るのに使う）と、合成に使える装置（使えない API なら None）
-    wgpu: Option<eframe::egui_wgpu::RenderState>,
+    wgpu: Option<ScreenGpu>,
     gpu: Option<lemonteavideo_render::gpu::Gpu>,
     /// `--cpu-compose`: プレビューも書き出しも CPU で合成する（自己テスト用。環境設定は変えない）
     cpu_compose: bool,
@@ -694,6 +702,9 @@ use lemonteavideo_ui::os_pointer::os_pointer_pos;
 
 /// 環境設定の左の項目（`App::prefs_window` の番号の順）
 const PREFS_PAGES: [&str; 13] = [nt!("表示"), nt!("保存"), nt!("マウスホイール"), nt!("タイムライン"), nt!("マーカー"), nt!("マルチカメラ"), nt!("MCP からの操作"), nt!("素材の読み込み"), nt!("プロキシ"), nt!("書き出し"), nt!("音声出力"), nt!("キャッシュ"), nt!("MIDI キーボード")];
+
+/// 環境設定の「MCP からの操作」の番号
+const PREFS_AI: usize = 6;
 
 /// 自己テストで落とすファイル（egui の RawInput::dropped_files に入れる）
 #[derive(Debug)]
@@ -1179,6 +1190,7 @@ fn main() -> eframe::Result<()> {
             }
             let mut app = App { midi: midi_ui::MidiUi::new(autotest.is_some()), autotest, layout, draw: Default::default(), prefs: prefs::Prefs::load(), wheel: lemonteavideo_ui::scroll::install(&cc.egui_ctx), show_prefs, prefs_page, show_shortcuts, cache_confirm, prefs_query, prefs_bottom, ..Default::default() };
             // プレビューの合成に画面と同じ GPU の装置を使う（出来た画像をそのまま貼る）
+            #[cfg(not(ltv_legacy))]
             if let Some(rs) = cc.wgpu_render_state.clone() {
                 // 受け取り先のない GPU のエラーで落とさない (記録して続ける)。プレビューの合成は別のスレッドで同じ装置を使うので、
                 // 窓の大きさが変わったときのサーフェスの設定が、合成の仕事と重なって失敗することがある
@@ -1381,13 +1393,18 @@ impl App {
             let test = self.autotest.is_some();
             self.update = Some(match std::env::var("LTV_UPDATE_TEST") {
                 Ok(v) if test => Some(update_check::Checker::fixed(&v)),
-                _ => (self.prefs.update_check && !test).then(|| update_check::Checker::start(ctx)),
+                _ => (edition::UPDATE_CHECK && self.prefs.update_check && !test).then(|| update_check::Checker::start(ctx)),
             });
         }
         self.update.as_ref()?.as_ref()?.get()
     }
 
+    /// この版は、映像をいつも CPU で読む
+    #[cfg(ltv_legacy)]
+    fn decode_path_prefs(&mut self, _ui: &mut egui::Ui) {}
+
     /// 環境設定: 映像のデコードの経路。開いたときに、各経路で試験用の動画をデコードできるかを裏で確かめ、使えない経路は選べなくする
+    #[cfg(not(ltv_legacy))]
     fn decode_path_prefs(&mut self, ui: &mut egui::Ui) {
         use lemonteavideo_media::hw::{self, DecodePath};
         ui.label(RichText::new(tr!("映像のデコード")).strong());
@@ -2188,7 +2205,8 @@ impl App {
                     self.export.open = true;
                 }
                 if let Some(doc) = self.doc.as_mut() {
-                    if ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("今のタイムライン (描いているときは、そのアニメーション) を、ブラウザーで見られるページのフォルダにする")).clicked() {
+                    // (動画は AV1・VP9、画像は AVIF などにするので、それを作れない版では出さない)
+                    if edition::NEW_CODECS && ui.button(tr!("HTML に書き出す...")).on_hover_text(tr!("今のタイムライン (描いているときは、そのアニメーション) を、ブラウザーで見られるページのフォルダにする")).clicked() {
                         ui.close();
                         doc.open_html = Some(html_target(doc));
                     }
@@ -2234,7 +2252,7 @@ impl App {
                     ui.close();
                     self.show_prefs = true;
                 }
-                if ui.button(tr!("プラグイン...")).on_hover_text(tr!("OpenFX・CLAP・VST3・LTV のプラグインの一覧・有効 / 無効・探すフォルダ")).clicked() {
+                if edition::PLUGINS && ui.button(tr!("プラグイン...")).on_hover_text(tr!("OpenFX・CLAP・VST3・LTV のプラグインの一覧・有効 / 無効・探すフォルダ")).clicked() {
                     ui.close();
                     self.plugins.open = true;
                 }
@@ -2998,6 +3016,7 @@ impl App {
         }
         match (&f.gpu, &self.wgpu) {
             // GPU で合成した画像は、GPU に置いたまま画面に貼る
+            #[cfg(not(ltv_legacy))]
             (Some(img), Some(rs)) => {
                 let mut r = rs.renderer.write();
                 let filter = lemonteavideo_render::gpu::wgpu::FilterMode::Linear;
@@ -10880,13 +10899,15 @@ impl App {
         let mut m = OutputMode::from_str(&self.prefs.audio_output_mode);
         ui.radio_value(&mut m, OutputMode::Shared, OutputMode::Shared.label());
         note(ui, tr!("Windows のミキサーを通して鳴らします。ほかのアプリの音も同時に鳴ります。サンプリングレートは Windows のサウンドの設定のままで、タイムラインと違えば変換して鳴らします"));
-        ui.radio_value(&mut m, OutputMode::Exclusive, OutputMode::Exclusive.label());
-        note(
-            ui,
-            tr!("デバイスを占有し、Windows のミキサーを通さずに鳴らします。使っている間は、ほかのアプリの音はこのデバイスから鳴りません。
+        if edition::EXCLUSIVE_AUDIO {
+            ui.radio_value(&mut m, OutputMode::Exclusive, OutputMode::Exclusive.label());
+            note(
+                ui,
+                tr!("デバイスを占有し、Windows のミキサーを通さずに鳴らします。使っている間は、ほかのアプリの音はこのデバイスから鳴りません。
 サンプリングレートはタイムラインのものに合わせます (デバイスが対応していなければ Windows の設定のレートなど)。形式は 32-bit float・32-bit・24-bit・16-bit のうち、デバイスが受け付けるものにします。
 開けないとき (ほかのアプリが占有している・デバイスが排他モードを許可していないなど) は、共有モードで鳴らして理由を出します"),
-        );
+            );
+        }
         // ASIO: 選んだら、下にドライバーと値
         if lemonteavideo_ui::asio::available() || m == OutputMode::Asio {
             ui.radio_value(&mut m, OutputMode::Asio, OutputMode::Asio.label());
@@ -10909,7 +10930,9 @@ impl App {
             }
         }
         // 出力のプラグイン: プラグインが決めた方式の名前を並べる。選んだものの下に出力先と値
-        plugin_ui::output_methods(ui, &mut m, &mut self.prefs.audio_output_device);
+        if edition::PLUGINS {
+            plugin_ui::output_methods(ui, &mut m, &mut self.prefs.audio_output_device);
+        }
         plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
         self.prefs.audio_output_mode = m.as_str().to_string();
         if OutputMode::ALL.contains(&m) {
@@ -10995,7 +11018,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.prefs_query).hint_text(tr!("設定を検索")).desired_width(150.0)).on_hover_text(tr!("項目の名前・説明で絞り込みます (空白で区切るとすべてを含むもの)"));
                     ui.add_space(4.0);
                     if self.prefs_query.trim().is_empty() {
-                        for (i, name) in PREFS_PAGES.iter().enumerate() {
+                        for (i, name) in PREFS_PAGES.iter().enumerate().filter(|(i, _)| *i != PREFS_AI || edition::AI_CONTROL) {
                             if ui.add_sized([150.0, 26.0], egui::Button::selectable(self.prefs_page == i, lemonteavideo_i18n::tr(name))).clicked() {
                                 self.prefs_page = i;
                                 self.prefs_hit = None;
@@ -11068,22 +11091,26 @@ impl App {
                         ui.checkbox(&mut self.prefs.preview_over_timeline, tr!("プレビューを、タイムライン設定を超えた高解像度で表示する"));
                         ui.label(RichText::new(tr!("プレビューをタイムライン設定の解像度より大きく表示しているときも、表示の大きさに合わせて描きます。文字などの輪郭がくっきりしますが、書き出した動画より細かく見えることがあり、大きく表示するほど重くなります。オフのときは、タイムライン設定の解像度までで描きます (書き出した動画と同じ細かさ)。書き出しには影響しません")).small().weak());
                         ui.add_space(8.0);
-                        ui.checkbox(&mut self.prefs.update_check, tr!("起動時に新しい版を確かめる"));
-                        ui.label(RichText::new(tr!("起動したときに入手先のページへ最新の版を問い合わせ、起動時の選択画面と、編集の画面の下の行の右端に結果を出します (6 時間に 1 回まで。つながらないときは何も出しません)。送るのはこのアプリの版だけです")).small().weak());
-                        ui.add_space(8.0);
-                        ui.add_enabled(self.gpu.is_some(), egui::Checkbox::new(&mut self.prefs.gpu_compose, tr!("プレビューと書き出しを GPU で合成する")));
-                        let state = match (&self.gpu, self.doc.as_ref().and_then(|d| d.preview.gpu_error())) {
-                            (None, _) if self.gpu_switched => tr!("GPU が止まったため、CPU で合成しています (ソフトを開き直すと GPU に戻ります)").to_string(),
-                            (None, _) => tr!("この環境では GPU で合成できないため、CPU で合成しています").to_string(),
-                            (Some(_), _) if !self.prefs.gpu_compose => tr!("CPU で合成しています").to_string(),
-                            (Some(_), Some(e)) => tf!("GPU での合成に失敗したため、CPU で合成しています: {e}"),
-                            (Some(g), None) => tf!("使う GPU: {}", g.name),
-                        };
-                        ui.label(
-                            RichText::new(tf!("文字・トランジション・グループなどの重ね合わせと色の変換を GPU で行います。GPU で合成できないとき・途中で失敗したときは自動で CPU で合成します (書き出しの結果に、何で合成したかを出します)\n{state}"))
-                                .small()
-                                .weak(),
-                        );
+                        if edition::UPDATE_CHECK {
+                            ui.checkbox(&mut self.prefs.update_check, tr!("起動時に新しい版を確かめる"));
+                            ui.label(RichText::new(tr!("起動したときに入手先のページへ最新の版を問い合わせ、起動時の選択画面と、編集の画面の下の行の右端に結果を出します (6 時間に 1 回まで。つながらないときは何も出しません)。送るのはこのアプリの版だけです")).small().weak());
+                        }
+                        if edition::GPU {
+                            ui.add_space(8.0);
+                            ui.add_enabled(self.gpu.is_some(), egui::Checkbox::new(&mut self.prefs.gpu_compose, tr!("プレビューと書き出しを GPU で合成する")));
+                            let state = match (&self.gpu, self.doc.as_ref().and_then(|d| d.preview.gpu_error())) {
+                                (None, _) if self.gpu_switched => tr!("GPU が止まったため、CPU で合成しています (ソフトを開き直すと GPU に戻ります)").to_string(),
+                                (None, _) => tr!("この環境では GPU で合成できないため、CPU で合成しています").to_string(),
+                                (Some(_), _) if !self.prefs.gpu_compose => tr!("CPU で合成しています").to_string(),
+                                (Some(_), Some(e)) => tf!("GPU での合成に失敗したため、CPU で合成しています: {e}"),
+                                (Some(g), None) => tf!("使う GPU: {}", g.name),
+                            };
+                            ui.label(
+                                RichText::new(tf!("文字・トランジション・グループなどの重ね合わせと色の変換を GPU で行います。GPU で合成できないとき・途中で失敗したときは自動で CPU で合成します (書き出しの結果に、何で合成したかを出します)\n{state}"))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     }
                     1 => {
                         ui.horizontal(|ui| {
@@ -11372,12 +11399,12 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                         note(ui, tr!("素材の中身で見分けるので、カードを差し替えて同じ名前の別の動画になっても、前のプロキシを間違えて使いません。いらなくなったものは、フォルダを開いて消せます"));
                         ui.add_space(12.0);
                         ui.label(RichText::new(tr!("作り方")).strong());
-                        note(
-                            ui,
-                            tr!("映像は H.265、ファイルは素材の隣の Proxies フォルダの「<名前>_Proxy.mkv」です。音声のトラックは全部残します。
+                        let codec = if edition::LEGACY { lemonteavideo_media::proxy::CODEC } else { "H.265" };
+                        let how = tf!("映像は {codec}、ファイルは素材の隣の Proxies フォルダの「<名前>_Proxy.mkv」です。音声のトラックは全部残します。
 いくつも作るときは、GPU 1 台につき 1 つずつ同時に作ります (NVIDIA は NVENC、Intel は QSV、AMD は AMF で。内蔵 GPU も使います)。重い素材ではエンコードよりデコード (元の映像を読むこと) が詰まるので、デコーダーを複数持つ GPU だけ、その数まで同時に作る数を増やします。GPU でデコードできない形式 (ProRes など) や内蔵 GPU では CPU でデコードし、CPU でデコードするものは全体で同時に 1 つまでにします (その間もほかの GPU は作り続けます)。GPU のエンコーダーがなければ CPU で 1 つずつ作ります。
-この設定は、これから作るプロキシに使います。作ってあるプロキシ (以前の .mov なども) は、設定を変えてもそのまま使います"),
-                        );
+この設定は、これから作るプロキシに使います。作ってあるプロキシ (以前の .mov なども) は、設定を変えてもそのまま使います");
+                        // 2 行目からは GPU でいくつも作る話なので、GPU を使わない版では 1 行目だけ
+                        note(ui, if edition::GPU { how.as_str() } else { how.lines().next().unwrap_or_default() });
                     }
                     10 => {
                         // ---- 音声出力 ----
@@ -12383,6 +12410,7 @@ impl eframe::App for App {
         let ctx = &root.ctx().clone();
         edit_widgets::begin(self.doc.as_ref());
         self.surface_retry.tick(ctx, frame);
+        #[cfg(not(ltv_legacy))]
         if let Some(rs) = self.gpu_recover.tick(ctx, frame) {
             // 前の装置に置いたプレビューの絵は、もうない。同じ重さでまた止まらないよう、合成は CPU にする
             self.wgpu = Some(rs);
@@ -12823,7 +12851,7 @@ impl eframe::App for App {
         self.auto_proxy_step();
         // プラグイン: 起動のあと一度だけ変わったファイルを探す（自己テストでは探さない）
         self.plugins.prepare = Some(lemonteavideo_render::init_threads);
-        if self.autotest.is_none() {
+        if self.autotest.is_none() && edition::PLUGINS {
             self.plugins.start_once();
         }
         self.plugins.window(ctx);

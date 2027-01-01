@@ -5,6 +5,7 @@
 
 use crate::theme::Pal;
 use eframe::egui::{self, RichText};
+use lemonteavideo_core::edition;
 
 pub struct Component {
     pub name: &'static str,
@@ -41,6 +42,27 @@ pub const ESSENTIAL: &[Component] = &[
         url: "https://www.rust-lang.org/",
     },
 ];
+
+/// 古い Windows 向けの版 (docs/LEGACY.md) にだけ入っているもの
+const LEGACY_ONLY: &[Component] = &[
+    Component { name: "rust9x", role: nt!("古い Windows 向けの Rust"), license: "MIT / Apache-2.0", url: "https://github.com/rust9x/rust" },
+    Component { name: "OpenH264", role: nt!("H.264 の書き出し"), license: "BSD-2-Clause", url: "https://github.com/cisco/openh264" },
+    Component { name: "LAME", role: nt!("MP3 の書き出し"), license: "LGPL-2.0", url: "https://lame.sourceforge.io/" },
+    Component { name: "zlib", role: nt!("PNG などの圧縮と展開"), license: "Zlib", url: "https://zlib.net/" },
+    Component { name: "MinGW-w64", role: nt!("FFmpeg の中のスレッドと C の部品"), license: "MIT / BSD", url: "https://www.mingw-w64.org/" },
+];
+
+/// その版には入っていないもの (GPU・文字起こし・音声編集・外部プラグインなどのため)
+const NOT_IN_LEGACY: &[&str] = &[
+    "whisper.cpp / ggml", "OpenAI Whisper (large-v3-turbo モデル)", "Silero VAD", "whisper-rs", "wgpu", "pollster", "cpal", "windows", "alsa", "libc", "MuseScore_General (SoundFont)", "ITA コーパス", "rfd", "ureq / sha2", "ron",
+    "OpenFX (ヘッダーの定義)", "CLAP (ヘッダーの定義)", "VST3 SDK pluginterfaces (定義)", "ARA API (ヘッダーの定義)", "rustls / ring / webpki-roots", "SVT-AV1 ほか FFmpeg に組み込まれたライブラリ", "NVIDIA CUDA / NVENC / NVDEC",
+    "Vulkan-Headers / Vulkan-Hpp (Khronos)", "Microsoft Visual C++ ランタイム", "ASIO® SDK (Steinberg)",
+];
+
+/// この版で使っているもの
+fn used(list: &'static [Component]) -> impl Iterator<Item = &'static Component> {
+    list.iter().filter(|c| !edition::LEGACY || !NOT_IN_LEGACY.contains(&c.name))
+}
 
 /// そのほか使わせてもらっているもの
 pub const OTHERS: &[Component] = &[
@@ -99,7 +121,7 @@ pub const OTHERS: &[Component] = &[
 pub fn thanks_short(ui: &mut egui::Ui) {
     ui.label(RichText::new(tr!("このソフトは、次のオープンソースのおかげで動いています。ありがとうございます。")).color(Pal::of(ui).gray(190)));
     ui.add_space(4.0);
-    for c in ESSENTIAL {
+    for c in used(ESSENTIAL) {
         ui.horizontal_wrapped(|ui| {
             ui.hyperlink_to(RichText::new(lemonteavideo_i18n::tr(c.name)).strong(), c.url);
             ui.label(RichText::new(lemonteavideo_i18n::tr(c.role)).small().color(Pal::of(ui).text_weak()));
@@ -109,10 +131,11 @@ pub fn thanks_short(ui: &mut egui::Ui) {
 
 /// すべてのコンポーネントの一覧（ライセンス付き）
 pub fn full_list(ui: &mut egui::Ui) {
-    for (title, list) in [(tr!("欠かせないもの"), ESSENTIAL), (tr!("そのほか"), OTHERS)] {
+    let own = if edition::LEGACY { LEGACY_ONLY } else { &[] };
+    for (title, list, own) in [(tr!("欠かせないもの"), ESSENTIAL, &[][..]), (tr!("そのほか"), OTHERS, own)] {
         ui.label(RichText::new(title).strong());
         egui::Grid::new(("credits", title)).num_columns(3).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-            for c in list {
+            for c in used(list).chain(own) {
                 ui.hyperlink_to(lemonteavideo_i18n::tr(c.name), c.url);
                 ui.label(RichText::new(lemonteavideo_i18n::tr(c.role)).small());
                 ui.label(RichText::new(lemonteavideo_i18n::tr(c.license)).small().color(Pal::of(ui).text_weak()));
@@ -127,11 +150,13 @@ pub fn full_list(ui: &mut egui::Ui) {
             .color(Pal::of(ui).gray(200)),
     );
     ui.label(
-        RichText::new(tr!("FFmpeg は LGPL 3.0 版を DLL のまま同梱しています (差し替え可能)。対応するソースコードの入手先は licenses/FFmpeg/SOURCE.txt にあります。別途インストールした FFmpeg (GPL 版など) を書き出しに使うこともできます (環境設定)。"))
+        RichText::new(if edition::LEGACY { tr!("FFmpeg は LGPL 2.1 版を DLL のまま同梱しています (差し替え可能)。使ったソースと組み立て方は BUILD.txt にあります") } else { tr!("FFmpeg は LGPL 3.0 版を DLL のまま同梱しています (差し替え可能)。対応するソースコードの入手先は licenses/FFmpeg/SOURCE.txt にあります。別途インストールした FFmpeg (GPL 版など) を書き出しに使うこともできます (環境設定)。") })
             .small()
             .color(Pal::of(ui).text_weak()),
     );
-    asio(ui);
+    if !edition::LEGACY {
+        asio(ui);
+    }
 }
 
 /// ASIO のロゴと商標の文（使えるときだけ）

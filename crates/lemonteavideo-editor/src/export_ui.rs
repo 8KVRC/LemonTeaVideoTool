@@ -1111,7 +1111,7 @@ impl ExportUi {
                     ui.label(tr!("形式"));
                     let (prev, prev_size) = (self.preset, Size::default_for(self.preset_ref()));
                     egui::ComboBox::from_id_salt("preset").selected_text(Self::preset_id(self.preset)).width(300.0).show_ui(ui, |ui| {
-                        for (i, p) in PRESETS.iter().enumerate() {
+                        for (i, p) in presets::listed() {
                             ui.selectable_value(&mut self.preset, i, format!("{}  {}", p.id, lemonteavideo_i18n::tr(p.description)));
                         }
                         ui.selectable_value(&mut self.preset, CUSTOM, format!("{CUSTOM_ID}  {}", lemonteavideo_i18n::tr(CUSTOM_DESC)));

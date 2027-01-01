@@ -595,6 +595,7 @@ pub fn run() -> eframe::Result<()> {
             crate::install_ui_font(&cc.egui_ctx);
             lemonteavideo_ui::theme::load(&cc.egui_ctx);
             // 受け取り先のない GPU のエラーで落とさない (この窓が落ちると、書き出し中のものも止まる)
+            #[cfg(not(ltv_legacy))]
             if let Some(rs) = &cc.wgpu_render_state {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("書き出しのキュー"));
             }

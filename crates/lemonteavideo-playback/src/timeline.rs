@@ -1556,7 +1556,7 @@ mod bit_perfect_tests {
     }
 
     /// ASIO（試験用の偽のドライバー。`asio/src/fake.cpp`）: 24-bit の素材の値が、1 ビットも変わらずにドライバーに届く
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     #[test]
     fn asio_gets_the_same_bits() {
         use crate::output::{OutputMode, OutputSettings};
@@ -1602,7 +1602,7 @@ mod bit_perfect_tests {
         let (pr, seq) = project(AudioProcessing::BitPerfect, &p);
         let pr = Arc::new(pr);
         for d in crate::output::list_devices() {
-            for mode in OutputMode::ALL {
+            for mode in OutputMode::ALL.iter().copied() {
                 match TimelineAudio::with_output(pr.clone(), &seq, &OutputSettings { mode, device: d.id.clone() }) {
                     Some(a) => println!("{} / {}: {} / {} / 注意 {}", d.name, mode.label(), a.mode.label(), a.format, a.warning.as_deref().unwrap_or("なし")),
                     None => println!("{} / {}: 開けません", d.name, mode.label()),

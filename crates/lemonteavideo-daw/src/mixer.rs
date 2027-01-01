@@ -67,7 +67,7 @@ pub fn add_fx(ui: &mut egui::Ui, cx: &mut Cx, track: &str, c: &Channel) {
         }
     }
     ui.separator();
-    if ui.button(tr!("プラグイン (VST3・CLAP)...")).clicked() {
+    if lemonteavideo_core::edition::PLUGINS && ui.button(tr!("プラグイン (VST3・CLAP)...")).clicked() {
         cx.view.plugs.pick = Some(crate::plugs::Pick::Fx(track.into()));
         ui.close();
     }

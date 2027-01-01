@@ -690,6 +690,13 @@ settings_patch! {
     audio_plugins: Vec<crate::plugin::PluginEffect>,
 }
 
+impl SequenceSettings {
+    /// 新しいプロジェクトのはじめの設定 (解像度とフレームレートは、版ごとに `edition` で決める)
+    pub fn fresh() -> Self {
+        SequenceSettings { width: crate::edition::NEW_SIZE.0, height: crate::edition::NEW_SIZE.1, frame_rate: Rational::integer(crate::edition::NEW_FPS), ..Default::default() }
+    }
+}
+
 impl Default for SequenceSettings {
     fn default() -> Self {
         SequenceSettings {

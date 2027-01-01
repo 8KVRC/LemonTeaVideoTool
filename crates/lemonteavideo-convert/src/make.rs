@@ -21,6 +21,7 @@ use lemonteavideo_media::letterbox::{self, Trim};
 pub use lemonteavideo_media::formats::Combo as Preset;
 use lemonteavideo_media::presets::{self, Backend};
 use lemonteavideo_media::probe::stereo_filter;
+use lemonteavideo_core::edition;
 use lemonteavideo_media::sites::{self, Refusal};
 use lemonteavideo_media::source_fx;
 use lemonteavideo_media::still::Trc;
@@ -45,8 +46,12 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    /// 画面に並べる順
-    pub const ALL: [Purpose; 6] = [Purpose::Site, Purpose::Web, Purpose::Any, Purpose::Remux, Purpose::Audio, Purpose::Custom];
+    /// 画面に並べる順 (WebM の AV1・VP9 を作れない版には、「小さくして保存」がない)
+    pub const ALL: &[Purpose] = if edition::NEW_CODECS {
+        &[Purpose::Site, Purpose::Web, Purpose::Any, Purpose::Remux, Purpose::Audio, Purpose::Custom]
+    } else {
+        &[Purpose::Any, Purpose::Site, Purpose::Remux, Purpose::Audio, Purpose::Custom]
+    };
 
     /// 設定ファイル・コマンドラインでの名前
     pub fn id(self) -> &'static str {
@@ -61,7 +66,7 @@ impl Purpose {
     }
 
     pub fn from_id(s: &str) -> Option<Purpose> {
-        Purpose::ALL.into_iter().find(|p| p.id() == s)
+        Purpose::ALL.iter().copied().find(|p| p.id() == s)
     }
 
     /// 選べる形式 (「小さくして保存」「どこでも再生」だけ)
@@ -308,8 +313,9 @@ pub struct Want {
 
 impl Default for Want {
     fn default() -> Self {
-        Want { purpose: Purpose::Web, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, vp9_cpu: false, any_size: Size::K2, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
-            custom: Custom { container: 0, video: VideoMode::Make(Codec::Hevc), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, vr: None, adjust: false }
+        let (purpose, any_size, codec) = if edition::NEW_CODECS { (Purpose::Web, Size::K2, Codec::Hevc) } else { (Purpose::Any, Size::P480, Codec::H264) };
+        Want { purpose, site: Default::default(), any_preset: Preset::Mp4, web_preset: Preset::Webm, vp9_cpu: false, any_size, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
+            custom: Custom { container: 0, video: VideoMode::Make(codec), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, vr: None, adjust: false }
     }
 }
 
@@ -514,7 +520,7 @@ pub enum Encoder {
 }
 
 impl Encoder {
-    pub const ORDER: [Encoder; 5] = [Encoder::Nvenc, Encoder::Amf, Encoder::Qsv, Encoder::Cpu, Encoder::Spare];
+    pub const ORDER: &[Encoder] = if edition::GPU { &[Encoder::Nvenc, Encoder::Amf, Encoder::Qsv, Encoder::Cpu, Encoder::Spare] } else { &[Encoder::Cpu, Encoder::Spare] };
 }
 
 /// 大きさの上限 (作ったものが超えたら、映像のビットレートを下げて作り直す)
@@ -609,6 +615,7 @@ impl Make {
                 Encoder::Amf => E::Amf,
                 Encoder::Qsv => E::Qsv,
                 Encoder::Cpu => E::X265,
+                Encoder::Spare if !edition::NEW_CODECS => E::OpenH264,
                 Encoder::Spare => E::Kvazaar,
             };
             let mut a = sites::encoder_args(e, p, self.cq);
@@ -698,7 +705,7 @@ impl Make {
 
     /// 使えるか分かる前に、画面に出すエンコーダー
     pub fn likely_encoder(&self) -> Encoder {
-        Encoder::ORDER.into_iter().find(|e| self.video_args(*e).is_some()).unwrap_or(Encoder::Cpu)
+        Encoder::ORDER.iter().copied().find(|e| self.video_args(*e).is_some()).unwrap_or(Encoder::Cpu)
     }
 
     /// 映像のコマの形式
@@ -709,7 +716,7 @@ impl Make {
     /// 元の読み方を、試す順に
     pub fn decodes(&self, e: Encoder) -> Vec<Decode> {
         // 幅か高さが奇数のもの (画面の録画など) は、GPU が偶数に切り上げて渡し、右と下の端に黒い線が 1 本足されるので、CPU で読む
-        if self.work.source.0 % 2 != 0 || self.work.source.1 % 2 != 0 {
+        if !edition::GPU || self.work.source.0 % 2 != 0 || self.work.source.1 % 2 != 0 {
             return vec![Decode::Cpu];
         }
         match e {
@@ -1557,7 +1564,7 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             let m = Make {
                 qsv: false,
                 multipass: w.multipass,
-                codec: Codec::Hevc,
+                codec: if edition::NEW_CODECS { Codec::Hevc } else { Codec::H264 },
                 ext: "mov",
                 size: plan.size,
                 fps,

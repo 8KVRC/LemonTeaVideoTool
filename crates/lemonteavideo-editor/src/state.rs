@@ -667,7 +667,7 @@ impl Doc {
 
     /// 新しい空のプロジェクト。最初のタイムラインの色拡張・編集拡張を指定する（環境設定の新しいタイムラインの既定）
     pub fn new_empty_ext(color_extended: bool, edit_extended: bool) -> Self {
-        let p = Project::new(tr!("新しいプロジェクト"), SequenceSettings { color_extended, edit_extended, ..SequenceSettings::default() });
+        let p = Project::new(tr!("新しいプロジェクト"), SequenceSettings { color_extended, edit_extended, ..SequenceSettings::fresh() });
         let mut d = Self::from_project(p, None, false);
         d.new_color_extended = color_extended;
         d.new_edit_extended = edit_extended;

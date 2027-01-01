@@ -155,6 +155,9 @@ fn playhead(doc: &Doc) -> Rational {
 
 /// クリップのエフェクトの欄（インスペクター）
 pub fn clip_section(ui: &mut egui::Ui, doc: &mut Doc, clip: &Clip, track: &Track) -> Result<(), String> {
+    if !lemonteavideo_core::edition::PLUGINS {
+        return Ok(());
+    }
     if !matches!(clip.source, lemonteavideo_core::ClipSource::Media { .. } | lemonteavideo_core::ClipSource::Sequence { .. }) {
         return Ok(());
     }
@@ -207,6 +210,9 @@ fn bit_perfect_note(ui: &mut egui::Ui, doc: &Doc) {
 
 /// トラックのエフェクトの欄（音声トラック）
 pub fn track_section(ui: &mut egui::Ui, doc: &mut Doc, track: &Track) -> Result<(), String> {
+    if !lemonteavideo_core::edition::PLUGINS {
+        return Ok(());
+    }
     if track.kind != TrackKind::Audio {
         return Ok(());
     }
@@ -233,6 +239,9 @@ pub fn track_section(ui: &mut egui::Ui, doc: &mut Doc, track: &Track) -> Result<
 /// 全部のトラックを混ぜた後に上から順に掛かり、そのあとに書き出しの音量の仕上げ（ラウドネス・ピーク）が掛かる。
 /// 見た目と操作はトラックの欄と同じ（キーフレームの時刻もタイムラインの時刻）
 pub fn timeline_section(ui: &mut egui::Ui, doc: &mut Doc) -> Result<(), String> {
+    if !lemonteavideo_core::edition::PLUGINS {
+        return Ok(());
+    }
     let sid = doc.seq_id.clone();
     let list = doc.seq().settings.audio_plugins.clone();
     let mix_ch = doc.seq().settings.audio_layout.channels();
@@ -609,6 +618,9 @@ fn post_export_state<'a>(cat: &'a registry::Catalog, id: &str) -> Result<&'a Plu
 
 /// 書き出しの画面の「書き出しのあと」の欄（使うプラグインと値。設定はプラグインの設定に保存）
 pub fn post_export_section(ui: &mut egui::Ui) {
+    if !lemonteavideo_core::edition::PLUGINS {
+        return;
+    }
     let cat = registry::catalog_shown();
     let list = cat.usable(Kind::PostExport);
     // 選んであるが今は使えないもの（書き出すときは飛ばす）。ここで外せるように出す

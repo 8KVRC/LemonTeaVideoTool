@@ -396,7 +396,7 @@ impl Zero {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 mod wasapi {
     use super::*;
     use crate::output::exclusive::explain;
@@ -530,6 +530,10 @@ mod wasapi {
         }
     }
 }
+
+#[cfg(ltv_legacy)]
+#[path = "speaker_dsound.rs"]
+mod wasapi;
 
 #[cfg(not(windows))]
 mod wasapi {

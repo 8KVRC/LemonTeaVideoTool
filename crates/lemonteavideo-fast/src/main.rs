@@ -79,6 +79,7 @@ fn main() -> eframe::Result<()> {
             lemonteavideo_ui::theme::load(&cc.egui_ctx);
             lemonteavideo_ui::scroll::install(&cc.egui_ctx);
             // 受け取り先のない GPU のエラーで落とさない (記録して続ける)
+            #[cfg(not(ltv_legacy))]
             if let Some(rs) = &cc.wgpu_render_state {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("高速編集"));
                 // 画面の描画の GPU が内蔵 GPU なら、デコードが自動のとき D3D12VA・Vulkan を使わず CPU で読む (動画編集と同じ。

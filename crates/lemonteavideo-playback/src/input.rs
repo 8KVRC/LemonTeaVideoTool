@@ -209,7 +209,7 @@ fn pack24(src: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 mod wasapi {
     use super::*;
     use crate::output::exclusive::{default_mask, explain, wave_format};
@@ -481,6 +481,10 @@ mod wasapi {
         }
     }
 }
+
+#[cfg(ltv_legacy)]
+#[path = "input_dsound.rs"]
+mod wasapi;
 
 #[cfg(not(windows))]
 mod wasapi {

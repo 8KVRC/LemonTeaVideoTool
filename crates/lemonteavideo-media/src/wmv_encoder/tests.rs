@@ -22,7 +22,7 @@ fn encode_all(frames: &[u8], s: &Settings, out: &Path) -> Result<u64, String> {
 /// 作ったものを FFmpeg で読むと、同じコマが同じ順に、同じ色で出る。はじめはキーフレームで、時刻は 0 から。
 /// 16 の倍数でない大きさ・分数のコマの数でも
 #[test]
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 fn frames_come_back() {
     let dir = std::env::temp_dir().join(format!("ltv-wmv-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -59,7 +59,7 @@ fn frames_come_back() {
 
 /// 平均ビットレートの指定が効く。中止すると止まる
 #[test]
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 fn average_and_cancel() {
     if !available(Kind::Vc1) {
         return;

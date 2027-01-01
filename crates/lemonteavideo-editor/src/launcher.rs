@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Color32, RichText, vec2};
 use crate::update_check;
+use lemonteavideo_core::edition;
 use lemonteavideo_ui::theme::Pal;
 use std::path::PathBuf;
 
@@ -133,10 +134,20 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
     let mut action = Action::None;
     egui::CentralPanel::default().show(root, |ui| {
         // 最上部: 左に作者情報のリンク (横に 3 つ)、右にテーマの切り替え (全機能で共通)
-        ui.horizontal(|ui| {
+        let links = |ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             for (label, url) in AUTHOR_LINKS {
                 ui.hyperlink_to(*label, *url);
+            }
+        };
+        // 1024x768 の画面では 1 行に入らないので、作者のリンクを上の行に分ける
+        let narrow = edition::LEGACY && ui.available_width() < 1100.0;
+        if narrow {
+            ui.horizontal(links);
+        }
+        ui.horizontal(|ui| {
+            if !narrow {
+                links(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -165,11 +176,13 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
         let gap = 24.0;
         // 説明は 1 行に収まる長さなので、低くする
         let (side_w, mid_w, tall) = (270.0, 360.0, 136.0);
-        let total = side_w * 2.0 + mid_w + gap * 2.0;
+        let left = if edition::AUDIO_EDITOR { side_w + gap } else { 0.0 };
+        let total = left + mid_w + gap + side_w;
         ui.horizontal_top(|ui| {
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = gap;
-            ui.vertical(|ui| {
+            // (音声編集のない版は、残りの 2 列)
+            edition::AUDIO_EDITOR.then(|| ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 if mode_button_sized(ui, vec2(side_w, tall - 48.0), true, Hue::Audio, tr!("音声編集"), tr!("作曲・ミックス・編集など"), None) {
                     action = Action::Audio;
@@ -177,7 +190,7 @@ pub fn show(root: &mut egui::Ui, recent: &[String], autosaves: &[crate::autosave
                 if mode_button_sized(ui, vec2(side_w, 40.0), true, Hue::Audio, tr!("録音"), tr!("マイクなどの音を録音します。形式は、機器に合わせて自動で決まります"), None) {
                     action = Action::Record;
                 }
-            });
+            }));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 if mode_button_sized(ui, vec2(mid_w, tall - 48.0), true, Hue::Edit, tr!("動画編集"), tr!("マルチカメラ編集・文字入れなど"), None) {

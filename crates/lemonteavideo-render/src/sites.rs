@@ -83,9 +83,10 @@ impl SiteReport {
     pub fn summary(&self) -> String {
         let redo = if self.attempts > 1 { tf!("・大きさが上限を超えたので {} 回書き直しました", self.attempts - 1) } else { String::new() };
         tf!(
-            "動画サイト向け: {}x{}・H.265 ({})・{}・{}・{} (上限 {}){redo}",
+            "動画サイト向け: {}x{}・{} ({})・{}・{}・{} (上限 {}){redo}",
             self.plan.size.0,
             self.plan.size.1,
+            self.encoder.codec_label(),
             self.encoder.name(),
             color_label(&self.plan),
             self.plan.audio_label(),
@@ -106,7 +107,8 @@ pub fn export_profile(project: &Project, spec: &ExportSpec, p: &Profile, o: &Opt
     let src = source(project, &spec.timeline_id).context(tr!("書き出すタイムラインがありません"))?;
     let mut plan = plan(p, o, &src).map_err(anyhow::Error::msg)?;
     let Some(enc) = pick_encoder(&spec.ffmpeg, &plan, p.cq) else {
-        bail!(tf!("この PC で使える H.265/HEVC のエンコーダーがありません ({} を試しました)", Encoder::ORDER.map(|e| e.name()).join(tr!("・"))));
+        let codec = if lemonteavideo_core::edition::NEW_CODECS { "H.265/HEVC" } else { "H.264" };
+        bail!(tf!("この PC で使える {} のエンコーダーがありません ({} を試しました)", codec, Encoder::ORDER.iter().map(|e| e.name()).collect::<Vec<_>>().join(tr!("・"))));
     };
     let mut attempt = 1;
     loop {

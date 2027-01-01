@@ -639,7 +639,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Presets => {
-            for p in lemonteavideo_render::presets::PRESETS {
+            for (_, p) in lemonteavideo_render::presets::listed() {
                 println!("{:<8} .{:<5} {}\n         {}", p.id, p.extension, p.description, p.args.join(" "));
                 // 種類を選べるもの (legacy の AVI・MPG)
                 for c in lemonteavideo_render::presets::combos(p) {

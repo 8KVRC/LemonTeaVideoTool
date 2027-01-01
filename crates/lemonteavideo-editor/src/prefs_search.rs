@@ -62,6 +62,16 @@ fn norm(s: &str) -> String {
         .to_lowercase()
 }
 
+/// この版にある項目か (`edition`)
+fn shown(page: usize, name: &str) -> bool {
+    use lemonteavideo_core::edition;
+    match name {
+        "起動時に新しい版を確かめる" => edition::UPDATE_CHECK,
+        "プレビューと書き出しを GPU で合成する" | "映像のデコード" | "16K動画読み込み(ベータ)" | "32K動画読み込み(ベータ)" => edition::GPU,
+        _ => page != crate::PREFS_AI || edition::AI_CONTROL,
+    }
+}
+
 /// 検索の結果 (`INDEX` の番号)。空白で区切った言葉をすべて含むもの (ページの名前・項目の名前・説明のどれかに)
 pub fn search(query: &str, pages: &[&str]) -> Vec<usize> {
     let words: Vec<String> = norm(query).split_whitespace().map(str::to_string).collect();
@@ -71,6 +81,7 @@ pub fn search(query: &str, pages: &[&str]) -> Vec<usize> {
     INDEX
         .iter()
         .enumerate()
+        .filter(|(_, (page, name, _))| shown(*page, name))
         .filter(|(_, (page, name, desc))| {
             let hay = norm(&format!("{} {} {} {name} {desc}", lemonteavideo_i18n::tr(pages.get(*page).copied().unwrap_or("")), lemonteavideo_i18n::tr(name), lemonteavideo_i18n::tr(desc)));
             words.iter().all(|w| hay.contains(w.as_str()))

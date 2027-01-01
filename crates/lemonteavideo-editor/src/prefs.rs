@@ -139,6 +139,8 @@ impl Prefs {
     pub fn load() -> Self {
         let mut p = path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| Prefs::from_text(&s)).unwrap_or_default();
         p.set_load_32k(p.load_32k);
+        // GPU で合成する部品のない版
+        p.gpu_compose &= lemonteavideo_core::edition::GPU;
         p
     }
 

@@ -100,7 +100,7 @@ fn args_of(m: &Make, e: Encoder, down: usize) -> Option<Vec<String>> {
 
 /// `works` で符号化できる、はじめのエンコーダーと、外した段の数
 fn usable(m: &Make, works: impl Fn(Encoder, &[String]) -> bool) -> Option<(Encoder, usize)> {
-    Encoder::ORDER.into_iter().find_map(|e| Some((e, presets::working_steps(m.video_args(e)?, |a| works(e, a))?.1)))
+    Encoder::ORDER.iter().copied().find_map(|e| Some((e, presets::working_steps(m.video_args(e)?, |a| works(e, a))?.1)))
 }
 
 /// CPU だけで作るか (時間がかかる)。まだ確かめていなければ、はじめに試すもので
@@ -304,7 +304,7 @@ pub fn make(exe: &Path, fdk: Option<&Path>, input: &Path, output: &Path, m: &Mak
     let (mut enc, mut video) = encoder_for(exe, &m).ok_or_else(|| tf!("この PC で使える {} のエンコーダーがありません", m.codec.label()))?;
     // 引数を自分で書いたとき: 書いた相手のエンコーダーが、この大きさでは作れないなら、別のものに替えずに知らせる (引数の意味が変わる)
     if m.own.is_some() {
-        for e in Encoder::ORDER.into_iter().take_while(|e| *e != enc) {
+        for e in Encoder::ORDER.iter().copied().take_while(|e| *e != enc) {
             if let Some(t) = m.video_args(e).and_then(|v| wrong_size(exe, &v, m.size)) {
                 return Err(t);
             }
@@ -1651,7 +1651,7 @@ mod tests {
         let mut used = Vec::new();
         for w in [base, Want { purpose: Purpose::Web, ..base }, limited, wmv, Want { purpose: Purpose::Site, site: Options { site: Site::Niconico, ..base.site }, ..base }] {
             let Kind::Make(m) = decide(&l, &l.first_choice(), Fix::AUTO, &w, crate::plan::AacEncoder::Ffmpeg).kind else { panic!("{w:?}") };
-            for e in Encoder::ORDER {
+            for e in Encoder::ORDER.iter().copied() {
                 // 8 の倍数でない大きさでも、Kvazaar で作れること
                 let mut m = (*m).clone();
                 if w == limited {

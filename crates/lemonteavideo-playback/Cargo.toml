@@ -15,10 +15,14 @@ lemonteavideo-core.workspace = true
 lemonteavideo-render.workspace = true
 lemonteavideo-plugin.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(all(windows, not(ltv_legacy)))'.dependencies]
 # WASAPI の排他モード (cpal は共有モードだけ)。cpal が使っているのと同じ版
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_Security"] }
 
 [dev-dependencies]
 ltv-samples = { path = "../../plugins/ltv-samples" }
 lemonteavideo-plugin-testkit = { path = "../lemonteavideo-plugin-testkit" }
+
+# ltv_legacy: 古い Windows 向けの版 (docs/LEGACY.md) を組むときだけ付く印
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }

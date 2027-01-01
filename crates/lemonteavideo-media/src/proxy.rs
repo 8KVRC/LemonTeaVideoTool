@@ -35,21 +35,33 @@ pub const TAG: &str = "LEMONTEAVIDEO_PROXY";
 /// 焼き込んだ素材の映像の処理の印（`SourceFx::signature`。処理があるときだけ書く）を書くタグ
 pub const FX_TAG: &str = "LEMONTEAVIDEO_PROXY_FX";
 
+/// プロキシの映像の形式 (画面に出す名前)
+pub const CODEC: &str = if lemonteavideo_core::edition::LEGACY { "MPEG-2" } else { "H.265/HEVC" };
+
 /// プロキシの解像度（短辺の目安。実際は長辺を決め、短辺は縦横比に合わせる）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyResolution {
+    /// 古い Windows 向けの版の既定 (docs/LEGACY.md)
+    #[cfg(ltv_legacy)]
     #[default]
+    R240,
+    #[cfg_attr(not(ltv_legacy), default)]
     R360,
     R480,
     R720,
 }
 
 impl ProxyResolution {
+    #[cfg(not(ltv_legacy))]
     pub const ALL: [ProxyResolution; 3] = [ProxyResolution::R360, ProxyResolution::R480, ProxyResolution::R720];
+    #[cfg(ltv_legacy)]
+    pub const ALL: [ProxyResolution; 4] = [ProxyResolution::R240, ProxyResolution::R360, ProxyResolution::R480, ProxyResolution::R720];
 
     /// 長辺の画素数
     pub fn long_side(self) -> u32 {
         match self {
+            #[cfg(ltv_legacy)]
+            ProxyResolution::R240 => 426,
             ProxyResolution::R360 => 640,
             ProxyResolution::R480 => 854,
             ProxyResolution::R720 => 1280,
@@ -58,6 +70,8 @@ impl ProxyResolution {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            #[cfg(ltv_legacy)]
+            ProxyResolution::R240 => "240",
             ProxyResolution::R360 => "360",
             ProxyResolution::R480 => "480",
             ProxyResolution::R720 => "720",
@@ -146,7 +160,11 @@ pub fn load_spare_dir() {
 /// プロキシの解像度: 長辺を `long_side` に縮小し、短辺は縦横比に合わせる（縦長の素材も長辺で決める）。
 /// どちらも偶数に丸める。元より大きくはしない
 pub fn proxy_size(w: u32, h: u32, long_side: u32) -> (u32, u32) {
-    let s = (long_side as f64 / w.max(h).max(1) as f64).min(1.0);
+    let mut s = (long_side as f64 / w.max(h).max(1) as f64).min(1.0);
+    // 4:3 の素材が多い版では、短辺も名前 (240 など) を超えない大きさにする (640x480 → 320x240。長辺だけで決めると 426x320)
+    if lemonteavideo_core::edition::LEGACY {
+        s = s.min((long_side as f64 * 9.0 / 32.0).round() * 2.0 / w.min(h).max(1) as f64);
+    }
     let even = |x: u32| {
         let v = ((x as f64 * s / 2.0).round() as u32) * 2;
         v.min(x / 2 * 2).max(2)
@@ -373,6 +391,8 @@ impl Backend {
                 // H.264 は H.265 より少し低めの CRF で同じくらいの画質
                 CpuEncoder::X264 => v(&["-c:v", "libx264", "-preset", "veryfast", "-crf", &cq.saturating_sub(5).to_string()]),
                 CpuEncoder::Mpeg4 => v(&["-c:v", "mpeg4", "-q:v", "5"]),
+                // H.262。B フレームなし (シークが速く、古い CPU で軽い)。-strict -2 は、決まりにないフレームレート (15 FPS など) のため
+                CpuEncoder::Mpeg2 => v(&["-c:v", "mpeg2video", "-q:v", "5", "-bf", "0", "-strict", "-2"]),
             },
         };
         a.extend(["-g".into(), gop.to_string()]);
@@ -388,11 +408,16 @@ pub enum CpuEncoder {
     Kvazaar,
     X264,
     Mpeg4,
+    /// 古い Windows 向けの版で、いつも使う
+    Mpeg2,
 }
 
 impl CpuEncoder {
     /// 試す順（一覧にあるもの。最後は必ず MPEG-4）
     fn candidates(list: &str) -> Vec<CpuEncoder> {
+        if lemonteavideo_core::edition::LEGACY {
+            return vec![CpuEncoder::Mpeg2];
+        }
         let has = |n: &str| list.lines().any(|l| l.split_whitespace().nth(1) == Some(n));
         let mut v: Vec<CpuEncoder> = [(CpuEncoder::X265, "libx265"), (CpuEncoder::Kvazaar, "libkvazaar"), (CpuEncoder::X264, "libx264")].into_iter().filter(|(_, n)| has(n)).map(|x| x.0).collect();
         v.push(CpuEncoder::Mpeg4);

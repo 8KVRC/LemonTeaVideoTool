@@ -139,6 +139,9 @@ const UNSET: u8 = u8::MAX;
 /// 今の設定。最初に呼ばれたときに設定ファイル（全機能共通）の "decode_path" を読む。
 /// 環境変数 LEMONTEAVIDEO_DECODE_PATH（auto / cuda / d3d12va / vulkan / cpu）があればそれを使う（確認用。設定ファイルは変えない）
 pub fn path() -> DecodePath {
+    if !lemonteavideo_core::edition::GPU {
+        return DecodePath::Cpu;
+    }
     let v = PATH.load(Ordering::Relaxed);
     if v != UNSET {
         return DecodePath::ALL[v as usize % 5];
@@ -483,7 +486,7 @@ fn load_cuda_scaler() -> Result<bool> {
                 (*f.as_mut_ptr()).hw_frames_ctx = ffi::av_buffer_ref(fc);
                 LIVE.fetch_add(1, Ordering::Relaxed); // HwPipe の Drop で減る
                 let out = crate::video::OutFormat::Yuv420p;
-                let mut p = HwPipe { kind: HwKind::Cuda, codec: ptr::null(), device: ffi::av_buffer_ref(dev), graph: None, wide: None, direct: None, staging: Default::default(), no_direct: true, gains: Default::default(), gpu_graph: None, out_w: 320, out_h: 180, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444: false, matrix: Default::default(), processed: 0, gpu, quick: false, stopgap: false, #[cfg(windows)] own: Default::default() };
+                let mut p = HwPipe { kind: HwKind::Cuda, codec: ptr::null(), device: ffi::av_buffer_ref(dev), graph: None, wide: None, direct: None, staging: Default::default(), no_direct: true, gains: Default::default(), gpu_graph: None, out_w: 320, out_h: 180, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444: false, matrix: Default::default(), processed: 0, gpu, quick: false, stopgap: false, #[cfg(all(windows, not(ltv_legacy)))] own: Default::default() };
                 p.build_graph_as(&f, ff::Rational(1, 30), false).map(|_| true)
             };
             ffi::av_buffer_unref(&mut fc);
@@ -556,12 +559,12 @@ pub struct HwPipe {
     /// 今のグラフは、準備が済むまでの、CPU で縮めるもの
     stopgap: bool,
     /// D3D12VA のフレームの取り出し（`process_d3d12`）
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     own: OwnRead,
 }
 
 /// D3D12VA のフレームの取り出しに使うもの
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 struct OwnRead {
     way: crate::d3d12_read::Way,
     reader: Option<crate::d3d12_read::Reader>,
@@ -569,7 +572,7 @@ struct OwnRead {
     taken: ff::frame::Video,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 impl Default for OwnRead {
     fn default() -> Self {
         OwnRead { way: crate::d3d12_read::way(), reader: None, taken: ff::frame::Video::empty() }
@@ -589,7 +592,7 @@ thread_local! {
 static GPU_NAMES: Mutex<Option<HashMap<HwKind, String>>> = Mutex::new(None);
 
 /// FFmpeg の記録を受け取る（集めている間だけ行にして取っておき、いつもどおり既定の出力にも渡す）
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 unsafe extern "C" fn log_hook(avcl: *mut std::ffi::c_void, level: std::ffi::c_int, fmt: *const std::ffi::c_char, vl: ffi::va_list) {
     if level <= ffi::AV_LOG_VERBOSE {
         let _ = CAPTURE.try_with(|c| {
@@ -652,7 +655,7 @@ fn vulkan_avoid_import() -> Option<bool> {
 /// 装置を作る（`with_device` の番号か、`LEMONTEAVIDEO_DECODE_DEVICE` があればその番号の GPU）。作れたら装置と GPU の名前。
 /// `alone` なら、CUDA の context をデコーダーと共用しない
 unsafe fn create_device(kind: HwKind, alone: bool) -> Option<(*mut ffi::AVBufferRef, Option<String>)> {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     {
         static HOOK: std::sync::Once = std::sync::Once::new();
         HOOK.call_once(|| unsafe { ffi::av_log_set_callback(Some(log_hook)) });
@@ -1003,7 +1006,7 @@ impl HwPipe {
             }
             let keep444 = kind == HwKind::Cuda && (src.yuv444 || matches!(out.with_depth(false), crate::video::OutFormat::Yuv444p | crate::video::OutFormat::Yuv422p));
             LIVE.fetch_add(1, Ordering::Relaxed);
-            Ok(HwPipe { kind, codec, device: dev, graph: None, wide: None, direct: None, staging: Default::default(), no_direct: false, gains: Default::default(), gpu_graph: None, out_w, out_h, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444, matrix: Default::default(), processed: 0, gpu, quick: QUICK.with(|q| q.get()) && !PRIMARY.with(|p| p.get()), stopgap: false, #[cfg(windows)] own: Default::default() })
+            Ok(HwPipe { kind, codec, device: dev, graph: None, wide: None, direct: None, staging: Default::default(), no_direct: false, gains: Default::default(), gpu_graph: None, out_w, out_h, out, full: false, csp: ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED, keep444, matrix: Default::default(), processed: 0, gpu, quick: QUICK.with(|q| q.get()) && !PRIMARY.with(|p| p.get()), stopgap: false, #[cfg(all(windows, not(ltv_legacy)))] own: Default::default() })
         }
     }
 
@@ -1221,7 +1224,7 @@ impl HwPipe {
     }
 
     /// D3D12VA のフレームを、自前で縮小して取り出す（`d3d12_read`）。続き（形式・奇数の大きさ）は CPU のフィルターで
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     fn process_d3d12(&mut self, f: &ff::frame::Video, tb: ff::Rational, out: &mut ff::frame::Video) -> Result<()> {
         let own = &mut self.own;
         if own.reader.is_none() {
@@ -1364,12 +1367,12 @@ impl HwPipe {
         if self.stopgap && !scaler::working() {
             self.graph = None; // 準備が済んだので GPU の縮小に替える
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, not(ltv_legacy)))]
         let own = self.kind == HwKind::D3d12 && self.own.way == crate::d3d12_read::Way::Own;
-        #[cfg(not(windows))]
+        #[cfg(any(not(windows), ltv_legacy))]
         let own = false;
         if own {
-            #[cfg(windows)]
+            #[cfg(all(windows, not(ltv_legacy)))]
             self.process_d3d12(f, tb, out)?;
         } else {
             if self.graph.is_none() {
@@ -1464,7 +1467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     fn vulkan_is_avoided_on_old_intel() {
         for name in ["Intel(R) UHD Graphics 630", "Intel(R) HD Graphics 530", "Intel(R) HD Graphics P630", "Intel(R) Iris(R) Plus Graphics 655"] {
             assert!(vulkan_crashes(0x8086, name), "{name}");
@@ -1542,7 +1545,7 @@ mod tests {
 
     /// D3D12VA の自前の縮小: 同じ大きさなら CPU でデコードした絵と 1 ビットも違わず、縮めた絵は CPU の縮小（Lanczos）とほぼ同じ。10 ビット・
     /// フルレンジ・奇数の大きさでも。何本同時に読んでも、いつも同じ絵になる
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     #[test]
     fn d3d12_scales_like_the_cpu() {
         use crate::video::{OutFormat, VideoDecoder};
@@ -1645,7 +1648,7 @@ mod tests {
     }
 
     /// D3D12VA の縮小: HDR（PQ・HLG）でも SDR でも、いろいろな色の四角の値が変わらない（NVIDIA は BT.2020 の印があると全部 0 になっていた）
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     #[test]
     fn d3d12_keeps_hdr_values() {
         use crate::video::{OutFormat, VideoDecoder};

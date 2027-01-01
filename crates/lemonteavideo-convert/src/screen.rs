@@ -428,8 +428,8 @@ impl App {
         let gap = 8.0;
         let w = ((ui.available_width() - gap * 2.0) / 3.0).floor();
         // 高さは、いちばん長い説明に合わせてそろえる
-        let desc = Purpose::ALL.map(|p| ui.painter().layout(card_text(p).3.to_string(), DESC, Color32::WHITE, w - 54.0).size().y);
-        let h = 34.0 + desc.into_iter().fold(0.0, f32::max) + 9.0;
+        let desc = Purpose::ALL.iter().map(|p| ui.painter().layout(card_text(*p).3.to_string(), DESC, Color32::WHITE, w - 54.0).size().y);
+        let h = 34.0 + desc.fold(0.0, f32::max) + 9.0;
         for row in Purpose::ALL.chunks(3) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;

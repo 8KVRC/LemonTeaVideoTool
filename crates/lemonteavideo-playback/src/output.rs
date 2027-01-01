@@ -44,8 +44,8 @@ pub enum OutputMode {
 }
 
 impl OutputMode {
-    /// WASAPI のもの（いつも選べる）
-    pub const ALL: [OutputMode; 2] = [OutputMode::Shared, OutputMode::Exclusive];
+    /// WASAPI のもの（いつも選べる。排他モードのない版では、共有モードだけ）
+    pub const ALL: &[OutputMode] = if lemonteavideo_core::edition::EXCLUSIVE_AUDIO { &[OutputMode::Shared, OutputMode::Exclusive] } else { &[OutputMode::Shared] };
     pub const KEY: &'static str = "audio_output_mode";
 
     pub fn as_str(self) -> &'static str {
@@ -58,11 +58,12 @@ impl OutputMode {
     }
 
     pub fn from_str(s: &str) -> Self {
-        Self::ALL.into_iter().chain([OutputMode::Plugin, OutputMode::Asio]).find(|v| v.as_str() == s).unwrap_or_default()
+        Self::ALL.iter().copied().chain([OutputMode::Plugin, OutputMode::Asio]).find(|v| v.as_str() == s).unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            OutputMode::Shared if lemonteavideo_core::edition::LEGACY => "DirectSound",
             OutputMode::Shared => tr!("WASAPI 共有モード (既定)"),
             OutputMode::Exclusive => tr!("WASAPI 排他モード"),
             // 環境設定では、代わりにプラグインが決めた方式の名前を並べる（`plugin_output_methods`）
@@ -241,7 +242,7 @@ enum Stream {
     Cpal(cpal::Stream),
     Plugin(lemonteavideo_plugin::ltv::AudioOutputStream),
     Asio(asio::Stream),
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     Exclusive(exclusive::ExclusiveStream),
 }
 
@@ -371,7 +372,7 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
             }
         }
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     if settings.mode == OutputMode::Exclusive {
         match exclusive::ExclusiveStream::open(id, *pref, make_cb, health.clone()) {
             Ok((s, info)) => {
@@ -437,10 +438,10 @@ pub fn open(settings: &OutputSettings, pref: &Preference, make_cb: &dyn Fn(u32, 
         });
     }
     // このアプリの音量 (音量ミキサーのもの)。cpal は既定のセッションで開くので、同じデバイスの既定のセッションの音量を使う
-    #[cfg(windows)]
+    #[cfg(all(windows, not(ltv_legacy)))]
     let session = session::SessionVolume::open(&device.id().map(|i| i.id().to_string()).unwrap_or_default())
         .map(|v| std::sync::Arc::new(v) as std::sync::Arc<dyn crate::volume::MixerVolume>);
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), ltv_legacy))]
     let session = None;
     Some(Output {
         _stream: Stream::Cpal(stream),
@@ -712,7 +713,7 @@ fn rate_candidates(pref: &Preference, mix: u32) -> Vec<u32> {
 }
 
 /// WASAPI 共有モードの、このアプリの音量（Windows の音量ミキサーに出る、既定のオーディオセッションの音量）
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 mod session {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Media::Audio::*;
@@ -753,7 +754,7 @@ mod session {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 pub(crate) mod exclusive {
     use super::{Callback, PcmFormat};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1096,7 +1097,7 @@ mod tests {
 
     #[test]
     fn mode_setting() {
-        for m in OutputMode::ALL.into_iter().chain([OutputMode::Plugin, OutputMode::Asio]) {
+        for m in OutputMode::ALL.iter().copied().chain([OutputMode::Plugin, OutputMode::Asio]) {
             assert_eq!(OutputMode::from_str(m.as_str()), m);
         }
         assert_eq!(OutputMode::from_str(""), OutputMode::Shared);

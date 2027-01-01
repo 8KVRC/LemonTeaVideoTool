@@ -54,6 +54,7 @@ mod takes_ui;
 mod view;
 mod voice;
 
+use lemonteavideo_core::edition;
 use crate::doc::Doc;
 use crate::files::AutoSave;
 use crate::player::{Ahead, Player};
@@ -125,6 +126,7 @@ fn main() -> eframe::Result<()> {
             // 文字や数字を打っている途中でほかの所を押したら、押したときに決める（離したときだと、ドラッグでは打ったままになり、
             // パッドなどでは、次に選んだものに入る）
             cc.egui_ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses);
+            #[cfg(not(ltv_legacy))]
             if let Some(rs) = &cc.wgpu_render_state {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("音声編集"));
                 let info = rs.adapter.get_info();
@@ -150,6 +152,12 @@ fn main() -> eframe::Result<()> {
 }
 
 /// 本体の窓の番号
+#[cfg(ltv_legacy)]
+fn window(cc: &eframe::CreationContext) -> usize {
+    cc.hwnd()
+}
+
+#[cfg(not(ltv_legacy))]
 fn window(cc: &eframe::CreationContext) -> usize {
     use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
     match cc.window_handle().map(|h| h.as_raw()) {
@@ -250,7 +258,7 @@ impl App {
             midi_rec: Default::default(),
             body: egui::Rect::NOTHING,
             title: String::new(),
-            ai: ai_host::AiHost::new(ctx, test.is_none()),
+            ai: ai_host::AiHost::new(ctx, test.is_none() && edition::AI_CONTROL),
             checked: Instant::now(),
             focused: true,
             test: test.map(selftest::Test::new),
@@ -458,7 +466,7 @@ impl App {
                     self.song_window = true;
                     ui.close();
                 }
-                if ui.button(tr!("プラグインの管理...")).clicked() {
+                if edition::PLUGINS && ui.button(tr!("プラグインの管理...")).clicked() {
                     self.cx.view.plugs.manage = true;
                     ui.close();
                 }

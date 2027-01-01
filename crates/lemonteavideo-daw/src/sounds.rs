@@ -91,6 +91,9 @@ pub fn source_menu(ui: &mut egui::Ui) -> Option<Source> {
 
 /// 音色を選ぶメニューの、プラグインの項目。押したら true（選ぶ窓を開く）
 pub fn plugin_item(ui: &mut egui::Ui) -> bool {
+    if !lemonteavideo_core::edition::PLUGINS {
+        return false;
+    }
     let r = ui.button(tr!("プラグインの音源 (VST3・CLAP)...")).clicked();
     if r {
         ui.close();

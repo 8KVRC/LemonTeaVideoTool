@@ -2,19 +2,13 @@
 
 #[cfg(windows)]
 pub fn quiet() {
-    use std::ffi::c_void;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumThreadWindows(thread: u32, each: unsafe extern "system" fn(*mut c_void, isize) -> i32, param: isize) -> i32;
-        fn SetWindowFeedbackSetting(hwnd: *mut c_void, feedback: i32, flags: u32, size: u32, config: *const c_void) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThreadId() -> u32;
-    }
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Controls::SetWindowFeedbackSetting;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
     // FEEDBACK_PEN_BARRELVISUALIZATION・TAP・DOUBLETAP・PRESSANDHOLD・RIGHTTAP
     const PEN: std::ops::RangeInclusive<i32> = 2..=6;
-    unsafe extern "system" fn each(hwnd: *mut c_void, _: isize) -> i32 {
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> i32 {
         let off = 0i32;
         for f in PEN {
             // SAFETY: 列挙中の窓に、BOOL 1 つの設定を渡す（失敗しても、印が出るだけ）
@@ -23,7 +17,7 @@ pub fn quiet() {
         1
     }
     // SAFETY: このスレッドの窓を数えるだけ。`each` は呼び出しの間だけ使われる
-    unsafe { EnumThreadWindows(GetCurrentThreadId(), each, 0) };
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
 #[cfg(not(windows))]

@@ -52,14 +52,42 @@ pub fn bundled_fonts() -> Option<PathBuf> {
     exe.into_iter().chain([repo]).find(|d| d.join(BUNDLED_FONT).is_file())
 }
 
+/// 版ごとに分けるフォルダ (`edition::DATA_PARENT`)
+fn of_edition(p: Option<PathBuf>) -> Option<PathBuf> {
+    match crate::edition::DATA_PARENT {
+        Some(d) => p.map(|p| p.join(d)),
+        None => p,
+    }
+}
+
+/// Windows 2000・XP には `LOCALAPPDATA` がないので、Windows に場所を聞く (言語ごとに、フォルダの名前が違う)
+#[cfg(ltv_legacy)]
+fn old_local(key: &str) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetFolderPathW(window: *mut std::ffi::c_void, folder: i32, token: *mut std::ffi::c_void, flags: u32, out: *mut u16) -> i32;
+    }
+    const LOCAL_APPDATA_CREATE: i32 = 0x1C | 0x8000;
+    let mut b = [0u16; 260];
+    // SAFETY: b は、この関数が書く長さ (MAX_PATH) ある
+    let ok = key == "LOCALAPPDATA" && unsafe { SHGetFolderPathW(std::ptr::null_mut(), LOCAL_APPDATA_CREATE, std::ptr::null_mut(), 0, b.as_mut_ptr()) } >= 0;
+    ok.then(|| OsString::from_wide(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)])).filter(|p| !p.is_empty())
+}
+
+#[cfg(not(ltv_legacy))]
+fn old_local(_: &str) -> Option<OsString> {
+    None
+}
+
 /// 設定の置き場所。分からなければ None (設定を保存しない)
 pub fn config() -> Option<PathBuf> {
-    base(OS, "APPDATA", "XDG_CONFIG_HOME", ".config", |k| std::env::var_os(k))
+    of_edition(base(OS, "APPDATA", "XDG_CONFIG_HOME", ".config", |k| std::env::var_os(k)))
 }
 
 /// 作業用のデータの置き場所。分からなければ None
 pub fn local() -> Option<PathBuf> {
-    base(OS, "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share", |k| std::env::var_os(k))
+    of_edition(base(OS, "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share", |k| std::env::var_os(k).or_else(|| old_local(k))))
 }
 
 /// 作業用のデータの置き場所。分からなければ一時フォルダ

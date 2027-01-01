@@ -13,7 +13,7 @@ pub const CHUNK: f64 = 0.5;
 /// コマの大きさの上限
 const SIZE: (u32, u32) = (640, 360);
 /// 持っておくコマの量の上限（バイト）
-const ROOM: usize = 512 << 20;
+const ROOM: usize = if cfg!(target_pointer_width = "32") { 96 << 20 } else { 512 << 20 };
 /// コマの間隔の下限（秒）。60 fps の素材は、1 つおきに
 const GAP: f64 = 1.0 / 31.0;
 /// 小さい絵の大きさと、持っておく数
@@ -70,7 +70,7 @@ struct State {
 impl State {
     /// 次に読む所。持っておける量を超える分は、読まない
     fn next(&mut self) -> Option<Key> {
-        let mut room = ROOM * 9 / 10;
+        let mut room = ROOM / 10 * 9;
         let most = self.want.values().map(Vec::len).max().unwrap_or(0);
         let list = (0..most).flat_map(|i| self.want.values().filter_map(move |v| v.get(i)));
         let mut pick = None;

@@ -27,7 +27,7 @@ fn allowed() -> bool {
 impl App {
     /// 待ち受けを始める（自己テストのときは始めない）
     pub(crate) fn start_ai(&mut self, ctx: &egui::Context) {
-        if self.autotest.is_some() {
+        if self.autotest.is_some() || !lemonteavideo_core::edition::AI_CONTROL {
             return;
         }
         crate::plugin_ui::save_mcp_trust(self.prefs.allow_ai, None);

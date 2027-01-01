@@ -465,6 +465,7 @@ fn main() -> eframe::Result<()> {
             lemonteavideo_ui::theme::load(&cc.egui_ctx);
             lemonteavideo_ui::scroll::install(&cc.egui_ctx);
             // 受け取り先のない GPU のエラーで落とさない (記録して続ける)
+            #[cfg(not(ltv_legacy))]
             if let Some(rs) = &cc.wgpu_render_state {
                 lemonteavideo_ui::gpu_errors::watch(&rs.device, tr!("変換"));
             }

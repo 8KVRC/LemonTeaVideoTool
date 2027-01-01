@@ -13,10 +13,10 @@
 //!
 //! コマは、FFmpeg から圧縮しない形 (yuv420p) で受け取り、できた映像だけを MKV に書く。音声と一緒にするのは使う側 (「変換」の `exec`)。
 
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 #[path = "windows.rs"]
 mod imp;
-#[cfg(not(windows))]
+#[cfg(any(not(windows), ltv_legacy))]
 #[path = "none.rs"]
 mod imp;
 

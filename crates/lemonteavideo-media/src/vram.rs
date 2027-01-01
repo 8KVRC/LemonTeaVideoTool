@@ -95,7 +95,7 @@ impl VramInfo {
 
 /// GPU のメモリの状態を調べる。`name_hint` があれば名前がそれに合う GPU（デコーダーを開いた GPU）、なければ合成に使う GPU、それも分からなければ最初の GPU
 /// （ソフトウェアの描画の装置は除く）。調べられなければ None
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 pub fn query(name_hint: Option<&str>) -> Option<VramInfo> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1};
     use windows::core::Interface;
@@ -121,13 +121,13 @@ pub fn query(name_hint: Option<&str>) -> Option<VramInfo> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), ltv_legacy))]
 pub fn query(_name_hint: Option<&str>) -> Option<VramInfo> {
     None
 }
 
 /// ベンダーと装置の番号が合う GPU の、DXGI の番号（FFmpeg の D3D12VA の装置の指定）
-#[cfg(windows)]
+#[cfg(all(windows, not(ltv_legacy)))]
 pub fn dxgi_index(vendor: u32, device: u32) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     unsafe {
@@ -142,7 +142,7 @@ pub fn dxgi_index(vendor: u32, device: u32) -> Option<u32> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), ltv_legacy))]
 pub fn dxgi_index(_vendor: u32, _device: u32) -> Option<u32> {
     None
 }
@@ -249,6 +249,8 @@ impl DecodePolicy {
     /// `reserve` は合成に残しておく分（`compose_reserve`）、`sizes` は素材の ID → デコーダーの見込み（`source_bytes`）。GPU は `query` で調べる。
     /// `LEMONTEAVIDEO_VRAM_RESERVE_GB` で残しておく分を変える（確かめ用。大きくすると早く CPU に切り替わる）
     pub fn new(mode: DecodeMode, reserve: u64, sizes: HashMap<String, u64>) -> Arc<Self> {
+        // GPU で読む部品のない版では、いつも CPU
+        let mode = if lemonteavideo_core::edition::GPU { mode } else { DecodeMode::Cpu };
         let reserve = std::env::var("LEMONTEAVIDEO_VRAM_RESERVE_GB").ok().and_then(|v| v.trim().parse::<f64>().ok()).map_or(reserve, |g| (g * (1u64 << 30) as f64) as u64);
         // デコーダーを開いた GPU（経路ごとに最後に装置を作った GPU。まだなければ最初の GPU）
         let hint = || crate::hw::kinds_to_try().into_iter().find_map(crate::hw::gpu_name);
