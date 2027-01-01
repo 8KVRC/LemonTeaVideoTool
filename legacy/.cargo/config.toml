@@ -23,6 +23,6 @@ rustflags = [
     "-Clink-arg=/OSVERSION:5.0",
 ]
 
-# XP x64 向けの 64 ビット版 (仮のもの。scripts/legacy/build.ps1 -XpX64)
+# XP x64 向けの 64 ビット版 (scripts/legacy/build.ps1 -XpX64)
 [target.x86_64-rust9x-windows-msvc]
 rustflags = ["-Ctarget-feature=+crt-static", "-Clink-arg=/OSVERSION:5.2"]
