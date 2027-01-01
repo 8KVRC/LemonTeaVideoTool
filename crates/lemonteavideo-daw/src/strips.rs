@@ -197,6 +197,9 @@ pub fn drag_chord(ui: &egui::Ui, cx: &mut Cx, map: &TimeMap, t: f64, free: bool,
         return;
     }
     let (by, end) = (t - grab, home.at + home.len);
+    if end <= 0 {
+        return; // 曲の頭より前にあるもの（壊れたファイルなど）
+    }
     let on = |v: f64| {
         let s = step(cx, map, v, map.meter(v.max(0.0) as Tick).beat_len(), free);
         (snap(map, v, s), s)
@@ -206,12 +209,15 @@ pub fn drag_chord(ui: &egui::Ui, cx: &mut Cx, map: &TimeMap, t: f64, free: bool,
         Part::Body => ChordAt { at: on(home.at as f64 + by).0, ..home },
         Part::Left => {
             let (at, s) = on((home.at as f64 + by).min(end as f64 - 1.0));
-            let at = if at >= end { at - s } else { at }.clamp(0, end - least);
+            let at = if at >= end { at - s } else { at };
+            // 間隔が広いと、内側へ引いても、外側の線のほうが近いことがある。そのときは、もとの端のまま
+            let at = if by > 0.0 { at.max(home.at) } else { at }.min(end - least).max(0);
             ChordAt { at, len: end - at, ..home }
         }
         Part::Right => {
             let (to, s) = on((end as f64 + by).max(home.at as f64 + 1.0));
-            let to = if to <= home.at { to + s } else { to }.max(home.at + least);
+            let to = if to <= home.at { to + s } else { to };
+            let to = if by < 0.0 { to.min(end) } else { to }.max(home.at + least);
             ChordAt { len: to - home.at, ..home }
         }
     };
@@ -336,7 +342,7 @@ pub fn scenes(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, r: Rec
             rename(cx, song, x.at);
         }
         let at = menu_at(ui, "section-at", &e, bar);
-        e.on_hover_text(tr!("クリックで、ここへ移る。ドラッグで、始まりを動かす\nダブルクリックで、名前を変える")).context_menu(|ui| menu(ui, cx, song, map, at));
+        e.on_hover_text(tr!("クリックで、ここへ移る。ドラッグで、始まりを動かす\nダブルクリックで、名前を変える")).context_menu(|ui| menu(ui, cx, song, map, at.max(x.at), Some(x)));
     }
     if song.sections.is_empty() && all.hovered() {
         hint(ui, r, tr!("ダブルクリックで、場面に名前を付ける (右クリックで、イントロ・サビなどから選ぶ)"));
@@ -347,12 +353,12 @@ pub fn scenes(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, r: Rec
         rename(cx, song, bar(o));
     }
     let at = menu_at(ui, "section-at", &all, bar);
-    all.context_menu(|ui| menu(ui, cx, song, map, at));
+    all.context_menu(|ui| menu(ui, cx, song, map, at, None));
 }
 
-/// 右クリックのメニュー。`at` は、右クリックした小節の頭
-fn menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, at: Tick) {
-    if let Some(x) = song.section_at(at) {
+/// 右クリックのメニュー。`at` は、右クリックした小節の頭（`on` がそれより後から始まるなら、その始まり）。`on` は、右クリックした場面
+fn menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, at: Tick, on: Option<&Section>) {
+    if let Some(x) = on {
         if ui.button(tf!("「{}」の名前を変える...", x.label())).clicked() {
             rename(cx, song, x.at);
             ui.close();
@@ -395,9 +401,10 @@ pub fn drag_scene(ui: &egui::Ui, cx: &mut Cx, map: &TimeMap, t: f64, free: bool,
     let home = from[index].at;
     let want = (home as f64 + t - grab).max(0.0);
     let step = step(cx, map, want, map.meter(want as Tick).bar_len(), free);
-    let apart = step.max(LEAST);
-    let low = index.checked_sub(1).map_or(0, |i| from[i].at + apart);
-    let high = from.get(index + 1).map_or(Tick::MAX, |n| n.at - apart);
+    // 隣とは 1 拍は離す。隣が小節の途中にあっても、置くのは間隔の線の上に
+    let apart = step.min(map.meter(want as Tick).beat_len()).max(LEAST);
+    let low = index.checked_sub(1).map_or(0, |i| snap_down(map, (from[i].at + apart + step - 1) as f64, step));
+    let high = from.get(index + 1).map_or(Tick::MAX, |n| snap_down(map, (n.at - apart).max(0) as f64, step));
     let mut sections = from.to_vec();
     sections[index].at = if low <= high { snap(map, want, step).clamp(low, high) } else { home };
     cx.doc.live("scene", vec![Op::SetSections { sections }]);

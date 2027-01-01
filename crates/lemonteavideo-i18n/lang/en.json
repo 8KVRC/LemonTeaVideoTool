@@ -6844,5 +6844,7 @@
   "プレビューをドットバイドットで表示": "Show preview at actual pixels (1:1)",
   "ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください": "1:1 pixels: one pixel of the video is shown on one pixel of the monitor (whatever the display scale in Windows)\nDrag or use the wheel to see the parts that do not fit\nTurn the proxy OFF to check fine details",
   "動画の {}x{} のうち、{}x{} が見えています": "Video {}x{}, showing {}x{}",
-  "再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します": "Shown a little coarse while playing so that it moves smoothly. Stop to see the actual pixels"
+  "再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します": "Shown a little coarse while playing so that it moves smoothly. Stop to see the actual pixels",
+  "絵がはみ出している間は、クリップを動かす枠は出ません": "While the picture does not fit, the frame for moving clips is not shown",
+  "この GPU では、絵が壊れたり止まったりするので使いません": "Not used on this GPU, because pictures can break or playback can stop"
 }

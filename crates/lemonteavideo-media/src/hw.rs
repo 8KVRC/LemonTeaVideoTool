@@ -202,7 +202,12 @@ pub fn set_integrated_gpu(on: bool) {
 /// Windows のドライバー。UHD 630（ドライバー 31.0.101.2140）で、合成の準備の途中で落ちた（DirectX 12 では問題ない）。
 /// この世代は Vulkan でのデコードにも対応していないので、環境設定では選べない。ほかの PC の設定を写したときなどのための守り
 pub fn vulkan_crashes(vendor: u32, name: &str) -> bool {
-    let Some((_, no)) = name.split_once("Graphics ").filter(|_| cfg!(windows) && vendor == 0x8086) else { return false };
+    cfg!(windows) && vendor == 0x8086 && is_gen9(name)
+}
+
+/// Intel の第 9 世代の内蔵 GPU（第 6〜10 世代の CPU のもの）の名前か。次の世代からは、UHD Graphics 7xx・数字のない名前・Arc
+fn is_gen9(name: &str) -> bool {
+    let Some((_, no)) = name.split_once("Graphics ") else { return false };
     let no: String = no.trim_start_matches('P').chars().take_while(|c| c.is_ascii_digit()).collect();
     no.len() == 3 && (no.starts_with('5') || no.starts_with('6'))
 }
@@ -329,7 +334,8 @@ pub fn probe(kind: HwKind, force: bool) -> std::result::Result<(), String> {
     let r = (|| {
         let mut d = crate::video::VideoDecoder::open_kinds(&clip, 320, 180, crate::video::OutFormat::Yuv420p, false, &[kind]).map_err(|e| e.to_string())?;
         if d.hw_kind() != Some(kind) {
-            return Err(tr!("装置を作れません").to_string());
+            let avoided = crashes(ffi::AVCodecID::AV_CODEC_ID_H264, kind, gpu_name(kind).as_deref());
+            return Err(if avoided { tr!("この GPU では、絵が壊れたり止まったりするので使いません") } else { tr!("装置を作れません") }.to_string());
         }
         let mut n = 0;
         while let Some(f) = d.next_frame().map_err(|e| e.to_string())? {
@@ -812,10 +818,17 @@ fn on_video_engine(id: ffi::AVCodecID, kind: HwKind) -> bool {
     kind != HwKind::Vulkan || matches!(id, AV_CODEC_ID_H264 | AV_CODEC_ID_HEVC | AV_CODEC_ID_AV1 | AV_CODEC_ID_VP9)
 }
 
-/// 読もうとすると FFmpeg の中で落ちて、アプリごと終わる組み合わせか。Windows の Intel の GPU の Vulkan で AV1
-/// （UHD 770、ドライバー 32.0.101.7095。ffmpeg だけで読んでも落ちる。DirectX 12 では読める）
+/// 読もうとすると、落ちる・止まる・絵が壊れる組み合わせか（CPU で読む）。Windows の Intel の GPU で:
+/// - Vulkan で AV1（UHD 770、ドライバー 32.0.101.7095。ffmpeg だけで読んでも落ちる。DirectX 12 では読める）
+/// - 第 9 世代の内蔵 GPU の DirectX 12（UHD 630、ドライバー 31.0.101.2140。8K を 2 本同時に読むと、6 回のうちに、
+///   空の絵・違う絵・落ちる・止まる、が出た。CPU で読むほうが 2 倍近く速くもある。ドライバーの更新はもうない）
 pub(crate) fn crashes(id: ffi::AVCodecID, kind: HwKind, gpu: Option<&str>) -> bool {
-    cfg!(windows) && kind == HwKind::Vulkan && id == ffi::AVCodecID::AV_CODEC_ID_AV1 && gpu.is_some_and(|g| g.contains("Intel"))
+    let Some(gpu) = gpu.filter(|g| cfg!(windows) && g.contains("Intel")) else { return false };
+    match kind {
+        HwKind::Vulkan => id == ffi::AVCodecID::AV_CODEC_ID_AV1,
+        HwKind::D3d12 => is_gen9(gpu),
+        HwKind::Cuda => false,
+    }
 }
 
 /// コーデック `id` のデコーダーのうち、経路 `kind` に対応しているもの
@@ -1701,6 +1714,16 @@ mod tests {
             println!("{name}: D3D12VA の値は元のまま");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intel の第 9 世代の内蔵 GPU では、DirectX 12 で読まない
+    #[test]
+    fn gen9_intel_gpus_do_not_decode_with_directx() {
+        let hevc = ffi::AVCodecID::AV_CODEC_ID_HEVC;
+        let bad = |kind, gpu| crashes(hevc, kind, Some(gpu));
+        assert_eq!(bad(HwKind::D3d12, "Intel(R) UHD Graphics 630"), cfg!(windows));
+        assert!(!bad(HwKind::D3d12, "Intel(R) UHD Graphics 770") && !bad(HwKind::D3d12, "Intel(R) Arc(TM) A380 Graphics"));
+        assert!(!bad(HwKind::D3d12, "AMD Radeon RX 6600 XT") && !bad(HwKind::D3d12, "NVIDIA GeForce GTX 660") && !bad(HwKind::Vulkan, "Intel(R) UHD Graphics 630") && !crashes(hevc, HwKind::D3d12, None));
     }
 
     /// Vulkan で読むのは、GPU の映像の専用回路で読める形式だけ（FFV1 などを GPU の計算で読まない）

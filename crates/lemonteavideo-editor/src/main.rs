@@ -3049,7 +3049,9 @@ impl App {
         // ドットバイドット: 動画の 1 画素をモニターの 1 画素に。はみ出す分は、ドラッグかホイールで動かして見る
         let dots = self.prefs.preview_dots && !look;
         let (whole, by) = lemonteavideo_ui::dots::Dots::size((s.width, s.height));
-        if dots {
+        // はみ出している間は、ドラッグを見る位置に使う
+        let moving = dots && lemonteavideo_ui::dots::Dots::is_over(area, whole, ppp);
+        if moving {
             self.preview_dots.hands(ui, area, whole);
         }
         let (pic, shown) = if look {
@@ -3171,18 +3173,18 @@ impl App {
             ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(tip);
         }
         if dots {
-            lemonteavideo_ui::dots::badge(ui, seen, (s.width, s.height), by, "");
+            lemonteavideo_ui::dots::badge(ui, seen, (s.width, s.height), by, s.vr.is_vr(), "");
         }
-        // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットでは、ドラッグは見る位置を動かすのに使うので、出さない
+        // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットで絵がはみ出している間は、ドラッグは見る位置を動かすのに使うので、出さない
         let mut tmsg = None;
         // 見回している向き（インスペクターの「見ている向きに置く」）
         vr_space::note_look(ui.ctx(), look.then_some((self.look.yaw, self.look.pitch)));
         // VR のタイムラインの空間に置いた平らな絵は、見回していても動かせる
-        let floating = dots || vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
+        let floating = moving || vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
         // (ほかはどちらも平らな絵の上の位置で動かすので、見回している間は出さない)
         if !look {
             // VR から切り出したクリップを選んでいれば、ドラッグは向きを変える
-            if !dots && !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
+            if !moving && !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
                 self.transform.overlay(ui, pic, doc, &mut tmsg);
             }
             // カラー: 分割表示の境・ワイプ・ウィンドウの形
@@ -3264,7 +3266,8 @@ impl App {
                     doc.set_speed(sp);
                 }
                 let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください");
-                if button(ui, Icon::Dots, self.prefs.preview_dots, tip).clicked() {
+                let tip = format!("{tip}\n{}", tr!("絵がはみ出している間は、クリップを動かす枠は出ません"));
+                if button(ui, Icon::Dots, self.prefs.preview_dots, &tip).clicked() {
                     self.prefs.preview_dots = !self.prefs.preview_dots;
                     self.preview_dots = Default::default();
                     self.prefs.save();
