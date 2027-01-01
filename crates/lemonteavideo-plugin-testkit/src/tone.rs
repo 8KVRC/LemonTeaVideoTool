@@ -138,7 +138,7 @@ pub mod pane {
             let c = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: std::ptr::null_mut(), hCursor: std::ptr::null_mut(), hbrBackground: std::ptr::null_mut(), lpszMenuName: std::ptr::null(), lpszClassName: class.as_ptr() };
             RegisterClassW(&c);
             let n = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, w, h, parent as HWND, std::ptr::null_mut(), inst, std::ptr::null());
-            SetWindowLongPtrW(n, GWLP_USERDATA, Box::into_raw(Box::new(f)) as isize);
+            SetWindowLongPtrW(n, GWLP_USERDATA, Box::into_raw(Box::new(f)) as isize as _);
             n as usize
         }
     }

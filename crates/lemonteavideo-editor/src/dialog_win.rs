@@ -264,8 +264,8 @@ fn set_owner(title: &str, main_title: Option<&str>) -> bool {
     }
     // SAFETY: どちらもこのプロセスの窓。GWLP_HWNDPARENT は上位の窓 (持ち主) を変える
     unsafe {
-        if GetWindowLongPtrW(dialog, GWLP_HWNDPARENT) != main as isize {
-            SetWindowLongPtrW(dialog, GWLP_HWNDPARENT, main as isize);
+        if GetWindowLongPtrW(dialog, GWLP_HWNDPARENT) as isize != main as isize {
+            SetWindowLongPtrW(dialog, GWLP_HWNDPARENT, main as isize as _);
         }
     }
     true
