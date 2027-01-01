@@ -47,10 +47,9 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 
 ## 分かったことと、決めたこと
 
-### 1. Rust は、本家の rust9x を使う
+### 1. Rust は、rust9x を使う
 
-- 要望にあった fork (`LonghronShen/rust9x`) は、2022-04 の Rust 1.61 のままで止まっています (資料)。このリポジトリは 2024 edition なので、1.85 より前の Rust では組めません
-- 本家の [`rust9x/rust`](https://github.com/rust9x/rust) は、2026-11-28 に **1.100.1** を出していて、本体と同じ版です。Windows 用の組み立て済み (152 MB) を展開するだけで使えます (確かめた)
+- [`rust9x/rust`](https://github.com/rust9x/rust) は、2026-11-28 に **1.100.1** を出していて、本体と同じ版です。Windows 用の組み立て済み (152 MB) を展開するだけで使えます (確かめた)。このリポジトリは 2024 edition なので、Rust は 1.85 以降が要ります
 - target は `i686-rust9x-windows-msvc` (SSE2)。XP x64 用の 64 ビット版は `x86_64-rust9x-windows-msvc` です。こちらは、rust9x の側でも「ほとんど試していない」とあります (資料)
 - 標準ライブラリーの制限で、関わりそうなもの (資料): `canonicalize` は、ないファイルでも失敗せず、`\\?\` の形にもしない / シンボリックリンクは作れない / 名前の解決は、2000 では IPv4 だけ
 
@@ -513,7 +512,7 @@ XP x64 (NT 5.2) で、32 ビットの XP より増える関数のうち、関わ
 
 ## 資料
 
-- rust9x: [本家](https://github.com/rust9x/rust)・[説明](https://github.com/rust9x/docs)・[制限](https://github.com/rust9x/docs/blob/main/limitations.md)、要望にあった fork: [LonghronShen/rust9x](https://github.com/LonghronShen/rust9x) (最後の更新 2022-04-20)
+- rust9x: [リポジトリ](https://github.com/rust9x/rust)・[説明](https://github.com/rust9x/docs)・[制限](https://github.com/rust9x/docs/blob/main/limitations.md)
 - FFmpeg の古い Windows: [XP の対応を外した変更](https://github.com/FFmpeg/FFmpeg/commit/9b121dfc32)・[残りを外した変更](https://github.com/FFmpeg/FFmpeg/commit/8f144d9e3d)・[最低を Windows 7 にした変更](https://github.com/FFmpeg/FFmpeg/commit/a72b9465cd)
 - w64devkit: [説明](https://github.com/skeeto/w64devkit#readme) (x86 版の対象は、XP 以降・SSE2)
 - オーバーレイ: [DDCAPS](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/ns-ddraw-ddcaps_dx7) (`dwMaxVisibleOverlays`・伸び縮みの制限)
