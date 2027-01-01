@@ -18,6 +18,7 @@ use lemonteavideo_sound::sampler::tables::{PHASES, Table};
 use lemonteavideo_sound::pcm::Pcm;
 use lemonteavideo_sound::sing::{Hold, Holding};
 use lemonteavideo_sound::src::Resampler;
+use lemonteavideo_sound::team::Team;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
@@ -484,6 +485,8 @@ impl Player {
                 self.silent = Some(stop.clone());
                 let mut r = Reader::new(l.clone());
                 std::thread::Builder::new().name("silent-output".into()).spawn(move || {
+                    // 本物の機器に渡すスレッドと同じように（CPU が混んでいるとき、ここが遅れると、途切れた回数が正しく数えられない）
+                    lemonteavideo_media::cpu::pro_audio();
                     let (t, mut done) = (Instant::now(), 0u64);
                     let mut buf = Vec::new();
                     while !stop.load(Relaxed) {
@@ -798,18 +801,17 @@ impl Drop for Player {
 }
 
 fn work(rx: Receiver<Cmd>, shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) {
-    use lemonteavideo_media::cpu::{Priority, set_priority, this_thread};
-    // 映像の読み込み（スライサーの 8K の動画など）が CPU を使い切っても、音が途切れないように
-    let first = || set_priority(this_thread(), Priority::High);
-    // 波形の下ごしらえ（共通の並列処理）に待たされないように、専用のスレッドの組で作る
-    let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 12);
-    match rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("sound-engine-{i}")).start_handler(move |_| first()).build() {
-        Ok(p) => p.install(|| Maker::new(shared, bank, link, song, ahead).run(rx)),
-        Err(_) => {
-            first();
-            Maker::new(shared, bank, link, song, ahead).run(rx)
-        }
-    }
+    use lemonteavideo_media::cpu::{Priority, allowed_count, set_priority, this_thread};
+    let cores = allowed_count();
+    // 映像の読み込み（スライサーの 8K の動画など）が CPU を使い切っても、音が途切れないように。CPU が 1 つだけなら、作るのが間に合わない重い曲で、
+    // 画面まで止まらないように控えめに
+    let p = if cores > 1 { Priority::Audio } else { Priority::High };
+    let first = move || set_priority(this_thread(), p);
+    first();
+    let mut m = Maker::new(shared, bank, link, song, ahead);
+    // このスレッドと合わせて、CPU の数より 1 つ少ない数まで（画面の分を残す）
+    m.team(Team::new(cores.saturating_sub(2).min(11), first));
+    m.run(rx)
 }
 
 /// 作るスレッドの中身
@@ -820,6 +822,7 @@ struct Maker {
     song: Arc<Song>,
     ahead: Ahead,
     engine: Engine,
+    team: Option<Arc<Team>>,
     seen: u64,
     /// 曲のサンプリングレート → 機器の
     convert: Option<[Resampler; 2]>,
@@ -840,6 +843,8 @@ struct Maker {
     calm: Instant,
     /// 音を作っている間は、短い待ちを細かく
     fine: Option<Fine>,
+    /// 休まずに作り続けている: いつからか、と、前に少し空けた時刻
+    behind: Option<[Instant; 2]>,
 }
 
 /// 弾くのをやめてから、溜める長さを戻すまで（秒）
@@ -850,10 +855,17 @@ const CALM: f32 = 20.0;
 impl Maker {
     fn new(shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) -> Maker {
         let engine = Engine::new(bank.rate() as f64, bank.processing());
-        let mut m = Maker { shared, bank, link, song, ahead, engine, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), heard: Vec::new(), lead: None, quiet: 0.0, told: Instant::now(), played: None, more: 0.0, shorts: 0, calm: Instant::now(), fine: None };
+        let mut m = Maker { shared, bank, link, song, ahead, engine, team: None, seen: 0, convert: None, buf: std::array::from_fn(|_| vec![0.0; STEP]), holds: Vec::new(), heard: Vec::new(), lead: None, quiet: 0.0, told: Instant::now(), played: None, more: 0.0, shorts: 0, calm: Instant::now(), fine: None, behind: None };
         m.refresh();
         m.relink();
         m
+    }
+
+    /// トラックを同時に計算するスレッドの組
+    fn team(&mut self, t: Team) {
+        let t = Arc::new(t);
+        self.engine.set_team(t.clone());
+        self.team = Some(t);
     }
 
     /// 曲・音源を渡し直す
@@ -937,6 +949,9 @@ impl Maker {
             Cmd::Bank(b) => {
                 let (pos, on) = (self.engine.pos() as f64 / self.engine.rate(), self.engine.playing());
                 self.engine = Engine::new(b.rate() as f64, b.processing());
+                if let Some(t) = &self.team {
+                    self.engine.set_team(t.clone());
+                }
                 self.engine.seek((pos * b.rate() as f64).round() as i64);
                 self.engine.play(on);
                 self.bank = b;
@@ -1185,7 +1200,17 @@ impl Maker {
                 let r: Vec<(String, u32, f64)> = self.song.tracks.iter().map(|t| (t.id.as_str(), &t.channel)).chain([("master", &*self.song.master)]).flat_map(|(id, c)| c.inserts.iter().filter(|i| i.on).map(move |i| (id, i.id))).filter_map(|(t, i)| Some((t.to_string(), i, self.engine.reduction(t, i)?))).collect();
                 self.shared.info.lock().unwrap().reductions = r;
             }
-            let Some(ms) = self.turn() else { continue };
+            let Some(ms) = self.turn() else {
+                // 重すぎて追いつかない曲: 使える CPU が少ないと（絞られている・2 つ開いているなど）画面まで止まるので、ときどき少しだけ空ける
+                let now = Instant::now();
+                let [since, last] = self.behind.get_or_insert([now; 2]);
+                if now - *since > Duration::from_millis(500) && now - *last > Duration::from_millis(30) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    *last = Instant::now();
+                }
+                continue;
+            };
+            self.behind = None;
             match rx.recv_timeout(Duration::from_millis(ms)) {
                 Ok(c) => self.command(c),
                 Err(RecvTimeoutError::Timeout) => {}
