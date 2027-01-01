@@ -102,8 +102,14 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 
 ### 7. 映像のデコードは CPU から。DXVA は引き継ぎ
 
-- Microsoft の資料では、**DXVA 2 は Windows Vista から**です。XP までの DXVA 1 は、映像のレンダラー (オーバーレイ・VMR-7・VMR-9) を通してしか使えません。FFmpeg の `dxva2` は DXVA 2 のものなので、XP の DXVA には使えません (資料)
+- Microsoft の資料では、**DXVA 2 は Windows Vista から**です。XP までの DXVA 1 は、映像のレンダラー (オーバーレイ・VMR-7・VMR-9) を通してしか使えません。FFmpeg の `dxva2` は DXVA 2 のものなので、DXVA 1 には使えません (資料)
 - つまり DXVA 1 は、DirectShow のグラフの中で、`IAMVideoAccelerator` に自分で渡す作りになります。大きな仕事なので、独立した項目にしました (「引き継ぎ」の D4)
+- ただし、**拡張カーネルを入れていない XP SP3 でも、最後の更新まで入れて .NET Framework 3.5 SP1 も入れた状態なら、EVR (Enhanced Video Renderer) と DXVA 2 が使えるかもしれません** (未確認)。資料だけでは決められないので、実機で確かめる項目にしました (「引き継ぎ」の T7)
+  - 使えそうな話: 作者は、XP の最後の更新で対応していた、と覚えています。.NET を入れた XP に `evr.dll` が入る、という書き込みもあります (資料)
+  - 使えなさそうな話: Microsoft の担当者のブログには、EVR は XP では公式には対応していない、という返事があります (資料)
+  - 分からないこと: XP の形のドライバーでは、DXVA 2 の呼び出しが DXVA 1 に置き換えられる、と Microsoft の資料にあります。Vista からの話なので、XP の `dxva2.dll` でも同じになるかは分かりません
+- Windows 2000 には、拡張カーネルなしでは、EVR も DXVA 2 もない見込みです (未確認。作者の記憶も同じですが、確かではありません)。.NET Framework は、3.0 から XP SP2 以降が要ります
+- コードで使うときは、`dxva2.dll`・`evr.dll` を実行時に探し、なければ今の方法 (DXVA 1・VMR・CPU) にします。インポートテーブルには載せません (載せると、その DLL のない PC では起動もしなくなります)
 - 480 の MPEG-2 と H.264 なら、CPU だけでも動く見込みです (未確認)
 
 ### 8. 既定値
@@ -130,7 +136,7 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 | wgpu で画面を描く | CPU + GDI → Direct3D 9 | CPU + GDI ができた。Direct3D 9 は引き継ぎ |
 | wgpu で合成 | CPU で合成 (本体にあるもの) | できた |
 | プレビューの映像 (wgpu の画像) | 画面の中に描く → オーバーレイ・VMR7・VMR9・Direct3D 9 | 引き継ぎ |
-| CUDA・D3D12VA・Vulkan のデコード | CPU → DXVA 1 | 引き継ぎ |
+| CUDA・D3D12VA・Vulkan のデコード | CPU → DXVA 1 (使える PC では DXVA 2 も。T7・D5) | 引き継ぎ |
 | NVENC・QSV・AMF | CPU のエンコーダー | できた |
 | H.265 の書き出し・プロキシ | H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの) | できた |
 | WASAPI (cpal) | DirectSound (再生と録音) | できた |
@@ -277,6 +283,7 @@ py -I scripts\legacy\check_imports.py --exports legacy-exports.txt legacy\target
 | T4 | 再生 | 480 の動画を 4 本読み込み、マルチカメラにして、プロキシを作り、10 分再生する | コマ落ちの割合、音と映像のずれ、CPU の使用率 |
 | T5 | 長い書き出し | 1 時間のタイムラインを、H.264 の 480 で書き出す | 最後まで終わるか、かかった時間、メモリの使用量 |
 | T6 | QuickTime の AAC | QuickTime 7 を入れた PC で、書き出しの音声に「CoreAudio AAC」が出るか | 出るか、できた音が正しいか、QuickTime の版、`CoreAudioToolbox.dll` の場所 |
+| T7 | **EVR と DXVA 2 が使えるか** (拡張カーネルを入れていない PC で) | XP: 最後の更新まで入れて、.NET Framework 3.5 SP1 も入れた状態で、T1 を動かす。次に、EVR を選べる再生ソフトで動画を出し、DXVA Checker で調べる。2000: 最後の更新まで入れた状態で、T1 だけ | `evr.dll`・`dxva2.dll` があるか (`legacy-check.txt` の「DLL の版」に出る)。XP は、EVR で映像が出るかと、DXVA 2 のデコーダーが出るかも。GPU とドライバーの版 (ドライバーごとに違うはず) |
 
 T1 がすべての始まりです。**まず T1 だけでも、とても助かります。**
 
@@ -288,7 +295,7 @@ T1 がすべての始まりです。**まず T1 だけでも、とても助か�
 | D2 | オーバーレイ (メイン画面だけ) | 中 | `legacy/video` |
 | D3 | VMR7・VMR9、または Direct3D 9 の `StretchRect` | 中〜大 | `legacy/video` |
 | D4 | DXVA 1 のデコード | 大 | `legacy/video` と、media の `hw.rs` にならった新しい経路 |
-| D5 | DXVA 2・D3D11VA (拡張カーネル) | 中 | media の `hw.rs` |
+| D5 | DXVA 2 (XP の最後の更新か、拡張カーネル)・D3D11VA (拡張カーネル) | 中 | media の `hw.rs` |
 
 **D1 Direct3D 9 の描画**
 - 受け取るのは、頂点 (位置・画像の座標・色) と番号の列と、切り抜く四角だけです。`DrawIndexedPrimitiveUP` と `SetScissorRect` で描けます
@@ -306,14 +313,17 @@ T1 がすべての始まりです。**まず T1 だけでも、とても助か�
 **D3 VMR7・VMR9**
 - フレームを渡すには、DirectShow のグラフと、自作の元のフィルターが要ります。映像を大きさを変えて出すだけなら、Direct3D 9 の `CreateOffscreenPlainSurface` (YUY2 など) と `StretchRect` で同じことができます。まず、そちらを試すのをすすめます
 - VMR7 は XP から (2000 にはない)、VMR9 は DirectX 9 の入った 2000 と XP (資料)
+- XP では、EVR も使えるかもしれません (T7)。使うなら `evr.dll` を実行時に探し、なければ VMR か `StretchRect` にします
 
 **D4 DXVA 1**
 - レンダラーの入力ピンの `IAMVideoAccelerator` に、GPU が受け取る形 (`DXVA_PictureParameters` など) で渡します。データの構造は DXVA 2 と同じ (資料) なので、FFmpeg の `dxva2_mpeg2.c`・`dxva2_h264.c` が手がかりになります (写すとライセンスが変わるので、仕様の資料から書いてください)
 - まず MPEG-2 (仕様が小さく、対応する GPU が多い)、次に H.264
 
 **D5 DXVA 2・D3D11VA**
+- まず T7 の結果を見てください。拡張カーネルなしの XP でも、DXVA 2 のデコーダーが出るかもしれません。EVR で映像が出ることと、GPU でデコードできることは別なので、両方を確かめます
 - 「[拡張カーネル](#拡張カーネル)」の表の DLL が、動画のデコードまでできるかは、誰も確かめていません。まず DXVA Checker などで、対応するプロファイルが出るかを見てください
-- 出るなら、FFmpeg を `dxva2`・`d3d11va` を入れて組み、`-hwaccel dxva2` で試します
+- 出るなら、FFmpeg を `dxva2`・`d3d11va` を入れて組み、`-hwaccel dxva2` で試します (今の FFmpeg は、どちらも外して組んでいます)
+- アプリから使うときは、DLL を実行時に探し、なければ今の方法 (DXVA 1・VMR・CPU) にします
 
 ### S. 音
 
@@ -339,7 +349,7 @@ T1 がすべての始まりです。**まず T1 だけでも、とても助か�
 
 ## 拡張カーネル
 
-なくても動くことを基本にします。入っている PC では、次のものが使えるかもしれません。**動画のデコードまで動くかは、どれも未確認です** (D5)。
+なくても動くことを基本にします。入っている PC では、次のものが使えるかもしれません。**動画のデコードまで動くかは、どれも未確認です** (D5)。EVR と DXVA 2 は、拡張カーネルなしの XP でも使えるかもしれません (T7)。
 
 | | Windows 2000: 黒翼猫氏の拡張カーネル | XP・XP x64: One-Core-API |
 |---|---|---|
@@ -413,7 +423,8 @@ XP x64 (NT 5.2) で、32 ビットの XP より増える関数のうち、関わ
 - FFmpeg の古い Windows: [XP の対応を外した変更](https://github.com/FFmpeg/FFmpeg/commit/9b121dfc32)・[残りを外した変更](https://github.com/FFmpeg/FFmpeg/commit/8f144d9e3d)・[最低を Windows 7 にした変更](https://github.com/FFmpeg/FFmpeg/commit/a72b9465cd)
 - w64devkit: [説明](https://github.com/skeeto/w64devkit#readme) (x86 版の対象は、XP 以降・SSE2)
 - オーバーレイ: [DDCAPS](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/ns-ddraw-ddcaps_dx7) (`dwMaxVisibleOverlays`・伸び縮みの制限)
-- DXVA: [About DXVA 2.0](https://learn.microsoft.com/en-us/windows/win32/medfound/about-dxva-2-0) (要る OS と、使えるレンダラー)・[VMR-7](https://learn.microsoft.com/en-us/windows/win32/directshow/video-mixing-renderer-filter-7) (XP から)・[VMR-9](https://learn.microsoft.com/en-us/windows/win32/directshow/video-mixing-renderer-filter-9)
+- DXVA: [About DXVA 2.0](https://learn.microsoft.com/en-us/windows/win32/medfound/about-dxva-2-0) (要る OS と、使えるレンダラー、XP の形のドライバーでの動き)・[VMR-7](https://learn.microsoft.com/en-us/windows/win32/directshow/video-mixing-renderer-filter-7) (XP から)・[VMR-9](https://learn.microsoft.com/en-us/windows/win32/directshow/video-mixing-renderer-filter-9)
+- EVR と XP: [Media Foundation の資料についての、Microsoft の担当者のブログ](https://learn.microsoft.com/en-us/archive/blogs/mikewasson/recent-updates-to-media-foundation-documentation) のコメント (2008-04。XP には公式には対応していない・.NET で `evr.dll` が入る)
 - DirectX の再頒布版: [2010 年 6 月版の説明](https://www.microsoft.com/en-us/download/details.aspx?id=8109)・[Not So Direct Setup](https://walbourn.github.io/not-so-direct-setup) (2000 で使えるのは 2010 年 2 月版まで)
 - 黒翼猫氏: [Windows 2000 の拡張カーネル](https://win2k.org/blog/2010/12/02/1299806/)・[DirectX 10/11 に一部対応した 2.8](https://win2k.org/blog/2016/03/31/1925666/)・[DirectX 10 の試験の表](https://win2k.org/blog/2016/06/20/1930816/)・[AM4 に Windows 2000 を入れる実験](https://win2k.org/blog/2020/12/10/2004918/)
 - 環境づくり: [Windows 2000 の更新パックと、インストール用の ISO に組み込む道具](https://x.com/WindowsXPChan/status/2138369207557628071) (2026-12-30 の投稿)
