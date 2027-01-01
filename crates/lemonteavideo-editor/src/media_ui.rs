@@ -1223,11 +1223,10 @@ impl MediaUi {
                     let many = self.selected.len() >= 2 && self.selected.contains(&m.id);
                     if many || is_video {
                         let label = if many { tf!("プロキシを作成 ({})", targets.len()) } else { tr!("プロキシを作成").to_string() };
-                        let codec = lemonteavideo_media::proxy::CODEC;
                         let hover = if many {
-                            tf!("選んでいる素材のうち、プロキシのない動画をまとめて作る (素材のフォルダの Proxies に {codec} で。解像度・音声は環境設定)")
+                            tr!("選んでいる素材のうち、プロキシのない動画をまとめて作る (素材のフォルダの Proxies に H.265/HEVC で。解像度・音声は環境設定)")
                         } else {
-                            tf!("素材のフォルダの Proxies に作る ({codec}。解像度・音声は環境設定)")
+                            tr!("素材のフォルダの Proxies に作る (H.265/HEVC。解像度・音声は環境設定)")
                         };
                         let b = ui.add_enabled(!targets.is_empty(), egui::Button::new(label)).on_hover_text(hover).on_disabled_hover_text(tr!("プロキシのない動画がありません"));
                         self.last_proxy_button = Some(b.rect);

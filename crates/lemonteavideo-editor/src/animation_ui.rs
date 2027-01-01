@@ -138,9 +138,17 @@ impl Pictures {
     }
 }
 
+/// 見本の字（「前の映像」「あ」など）を描くフォント。画面の言語の字があるもの（日本語と英語では空 = 既定のフォント）
+pub(crate) fn sample_font() -> &'static str {
+    use lemonteavideo_i18n::Lang;
+    // 描くたびにファイルを探さないように、言語ごとに覚える
+    static FONTS: [std::sync::OnceLock<String>; Lang::ALL.len()] = [const { std::sync::OnceLock::new() }; Lang::ALL.len()];
+    FONTS[lemonteavideo_i18n::index()].get_or_init(lemonteavideo_render::fonts::new_text_spec)
+}
+
 /// 自作のトランジションの、前・次の映像の所に、見本の絵を入れる
 fn stand(a: &Animation, s: Scene) -> Scene {
-    Scene { nodes: samples(s.nodes, a.width, a.height), ..s }
+    Scene { nodes: samples(s.nodes, a.width, a.height, sample_font()), ..s }
 }
 
 fn start(ctx: egui::Context) -> (Sender<Job>, Receiver<(u128, egui::ColorImage)>) {

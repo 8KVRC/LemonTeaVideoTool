@@ -250,7 +250,7 @@ impl Manager {
                     config_changed = true;
                 }
                 if ui.button(tr!("フォルダを足す...")).clicked()
-                    && let Some(d) = rfd::FileDialog::new().set_title(tr!("プラグインを探すフォルダ")).pick_folder()
+                    && let Some(d) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("プラグインを探すフォルダ"))).pick_folder()
                     && !config.folders.contains(&d)
                 {
                     config.folders.push(d);

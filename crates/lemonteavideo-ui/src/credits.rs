@@ -75,6 +75,7 @@ pub const OTHERS: &[Component] = &[
     Component { name: "whisper-rs", role: nt!("whisper.cpp を Rust から使う"), license: "Unlicense", url: "https://github.com/tazz4843/whisper-rs" },
     Component { name: "ffmpeg-next", role: nt!("FFmpeg を Rust から使う"), license: "WTFPL", url: "https://github.com/zmwangx/rust-ffmpeg" },
     Component { name: "wgpu", role: nt!("画面の描画 (eframe 経由)、プレビューの GPU での合成"), license: "MIT / Apache-2.0", url: "https://wgpu.rs/" },
+    Component { name: "winit", role: nt!("ウィンドウと、マウス・キーボード・ペンの入力 (eframe 経由)"), license: "Apache-2.0", url: "https://github.com/rust-windowing/winit" },
     Component { name: "pollster", role: nt!("GPU の準備・確認の完了を待つ"), license: "MIT / Apache-2.0", url: "https://github.com/zesterer/pollster" },
     Component { name: "cpal", role: nt!("音声の再生 (WASAPI 共有モード)"), license: "Apache-2.0", url: "https://github.com/RustAudio/cpal" },
     #[cfg(windows)]
@@ -92,6 +93,7 @@ pub const OTHERS: &[Component] = &[
     Component { name: "MuseScore_General (SoundFont)", role: nt!("音声編集の GM の音色 (同梱)。Frank Wen、Michael Cowgill、S. Christian Collins ほか"), license: "MIT", url: "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/" },
     Component { name: nt!("ITA コーパス"), role: nt!("録音の「ITA コーパスの収録」の文章 (同梱)"), license: nt!("Unlicense (パブリックドメイン)"), url: "https://github.com/mmorise/ita-corpus" },
     Component { name: "ab_glyph", role: nt!("文字 (テロップ・字幕) の描画"), license: "Apache-2.0", url: "https://github.com/alexheretic/ab-glyph" },
+    Component { name: "HarfRust", role: nt!("タイ文字の形づくり (声調・母音の記号を正しい位置に付ける)"), license: "MIT", url: "https://github.com/harfbuzz/harfrust" },
     Component { name: "resvg", role: nt!("SVG の描画 (表示する大きさで描き直す)"), license: "Apache-2.0 / MIT", url: "https://github.com/linebender/resvg" },
     Component { name: "tiny-skia", role: nt!("楽譜を絵にする"), license: "BSD-3-Clause", url: "https://github.com/linebender/tiny-skia" },
     Component { name: "fontdb / ttf-parser", role: nt!("PC のフォントの一覧と名前 (日本語・英語) の読み取り"), license: nt!("MIT (fontdb) / MIT・Apache-2.0 (ttf-parser)"), url: "https://github.com/RazrFalcon/fontdb" },
@@ -167,7 +169,7 @@ pub fn full_list(ui: &mut egui::Ui) {
 fn asio(ui: &mut egui::Ui) {
     if crate::asio::available() {
         ui.add_space(8.0);
-        ui.label(RichText::new(tr!("ASIO のドライバーで鳴らすプログラム (asio フォルダ) だけは、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。")).small().color(Pal::of(ui).gray(200)));
+        ui.label(RichText::new(tr!("ASIO のドライバーで鳴らすプログラム (asio フォルダ) は、GPL 3.0 です。ソースコードと全文は、そのフォルダにあります。")).small().color(Pal::of(ui).gray(200)));
         crate::asio::mark(ui);
     }
 }

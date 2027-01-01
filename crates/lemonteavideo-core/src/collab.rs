@@ -302,7 +302,7 @@ pub fn give_back(p: &Project) -> Result<Bundle, String> {
     let added_fonts: Vec<String> = used_fonts(p).into_iter().filter(|f| !had_fonts.contains(f.as_str())).collect();
     let mut notes = Vec::new();
     if !added_plugins.is_empty() || !added_fonts.is_empty() {
-        notes.push((lemonteavideo_i18n::tr(NOTE_NAME).to_string(), note_text(&added_plugins, &added_fonts)));
+        notes.push((lemonteavideo_i18n::flat(lemonteavideo_i18n::tr(NOTE_NAME)).into_owned(), note_text(&added_plugins, &added_fonts)));
     }
     Ok(Bundle { files: pl.files, project: q, notes, skipped, added_plugins, added_fonts, ai_plugins: Vec::new(), refused_plugins: Vec::new(), stale_proxies: 0 })
 }
@@ -322,7 +322,7 @@ pub fn note_text(plugins: &[(String, String)], fonts: &[String]) -> String {
             s += &format!("- {f}\r\n");
         }
     }
-    s
+    lemonteavideo_i18n::flat(&s).into_owned()
 }
 
 /// プロジェクトで使っている外部プラグイン: ID → 名前。

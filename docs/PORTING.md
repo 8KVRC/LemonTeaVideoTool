@@ -92,6 +92,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | したいこと | 部品 |
 |---|---|
 | 設定・作業用のデータの場所、同梱のフォントの場所 | `lemonteavideo_core::dirs` |
+| 画面と楽譜のタイ文字のフォント (同梱のフォントにないので、OS のもの) | `lemonteavideo_core::dirs::thai_font` |
 | ビデオ・ミュージック・ドキュメントの場所、ドライブの空き | `lemonteavideo_media::folders` |
 | 今の日時 (現地の時刻)、世界標準時との差、音と MIDI の位置を突き合わせる時計 (`ticks`) | `lemonteavideo_media::clock` |
 | つながっている MIDI の機器と、その入力 | `lemonteavideo_media::midi` |
@@ -140,7 +141,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
 | ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |
 | macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換・高速編集・動画編集の書き出しは、中止して、途中のファイルを片付けてから終わる (動画編集の、HTML・協力者に渡す・プロキシの途中のものは、仮の名前で残ることがある)。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
-| 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
+| 落ちたときの報告 | ○ | ○ | `media/src/crash.rs`。パニックと、ほかの部品が落ちたとき (SIGSEGV・SIGBUS・SIGILL・SIGFPE・SIGABRT・SIGTRAP) に、報告を書く。本当に落とす試験 (`media/tests/crash.rs`) がある。動いている所 (ディストリビューション・カーネル・glibc・X11 / Wayland、macOS の版・機種・Rosetta、CPU・メモリ) は `media/src/platform.rs`。スタックの使い過ぎは書けず、Rust の標準ライブラリーの知らせ (「has overflowed its stack」) も出なくなる。メモリを管理する所そのものが壊れたときも、書けないことがある |
 | 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
 
@@ -149,6 +150,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 機能 | Linux | macOS | 触る所と、足すもの |
 |---|---|---|---|
 | デコードした映像を GPU の上のまま合成へ渡す | × | × | `media/src/gpu_share.rs` (渡す側) と `render/src/share.rs` (受ける側)。Windows は CUDA と DirectX 12。Linux の NVIDIA なら CUDA と Vulkan の外部メモリ。macOS は VideoToolbox の CVPixelBuffer と Metal のテクスチャ。ない間は CPU のメモリを通すだけで、結果は同じ |
+| 操作してから画面に出るまでの遅れを減らす | × | × | `ui/src/pace.rs`。Windows の DirectX 12 だけ。ほかの OS では eframe の順のまま描くので、動きは正しいが、更新 1 回分ほど遅れて見える。画面の空きを先に待つ方法が、Vulkan と Metal では違う |
 | GPU のメモリの空き | × | × | `media/src/vram.rs`。分からないときは、控えめに使う |
 | 8K より大きい書き出し (タイル) | △ | × | `render/src/tile_pipes.rs`。パイプは作ってある。使う NVENC が Linux で動くかは確かめていない |
 | CPU の構成 (コアの種類) の読み取り | × | × | `media/src/cpu.rs`。測るための機能で、既定では載せ分けをしない。スレッドの優先度 (`set_priority`) もここ |

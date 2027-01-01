@@ -5,9 +5,14 @@
 //! - `nt!("原文")`: `const` の表の中など、その場では訳せない所の印。使う所で [`tr`] に通す。
 //! - 言語は [`set`] で決める。決めなければ日本語（コマンドライン版・MCP サーバー・試験は日本語のまま）。
 //! - 「やさしい日本語」（`lang/ja-easy.json`）は、専門の言葉を減らした初心者向けの日本語。言い換えのある文だけの表で、ない文はふつうの日本語で出る。
+//! - タイ語の長い文には、語の切れ目に、折り返すための幅のない空白が入る（`thai`）。検索・比べる所と、画面の外に出す所では [`flat`] で除く。
 
 pub use lemonteavideo_i18n_macros::tf;
 
+mod thai;
+pub use thai::BREAK;
+
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,19 +26,20 @@ pub enum Lang {
     ZhHans = 2,
     ZhHant = 3,
     Ko = 4,
+    Th = 5,
     /// やさしい日本語（初心者向け）
-    JaEasy = 5,
+    JaEasy = 6,
 }
 
 impl Lang {
     /// 番号の順
-    pub const ALL: [Lang; 6] = [Lang::Ja, Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko, Lang::JaEasy];
+    pub const ALL: [Lang; 7] = [Lang::Ja, Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko, Lang::Th, Lang::JaEasy];
     /// 選ぶ所に出す順
-    pub const MENU: [Lang; 6] = [Lang::Ja, Lang::JaEasy, Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko];
+    pub const MENU: [Lang; 7] = [Lang::Ja, Lang::JaEasy, Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko, Lang::Th];
 
     /// 設定に書く名前
     pub fn code(self) -> &'static str {
-        ["ja", "en", "zh-Hans", "zh-Hant", "ko", "ja-easy"][self as usize]
+        ["ja", "en", "zh-Hans", "zh-Hant", "ko", "th", "ja-easy"][self as usize]
     }
 
     /// 日本語の画面か（やさしい日本語も）
@@ -48,7 +54,7 @@ impl Lang {
 
     /// その言語での名前（言語を選ぶ所に出す。訳さない）
     pub fn native_name(self) -> &'static str {
-        ["日本語", "English", "简体中文", "繁體中文", "한국어", "やさしい日本語"][self as usize]
+        ["日本語", "English", "简体中文", "繁體中文", "한국어", "ไทย", "やさしい日本語"][self as usize]
     }
 
     /// 設定の名前から。知らない名前と `auto` は `None`
@@ -56,13 +62,14 @@ impl Lang {
         Self::ALL.into_iter().find(|l| l.code() == code)
     }
 
-    /// OS の言語の名前（`ja-JP`・`zh-Hant-TW`・`zh-CN` など）から。5 つのどれでもなければ英語
+    /// OS の言語の名前（`ja-JP`・`zh-Hant-TW`・`zh-CN` など）から。どれでもなければ英語
     pub fn from_locale(name: &str) -> Lang {
         let l = name.to_ascii_lowercase().replace('_', "-");
         let mut parts = l.split('-');
         match parts.next().unwrap_or("") {
             "ja" => Lang::Ja,
             "ko" => Lang::Ko,
+            "th" => Lang::Th,
             "zh" => {
                 let rest: Vec<&str> = parts.collect();
                 let hant = rest.contains(&"hant") || (!rest.contains(&"hans") && rest.iter().any(|p| matches!(*p, "tw" | "hk" | "mo" | "cht")));
@@ -101,15 +108,30 @@ pub fn index() -> usize {
     LANG.load(Ordering::Relaxed)
 }
 
-const FILES: [&str; 6] =
-    ["{}", include_str!("../lang/en.json"), include_str!("../lang/zh-Hans.json"), include_str!("../lang/zh-Hant.json"), include_str!("../lang/ko.json"), include_str!("../lang/ja-easy.json")];
+const FILES: [&str; 7] = [
+    "{}",
+    include_str!("../lang/en.json"),
+    include_str!("../lang/zh-Hans.json"),
+    include_str!("../lang/zh-Hant.json"),
+    include_str!("../lang/ko.json"),
+    include_str!("../lang/th.json"),
+    include_str!("../lang/ja-easy.json"),
+];
 
 fn table(i: usize) -> &'static HashMap<String, String> {
-    static T: [OnceLock<HashMap<String, String>>; 6] = [const { OnceLock::new() }; 6];
+    static T: [OnceLock<HashMap<String, String>>; 7] = [const { OnceLock::new() }; 7];
     T[i].get_or_init(|| serde_json::from_str(FILES[i]).unwrap_or_default())
 }
 
 const EASY: usize = Lang::JaEasy as usize;
+const TH: usize = Lang::Th as usize;
+
+/// タイ語の訳。折り返す所は、その文を初めて使うときに入れて覚える（全部の文に入れると、起動が遅くなるため）
+fn thai(ja: &str) -> Option<&'static str> {
+    static T: OnceLock<HashMap<&'static str, (&'static str, OnceLock<String>)>> = OnceLock::new();
+    let t = T.get_or_init(|| table(TH).iter().map(|(k, v)| (k.as_str(), (v.as_str(), OnceLock::new()))).collect());
+    t.get(ja).map(|(s, shown)| shown.get_or_init(|| thai::with_breaks(s)).as_str())
+}
 
 /// 原文を今の言語の訳にする。訳がなければ英語、英語もなければそのまま（訳したものをもう一度通しても変わらない）。
 /// やさしい日本語は、言い換えがなければ原文のまま
@@ -117,8 +139,38 @@ pub fn tr<'a>(ja: &'a str) -> &'a str {
     match index() {
         0 => ja,
         EASY => table(EASY).get(ja).map_or(ja, |s| s.as_str()),
+        TH => thai(ja).or_else(|| table(1).get(ja).map(|s| s.as_str())).unwrap_or(ja),
         i => table(i).get(ja).or_else(|| table(1).get(ja)).map_or(ja, |s| s.as_str()),
     }
+}
+
+/// 画面の文から、折り返すための幅のない空白（[`BREAK`]。タイ語だけ）を除く。検索や比べる所、ファイルの名前・クリップボードなど画面の外に出す所で使う
+pub fn flat(s: &str) -> Cow<'_, str> {
+    if index() == TH && s.contains(BREAK) { Cow::Owned(s.replace(BREAK, "")) } else { Cow::Borrowed(s) }
+}
+
+/// タイ語の文を、知っている語（画面の訳に出る語の一覧）の間で分ける。つなぐと、もとの文に戻る。画面の言語によらない（文字起こしの行を分ける所と、字幕を折り返す所に使う）。
+/// 知らない語が続く所は 1 つのまま。1 字だけ残る所も、知らない語のかけらなので、前後とつなぐ（ชนะ が、一覧にある นะ の前で切れるなど）
+pub fn thai_words(s: &str) -> Vec<&str> {
+    // 短い文には切れ目が入らないので、長い文を後ろに足して渡す
+    let marked = thai::with_breaks(&format!("{s}\n{}", "ก".repeat(99)));
+    let (mut cuts, mut at) = (vec![0], 0);
+    for c in marked.chars() {
+        if at == s.len() {
+            break;
+        }
+        // もとの文にない字が、切れ目
+        if s[at..].starts_with(c) {
+            at += c.len_utf8();
+        } else {
+            cuts.push(at);
+        }
+    }
+    cuts.push(s.len());
+    let letter = |c: &char| ('\u{e01}'..='\u{e4e}').contains(c);
+    let whole = |w: &&[usize]| s[w[0]..w[1]].chars().rev().take_while(letter).count() != 1 && s[w[1]..w[2]].chars().take_while(letter).count() != 1;
+    let mut from = 0;
+    cuts.windows(3).filter(whole).map(|w| w[1]).chain([s.len()]).map(|to| &s[std::mem::replace(&mut from, to)..to]).collect()
 }
 
 /// やさしい日本語の画面に出ている文 `shown` の、言い換える前の文（同じ言い換えのものが 2 つ以上あれば、空白でつなぐ）。
@@ -198,6 +250,8 @@ mod tests {
             ("zh-Hant-HK", Lang::ZhHant),
             ("zh_HK", Lang::ZhHant),
             ("ko-KR", Lang::Ko),
+            ("th-TH", Lang::Th),
+            ("th", Lang::Th),
         ] {
             assert_eq!(Lang::from_locale(n), l, "{n}");
         }
@@ -268,7 +322,59 @@ mod tests {
         assert!(bad.is_empty(), "{} 件\n{}", bad.len(), bad.into_iter().take(40).collect::<Vec<_>>().join("\n"));
     }
 
-    /// 4 つの表がどれも読めて、同じ文を持つか（訳の抜けを出す）
+    /// タイ語の表: 書き方の決まり（`docs/THAI.md`）と、長い文の折り返せる所
+    #[test]
+    fn thai_table_is_sound() {
+        let th: HashMap<String, String> = serde_json::from_str(FILES[TH]).unwrap();
+        let (mut bad, mut unknown) = (Vec::new(), std::collections::BTreeSet::new());
+        for (k, v) in &th {
+            if v.chars().any(|c| "（）：＋／！？％、。「」・〜".contains(c)) {
+                bad.push(format!("全角の記号: {v}"));
+            }
+            if v.chars().any(|c| matches!(c, '\u{2000}'..='\u{200f}' | '\u{00a0}')) {
+                bad.push(format!("目に見えない字 (折り返せる所は、表示のときに入る): {v}"));
+            }
+            if v.contains(" ๆ") {
+                bad.push(format!("ๆ の前の空白: {v}"));
+            }
+            if v.ends_with('.') && !v.ends_with("...") {
+                bad.push(format!("終わりの句点: {v}"));
+            }
+            if ["ไม่สามารถ", "ครับ", "ค่ะ", "เส้นเวลา", "โครงการ", "วีดีโอ", "เอฟเฟค", "พร็อกซี่", "เวอร์ชั่น"].iter().any(|w| v.contains(w)) {
+                bad.push(format!("使わない書き方: {v}"));
+            }
+            unknown.extend(thai::unknown(v).into_iter().map(|w| format!("{w}  ({k})").replace('\n', " ")));
+        }
+        assert!(bad.is_empty(), "lang/th.json: {} 件\n{}", bad.len(), bad.into_iter().take(40).collect::<Vec<_>>().join("\n"));
+        assert!(unknown.is_empty(), "折り返す所を決める語の一覧 (lang/th-words.txt) に、次の所の語を足してください: {} 件\n{}", unknown.len(), unknown.into_iter().take(40).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// 字幕などのタイ語の文: 短い文も、知っている語の間で分ける。知らない語の途中で分けない
+    #[test]
+    fn thai_sentences_are_split_into_words() {
+        assert_eq!(thai_words("ไฟล์ที่เลือก"), ["ไฟล์", "ที่", "เลือก"]);
+        assert_eq!(thai_words("ไฟล์อื่นๆ 4K อ่านไม่ได้ (เสียหาย)"), ["ไฟล์", "อื่นๆ 4K อ่าน", "ไม่", "ได้ (เสียหาย)"]);
+        assert_eq!(thai_words("ไฟล์ฃฃฃไฟล์ฃไฟล์ที่เลือก"), ["ไฟล์", "ฃฃฃ", "ไฟล์ฃไฟล์", "ที่", "เลือก"]);
+        // 切れ目と同じ字が、もとの文にあっても、なくならない
+        let s = format!("ไฟล์ที่{BREAK}เลือก");
+        assert_eq!(thai_words(&s), ["ไฟล์", &format!("ที่{BREAK}เลือก")]);
+        assert_eq!((thai_words(""), thai_words("no Thai")), (vec![""], vec!["no Thai"]));
+    }
+
+    /// プロジェクトやファイルの名前になる文には、折り返すための空白を入れない（ほかのソフトでは、幅のある空白に見えるため）
+    #[test]
+    fn names_have_no_breaks() {
+        let th: HashMap<String, String> = serde_json::from_str(FILES[TH]).unwrap();
+        for k in [
+            "タイムライン {n}", "グループ {n}", "マルチカメラ {n}", "マーカー {n}", "レイヤー {}", "部品 {n}", "{} のコピー", "アニメーション {n}", "文字の出し方 {n}", "文字の消し方 {n}", "編集", "{name} 編集", "テキスト", "バス", "録音", "音声",
+            "{} の音符", "{} (テイク {})", "名前のない曲", "切り抜く形", "ショットの合わせ", "{base} チャプター.txt", "{base} マーカー.txt", "{base} マーカー.csv", "録り直す前", "{} (録り直す前)", "{} の録音",
+        ] {
+            let v = th.get(k).unwrap_or_else(|| panic!("表にない: {k}"));
+            assert_eq!(&thai::with_breaks(v), v, "{k}");
+        }
+    }
+
+    /// 日本語のほかの 5 つの表がどれも読めて、同じ文を持つか（訳の抜けを出す）
     #[test]
     fn tables_have_the_same_keys() {
         let t: Vec<HashMap<String, String>> = FILES[1..EASY].iter().map(|f| serde_json::from_str(f).unwrap()).collect();
@@ -283,6 +389,9 @@ mod tests {
             for (k, v) in a {
                 assert_eq!(k.matches('\n').count(), v.matches('\n').count(), "{}: 改行の数が違う: {k}", Lang::ALL[i + 1].code());
                 assert!(!v.chars().any(|c| matches!(c, 'ぁ'..='ゖ')) || k.contains("日本語"), "{}: 仮名が残っている: {v}", Lang::ALL[i + 1].code());
+                // 記号は半角 (中国語の、と。は全角のまま)。波線は、簡体字だけ ～ で、ほかは ~
+                let wide = ['（', '）', '：', '！', '？', '％', '＋', '／', '　', '〜'];
+                assert!(!v.contains(wide) && (Lang::ALL[i + 1].code() == "zh-Hans" || !v.contains('～')), "{}: 全角の記号: {v}", Lang::ALL[i + 1].code());
             }
         }
     }

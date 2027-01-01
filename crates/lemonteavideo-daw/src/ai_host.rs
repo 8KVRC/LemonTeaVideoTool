@@ -79,7 +79,7 @@ impl App {
             let same = song == self.cx.doc.id;
             let r = r.and_then(|r| if r.0.is_empty() || same { ai::finish(&mut self.cx.doc.editor, r) } else { Err("作っている間に、画面で別の曲に替わったので、結果は入れませんでした".into()) });
             self.cx.doc.tidy();
-            req.reply(r.map(Value::String));
+            req.reply(reply_of(r));
         }
         if ctx.input(|i| i.pointer.any_down() && i.viewport().minimized != Some(true)) {
             return;
@@ -87,7 +87,7 @@ impl App {
         while self.ai.job.is_none() {
             let Some(req) = self.ai.host.as_mut().and_then(|h| h.try_recv()) else { return };
             match self.ai_run(&req.tool, &req.args) {
-                Work::Now(r) => req.reply(r.map(Value::String)),
+                Work::Now(r) => req.reply(reply_of(r)),
                 Work::Later(f) => {
                     let (tx, rx) = channel();
                     let c = ctx.clone();
@@ -148,4 +148,9 @@ impl App {
             ui.label(egui::RichText::new(tr!("AI がつながっています")).weak()).on_hover_text(tr!("AI の編集も、Ctrl+Z で取り消せます"));
         }
     }
+}
+/// 返事の文。折り返すための空白（タイ語）は要らないので除く
+fn reply_of(r: Result<String, String>) -> Result<Value, String> {
+    let plain = |s: String| lemonteavideo_i18n::flat(&s).into_owned();
+    r.map(|s| Value::String(plain(s))).map_err(plain)
 }

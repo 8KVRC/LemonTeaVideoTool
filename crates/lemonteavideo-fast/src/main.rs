@@ -1822,6 +1822,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_export();
         self.close.logic(ctx, self.export.is_some() && self.autotest.is_none());
+        lemonteavideo_ui::playing(self.doc.as_ref().is_some_and(|d| d.playing));
     }
 
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {

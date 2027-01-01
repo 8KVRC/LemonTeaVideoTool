@@ -73,7 +73,9 @@ impl App {
         for _ in 0..16 {
             let Some(req) = self.ai.as_mut().and_then(|h| h.try_recv()) else { return };
             let r = self.ai_run(&req.tool, &req.args);
-            req.reply(r);
+            // 折り返すための空白（タイ語）は、返事には要らない
+            let plain = |s: String| lemonteavideo_i18n::flat(&s).into_owned();
+            req.reply(r.map(|v| if let Value::String(s) = v { Value::String(plain(s)) } else { v }).map_err(plain));
         }
         ctx.request_repaint();
     }

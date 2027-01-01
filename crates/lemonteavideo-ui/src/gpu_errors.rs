@@ -86,8 +86,9 @@ pub fn log(line: &str) {
 
 /// サーフェスの設定に失敗したら、次のフレームでもう一度設定させる。毎フレーム `tick` を呼ぶ。
 ///
-/// egui の描画側は、サーフェスの設定 (遅延のフレーム数など) が変わると次の描画の前に設定し直すので、いったん
-/// 遅延のフレーム数を変えて設定させ、その次のフレームで元に戻す (元の設定でもう一度設定する)
+/// egui の描画側は、サーフェスの設定が変わると次の描画の前に設定し直すので、いったん表示のしかたの書き方を変えて
+/// 設定させ (DirectX 12 では、どちらも同じ動き)、その次のフレームで元に戻す (元の設定でもう一度設定する)。
+/// 遅延のフレーム数は変えない: DirectX 12 では、増やすと画面の空きが 1 つ増え、戻しても減らないので、遅れが増えたままになる
 #[derive(Default)]
 pub struct SurfaceRetry {
     seen: u64,
@@ -126,7 +127,7 @@ impl SurfaceRetry {
         self.tries += 1;
         let Some(cur) = frame.wgpu_surface_config() else { return };
         let mut nudged = cur;
-        nudged.desired_maximum_frame_latency = Some(if cur.desired_maximum_frame_latency == Some(1) { 2 } else { 1 });
+        nudged.present_mode = if cur.present_mode == wgpu::PresentMode::Fifo { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::Fifo };
         frame.set_wgpu_surface_config(nudged);
         self.restore = Some(cur);
         ctx.request_repaint();

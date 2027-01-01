@@ -1,6 +1,7 @@
 //! 文字起こしパネル（動画編集）。
 //!
 //! - 音声の選択: タイムライン上のマルチカメラの各アングル、または素材のクリップ
+//! - 話している言葉: 選ぶ（はじめは画面の言語と同じ）か、自動で見分ける。字幕のクリップのフォントと折り返しも、話している言葉に合わせる
 //! - 範囲: 表示中の範囲 / イン〜アウト / 全体。タイムラインの時刻から素材の時刻へ変換して文字起こしする
 //! - 一覧: クリックでシーク、ダブルクリックで修正、右クリックで「字幕に使わない」、検索、再生位置に追従
 //! - プレビューに字幕を重ねて表示、字幕クリップ（文字クリップ）の作成、SRT の書き出し
@@ -14,8 +15,11 @@ use eframe::egui::{self, RichText};
 use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_core::command::Command;
 use lemonteavideo_core::lyrics::{self, LyricLine};
+use lemonteavideo_core::script::{is_closing, is_han, is_hangul, is_kana, is_opening, thai_joined};
 use lemonteavideo_core::transcript::{self, Filter, PlacedSegment};
 use lemonteavideo_core::{ClipSource, Rational, TextStyle, TrackKind, TranscriptSegment};
+use lemonteavideo_render::text::TextRenderer;
+use lemonteavideo_transcribe::language::{self, AUTO, LANGUAGES};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +72,8 @@ struct Job {
     media_id: String,
     stream_index: Option<u32>,
     label: String,
+    /// 話している言葉（`language::AUTO` なら、結果で見分けたものを知らせる）
+    language: String,
     /// 文字起こしする素材の区間 (途中を切って詰めたタイムラインでは何本かになる)
     spans: Vec<transcript::MediaSpan>,
     /// 順番待ちの項目から始めたものなら、その番号
@@ -91,6 +97,10 @@ struct QItem {
     range: (f64, f64),
     /// 一覧に入れたときの素材の区間 (待っている間にタイムラインを編集しても、入れたときの所を文字起こしする)
     spans: Result<Vec<transcript::MediaSpan>, String>,
+    /// 一覧に入れたときに選んでいた、話している言葉 (範囲ごとに違ってもよい)
+    language: String,
+    /// 自動で見分けた言葉の名前 (終わってから)
+    found: String,
     state: QState,
 }
 
@@ -133,6 +143,8 @@ pub struct TranscriptUi {
     include_singing: bool,
     /// 元素材から読む（環境設定に保存。オフならプロキシから）
     pub from_original: bool,
+    /// 話している言葉（`language::LANGUAGES` の名前か `AUTO`。環境設定に保存。まだ選んでいなければ空で、画面の言語と同じ）
+    pub language: String,
     search: String,
     follow: bool,
     /// 一覧・字幕・書き出しを選んだ音声だけにする
@@ -159,8 +171,8 @@ struct LyricsUi {
     open: bool,
     /// 貼り付けた歌詞（改行で行に分ける）
     text: String,
-    /// 合わせた結果と、そのときの範囲
-    result: Option<(Vec<LyricLine>, (f64, f64))>,
+    /// 合わせた結果と、合わせた文字起こしの言葉
+    result: Option<(Vec<LyricLine>, String)>,
     status: String,
 }
 
@@ -172,6 +184,7 @@ impl Default for TranscriptUi {
             range_mode: RangeMode::View,
             include_singing: false,
             from_original: false,
+            language: String::new(),
             search: String::new(),
             follow: true,
             only_source: false,
@@ -257,6 +270,12 @@ impl TranscriptUi {
         self.job.is_some() || self.download.is_some()
     }
 
+    /// 環境設定に覚えてあるものにする（文字起こしを始める前に）
+    pub fn take_prefs(&mut self, prefs: &crate::prefs::Prefs) {
+        self.from_original = prefs.transcribe_from_original;
+        self.language.clone_from(&prefs.transcribe_language);
+    }
+
     /// 試験用: 素材 `id` を文字起こししている途中で、次の範囲も一覧で待っている状態にする。返したものを呼ぶと、1 行できて終わったことになる
     #[cfg(test)]
     pub fn test_job(&mut self, doc: &Doc, id: &str) -> impl FnOnce() + use<> {
@@ -264,9 +283,9 @@ impl TranscriptUi {
         let spans = transcript::media_spans(&doc.editor.project, doc.seq(), id, (Rational::ZERO, Rational::integer(5)), Rational::integer(2));
         assert_eq!(spans.len(), 1);
         let src = Source { label: "a".into(), media_id: id.into(), stream_index: None, angle_index: None };
-        self.queue = vec![QItem { src, range: (5.0, 10.0), spans: Err(String::new()), state: QState::Waiting }];
+        self.queue = vec![QItem { src, range: (5.0, 10.0), spans: Err(String::new()), language: "ja".into(), found: String::new(), state: QState::Waiting }];
         self.queue_running = true;
-        self.job = Some(Job { doc_id: doc.id, rx, cancel: Default::default(), done: 0.0, total: 5.0, live: vec![(0.0, tr!("前の歌詞").into())], media_id: id.into(), stream_index: None, label: "a".into(), spans, queue_index: None });
+        self.job = Some(Job { doc_id: doc.id, rx, cancel: Default::default(), done: 0.0, total: 5.0, live: vec![(0.0, tr!("前の歌詞").into())], media_id: id.into(), stream_index: None, label: "a".into(), language: "ja".into(), spans, queue_index: None });
         move || {
             let seg = lemonteavideo_transcribe::Segment { start: 1.0, end: 2.0, text: tr!("前の歌詞").into(), no_speech: 0.0, confidence: 1.0 };
             tx.send(JobMsg::Finished(Ok((vec![lemonteavideo_transcribe::Output { language: "ja".into(), segments: vec![seg] }], "m".into())))).unwrap();
@@ -389,6 +408,16 @@ impl TranscriptUi {
         let job = self.job.take().unwrap();
         let cancelled = job.cancel.load(Ordering::Relaxed);
         let qi = job.queue_index;
+        // 自動で見分けた言葉（区間ごとに違えば、出てきた順に全部）
+        let mut found: Vec<String> = Vec::new();
+        if let (AUTO, Ok((out, _))) = (job.language.as_str(), &r) {
+            for o in out.iter().filter(|o| !o.segments.is_empty() && !o.language.is_empty()) {
+                if !found.contains(&o.language) {
+                    found.push(o.language.clone());
+                }
+            }
+        }
+        let found = found.iter().map(|l| language::name(l)).collect::<Vec<_>>().join(tr!("・"));
         let result_state = match &r {
             Ok((out, _)) => QState::Done(out.iter().map(|o| o.segments.len()).sum()),
             Err(_) if cancelled => QState::Cancelled,
@@ -416,6 +445,7 @@ impl TranscriptUi {
                     })
                     .collect();
                 match doc.apply_batch(cmds) {
+                    Ok(_) if !found.is_empty() => tf!("文字起こし完了: {} の {n} 行 (見分けた言葉: {found})", job.label),
                     Ok(_) => tf!("文字起こし完了: {} の {n} 行", job.label),
                     Err(e) => tf!("文字起こしを登録できません: {e}"),
                 }
@@ -424,6 +454,9 @@ impl TranscriptUi {
         };
         if let Some(q) = qi.and_then(|i| self.queue.get_mut(i)) {
             q.state = result_state;
+            if !found.is_empty() {
+                q.found = found;
+            }
         }
         if cancelled {
             self.queue_running = false;
@@ -442,7 +475,7 @@ impl TranscriptUi {
             return;
         };
         let q = self.queue[i].clone();
-        self.start_spans(doc, &q.src, q.range, q.spans);
+        self.start_spans(doc, &q.src, q.range, q.spans, &q.language);
         match &mut self.job {
             Some(j) => {
                 j.queue_index = Some(i);
@@ -465,12 +498,18 @@ impl TranscriptUi {
         }
     }
 
-    fn start(&mut self, doc: &Doc, src: &Source, range: (f64, f64)) {
-        self.start_spans(doc, src, range, spans_for(doc, src, range));
+    /// 選んでいる、話している言葉。まだ選んでいなければ（一覧にないものが設定に書いてあるときも）、画面の言語と同じ
+    fn spoken(&self) -> &str {
+        if self.language == AUTO || LANGUAGES.iter().any(|l| l.0 == self.language) { &self.language } else { language::of_screen(lemonteavideo_i18n::lang()) }
     }
 
-    /// 素材の区間 `spans` を文字起こしする (`t0`〜`t1` は表示のためのタイムラインの範囲)
-    fn start_spans(&mut self, doc: &Doc, src: &Source, (t0, t1): (f64, f64), spans: Result<Vec<transcript::MediaSpan>, String>) {
+    fn start(&mut self, doc: &Doc, src: &Source, range: (f64, f64)) {
+        let language = self.spoken().to_string();
+        self.start_spans(doc, src, range, spans_for(doc, src, range), &language);
+    }
+
+    /// 素材の区間 `spans` を、話している言葉 `language` で文字起こしする (`t0`〜`t1` は表示のためのタイムラインの範囲)
+    fn start_spans(&mut self, doc: &Doc, src: &Source, (t0, t1): (f64, f64), spans: Result<Vec<transcript::MediaSpan>, String>, language: &str) {
         let p = &doc.editor.project;
         let Some(media) = p.media(&src.media_id) else { return };
         let spans = match spans {
@@ -493,7 +532,7 @@ impl TranscriptUi {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
-        let opts = lemonteavideo_transcribe::Options { vad_threshold: if self.include_singing { 0.0 } else { 0.5 }, cancel: Some(cancel.clone()), ..Default::default() };
+        let mut opts = self.options(language, cancel.clone());
         let stream = src.stream_index;
         let from_proxy = media.proxy.as_ref().is_some_and(|px| path == PathBuf::from(&px.path));
         let ranges: Vec<(f64, f64)> = spans.iter().map(|s| (s.from.as_f64(), s.to.as_f64())).collect();
@@ -507,22 +546,43 @@ impl TranscriptUi {
                         let _ = tx.send(JobMsg::Progress { done: before + done, total, new: new.to_vec() });
                         !c2.load(Ordering::Relaxed)
                     };
-                    outs.push(tr.transcribe_file(&path, stream.map(|s| s as usize), from, to, &opts, &mut cb).map_err(|e| e.to_string())?);
+                    let out = tr.transcribe_file(&path, stream.map(|s| s as usize), from, to, &opts, &mut cb).map_err(|e| e.to_string())?;
+                    // 短い区間では言葉をはっきり見分けられないことがあるので、前の区間の言葉を伝える
+                    if !out.segments.is_empty() {
+                        opts.previous = Some(out.language.clone());
+                    }
+                    outs.push(out);
                     before += to - from;
                 }
                 Ok((outs, tr.model_name.clone()))
             })();
             let _ = tx.send(JobMsg::Finished(res));
         });
-        self.job = Some(Job { doc_id: doc.id, rx, cancel, done: 0.0, total, live: Vec::new(), media_id: src.media_id.clone(), stream_index: src.stream_index, label: src.label.clone(), spans, queue_index: None });
+        self.job = Some(Job { doc_id: doc.id, rx, cancel, done: 0.0, total, live: Vec::new(), media_id: src.media_id.clone(), stream_index: src.stream_index, label: src.label.clone(), language: language.into(), spans, queue_index: None });
         self.status = tf!("文字起こし中: {} {}〜{} ({})", src.label, hms(t0), hms(t1), if from_proxy { tr!("プロキシから") } else { tr!("元素材から") });
+    }
+
+    /// 話している言葉 `language` の文字起こしの設定
+    fn options(&self, language: &str, cancel: Arc<AtomicBool>) -> lemonteavideo_transcribe::Options {
+        lemonteavideo_transcribe::Options {
+            language: (language != AUTO).then(|| language.to_string()),
+            vad_threshold: if self.include_singing { 0.0 } else { 0.5 },
+            cancel: Some(cancel),
+            ..Default::default()
+        }
+    }
+
+    /// 一覧に入れる範囲（今選んでいる言葉で）
+    fn queue_item(&self, doc: &Doc, src: &Source, range: (f64, f64)) -> QItem {
+        QItem { src: src.clone(), range, spans: spans_for(doc, src, range), language: self.spoken().into(), found: String::new(), state: QState::Waiting }
     }
 
     /// 自己テスト用: 最初の音声で複数の範囲を一覧に入れて順番に処理
     pub fn test_queue(&mut self, doc: &Doc, ranges: &[(f64, f64)]) {
         if let Some(s) = sources(doc).first().cloned() {
             for r in ranges {
-                self.queue.push(QItem { spans: spans_for(doc, &s, *r), src: s.clone(), range: *r, state: QState::Waiting });
+                let item = self.queue_item(doc, &s, *r);
+                self.queue.push(item);
             }
             self.queue_running = true;
             self.next_in_queue(doc);
@@ -565,25 +625,25 @@ impl TranscriptUi {
     /// 文字起こしの行から字幕クリップ（文字クリップ）を作る。新しいビデオトラック「字幕」に置く。
     fn make_subtitle_clips(&self, doc: &mut Doc, segs: &[PlacedSegment], (t0, t1): (f64, f64)) -> Result<usize, String> {
         let fps = doc.fps();
-        let mut rows: Vec<(Rational, Rational, String)> = Vec::new();
+        let mut rows: Vec<TextRow> = Vec::new();
         for g in segs.iter().filter(|g| !is_hidden(doc, g) && g.end.as_f64() > t0 && g.start.as_f64() < t1) {
             let s = g.start.snap_to_frame(fps);
             let mut e = g.end.snap_to_frame(fps);
             // 前の行と重なる場合は、前の行を縮める
             if let Some(prev) = rows.last_mut() {
-                if prev.1 > s {
-                    prev.1 = s;
+                if prev.end > s {
+                    prev.end = s;
                 }
-                if prev.1 <= prev.0 {
+                if prev.end <= prev.start {
                     rows.pop();
                 }
             }
             if e <= s {
                 e = s + Rational::from_frames(1, fps);
             }
-            rows.push((s, e, g.text.trim().to_string()));
+            rows.push(TextRow { start: s, end: e, text: g.text.trim().to_string(), language: language_of(doc, g).into() });
         }
-        rows.retain(|r| r.1 > r.0 && !r.2.is_empty());
+        rows.retain(|r| r.end > r.start && !r.text.is_empty());
         if rows.is_empty() {
             return Err(tr!("この範囲に字幕にできる行がありません").into());
         }
@@ -592,17 +652,17 @@ impl TranscriptUi {
 
     /// 歌詞を合わせる: 範囲の文字起こし（字幕に使わない行と、「選んだ音声だけ」なら他の音声を除く）に、貼り付けた歌詞を合わせる
     fn align_lyrics(&mut self, doc: &Doc, srcs: &[Source], (t0, t1): (f64, f64)) {
-        let rec: Vec<lyrics::Recognized> = self
-            .visible(doc, srcs)
-            .iter()
-            .filter(|g| !is_hidden(doc, g) && g.end.as_f64() > t0 && g.start.as_f64() < t1)
-            .map(|g| lyrics::Recognized { start: g.start.as_f64(), end: g.end.as_f64(), text: g.text.clone() })
-            .collect();
+        let mut used = self.visible(doc, srcs);
+        used.retain(|g| !is_hidden(doc, g) && g.end.as_f64() > t0 && g.start.as_f64() < t1);
+        let rec: Vec<lyrics::Recognized> = used.iter().map(|g| lyrics::Recognized { start: g.start.as_f64(), end: g.end.as_f64(), text: g.text.clone() }).collect();
         match lyrics::align(&self.lyrics.text, &rec, &lyrics::Options::default()) {
             Ok(lines) => {
                 let est = lines.iter().filter(|l| l.estimated).count();
                 self.lyrics.status = if est == 0 { tf!("{} 行を合わせました", lines.len()) } else { tf!("{} 行を合わせました (うち {est} 行は文字起こしに見つからず、前後の行から補いました)", lines.len()) };
-                self.lyrics.result = Some((lines, (t0, t1)));
+                // 歌詞の言葉は、合わせた文字起こしでいちばん多いもの
+                let all: Vec<&str> = used.iter().map(|g| language_of(doc, g)).collect();
+                let language = all.iter().max_by_key(|l| all.iter().filter(|x| x == l).count()).copied().unwrap_or_default();
+                self.lyrics.result = Some((lines, language.to_string()));
             }
             Err(e) => {
                 self.lyrics.status = e;
@@ -612,26 +672,26 @@ impl TranscriptUi {
     }
 
     /// 合わせた歌詞の行を文字クリップにして、新しいビデオトラック「歌詞」に並べる（字幕クリップと同じ置き方）
-    fn make_lyric_clips(&self, doc: &mut Doc, lines: &[LyricLine]) -> Result<usize, String> {
+    fn make_lyric_clips(&self, doc: &mut Doc, lines: &[LyricLine], language: &str) -> Result<usize, String> {
         let fps = doc.fps();
-        let mut rows: Vec<(Rational, Rational, String)> = Vec::new();
+        let mut rows: Vec<TextRow> = Vec::new();
         for l in lines {
             let s = Rational::from_seconds_f64(l.start, 1000).snap_to_frame(fps);
             let mut e = Rational::from_seconds_f64(l.end, 1000).snap_to_frame(fps);
             if let Some(prev) = rows.last_mut() {
-                if prev.1 > s {
-                    prev.1 = s;
+                if prev.end > s {
+                    prev.end = s;
                 }
-                if prev.1 <= prev.0 {
+                if prev.end <= prev.start {
                     rows.pop();
                 }
             }
             if e <= s {
                 e = s + Rational::from_frames(1, fps);
             }
-            rows.push((s, e, l.text.clone()));
+            rows.push(TextRow { start: s, end: e, text: l.text.clone(), language: language.into() });
         }
-        rows.retain(|r| r.1 > r.0 && !r.2.is_empty());
+        rows.retain(|r| r.end > r.start && !r.text.is_empty());
         if rows.is_empty() {
             return Err(tr!("文字クリップにできる行がありません").into());
         }
@@ -675,9 +735,9 @@ impl TranscriptUi {
             if !self.lyrics.status.is_empty() {
                 ui.label(RichText::new(&self.lyrics.status).small());
             }
-            let Some((lines, _)) = &self.lyrics.result else { return };
+            let Some((lines, language)) = &self.lyrics.result else { return };
             ui.separator();
-            let lines = lines.clone();
+            let (lines, language) = (lines.clone(), language.clone());
             let mut make = false;
             let mut srt = false;
             ui.horizontal(|ui| {
@@ -708,7 +768,7 @@ impl TranscriptUi {
                 });
             });
             if make {
-                self.lyrics.status = match self.make_lyric_clips(doc, &lines) {
+                self.lyrics.status = match self.make_lyric_clips(doc, &lines, &language) {
                     Ok(n) => {
                         self.overlay = false;
                         tf!("歌詞の文字クリップを {n} 個作りました (トラック「歌詞」)")
@@ -743,8 +803,8 @@ impl TranscriptUi {
 
     /// 自己テスト用: 合わせた歌詞を文字クリップにする
     pub fn test_lyric_clips(&mut self, doc: &mut Doc) -> Result<usize, String> {
-        let lines = self.lyrics.result.as_ref().map(|r| r.0.clone()).unwrap_or_default();
-        let r = self.make_lyric_clips(doc, &lines);
+        let (lines, language) = self.lyrics.result.clone().unwrap_or_default();
+        let r = self.make_lyric_clips(doc, &lines, &language);
         if r.is_ok() {
             self.overlay = false;
         }
@@ -820,31 +880,188 @@ impl TranscriptUi {
     }
 }
 
+/// 行の文字起こしの言葉（whisper の名前）
+fn language_of<'a>(doc: &'a Doc, g: &PlacedSegment) -> &'a str {
+    doc.editor.project.transcripts.iter().find(|t| t.id == g.transcript_id).map_or("", |t| &t.language)
+}
+
+/// 文字クリップにする行
+struct TextRow {
+    start: Rational,
+    end: Rational,
+    text: String,
+    /// 文の言葉（whisper の名前。空なら分からない）
+    language: String,
+}
+
 /// 文字クリップを新しいビデオトラック「V? `name`」に並べる（字幕・歌詞）。並べた数
-fn place_text_clips(doc: &mut Doc, rows: Vec<(Rational, Rational, String)>, name: &str) -> Result<usize, String> {
-    {
-        // 文字の書式は字幕クリップと同じ（下寄り・縁取り付き）
-        let h = doc.seq().settings.flat_frame().1 as f64;
-        let style = TextStyle { size: (h * 0.05).round(), outline_width: (h * 0.004).round().max(2.0), y: h * 0.40, font: lemonteavideo_render::fonts::new_text_spec(), ..Default::default() };
-        let n = rows.len();
-        let sid = doc.seq_id.clone();
-        let tracks = doc.seq().tracks.iter().filter(|t| t.kind == TrackKind::Video).count();
-        let mark = doc.editor.undo_mark();
-        let out = doc.apply(Command::AddTrack { timeline_id: sid.clone(), kind: TrackKind::Video, name: format!("{} {name}", TrackKind::Video.default_name(tracks + 1)) })?;
-        let track_id = out.created[0].clone();
-        let cmds = rows
-            .into_iter()
-            .map(|(s, e, text)| Command::AddClip { timeline_id: sid.clone(), track_id: track_id.clone(), source: ClipSource::Text { text, style: style.clone() }, start: s, source_in: Rational::ZERO, duration: e - s, link: None })
-            .collect();
-        let r = doc.apply_batch(cmds);
-        // トラックを足すのと並べるのを、1 回の「元に戻す」で
-        doc.editor.join_undo(mark);
-        r?;
-        Ok(n)
+fn place_text_clips(doc: &mut Doc, rows: Vec<TextRow>, name: &str) -> Result<usize, String> {
+    // 文字の書式は字幕クリップと同じ（下寄り・縁取り付き）
+    let (w, h) = doc.seq().settings.flat_frame();
+    let h = h as f64;
+    let style = TextStyle { size: (h * 0.05).round(), outline_width: (h * 0.004).round().max(2.0), y: h * 0.40, ..Default::default() };
+    let n = rows.len();
+    let sid = doc.seq_id.clone();
+    let tracks = doc.seq().tracks.iter().filter(|t| t.kind == TrackKind::Video).count();
+    let mark = doc.editor.undo_mark();
+    let out = doc.apply(Command::AddTrack { timeline_id: sid.clone(), kind: TrackKind::Video, name: format!("{} {name}", TrackKind::Video.default_name(tracks + 1)) })?;
+    let track_id = out.created[0].clone();
+    let mut r = TextRenderer::default();
+    let cmds = rows
+        .into_iter()
+        .map(|t| {
+            let (text, style) = fit_text(&mut r, &style, t.text, &t.language, w as f64 * 0.9);
+            Command::AddClip { timeline_id: sid.clone(), track_id: track_id.clone(), source: ClipSource::Text { text, style }, start: t.start, source_in: Rational::ZERO, duration: t.end - t.start, link: None }
+        })
+        .collect();
+    let r = doc.apply_batch(cmds);
+    // トラックを足すのと並べるのを、1 回の「元に戻す」で
+    doc.editor.join_undo(mark);
+    r?;
+    Ok(n)
+}
+
+/// 字幕の文と書式を、その言葉に合わせる: 字のあるフォントを選び、`max`（画素）より長い文は折り返す（英語の 1 文は 80〜120 字になり、
+/// 1 行では画面からはみ出す）。折り返しても、いちばん下の行の高さは変えない。かなのある行は、今までどおり 1 行のまま
+/// （漢字だけの行は、日本語でも折り返す。中国語と見分けられないため。縦長の動画では 11 字から）
+fn fit_text(r: &mut TextRenderer, style: &TextStyle, text: String, language: &str, max: f64) -> (String, TextStyle) {
+    let mut style = style.clone();
+    style.font = r.covering(&text, &lemonteavideo_render::fonts::specs_for_line(&text, language));
+    // 自動で見分けた文字起こしには、ほかの言葉の行も混ざるので、日本語かは、行にかながあるかで決める
+    if text.chars().any(is_kana) {
+        return (text, style);
     }
+    let mut width = |t: &str| r.measure(t, &style).map_or(0.0, |m| m.0 as f64);
+    if width(&text) <= max {
+        return (text, style);
+    }
+    // 折り返せる所のいちばん粗い分け方で。1 つでも収まらない部分があれば、細かい方で
+    let edge = width(""); // 縁取りの分
+    let mut parts = Vec::new();
+    for p in breaks(&text) {
+        parts = p.into_iter().map(|t| (t, width(t) - edge)).collect();
+        if parts.iter().all(|p| p.1 + edge <= max) {
+            break;
+        }
+    }
+    // タイ語は語の間に空白を書かないので、まだ収まらない部分だけを、知っている語の間 → 字のまとまりの間で分ける
+    let finer: [fn(&str) -> Vec<&str>; 2] = [lemonteavideo_i18n::thai_words, thai_clusters];
+    for split in finer {
+        parts = parts
+            .into_iter()
+            .flat_map(|(t, w)| if w + edge <= max { vec![(t, w)] } else { split(t).into_iter().map(|t| (t, width(t) - edge)).collect() })
+            .collect();
+    }
+    let out = wrap(&parts, max - edge);
+    style.y -= style.size * style.line_height * (out.lines().count().max(1) - 1) as f64 / 2.0;
+    (out, style)
+}
+
+/// 部分（文と幅）を、どの行も `max` に収まるいちばん少ない行数で、行の長さがなるべくそろうように並べる（1 つで `max` より広い部分は、それだけで 1 行）
+fn wrap(parts: &[(&str, f64)], max: f64) -> String {
+    // 前から詰めたときの、行ごとの部分の数
+    let fill = |max: f64| {
+        let mut rows = vec![0];
+        let mut at = 0.0;
+        for (_, w) in parts {
+            if at > 0.0 && at + w > max {
+                rows.push(0);
+                at = 0.0;
+            }
+            *rows.last_mut().unwrap() += 1;
+            at += w;
+        }
+        rows
+    };
+    // 同じ行数で収まる、いちばん狭い幅に詰める
+    let lines = fill(max).len();
+    let (mut lo, mut hi) = (0.0, max);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if fill(mid).len() > lines { lo = mid } else { hi = mid }
+    }
+    let mut rest = parts;
+    let rows = fill(hi).into_iter().map(|n| {
+        let (row, r) = rest.split_at(n);
+        rest = r;
+        row.iter().map(|p| p.0).collect::<String>().trim_end().to_string()
+    });
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+/// 文を、折り返してよい所で分けたもの（空白は前に付ける）。先のものから試す: 中国語（漢字があって、ハングルのない行）は
+/// 句読点のあと → 字の間、ほかは語の間の空白
+fn breaks(text: &str) -> Vec<Vec<&str>> {
+    if !text.chars().any(is_han) || text.chars().any(is_hangul) {
+        // 前の語に付く記号は、前に空白があっても（フランス語の「Ça va ?」、タイ語の「มาก ๆ」）、行の頭に置かない
+        return vec![cut(text, |p, c, _| p.is_whitespace() && !c.is_whitespace() && !is_closing(c) && !thai_joined(p, c))];
+    }
+    // 英数字の途中（3.5・Beyoncé・It’s なども）では分けない
+    let ends = |c: char| c.is_whitespace() || is_closing(c);
+    let letter = |c: char| c.is_alphanumeric() && (c as u32) < 0x1100;
+    let inside = |p: char, c: char| letter(c) && (letter(p) || ".,'’".contains(p));
+    vec![cut(text, |p, c, _| ends(p) && !ends(c) && !inside(p, c)), cut(text, |p, c, _| !ends(c) && !inside(p, c) && !is_opening(p))]
+}
+
+/// タイ語の文を、字のまとまりの間で分ける。読まない字（เบียร์ の ร์）の前と、英数字・記号の続く所でも分けない
+fn thai_clusters(text: &str) -> Vec<&str> {
+    let thai = |c: char| matches!(c, '\u{e01}'..='\u{e3a}' | '\u{e40}'..='\u{e4e}');
+    let letter = |c: char| thai(c) || c.is_alphanumeric();
+    cut(text, |p, c, next| (thai(p) || thai(c)) && letter(p) && letter(c) && !thai_joined(p, c) && next != Some('\u{e4c}'))
+}
+
+/// 文を、`ok`（前の字, 次の字, その次の字）の所で分ける
+fn cut(text: &str, ok: impl Fn(char, char, Option<char>) -> bool) -> Vec<&str> {
+    let (mut parts, mut from) = (Vec::new(), 0);
+    let mut chars = text.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = chars.next() {
+        if prev.is_some_and(|p| ok(p, c, chars.peek().map(|n| n.1))) {
+            parts.push(&text[from..i]);
+            from = i;
+        }
+        prev = Some(c);
+    }
+    parts.push(&text[from..]);
+    parts
+}
+
+/// 話している言葉の表示名（言葉の名前は、その言葉のまま出す）
+fn language_label(l: &str) -> String {
+    if l == AUTO { tr!("自動で見分ける").into() } else { language::name(l) }
 }
 
 impl TranscriptUi {
+    /// 話している言葉を選ぶ行
+    fn language_row(&mut self, ui: &mut egui::Ui) {
+        let now = self.spoken().to_string();
+        // 表示中と同じものを選んでも、選んだことにする（画面の言語を変えても替わらないように）
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            ui.label(tr!("話している言葉"));
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let r = egui::ComboBox::from_id_salt("tr-lang").selected_text(language_label(&now)).height(400.0).show_ui(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0; // 開いた窓の高さは 400 までなので、詰めて全部を見せる
+                let mut item = |ui: &mut egui::Ui, code: &'static str| {
+                    if ui.selectable_label(now == code, language_label(code)).clicked() {
+                        pick = Some(code);
+                    }
+                };
+                item(ui, AUTO);
+                for (code, name) in LANGUAGES {
+                    // 画面のフォントに字がない言葉は、文字にしても読めないので出さない
+                    if ui.fonts_mut(|f| f.has_glyphs(&font, name)) {
+                        item(ui, code);
+                    }
+                }
+            });
+            r.response.on_hover_text(tr!("声を、選んだ言葉の文字にします (翻訳はしません)。違う言葉を選ぶと、でたらめな文になります。\n「自動で見分ける」は、約 5 分ごとに、そこで話している言葉を調べます。音楽や短い声だけの所では間違えることがあるので、分かっているときは選んでください"));
+        });
+        if let Some(p) = pick {
+            self.language = p.into();
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc, view_w: f32) {
         let srcs = sources(doc);
         if self.source >= srcs.len() {
@@ -871,6 +1088,7 @@ impl TranscriptUi {
             });
             ui.radio_value(&mut self.range_mode, RangeMode::Whole, tr!("全体"));
         });
+        self.language_row(ui);
         ui.checkbox(&mut self.include_singing, tr!("歌や BGM 付きの声も文字起こしする")).on_hover_text(
             tr!("オフ: 会話だけを検出して文字起こし (無音での誤認識が少なく速い)\nオン: すべての区間を文字起こし (歌詞も拾うが、誤認識が増える)"),
         );
@@ -918,9 +1136,10 @@ impl TranscriptUi {
                 }
                 if ui.button(tr!("+ 一覧に追加")).on_hover_text(tr!("この音声と範囲を一覧に追加して、あとでまとめて順番に処理する (長い動画を 1 曲ずつなど)")).clicked() {
                     let src = srcs[self.source].clone();
-                    match spans_for(doc, &src, range) {
-                        Ok(s) => self.queue.push(QItem { src, range, spans: Ok(s), state: QState::Waiting }),
-                        Err(e) => self.status = e,
+                    let item = self.queue_item(doc, &src, range);
+                    match &item.spans {
+                        Ok(_) => self.queue.push(item),
+                        Err(e) => self.status = e.clone(),
                     }
                 }
             });
@@ -929,10 +1148,11 @@ impl TranscriptUi {
         if !self.queue.is_empty() {
             ui.label(RichText::new(tr!("順番に処理する範囲")).strong());
             let mut remove = None;
-            egui::Grid::new("tr-queue").num_columns(4).striped(true).show(ui, |ui| {
+            egui::Grid::new("tr-queue").num_columns(5).min_col_width(0.0).striped(true).show(ui, |ui| {
                 for (i, q) in self.queue.iter().enumerate() {
                     ui.label(format!("{}", i + 1));
                     ui.label(tf!("{}  {}〜{}", q.src.label, hms(q.range.0), hms(q.range.1)));
+                    ui.label(RichText::new(if q.found.is_empty() { language_label(&q.language) } else { q.found.clone() }).weak()).on_hover_text(tr!("話している言葉"));
                     let (text, col) = match &q.state {
                         QState::Waiting => (tr!("待ち").to_string(), ui.visuals().weak_text_color()),
                         QState::Running => {
@@ -1030,7 +1250,7 @@ impl TranscriptUi {
         let mut seek: Option<f64> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (k, g) in segs.iter().enumerate() {
-                if !q.is_empty() && !g.text.contains(&q) {
+                if !q.is_empty() && !transcript::matches(&g.text, &q) {
                     continue;
                 }
                 let hidden = is_hidden(doc, g);
@@ -1111,5 +1331,262 @@ impl TranscriptUi {
             let ctx = ui.ctx().clone();
             self.lyrics_window(&ctx, doc, &srcs, range);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{MatchChoice, roll_tests};
+
+    /// 動画 1 つ（60 秒）を先頭に置いたプロジェクトと、その素材の ID
+    fn doc() -> (Doc, String) {
+        let mut d = Doc::new_empty();
+        let ids = d.import_probed(vec![(PathBuf::from("C:/ltv_test/talk.mp4"), roll_tests::info(60))], MatchChoice::Keep).unwrap();
+        d.place_at(ClipSource::Media { media_id: ids[0].clone(), stream_index: None }, Rational::ZERO, None).unwrap();
+        d.sync();
+        (d, ids[0].clone())
+    }
+
+    fn output(language: &str, rows: &[(f64, f64, &str)]) -> lemonteavideo_transcribe::Output {
+        let segments = rows.iter().map(|(a, b, t)| lemonteavideo_transcribe::Segment { start: *a, end: *b, text: (*t).into(), no_speech: 0.0, confidence: 1.0 }).collect();
+        lemonteavideo_transcribe::Output { language: language.into(), segments }
+    }
+
+    /// 素材の区間ごとに `outs` ができて、文字起こしが終わったことにする
+    fn finish(ui: &mut TranscriptUi, doc: &mut Doc, id: &str, language: &str, outs: Vec<lemonteavideo_transcribe::Output>) {
+        let (tx, rx) = channel();
+        let all = transcript::media_spans(&doc.editor.project, doc.seq(), id, (Rational::ZERO, Rational::integer(60)), Rational::integer(2)).remove(0);
+        let spans = (0..outs.len() as i64).map(|i| transcript::MediaSpan { from: Rational::integer(i * 20), to: Rational::integer(i * 20 + 20), ..all.clone() }).collect();
+        ui.job = Some(Job { doc_id: doc.id, rx, cancel: Default::default(), done: 0.0, total: 60.0, live: Vec::new(), media_id: id.into(), stream_index: None, label: "カメラ 1".into(), language: language.into(), spans, queue_index: ui.queue.first().map(|_| 0) });
+        tx.send(JobMsg::Finished(Ok((outs, "m".into())))).unwrap();
+        ui.poll(doc);
+    }
+
+    /// はじめは画面の言語と同じ（試験は日本語の画面）。選んだものはそのまま、一覧にないものは選んでいないのと同じ
+    #[test]
+    fn language_follows_the_screen_until_chosen() {
+        let mut ui = TranscriptUi::default();
+        for (set, now) in [("", "ja"), ("en", "en"), (AUTO, AUTO), ("zh-Hant", "ja"), ("ja", "ja")] {
+            ui.language = set.into();
+            assert_eq!(ui.spoken(), now, "{set}");
+        }
+        assert_eq!([AUTO, "ko", "sv"].map(language_label), ["自動で見分ける", "한국어", "Swedish"]);
+    }
+
+    /// 表示中と同じ言葉を選び直しても、選んだことになる（選ばずに閉じただけなら、まだ選んでいない）
+    #[test]
+    fn picking_the_shown_language_is_remembered() {
+        /// 描かれた文字と、その真ん中
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().into(), t.visual_bounding_rect().center())),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        lemonteavideo_ui::install_ui_font(&ctx);
+        let mut st = TranscriptUi::default();
+        let mut now = 0.0;
+        // 何枚か描いて、最後に描いた「日本語」の場所を返す
+        let mut frames = |st: &mut TranscriptUi, click: Option<egui::Pos2>| {
+            let mut found = Vec::new();
+            for step in 0..4 {
+                let events = match click {
+                    Some(pos) if step < 2 => vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: step == 0, modifiers: Default::default() }],
+                    _ => Vec::new(),
+                };
+                now += 0.1;
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 800.0))), time: Some(now), events, focused: true, ..Default::default() };
+                let out = ctx.run_ui(input, |ui| st.language_row(ui));
+                found.clear();
+                out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+                out.drop_without_applying_deltas();
+            }
+            found.into_iter().filter(|t| t.0 == "日本語").map(|t| t.1).collect::<Vec<_>>()
+        };
+        let closed = frames(&mut st, None);
+        assert_eq!(closed.len(), 1);
+        let open = frames(&mut st, Some(closed[0]));
+        assert_eq!((open.len(), st.language.as_str()), (2, ""), "開いただけ");
+        assert_eq!(frames(&mut st, Some(open[1])).len(), 1);
+        assert_eq!(st.language, "ja");
+    }
+
+    /// 覚えてある言葉は、パネルを描く前に始めた文字起こしにも届く
+    #[test]
+    fn remembered_language_is_used() {
+        let mut ui = TranscriptUi::default();
+        ui.take_prefs(&crate::prefs::Prefs { transcribe_language: "ko".into(), transcribe_from_original: true, ..Default::default() });
+        assert_eq!((ui.spoken(), ui.from_original), ("ko", true));
+        ui.take_prefs(&Default::default());
+        assert_eq!((ui.spoken(), ui.from_original), ("ja", false));
+    }
+
+    /// 一覧の範囲は、入れたときに選んでいた言葉で文字起こしする
+    #[test]
+    fn queued_ranges_keep_their_language() {
+        let (d, _) = doc();
+        let src = sources(&d).remove(0);
+        let mut ui = TranscriptUi { language: "en".into(), ..Default::default() };
+        ui.queue.push(ui.queue_item(&d, &src, (0.0, 20.0)));
+        ui.language = "ko".into();
+        ui.queue.push(ui.queue_item(&d, &src, (20.0, 40.0)));
+        assert_eq!(ui.queue.iter().map(|q| q.language.as_str()).collect::<Vec<_>>(), ["en", "ko"]);
+        // 文字起こしに渡る設定
+        ui.include_singing = true;
+        let (o, auto) = (ui.options(&ui.queue[0].language, Default::default()), ui.options(AUTO, Default::default()));
+        assert_eq!((o.language.as_deref(), o.vad_threshold, auto.language), (Some("en"), 0.0, None));
+    }
+
+    /// 結果の言葉は、選んだもの・見分けたものになり、自動のときは何だったかを知らせる
+    #[test]
+    fn results_carry_the_language() {
+        let (mut d, id) = doc();
+        let mut ui = TranscriptUi::default();
+        finish(&mut ui, &mut d, &id, "ko", vec![output("ko", &[(1.0, 2.0, "안녕하세요")])]);
+        assert_eq!(ui.status, "文字起こし完了: カメラ 1 の 1 行");
+        ui.queue = vec![ui.queue_item(&d, &sources(&d)[0], (0.0, 60.0))];
+        finish(&mut ui, &mut d, &id, AUTO, vec![output("en", &[(1.0, 2.0, "Hello")]), output("ja", &[(21.0, 22.0, "こんにちは")]), output("cy", &[])]);
+        assert_eq!(ui.status, "文字起こし完了: カメラ 1 の 2 行 (見分けた言葉: English・日本語)");
+        assert_eq!((ui.queue[0].found.as_str(), &ui.queue[0].state), ("English・日本語", &QState::Done(2)));
+        let langs: Vec<&str> = d.editor.project.transcripts.iter().map(|t| t.language.as_str()).collect();
+        assert_eq!(langs, ["en", "ja", "cy"]);
+        assert_eq!(placed(&d).iter().map(|g| language_of(&d, g)).collect::<Vec<_>>(), ["en", "ja"]);
+    }
+
+    /// 字幕のクリップ: 話している言葉の字があるフォントにし、英語などの長い文は語の間で折り返す。日本語は今までと同じ
+    #[test]
+    fn subtitles_fit_the_language() {
+        let (mut d, id) = doc();
+        let mut r = TextRenderer::default();
+        if r.covers("あ", "").is_err() {
+            return; // フォントのない環境
+        }
+        let long = "Today we are going to talk about how to edit a live concert that was recorded with four cameras.";
+        let ja = "ビジュアルスタジオ2026で作り直したプログラムが 正しく動くかを確かめています。とても長い文ですが、折り返しません";
+        let mut ui = TranscriptUi::default();
+        finish(&mut ui, &mut d, &id, "en", vec![output("en", &[(1.0, 2.0, "Hello everyone"), (3.0, 8.0, long)]), output("ja", &[(21.0, 25.0, ja)]), output("ko", &[(41.0, 44.0, "오늘 와주셔서 정말 감사합니다")])]);
+        let segs = placed(&d);
+        assert_eq!(ui.make_subtitle_clips(&mut d, &segs, (0.0, 60.0)), Ok(4));
+        let (w, h) = d.seq().settings.flat_frame();
+        let clips: Vec<(String, TextStyle)> = d
+            .seq()
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter_map(|c| match &c.source {
+                ClipSource::Text { text, style } => Some((text.clone(), style.clone())),
+                _ => None,
+            })
+            .collect();
+        let (short, wrapped, japanese, korean) = (&clips[0], &clips[1], &clips[2], &clips[3]);
+        assert_eq!((short.0.as_str(), short.1.y), ("Hello everyone", h as f64 * 0.40));
+        assert_eq!(wrapped.0.replace('\n', " "), long);
+        assert!(r.measure(long, &wrapped.1).unwrap().0 > w && r.measure(&wrapped.0, &wrapped.1).unwrap().0 as f64 <= w as f64 * 0.9, "{:?}", wrapped.0);
+        let lines: Vec<usize> = wrapped.0.lines().map(str::len).collect();
+        assert!(lines.len() == 2 && lines[0].abs_diff(lines[1]) < 12, "{lines:?}");
+        // いちばん下の行は、1 行のときと同じ高さ
+        assert_eq!(wrapped.1.y + wrapped.1.size * wrapped.1.line_height / 2.0, short.1.y);
+        assert_eq!(*japanese, (ja.to_string(), TextStyle { font: String::new(), ..short.1.clone() }));
+        assert!(!cfg!(windows) || !lemonteavideo_render::text::font_available("malgunbd.ttf") || korean.1.font == "malgunbd.ttf", "{:?}", korean.1.font);
+        // 中国語は、句読点で収まればそこで、なければ字の間で
+        let base = TextStyle { size: 54.0, ..Default::default() };
+        let mut fit = |t: &str, l: &str| fit_text(&mut r, &base, t.into(), l, 1728.0);
+        let zh = "大家好，欢迎来到我的频道，今天我们来讲一讲怎么剪辑四台摄像机拍的演唱会，其实非常简单，一起来试试吧。";
+        let (t, st) = fit(zh, "zh");
+        assert_eq!((t.replace('\n', "").as_str(), t.lines().count(), t.lines().next().is_some_and(|l| l.ends_with('，'))), (zh, 2, true), "{t}");
+        assert!(st.y < base.y);
+        let t = fit(&"今天晚上的月亮很圆".repeat(5), "zh").0;
+        assert!(t.lines().count() == 2 && t.lines().all(|l| l.chars().count() <= 24), "{t}");
+        // 自動で見分けた文字起こしの中の、ほかの言葉の行: 折り返しもフォントも、行の文字で決める
+        let (t, st) = fit(long, "ja");
+        assert_eq!((t.lines().count(), st.font.as_str()), (2, ""), "{t}");
+        let (t, st) = fit(zh, "ja");
+        assert_eq!((t.lines().count(), &st.font), (2, &fit(zh, "zh").1.font), "{t}");
+        let (t, st) = fit(ja, "zh");
+        assert_eq!((t.as_str(), st.font.as_str()), (ja, ""));
+        let ko = "오늘 와주셔서 정말 감사합니다 여러분을 만나서 너무 기뻐요 다음 곡 전에 밴드 멤버를 소개하고 싶습니다 大韓民國";
+        let t = fit(ko, "en").0;
+        assert_eq!((t.replace('\n', " ").as_str(), t.lines().count()), (ko, 2), "{t}");
+        // 1 語で収まらないもの（URL など）があっても、ほかの語は折り返しすぎない
+        let t = fit(&format!("Please visit {} for more about the show", "https://example.invalid/".repeat(5)), "en").0;
+        assert_eq!(t.lines().count(), 3, "{t}");
+        // 縦長の動画（1080x1920）でも、どの行も収まる
+        let tall = TextStyle { size: 96.0, ..Default::default() };
+        let (t, st) = fit_text(&mut r, &tall, "Herzlich willkommen bei unserer Veranstaltung über wissenschaftliche Zusammenarbeit in Europa.".into(), "de", 972.0);
+        assert!(t.lines().count() > 2 && r.measure(&t, &st).unwrap().0 <= 972, "{t}");
+    }
+
+    /// タイ語は、語の間に空白がなくても、画面に収まる（横長・縦長の動画と、大きい字）。知っている語だけの文は、語の途中で折り返さない
+    #[test]
+    fn thai_subtitles_fit() {
+        let mut r = TextRenderer::default();
+        if r.covers("あ", "").is_err() {
+            return; // フォントのない環境
+        }
+        let known = "ไฟล์ที่เลือกอ่านไม่ได้เพราะเสียหายและโฟลเดอร์ที่เลือกไว้บันทึกไม่ได้".repeat(2);
+        let spoken = "วันนี้อากาศดีมากเลยค่ะพวกเราไปเดินเล่นที่สวนสาธารณะแล้วก็กินก๋วยเตี๋ยวเรือด้วยกันอร่อยมาก ๆ เลยนะคะ".repeat(2);
+        // 行の終わりの、文の中での位置
+        let ends = |v: &[&str]| v.iter().scan(0, |n, t| { *n += t.len(); Some(*n) }).collect::<Vec<_>>();
+        let words = ends(&lemonteavideo_i18n::thai_words(&known));
+        for (size, max) in [(54.0, 1728.0), (96.0, 972.0), (200.0, 972.0)] {
+            for th in [&known, &spoken] {
+                let (t, st) = fit_text(&mut r, &TextStyle { size, ..Default::default() }, th.clone(), "th", max);
+                assert!(t.lines().count() > 1 && r.measure(&t, &st).unwrap().0 as f64 <= max, "{t}");
+                assert_eq!(t.replace(['\n', ' '], ""), th.replace(' ', ""));
+                let bad = |l: &str| l.starts_with(|c| matches!(c, '\u{e2f}'..='\u{e3a}' | '\u{e45}'..='\u{e4e}')) || l.ends_with(|c| matches!(c, '\u{e40}'..='\u{e44}'));
+                assert!(!t.lines().any(bad), "{t}");
+                assert!(*th != known || ends(&t.lines().collect::<Vec<_>>()).iter().all(|e| words.contains(e)), "{t}");
+            }
+        }
+    }
+
+    /// 収まるいちばん少ない行数で、長さをそろえて折り返す
+    #[test]
+    fn lines_are_balanced() {
+        // 1 字の幅が 1 のフォントで
+        let w = |t: &str, max: f64| wrap(&breaks(t)[0].iter().map(|p| (*p, p.chars().count() as f64)).collect::<Vec<_>>(), max);
+        assert_eq!(w("one two three four five six", 20.0), "one two three\nfour five six");
+        assert_eq!(w("one two three four five six", 12.0), "one two\nthree four\nfive six");
+        // 1 つで収まらない語は、それだけの行。ほかの語は、その分だけ折り返す
+        assert_eq!(w("a b Donaudampfschifffahrtsgesellschaft c d", 10.0), "a b\nDonaudampfschifffahrtsgesellschaft\nc d");
+        assert_eq!(w("Herzlich willkommen zur wissenschaftlichen Zusammenarbeit", 20.0), "Herzlich\nwillkommen zur\nwissenschaftlichen\nZusammenarbeit");
+        assert_eq!((w("one", 2.0).as_str(), w("", 2.0).as_str()), ("one", ""));
+    }
+
+    /// 中国語は、まず句読点で、収まらなければ字の間で折り返す
+    #[test]
+    fn chinese_breaks() {
+        let zh = breaks;
+        assert_eq!(zh("今天晚上，我们一起看月亮。")[0], ["今天晚上，", "我们一起看月亮。"]);
+        assert_eq!(zh("他说：“你好！”然后走了")[0], ["他说：", "“你好！”", "然后走了"]);
+        assert_eq!(zh("用iPhone 17拍的（真的）3.5倍")[1], ["用", "iPhone ", "17", "拍", "的", "（真", "的）", "3.5", "倍"]);
+        assert_eq!(zh("听Beyoncé的It’s")[1], ["听", "Beyoncé", "的", "It’s"]);
+    }
+
+    /// タイ語の字のまとまり: 付く記号・読まない字・英数字を、前の字や語から離さない
+    #[test]
+    fn thai_clusters_stay_whole() {
+        assert_eq!(thai_clusters("เบียร์นี้เย็นจริงๆ"), ["เบี", "ยร์", "นี้", "เย็", "น", "จ", "ริ", "งๆ"]);
+        assert_eq!(thai_clusters("ใช้iPhone๑๗ได้(จริง)฿100"), ["ใช้", "iPhone๑๗", "ได้(จ", "ริ", "ง)฿100"]);
+        assert_eq!(thai_clusters("https://example.invalid/"), ["https://example.invalid/"]);
+        assert_eq!(breaks("อร่อยมาก ๆ เลย 3 จาน"), [["อร่อยมาก ๆ ", "เลย ", "3 ", "จาน"]]);
+        assert_eq!(breaks("Ça va ? Oui, à 50 %"), [["Ça ", "va ? ", "Oui, ", "à ", "50 %"]]);
+    }
+
+    /// 選べる言葉の名前は、画面のフォントで読める（タイ語は、OS のフォントを足している画面だけ）
+    #[test]
+    fn language_names_can_be_shown() {
+        let ctx = egui::Context::default();
+        lemonteavideo_ui::install_ui_font(&ctx);
+        let mut missing = Vec::new();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            missing = LANGUAGES.iter().filter(|l| !ui.fonts_mut(|f| f.has_glyphs(&font, l.1))).map(|l| l.0).collect();
+        });
+        out.drop_without_applying_deltas();
+        assert!(missing.is_empty() || missing == ["th"], "{missing:?}");
     }
 }

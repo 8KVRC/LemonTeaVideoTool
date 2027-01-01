@@ -271,7 +271,7 @@ pub fn view(p: &Project, a: &Value) -> Result<(String, Vec<u8>)> {
     let mut scenes: Vec<_> = list.iter().map(|f| an.scene_of(&s.id, *f)).collect();
     // 自作のトランジションの映像の所は、見本の絵
     for s in &mut scenes {
-        s.nodes = samples(std::mem::take(&mut s.nodes), an.width, an.height);
+        s.nodes = samples(std::mem::take(&mut s.nodes), an.width, an.height, &lemonteavideo_render::fonts::new_text_spec());
     }
     // 部品だけを見るときは、見えるものがどのフレームでも収まる範囲（位置が動いて見えるように、範囲は同じ）
     let area = if part {

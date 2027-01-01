@@ -15,6 +15,7 @@ pub type Result<T> = std::result::Result<T, TranscribeError>;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub language: Option<String>,
+    pub previous: Option<String>,
     pub initial_prompt: Option<String>,
     pub chunk_secs: f64,
     pub beam_size: i32,
@@ -24,7 +25,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { language: Some("ja".into()), initial_prompt: None, chunk_secs: 300.0, beam_size: 0, vad_threshold: 0.5, cancel: None }
+        Options { language: Some("ja".into()), previous: None, initial_prompt: None, chunk_secs: 300.0, beam_size: 0, vad_threshold: 0.5, cancel: None }
     }
 }
 
@@ -79,6 +80,19 @@ pub fn cpu_supported() -> std::result::Result<(), String> {
 
 pub fn find_default_model() -> Option<PathBuf> {
     None
+}
+
+pub mod language {
+    pub const AUTO: &str = "auto";
+    pub const LANGUAGES: [(&str, &str); 0] = [];
+
+    pub fn name(code: &str) -> String {
+        code.into()
+    }
+
+    pub fn of_screen<L>(_screen: L) -> &'static str {
+        "ja"
+    }
 }
 
 pub mod models {

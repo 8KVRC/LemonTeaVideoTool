@@ -26,6 +26,7 @@ pub mod name;
 pub mod plugin;
 pub mod project;
 pub mod relink;
+pub mod script;
 pub mod sizes;
 pub mod song_film;
 pub mod source;

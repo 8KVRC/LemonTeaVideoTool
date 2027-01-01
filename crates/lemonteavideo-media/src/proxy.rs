@@ -1,6 +1,6 @@
 //! プロキシ作成（外部 ffmpeg.exe を呼ぶ）。
 //!
-//! - 映像: H.265。長辺を 640 / 854 / 1280 に縮小する（環境設定の解像度 360 / 480 / 720。短辺は縦横比に合わせて偶数に。
+//! - 映像: H.265。長辺を 426 / 640 / 854 / 1280 に縮小する（環境設定の解像度 240 / 360 / 480 / 720。短辺は縦横比に合わせて偶数に。
 //!   拡大はしない）。スクラブの応答のため GOP は 0.5 秒。8 ビット 4:2:0
 //! - 音声: 全部のトラックを同じ並びで残す。環境設定の「圧縮」(既定) / 「ロスレス」と元の形式で決める（`audio_plan`）
 //! - 透過付きの素材: 透明（アルファマット）も H.265 で、隣の `<名前>_Proxy.alpha.mkv` に作る（`matte`。`AlphaSrc`）
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// 環境設定（全機能共通の設定ファイル）の項目名: 解像度（"360" / "480" / "720"）
+/// 環境設定（全機能共通の設定ファイル）の項目名: 解像度（"240" / "360" / "480" / "720"）
 pub const SETTING_RESOLUTION: &str = "proxy_resolution";
 /// 環境設定の項目名: 音声（"compressed" / "lossless"）
 pub const SETTING_AUDIO: &str = "proxy_audio";
@@ -42,8 +42,7 @@ pub const CODEC: &str = if lemonteavideo_core::edition::LEGACY { "MPEG-2" } else
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyResolution {
     /// 古い Windows 向けの版の既定 (docs/LEGACY.md)
-    #[cfg(ltv_legacy)]
-    #[default]
+    #[cfg_attr(ltv_legacy, default)]
     R240,
     #[cfg_attr(not(ltv_legacy), default)]
     R360,
@@ -52,15 +51,11 @@ pub enum ProxyResolution {
 }
 
 impl ProxyResolution {
-    #[cfg(not(ltv_legacy))]
-    pub const ALL: [ProxyResolution; 3] = [ProxyResolution::R360, ProxyResolution::R480, ProxyResolution::R720];
-    #[cfg(ltv_legacy)]
     pub const ALL: [ProxyResolution; 4] = [ProxyResolution::R240, ProxyResolution::R360, ProxyResolution::R480, ProxyResolution::R720];
 
     /// 長辺の画素数
     pub fn long_side(self) -> u32 {
         match self {
-            #[cfg(ltv_legacy)]
             ProxyResolution::R240 => 426,
             ProxyResolution::R360 => 640,
             ProxyResolution::R480 => 854,
@@ -70,7 +65,6 @@ impl ProxyResolution {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            #[cfg(ltv_legacy)]
             ProxyResolution::R240 => "240",
             ProxyResolution::R360 => "360",
             ProxyResolution::R480 => "480",
@@ -158,13 +152,15 @@ pub fn load_spare_dir() {
 }
 
 /// プロキシの解像度: 長辺を `long_side` に縮小し、短辺は縦横比に合わせる（縦長の素材も長辺で決める）。
+/// とても細長い素材（32:9 など）は、短辺が `hw::SMALLEST` を下回らない大きさにする（それより小さい H.265 は、GPU で読めない）。
 /// どちらも偶数に丸める。元より大きくはしない
 pub fn proxy_size(w: u32, h: u32, long_side: u32) -> (u32, u32) {
-    let mut s = (long_side as f64 / w.max(h).max(1) as f64).min(1.0);
+    let mut s = long_side as f64 / w.max(h).max(1) as f64;
     // 4:3 の素材が多い版では、短辺も名前 (240 など) を超えない大きさにする (640x480 → 320x240。長辺だけで決めると 426x320)
     if lemonteavideo_core::edition::LEGACY {
         s = s.min((long_side as f64 * 9.0 / 32.0).round() * 2.0 / w.min(h).max(1) as f64);
     }
+    let s = s.max(crate::hw::SMALLEST as f64 / w.min(h).max(1) as f64).min(1.0);
     let even = |x: u32| {
         let v = ((x as f64 * s / 2.0).round() as u32) * 2;
         v.min(x / 2 * 2).max(2)
@@ -2077,6 +2073,13 @@ mod tests {
 
     #[test]
     fn sizes() {
+        // 240 = 長辺 426 (16:9 なら 426x240)
+        assert_eq!(proxy_size(7680, 4320, ProxyResolution::R240.long_side()), (426, 240));
+        assert_eq!(proxy_size(2160, 3840, ProxyResolution::R240.long_side()), (240, 426));
+        // 32:9 など: 短辺は 144 まで
+        assert_eq!(proxy_size(3840, 1080, ProxyResolution::R240.long_side()), (512, 144));
+        assert_eq!(proxy_size(1080, 5760, ProxyResolution::R360.long_side()), (144, 768));
+        assert_eq!(proxy_size(1000, 100, ProxyResolution::R360.long_side()), (1000, 100));
         // 360 = 長辺 640
         assert_eq!(proxy_size(7680, 4320, 640), (640, 360));
         assert_eq!(proxy_size(1080, 1920, 640), (360, 640));
@@ -2401,7 +2404,7 @@ mod tests {
         }
         let cancel = AtomicBool::new(false);
         for b in &backends {
-            for (res, audio) in [(ProxyResolution::R480, ProxyAudio::Compressed), (ProxyResolution::R360, ProxyAudio::Lossless)] {
+            for (res, audio) in [(ProxyResolution::R480, ProxyAudio::Compressed), (ProxyResolution::R360, ProxyAudio::Lossless), (ProxyResolution::R240, ProxyAudio::Compressed)] {
                 let s = ProxySettings { resolution: res, audio, ..Default::default() };
                 let r = create_on(&ff, &src, &s, true, b, &cancel, &mut |_| {}).unwrap();
                 let Created::Made(p) = r else { panic!("{r:?}") };

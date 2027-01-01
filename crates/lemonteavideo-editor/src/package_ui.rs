@@ -350,7 +350,7 @@ impl PackageUi {
         if create {
             let d = self.dialog.take().unwrap();
             let dest = if d.to_folder {
-                rfd::FileDialog::new().set_title(tf!("{}: コピー先のフォルダ (空のフォルダを選んでください)", d.which.title())).pick_folder()
+                rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(&tf!("{}: コピー先のフォルダ (空のフォルダを選んでください)", d.which.title()))).pick_folder()
             } else {
                 let suffix = if d.which == Which::Handover { tr!("協力者用") } else { tr!("返却") };
                 rfd::FileDialog::new().set_title(tf!("{}: ZIP の保存先", d.which.title())).add_filter("ZIP", &["zip"]).set_file_name(format!("{}_{suffix}.zip", d.stem())).save_file()

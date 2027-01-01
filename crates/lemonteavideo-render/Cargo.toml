@@ -16,6 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 rayon = "1"
 ab_glyph = "0.2"
+# タイ文字の形づくり (声調の記号を母音に重ねるなど。text_row.rs)。resvg が使うものと同じ版
+harfrust = "0.16"
 # フォントの名前 (日本語・英語) とスタイルの読み取り (フォントの一覧。fontdb・ab_glyph と同じ版)
 ttf-parser = "0.25"
 # SVG の描画 (表示する大きさで描き直すので、大きくしても粗くならない)

@@ -55,6 +55,8 @@ pub struct Prefs {
     pub autosave_minutes: u32,
     /// 文字起こしを元素材から読む（オフ（既定）なら、同じ並びの音声があるプロキシから読む）
     pub transcribe_from_original: bool,
+    /// 文字起こしで選んだ、話している言葉（`lemonteavideo_transcribe::language` の名前か "auto"。空（既定）ならまだ選んでいない: 画面の言語と同じ）
+    pub transcribe_language: String,
     /// プレビューと書き出しを GPU で合成する（既定）。オフなら CPU で合成する。GPU で合成できないときは自動で CPU で合成する
     pub gpu_compose: bool,
     /// 起動時に新しい版を確かめる（6 時間に 1 回まで。`update_check`）
@@ -71,7 +73,7 @@ pub struct Prefs {
     pub audio_output_mode: String,
     /// 音声の出力デバイス（WASAPI のエンドポイントの ID。空なら Windows の既定のデバイス。"audio_output_device"）
     pub audio_output_device: String,
-    /// プロキシの解像度（`lemonteavideo_media::proxy::ProxyResolution::as_str`: 360 / 480 / 720。全機能共通の設定ファイルの "proxy_resolution"）
+    /// プロキシの解像度（`lemonteavideo_media::proxy::ProxyResolution::as_str`: 240 / 360 / 480 / 720。全機能共通の設定ファイルの "proxy_resolution"）
     pub proxy_resolution: String,
     /// プロキシの音声（`ProxyAudio::as_str`: compressed / lossless。"proxy_audio"）
     pub proxy_audio: String,
@@ -124,7 +126,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { preview_over_timeline: false, proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: lemonteavideo_media::proxy::ProxyResolution::default().as_str().into(), proxy_audio: lemonteavideo_media::proxy::ProxyAudio::default().as_str().into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), draw: Default::default(), others: Default::default() }
+        Prefs { preview_over_timeline: false, proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, transcribe_language: String::new(), gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: lemonteavideo_media::proxy::ProxyResolution::default().as_str().into(), proxy_audio: lemonteavideo_media::proxy::ProxyAudio::default().as_str().into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), draw: Default::default(), others: Default::default() }
     }
 }
 

@@ -156,3 +156,11 @@ fn odd_sizes_are_read_by_the_cpu() {
         + keeps_its_place("AV1-奇数", "libaom-av1", &["-cpu-used", "8", "-crf", "20"], &[(1281, 721), (1281, 720)], &OUTS[1..]);
     assert_eq!(n, 0, "GPU で読んだ");
 }
+
+/// とても細長いもの (32:9 の小さいプロキシなど) も、CPU で読む。GPU のデコーダーは高さ 120 を断り、断られると、ほかの素材まで GPU で読まなくなる
+#[test]
+fn very_narrow_ones_are_read_by_the_cpu() {
+    let n = keeps_its_place("VP9-細い", "libvpx-vp9", &["-b:v", "20M", "-deadline", "realtime", "-cpu-used", "8"], &[(426, 120), (120, 426)], &OUTS[1..])
+        + keeps_its_place("AV1-細い", "libsvtav1", &["-preset", "10", "-crf", "20"], &[(426, 120)], &OUTS[1..]);
+    assert_eq!(n, 0, "GPU で読んだ");
+}

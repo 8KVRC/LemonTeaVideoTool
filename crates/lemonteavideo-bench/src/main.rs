@@ -127,7 +127,7 @@ fn main() -> eframe::Result<()> {
     let work = match Work::new() {
         Ok(w) => w,
         Err(e) => {
-            rfd::MessageDialog::new().set_title(lemonteavideo_ui::APP_NAME).set_description(e.to_string()).show();
+            rfd::MessageDialog::new().set_title(lemonteavideo_ui::APP_NAME).set_description(lemonteavideo_i18n::flat(&e.to_string())).show();
             return Ok(());
         }
     };

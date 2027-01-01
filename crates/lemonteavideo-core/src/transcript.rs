@@ -230,6 +230,11 @@ pub fn placed_segments(p: &Project, seq: &Sequence, filter: &Filter) -> Vec<Plac
     merged
 }
 
+/// 検索の言葉 `query` が行の文 `text` にあるか（大文字と小文字は区別しない）
+pub fn matches(text: &str, query: &str) -> bool {
+    text.contains(query) || text.to_lowercase().contains(&query.to_lowercase())
+}
+
 fn ts(t: Rational, sep: char) -> String {
     let ms = (t.as_f64().max(0.0) * 1000.0).round() as u64;
     format!("{:02}:{:02}:{:02}{sep}{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)

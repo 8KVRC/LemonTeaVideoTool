@@ -206,7 +206,7 @@ impl BatchUi {
             ui.add_space(6.0);
             ui.add_enabled_ui(self.work.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr!("フォルダを選ぶ...")).clicked() && let Some(d) = rfd::FileDialog::new().set_title(tr!("録音したファイルのあるフォルダ")).pick_folder() {
+                    if ui.button(tr!("フォルダを選ぶ...")).clicked() && let Some(d) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("録音したファイルのあるフォルダ"))).pick_folder() {
                         let list = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).collect();
                         self.pick(list, d.file_name().unwrap_or_default().to_string_lossy().into_owned());
                     }

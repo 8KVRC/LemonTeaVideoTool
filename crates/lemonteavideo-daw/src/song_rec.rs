@@ -502,7 +502,7 @@ impl SongRec {
                 ui.horizontal_wrapped(|ui| {
                     if !saved
                         && ui.button(tr!("変更...")).clicked()
-                        && let Some(d) = rfd::FileDialog::new().set_title(tr!("保存先のフォルダを選ぶ")).pick_folder()
+                        && let Some(d) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("保存先のフォルダを選ぶ"))).pick_folder()
                     {
                         set.dir = d;
                     }

@@ -230,11 +230,12 @@ fn name_lang() -> u16 {
         Lang::ZhHans => 0x0804,
         Lang::ZhHant => 0x0404,
         Lang::Ko => 0x0412,
+        Lang::Th => 0x041E,
     }
 }
 
-/// 新しく作る文字のクリップのフォントの指定。画面の言語が中国語・韓国語なら、その言語の字がある Windows のフォント
-/// （空 = 既定のフォントは日本語用で、簡体字・ハングルがない。Windows のほかでは、同梱のフォントの、その言語の書体）。
+/// 新しく作る文字のクリップのフォントの指定。画面の言語が中国語・韓国語・タイ語なら、その言語の字がある Windows のフォント
+/// （空 = 既定のフォントは日本語用で、簡体字・ハングル・タイ文字がない。Windows のほかでは、同梱のフォントの、その言語の書体）。
 /// ほかの言語とフォントがない PC では空。
 /// 指定としてプロジェクトに書くので、ほかの言語の画面で開いても同じに見える
 pub fn new_text_spec() -> String {
@@ -244,8 +245,64 @@ pub fn new_text_spec() -> String {
         Lang::ZhHans => if cfg!(windows) { "msyhbd.ttc" } else { "NotoSansCJK-Regular.ttc#2" },
         Lang::ZhHant => if cfg!(windows) { "msjhbd.ttc" } else { "NotoSansCJK-Regular.ttc#3" },
         Lang::Ko => if cfg!(windows) { "malgunbd.ttf" } else { "NotoSansCJK-Regular.ttc#1" },
+        Lang::Th => return thai_spec(),
     };
     if locate(split_spec(name).0).is_some() { name.into() } else { String::new() }
+}
+
+/// タイ文字のフォントの指定（同梱のフォントにはタイ文字がない）。太字がなければ、画面に使うもの。それもない PC では空
+fn thai_spec() -> String {
+    let bold = if cfg!(windows) { "LeelaUIb.ttf" } else { "NotoSansThai-Bold.ttf" };
+    if locate(bold).is_some() { bold.into() } else { lemonteavideo_core::dirs::thai_font().map_or_else(String::new, |p| spec_of(&p, 0)) }
+}
+
+/// 文字起こしの 1 行 `text`（字幕など。`spoken` は話している言葉の whisper の名前）の、フォントの指定の候補（先のものほどよい。空 = 既定のフォント）。
+/// この PC にあるものだけ。文の字がそろっているものを `TextRenderer::covering` で選ぶ。
+/// 画面の言語では決めない（日本語の画面でも、韓国語の声を文字にすることがある。既定のフォントにハングルはない）。
+/// 自動で見分けた文字起こしには、`spoken` と違う言葉の行も混ざるので、文字で分かるものは行の文字で決め、英字だけの行などを `spoken` で決める
+pub fn specs_for_line(text: &str, spoken: &str) -> Vec<String> {
+    use lemonteavideo_core::script::*;
+    let (screen, th) = (new_text_spec(), thai_spec());
+    let (sc, tc, ko, latin) = if cfg!(windows) {
+        ("msyhbd.ttc", "msjhbd.ttc", "malgunbd.ttf", "segoeuib.ttf")
+    } else {
+        ("NotoSansCJK-Regular.ttc#2", "NotoSansCJK-Regular.ttc#3", "NotoSansCJK-Regular.ttc#1", "NotoSansCJK-Regular.ttc")
+    };
+    // 中国語の画面では、その字体（簡体字・繁体字）のフォント。簡体字のフォントには、繁体字もある
+    let zh = if spoken == "yue" || screen == tc { tc } else { sc };
+    let has = |f: fn(char) -> bool| text.chars().any(f);
+    let own = if has(is_kana) {
+        ""
+    } else if has(is_hangul) {
+        ko
+    } else if has(is_thai) {
+        th.as_str()
+    } else if has(is_han) {
+        // 中国語の行に混ざる「α」などは、中国語のフォントにもある
+        if spoken == "ja" { "" } else { zh }
+    } else if has(is_cyrillic_or_greek) {
+        // 日本語のフォントのキリル文字・ギリシャ文字は全角の幅で、間のびする
+        latin
+    } else {
+        match spoken {
+            "ja" => "",
+            "zh" | "yue" => zh,
+            "ko" => ko,
+            "th" => th.as_str(),
+            // 日本語・中国語・韓国語のフォントには、声調の記号の付いた字の一部がなく、行ごとに違うフォントになってしまう
+            "vi" => latin,
+            // キリル文字・ギリシャ文字の行とそろえる
+            "ru" | "uk" | "be" | "bg" | "mk" | "sr" | "kk" | "tg" | "tt" | "ba" | "mn" | "el" => latin,
+            _ => screen.as_str(),
+        }
+    };
+    let mut v: Vec<String> = Vec::new();
+    for s in [own, screen.as_str(), "", latin, sc, ko, th.as_str()] {
+        if crate::text::font_available(s) && !v.iter().any(|x| x == s) {
+            v.push(s.into());
+        }
+    }
+    v
 }
 
 /// name 表から読んだ名前
@@ -375,6 +432,58 @@ mod tests {
         let Ok(a) = r.render("テスト", &def) else { return }; // フォントのない環境
         let b = r.render("テスト", &lemonteavideo_core::TextStyle { font: "NoSuchFont-Bold.ttf".into(), ..def.clone() }).expect("既定で描く");
         assert_eq!(a, b);
+    }
+
+    /// 字幕のフォントは、話している言葉の字があるもの。既定のフォントで足りる言葉では、既定のまま（フォントの名前は Windows のもの）
+    #[test]
+    fn subtitle_fonts_have_the_letters() {
+        use crate::text::{TextRenderer, font_available};
+        let mut r = TextRenderer::default();
+        if r.covers("あ", "").is_err() {
+            return; // フォントのない環境
+        }
+        for (lang, text, font) in [
+            ("ja", "今日は晴れていて、とても気持ちのいい一日です。", ""),
+            ("en", "Don't worry — it's “fine” ♪", ""),
+            ("fr", "Ça va être très long, cœur à cœur", ""),
+            // キリル文字・ギリシャ文字は、日本語のフォントでは全角の幅なので使わない
+            ("ru", "Спасибо за просмотр", "segoeuib.ttf"),
+            ("uk", "Дякую за перегляд", "segoeuib.ttf"),
+            ("el", "Ευχαριστώ πολύ", "segoeuib.ttf"),
+            ("ko", "오늘 와주셔서 정말 감사합니다", "malgunbd.ttf"),
+            ("zh", "这个夜晚为什么这么长", "msyhbd.ttc"),
+            ("yue", "我哋今晚好開心", "msjhbd.ttc"),
+            ("th", "ขอบคุณครับ", "LeelaUIb.ttf"),
+            ("vi", "Cảm ơn các bạn đã xem", "segoeuib.ttf"),
+            ("vi", "Xin chào", "segoeuib.ttf"),
+            // 見えない字・壊れた字では、フォントを替えない
+            ("ja", "ありがとう\u{200b}\u{fffd}", ""),
+            // 自動で見分けた文字起こしには、ほかの言葉の行も混ざる
+            ("ja", "안녕하세요", "malgunbd.ttf"),
+            ("ja", "谢谢大家，我们明天见", "msyhbd.ttc"),
+            ("ja", "乾杯", ""),
+            ("zh", "ありがとうございます", ""),
+            ("en", "谢谢大家", "msyhbd.ttc"),
+            // 英字だけの行は、まわりの行とそろえる
+            ("ko", "OK", "malgunbd.ttf"),
+            ("ru", "OK, 2027", "segoeuib.ttf"),
+            ("el", "YouTube", "segoeuib.ttf"),
+            // 中国語の行に混ざる、ギリシャ文字・キリル文字
+            ("zh", "α 和 β 的区别", "msyhbd.ttc"),
+            ("yue", "α 同 β 嘅分別", "msjhbd.ttc"),
+            ("zh", "Я 是俄语字母", "msyhbd.ttc"),
+        ] {
+            let specs = specs_for_line(text, lang);
+            let chosen = r.covering(text, &specs);
+            if cfg!(windows) && font_available(font) {
+                assert_eq!(chosen, font, "{lang}: {text}");
+            }
+            // ほかの OS では、同梱のフォントに、タイ文字のほかは全部ある
+            let seen: String = text.chars().filter(|c| !"\u{200b}\u{fffd}".contains(*c)).collect();
+            assert!(cfg!(windows) || lang == "th" || r.covers(&seen, &chosen).unwrap(), "{lang}: {text} → {chosen}");
+        }
+        // どのフォントにも字がなければ、その言葉のもの
+        assert_eq!(r.covering("\u{10ffff}", &specs_for_line("\u{10ffff}", "ja")), "");
     }
 
     #[test]

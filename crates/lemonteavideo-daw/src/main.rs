@@ -1254,8 +1254,8 @@ fn lyrics(text: &str) -> Vec<String> {
         return text.split_whitespace().map(String::from).collect();
     }
     let small = "ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ";
-    // アルファベットは単語のまま、日本語は 1 文字ずつ
-    if text.is_ascii() {
+    // アルファベットとタイ文字は単語のまま（音節で歌うので、分けるときは空白で区切って書く）、日本語は 1 文字ずつ
+    if text.is_ascii() || text.contains(|c| ('\u{0e01}'..='\u{0e4e}').contains(&c)) {
         return if text.is_empty() { vec![] } else { vec![text.into()] };
     }
     let mut v: Vec<String> = Vec::new();
@@ -1295,6 +1295,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.export.poll();
         self.poll_ai(ctx);
+        // 映像やカラオケ表示を動かしているときは、それを描く所で知らせ直す (音だけなら、再生しながらの操作も速く見えるように)
+        lemonteavideo_ui::playing(false);
         voice::poll(ctx, &mut self.cx);
         compose::poll(&mut self.cx);
         ara_ui::poll(ctx, &mut self.cx);
@@ -1506,6 +1508,8 @@ mod tests {
         assert_eq!(lyrics("きゃっとしっぽ"), ["きゃ", "っ", "と", "し", "っ", "ぽ"]);
         assert_eq!(lyrics("la la  loo"), ["la", "la", "loo"]);
         assert_eq!((lyrics("love"), lyrics("")), (vec!["love".to_string()], vec![]));
+        // タイ語は、母音や声調の記号だけの音符にならない
+        assert_eq!((lyrics("น้ำตา"), lyrics("น้ำ ตา")), (vec!["น้ำตา".to_string()], vec!["น้ำ".to_string(), "ตา".to_string()]));
         // 打つ欄に出した文字を、そのまま決めても変わらない（歌詞のない音符が混ざっていても）
         let n = |l: Option<&str>| lemonteavideo_song::Note { lyric: l.map(Into::into), ..lemonteavideo_song::Note::new(0, 1, 60, 90) };
         assert_eq!(lyrics(&roll::lyric_text(&[n(Some("がっ")), n(None), n(Some("い"))])), ["がっ", roll::NO_LYRIC, "い"]);

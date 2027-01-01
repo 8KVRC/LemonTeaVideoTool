@@ -302,6 +302,12 @@ fn gray(f: &crate::video::RgbaFrame) -> Vec<f32> {
     f.data.chunks_exact(4).map(|p| (p[0] as f32 * 0.2126 + p[1] as f32 * 0.7152 + p[2] as f32 * 0.0722) / 255.0).collect()
 }
 
+/// 解析用に開く。小さいもの（240 のプロキシなど）は `MAX_W` まで大きくする。そのままだと、調べるブロックの上下の段が画面からはみ出し、
+/// 回転を求められない
+fn reader(path: &Path) -> Result<VideoDecoder> {
+    VideoDecoder::open_with(path, MAX_W, MAX_W, crate::video::OutFormat::Rgba, true)
+}
+
 /// 素材の [from, to) を解析して保存する（解析済みの部分は読み直して上書き）。
 /// `key` は素材を見分ける文字列、`path` は読むファイル（プロキシでよい）。`progress` には 0〜1 を渡す
 pub fn analyze(key: &str, path: &Path, fps: f64, from: f64, to: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<Motion> {
@@ -309,7 +315,7 @@ pub fn analyze(key: &str, path: &Path, fps: f64, from: f64, to: f64, cancel: &At
     let _cpu = crate::cpu::enter(crate::cpu::Work::Background);
     let mut m = load(key).filter(|m| (m.fps - fps).abs() < 1e-6).unwrap_or(Motion { fps, frames: Vec::new() });
     let est = Estimator::new();
-    let mut dec = VideoDecoder::open(path, MAX_W, MAX_W)?;
+    let mut dec = reader(path)?;
     dec.seek(from.max(0.0))?;
     let mut prev: Option<(Spectra, usize)> = None;
     let mut last_save = std::time::Instant::now();
@@ -454,6 +460,22 @@ mod tests {
         assert!((zoom_at(&z, start + 300) - want).abs() < 0.01, "{z:?} / {want}");
         assert!(zoom_at(&z, start + 7000) < 1.001, "{z:?}");
         assert_eq!(zoom_at(&[], 5), 1.0);
+    }
+
+    /// 240 のプロキシでも、360 のものと同じ大きさで解析する
+    #[test]
+    fn small_proxies_are_enlarged() {
+        let ff = crate::ffmpeg_exe::find();
+        let d = std::env::temp_dir().join(format!("ltv_stabilize_small_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        for size in ["426x240", "640x360"] {
+            let f = d.join(format!("{size}.mkv"));
+            let ok = std::process::Command::new(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s={size}:r=30:d=0.1"), "-c:v", "ffv1"]).arg(&f).status().is_ok_and(|s| s.success());
+            assert!(ok);
+            let v = reader(&f).unwrap().next_frame().unwrap().unwrap();
+            assert_eq!((v.width, v.height), (512, 288), "{size}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// 模様をずらした 2 枚から、ずれと回転を求められること

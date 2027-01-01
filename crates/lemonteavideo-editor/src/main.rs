@@ -2780,7 +2780,7 @@ impl App {
                         }
                     }
                     media_ui::MediaAction::ImportAnimation => {
-                        let d = rfd::FileDialog::new().set_title(tr!("アニメーションに取り込むファイル"));
+                        let d = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("アニメーションに取り込むファイル")));
                         if let Some(files) = d.add_filter(tr!("SVG・アニメーション・トランジション"), &animation_ui::FILES).pick_files() {
                             *msg = Some(match animation_ui::import(&files, doc.fps(), &doc.seq_id).and_then(|(c, say)| doc.apply_batch(c).map(|_| say)) {
                                 Ok(say) | Err(say) => say,
@@ -2797,10 +2797,11 @@ impl App {
             }
             Panel::Transcript => {
                 let doc = self.doc.as_mut().unwrap();
-                self.transcript.from_original = self.prefs.transcribe_from_original;
+                self.transcript.take_prefs(&self.prefs);
                 self.transcript.ui(ui, doc, self.timeline.area_w);
-                if self.transcript.from_original != self.prefs.transcribe_from_original {
+                if self.transcript.from_original != self.prefs.transcribe_from_original || self.transcript.language != self.prefs.transcribe_language {
                     self.prefs.transcribe_from_original = self.transcript.from_original;
+                    self.prefs.transcribe_language.clone_from(&self.transcript.language);
                     self.prefs.save();
                 }
             }
@@ -6844,6 +6845,7 @@ impl App {
                 0 => {
                     doc.set_playing(false);
                     self.layout.pending_focus = Some(layout::Panel::Transcript);
+                    self.transcript.take_prefs(&self.prefs);
                     self.transcript.test_queue(doc, &[(at.at, at.at + 20.0), (at.at + 60.0, at.at + 80.0)]);
                     println!("autotest: {}", self.transcript.status);
                     at.stage = 1;
@@ -6882,6 +6884,7 @@ impl App {
                     doc.set_playing(false);
                     let r = (at.at, at.at + 30.0);
                     self.layout.pending_focus = Some(layout::Panel::Transcript);
+                    self.transcript.take_prefs(&self.prefs);
                     self.transcript.test_start(doc, r);
                     println!("autotest: 文字起こし開始 {}", self.transcript.status);
                     at.stage = 1;
@@ -11341,7 +11344,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                             ui.radio_value(&mut r, k, tf!("{}{def}: 長辺 {} px", k.as_str(), k.long_side()));
                         }
                         self.prefs.proxy_resolution = r.as_str().to_string();
-                        note(ui, tr!("短辺は縦横比に合わせます (16:9 なら 640x360 / 854x480 / 1280x720)。縦長の素材も長辺で決めます。元より大きくはしません"));
+                        note(ui, tr!("短辺は縦横比に合わせます (16:9 なら 426x240 / 640x360 / 854x480 / 1280x720)。縦長の素材も長辺で決めます。元より大きくはしません"));
                         ui.add_space(12.0);
                         ui.label(RichText::new(tr!("音声")).strong());
                         let mut a = ProxyAudio::from_str(&self.prefs.proxy_audio);
@@ -11381,7 +11384,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                 ui.add(egui::Label::new(RichText::new(&name).monospace().small()).truncate()).on_hover_text(&name);
                                 ui.horizontal(|ui| {
                                     if ui.button(tr!("フォルダを選ぶ...")).clicked() {
-                                        let mut dlg = rfd::FileDialog::new().set_title(tr!("プロキシを作るフォルダ"));
+                                        let mut dlg = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("プロキシを作るフォルダ")));
                                         if dir.is_dir() {
                                             dlg = dlg.set_directory(&dir);
                                         }
@@ -12393,6 +12396,7 @@ impl eframe::App for App {
         }
         self.front = front;
         self.poll_ai(ctx);
+        lemonteavideo_ui::playing(self.doc.as_ref().is_some_and(|d| d.playing));
         // 素材の映像の処理（向き・クロップなど）は、サムネイルなどを読み始める前に登録する（開いてすぐの 1 つ目が、処理なしの絵で残らないように）
         if let Some(d) = self.doc.as_ref() {
             lemonteavideo_media::source_fx::sync_project(&d.editor.project);

@@ -138,6 +138,7 @@
 - 済み (2026-12-30、1.1.0): 音声編集の GM の音色 (`deps/gm/MuseScore_General.sf3`、MIT) も、FFmpeg と同じように GitHub のリリース (プレリリース `deps-gm-musescore-general-0.2`) に添付して、
   `scripts/fetch_gm.ps1` の `$Urls` の先頭に足した (元の場所は、新しい版に替わると SHA-256 が合わなくなる)
 - 済み (2026-12-23): GUI の 5 言語 (日・簡中・繁中・韓・英)。訳は AI が作ったもので、それぞれの言語を母語とする人の確認はまだ
+- 済み (2027-01-01): GUI のタイ語 (`docs/THAI.md`)。これも AI の訳で、母語の人の確認はまだ
 - 直した (2026-12-24): LICENSE を Unlicense の全文だけにした (GitHub が種類を判別できる)。ほかの部品の説明は THIRD_PARTY.md に移し、FFmpeg のライセンスを
   同梱のビルドに合わせた (LGPL 2.1 以降 → 3.0 以降)
 

@@ -5,9 +5,11 @@
 //! 3. 歌詞の文字の並びと文字起こしの文字の並びを、編集距離で並べる（誤認識・抜け・余分な認識を許す。文字起こしの頭と終わりの余りは数えない。
 //!    漢字 ⇔ かなの書き分け・歌詞の前後のしゃべりにも耐えるよう、文字起こしの余分な文字は安くする）
 //! 4. 歌詞の行の中で同じ文字に当たった割合が `Options::min_score` 以上なら、その文字の時刻から行の始まり・終わりを決める
-//!    （行の頭・終わりの当たらなかった文字は、その行の速さで延ばす）。当たらなかった行は、前後の行のあいだに補って置く
+//!    （行の頭・終わりの当たらなかった文字は、その行の速さで延ばす）。当たらなかった行は、前後の行のあいだに補って置く。
+//!    アルファベットなどは、関係のない話の中にも同じ文字が多いので、まとまって当たった所だけを数える（`solid`）
 //! 5. 行が重ならないようにし、次の行までの隙間が短ければ次の行まで出しておく
 
+use crate::script::{is_han, is_hangul, is_kana};
 use serde::Serialize;
 
 /// 文字起こしの 1 行（タイムラインの時刻。秒）
@@ -143,6 +145,24 @@ fn align_chars(a: &[char], b: &[char]) -> Result<Vec<Option<(usize, bool)>>, Str
     Ok(out)
 }
 
+/// アルファベットなどが続けて当たったとき、たまたまではないとみる文字数
+const RUN: usize = 4;
+
+/// 行の文字 `line` の当たり方 `hit` から、確かに同じ所だけを選ぶ: (行の中の番号, 文字起こしの文字の番号)。
+/// アルファベットなど、少ない種類の文字で書く言葉では、関係のない話の中にも同じ文字が多く、英語ではほとんどの行が `min_score` を超える。
+/// そこで、行の 6 割以上が、行と同じくらいの長さの所（3 割と 2 文字まで長くてよい。「I'm gonna」と「I am going to」など）にまとまって
+/// 当たっていなければ、`RUN` 文字以上続けて当たった所だけにする（かな・漢字・ハングルは 1 文字でもよい）
+fn solid(line: &[char], hit: &[Option<(usize, bool)>]) -> Vec<(usize, usize)> {
+    let wide = |c: &char| is_kana(*c) || is_han(*c) || is_hangul(*c);
+    let all: Vec<(usize, usize)> = hit.iter().enumerate().filter_map(|(p, h)| h.filter(|h| h.1).map(|h| (p, h.0))).collect();
+    let span = all.first().zip(all.last()).map_or(0, |(a, b)| b.1 - a.1 + 1);
+    if all.len() * 10 >= line.len() * 6 && span * 10 <= line.len() * 13 + 20 {
+        return all;
+    }
+    // 行でも文字起こしでも隣り合う当たりを、ひとまとまりに
+    all.chunk_by(|a, b| b.0 == a.0 + 1 && b.1 == a.1 + 1).filter(|r| r.len() >= RUN || r.iter().any(|h| wide(&line[h.0]))).flatten().copied().collect()
+}
+
 /// 歌詞 `lyrics`（改行で行に分けた全文）を文字起こしの行 `rec` に合わせて、行ごとの時刻を決める
 pub fn align(lyrics: &str, rec: &[Recognized], opt: &Options) -> Result<Vec<LyricLine>, String> {
     let lines = split_lines(lyrics);
@@ -179,7 +199,7 @@ pub fn align(lyrics: &str, rec: &[Recognized], opt: &Options) -> Result<Vec<Lyri
         let len = norm[li].len();
         let h = &hit[pos..pos + len];
         pos += len;
-        let exact: Vec<(usize, usize)> = h.iter().enumerate().filter_map(|(p, x)| x.filter(|x| x.1).map(|x| (p, x.0))).collect();
+        let exact = solid(&norm[li], h);
         let score = exact.len() as f64 / len as f64;
         let mut line = LyricLine { start: 0.0, end: 0.0, text: text.clone(), score, estimated: true };
         let mut c = (0.0, 0.0, 0, 0);
@@ -344,6 +364,51 @@ mod tests {
         let srt = to_srt(&out);
         assert!(srt.starts_with("1\n00:00:"), "{srt}");
         assert_eq!(srt.matches(" --> ").count(), 5);
+    }
+
+    /// 英語の歌詞: 聞き間違い・改行の違いがあっても合い、聞き取れなかった行は、曲の前の話に当てずに補う
+    #[test]
+    fn english_lyrics() {
+        let rec = vec![
+            r(0.0, 5.0, "Thank you so much for coming tonight, we are really happy to see all of you here."),
+            r(5.0, 9.0, "Before the next song, I would like to introduce the members of the band."),
+            // 1 行目は聞き取れなかった
+            r(24.0, 28.0, "Walking down an empty road along."),
+            r(28.0, 35.0, "I could hear the ocean calling me. Every star shine just for you."),
+            r(36.0, 40.0, "Because I love you more than words."),
+        ];
+        let lyrics = "The sun goes down behind the hills\nWalking down the empty road alone\nI can hear the ocean calling me\nEvery star is shining just for you\n'Cause I love you more than words\n";
+        let out = align(lyrics, &rec, &Options::default()).unwrap();
+        assert!(out[0].estimated && out[0].start > 15.0 && out[0].end <= 24.5, "聞き取れなかった行は、次の行のすぐ前: {out:?}");
+        assert!(out[1..].iter().all(|l| !l.estimated && l.score > 0.6), "{out:?}");
+        for (l, t) in out[1..].iter().zip([24.0, 28.0, 31.6, 36.3]) {
+            assert!((l.start - t).abs() < 0.6, "{t}: {out:?}");
+        }
+        // 関係のない英語の文だけなら、合わない
+        assert!(align("Hold my hand and never let me go\nNothing in the world can stop us now", &rec[..2], &Options::default()).is_err());
+        // 短い行・1 語だけ聞き間違えた行・英語の混ざる日本語の行も、間奏をはさんで合う
+        for (rec, lyrics) in [
+            (["Oh!", "Go", "So cool"], "Oh\nGo!\nSo good"),
+            (["Don't go", "I knew you", "Say my name"], "Don't let go\nI need you\nSave my name"),
+            (["Babe、愛", "My life、君へ", "So cool、最高"], "Baby 愛\nMy love 君へ\nSo good 最高"),
+            (["I am going to be", "I do not want to go", "It is over"], "I'm gonna be\nI don't wanna go\nIt's over"),
+        ] {
+            let rec: Vec<Recognized> = rec.iter().enumerate().map(|(i, t)| r(10.0 + 30.0 * i as f64, 13.0 + 30.0 * i as f64, t)).collect();
+            let out = align(lyrics, &rec, &Options::default()).unwrap();
+            assert!(out.iter().zip(&rec).all(|(l, r)| !l.estimated && (l.start - r.start).abs() < 1.5), "{out:?}");
+        }
+    }
+
+    /// ハングル・漢字は、1 文字ずつでも数える
+    #[test]
+    fn korean_and_chinese_lyrics() {
+        let rec = vec![r(10.0, 13.0, "바다가 부르는 소리가 들려요"), r(13.0, 16.0, "모든 별이 너를 위해 빛난다")];
+        let out = align("바다가 부르는 소리가 들려와\n모든 별이 너를 위해 빛나고", &rec, &Options::default()).unwrap();
+        assert!(out.iter().all(|l| !l.estimated && l.score > 0.8) && (out[1].start - 13.0).abs() < 0.3, "{out:?}");
+        // 繁体字の歌詞と、簡体字の文字起こし
+        let rec = vec![r(3.0, 6.0, "我们说过的话还在耳边"), r(6.0, 9.0, "这个夜晚为什么这么长")];
+        let out = align("我們說過的話還在耳邊\n這個夜晚為什麼這麼長", &rec, &Options::default()).unwrap();
+        assert!(out.iter().all(|l| !l.estimated), "{out:?}");
     }
 
     #[test]

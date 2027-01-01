@@ -111,7 +111,7 @@ fn pieces(text: &str, unit: f64) -> usize {
     match unit.round() as i32 {
         1 => text.split_whitespace().count(),
         2 => text.lines().filter(|l| !l.trim().is_empty()).count(),
-        _ => text.chars().filter(|c| !c.is_whitespace()).count(),
+        _ => text.chars().filter(|c| !c.is_whitespace() && !lemonteavideo_render::text::joins_previous(*c)).count(),
     }
 }
 

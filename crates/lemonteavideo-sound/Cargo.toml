@@ -23,4 +23,6 @@ roxmltree = "0.21"
 flate2 = "1"
 # 楽譜: 文字を字の形にする・絵にする (lemonteavideo-render の ttf-parser・resvg と同じ版)
 ttf-parser = "0.25"
+# 楽譜のタイ文字の形づくり (lemonteavideo-render と同じ版)
+harfrust = "0.16"
 tiny-skia = "0.12"

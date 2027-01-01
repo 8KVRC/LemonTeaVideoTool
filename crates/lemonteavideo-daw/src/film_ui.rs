@@ -197,6 +197,9 @@ impl Film {
         let late = cx.player.output_ms() / 1000.0;
         let struck = self.hear(&song, &cx.view.midi.fresh);
         let moving = self.plays.iter().any(|p| p.now(late).is_some_and(|(s, t)| t < s.stop));
+        if playing || moving {
+            lemonteavideo_ui::playing(true);
+        }
         if let Some(m) = &self.made
             && (struck || moving || self.asked.is_none_or(|a| (a - t).abs() > 0.2))
         {

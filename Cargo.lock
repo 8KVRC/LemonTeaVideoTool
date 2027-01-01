@@ -2560,6 +2560,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "ebur128",
+ "harfrust 0.16.2",
  "lemonteavideo-core",
  "lemonteavideo-i18n",
  "lemonteavideo-media",
@@ -2597,6 +2598,7 @@ version = "1.1.1"
 dependencies = [
  "ebur128",
  "flate2",
+ "harfrust 0.16.2",
  "lemonteavideo-core",
  "lemonteavideo-i18n",
  "lemonteavideo-media",
@@ -2646,8 +2648,10 @@ dependencies = [
  "png",
  "pollster",
  "rfd",
+ "ttf-parser",
  "windows",
  "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]
