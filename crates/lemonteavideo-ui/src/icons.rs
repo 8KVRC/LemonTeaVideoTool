@@ -126,6 +126,8 @@ pub enum Icon {
     Follow,
     /// 一覧（点と線が 3 行）
     List,
+    /// ドットバイドット（「1:1」の形）
+    Dots,
 }
 
 fn p(r: Rect, x: f32, y: f32) -> Pos2 {
@@ -495,6 +497,15 @@ pub fn paint(painter: &egui::Painter, r: Rect, icon: Icon, col: Color32) {
                 painter.add(Shape::ellipse_filled(p(r, x, y), vec2(r.width() * 0.2, r.height() * 0.12), col));
             }
             painter.line_segment([p(r, 0.63, 0.8), p(r, 0.63, 0.06)], s);
+        }
+        Icon::Dots => {
+            for x in [0.2, 0.82] {
+                painter.line_segment([p(r, x, 0.18), p(r, x, 0.84)], s);
+                painter.line_segment([p(r, x, 0.18), p(r, x - 0.16, 0.32)], s);
+            }
+            for y in [0.38, 0.68] {
+                painter.circle_filled(p(r, 0.48, y), r.width() * 0.07, col);
+            }
         }
         Icon::List => {
             for y in [0.22, 0.5, 0.78] {

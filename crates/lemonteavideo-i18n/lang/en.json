@@ -6840,5 +6840,8 @@
   "コード・場面のドラッグ": "Drag a chord or section",
   "動かす (コードは、端を引くと長さが変わる)": "Move it (drag a chord's edge to change its length)",
   "コード・場面の段のダブルクリック": "Double-click the chord or section row",
-  "書く・書き直す・名前を付ける": "Write or edit a chord, name a section"
+  "書く・書き直す・名前を付ける": "Write or edit a chord, name a section",
+  "プレビューをドットバイドットで表示": "Show preview at actual pixels (1:1)",
+  "ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください": "1:1 pixels: one pixel of the video is shown on one pixel of the monitor (whatever the display scale in Windows)\nDrag or use the wheel to see the parts that do not fit\nTurn the proxy OFF to check fine details",
+  "動画の {}x{} のうち、{}x{} が見えています": "Video {}x{}, showing {}x{}"
 }

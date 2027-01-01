@@ -127,6 +127,8 @@ struct AutoTest {
     proxy_menu: bool,
     /// プレビュー上の位置・サイズの枠の確認（`--autotest-transform`）
     transform: bool,
+    /// プレビューのドットバイドットの確認（`--autotest-dots`。真ん中をつかんで引き、絵の動いた分を書く）
+    dots: bool,
     /// アニメーションの作画の画面の確認（`--autotest-animation`。自作のトランジションは `--autotest-own-transition`、文字の出し方は `--autotest-own-text`。`draw::auto` の台本。
     /// 途中を `<出力>_<名前>.png` に撮る）
     animation: std::collections::VecDeque<draw::auto::Step>,
@@ -573,6 +575,8 @@ struct App {
     preview_updates: u64,
     /// プレビューを合成する大きさ
     preview_fit: preview_size::Fit,
+    /// ドットバイドットで見ている位置
+    preview_dots: preview_size::Dots,
     /// LEMONTEAVIDEO_DEBUG_VIEW で表示した最後のプレビューの大きさ
     debug_view: Option<(u32, u32, bool)>,
     /// プレビューの読み込み方の判定 ((表示の版, プロキシ ON) → (映像の素材すべてをプロキシで読むか, 元素材が見つからずプロキシで代わりに読む素材の数))。
@@ -1022,6 +1026,7 @@ fn main() -> eframe::Result<()> {
         proxy: args.iter().any(|a| a == "--autotest-proxy" || a == "--autotest-proxy-menu"),
         proxy_menu: args.iter().any(|a| a == "--autotest-proxy-menu"),
         transform: args.iter().any(|a| a == "--autotest-transform"),
+        dots: args.iter().any(|a| a == "--autotest-dots"),
         look: args.iter().any(|a| a == "--autotest-look"),
         animation: if args.iter().any(|a| a == "--autotest-animation") { draw::auto::steps().into() } else if args.iter().any(|a| a == "--autotest-own-transition") { draw::auto::switch_steps().into() } else if args.iter().any(|a| a == "--autotest-own-text") { draw::auto::letter_steps().into() } else { Default::default() },
         folders: args.iter().any(|a| a == "--autotest-folders"),
@@ -2305,6 +2310,10 @@ impl App {
                 {
                     self.prefs.save();
                 }
+                if ui.checkbox(&mut self.prefs.preview_dots, tr!("プレビューをドットバイドットで表示")).changed() {
+                    self.preview_dots = Default::default();
+                    self.prefs.save();
+                }
                 let Some(doc) = self.doc.as_mut() else { return };
                 if doc.editor.project.media.iter().any(|m| m.proxy.is_some()) && ui.checkbox(&mut doc.use_proxy, tr!("プレビューをプロキシで表示")).on_hover_text(tr!("プレビューの下の「プロキシ ON / OFF」のボタンと同じです (起動のたびに ON に戻ります)")).changed() {
                     self.shown = None;
@@ -3037,8 +3046,31 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         // 見回す表示は、タイムラインの縦横比によらず、空いている所いっぱいに描く。ふつうの表示は、画面の画素にぴったり合わせて置く
         let look = self.look.active(s.vr);
-        let (pic, shown) = if look { (area, (0, 0)) } else { preview_size::place(area, aspect, ppp) };
+        // ドットバイドット: 動画の 1 画素をモニターの 1 画素に。はみ出す分は、ドラッグかホイールで動かして見る
+        let dots = self.prefs.preview_dots && !look;
+        let (whole, by) = preview_size::Dots::size((s.width, s.height));
+        if dots && preview_size::Dots::is_over(area, whole, ppp) {
+            let r = ui.interact(area, egui::Id::unique("preview-dots"), egui::Sense::drag());
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(if r.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            let wheel = if r.contains_pointer() { ui.input(|i| i.smooth_scroll_delta) } else { egui::Vec2::ZERO };
+            self.preview_dots.drag(r.drag_delta() + wheel, ppp);
+        }
+        let (pic, shown) = if look {
+            (area, (0, 0))
+        } else if dots {
+            (self.preview_dots.place(area, whole, ppp), whole)
+        } else {
+            preview_size::place(area, aspect, ppp)
+        };
         self.preview_place = Some(pic);
+        // はみ出した絵が、ほかの所に重ならないように（下の操作バーの前に戻す）
+        let clip = ui.clip_rect();
+        if dots {
+            ui.set_clip_rect(clip.intersect(area));
+        }
+        let seen = pic.intersect(area);
         let painter = ui.painter().clone();
         // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
         painter.rect_filled(area, 0.0, Pal::of(ui).gray(12));
@@ -3071,6 +3103,8 @@ impl App {
             let want = self.look.need_width(s.vr, pic.size() * ppp).min(8192.0).min(cap).max(160.0);
             let rw = (((want / 512.0).ceil() * 512.0).min(cap) as u32) & !1;
             (rw, ((rw as f32 / aspect) as u32).max(2) & !1)
+        } else if dots {
+            whole
         } else {
             let (size, more) = self.preview_fit.size(shown, preview_size::cap(s.width, over, limit), (s.width, s.height), ui.input(|i| i.time), doc.playing);
             if more {
@@ -3124,14 +3158,14 @@ impl App {
             painter.image(id, pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         if let Some(e) = doc.preview.error() {
-            lemonteavideo_ui::paint_error(&painter, pic, &e);
+            lemonteavideo_ui::paint_error(&painter, seen, &e);
         }
         // 「プロキシ」の印: 表示中のフレームの合成に、プロキシで読んだ素材が 1 つでも含まれるときだけ (元素材が見つからず
         // プロキシで代わりに表示しているものも含む)。元素材だけで表示しているときは何も出さない
         if shown_tex.is_some() && self.shown_proxy {
             let font = egui::FontId::proportional(13.0);
             let galley = painter.layout_no_wrap(tr!("プロキシ").into(), font, Color32::WHITE);
-            let badge = egui::Rect::from_min_size(pic.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(16.0, 6.0));
+            let badge = egui::Rect::from_min_size(seen.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(16.0, 6.0));
             painter.rect_filled(badge, 4.0, Color32::from_rgba_unmultiplied(30, 100, 190, 220));
             painter.galley(badge.min + egui::vec2(8.0, 3.0), galley, Color32::WHITE);
             let tip = if !doc.use_proxy && proxy_only > 0 {
@@ -3141,16 +3175,26 @@ impl App {
             };
             ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(tip);
         }
-        // 選択中のクリップの位置・サイズ（ドラッグで調整）
+        if dots {
+            let galley = painter.layout_no_wrap(format!("1:{by}"), egui::FontId::proportional(13.0), Color32::WHITE);
+            let size = galley.size() + egui::vec2(16.0, 6.0);
+            let badge = egui::Rect::from_min_size(egui::pos2(seen.right() - 8.0 - size.x, seen.top() + 8.0), size);
+            painter.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
+            painter.galley(badge.min + egui::vec2(8.0, 3.0), galley, Color32::WHITE);
+            let px = |v: f32| (v * ppp).round() as u32 * by;
+            let tip = tf!("動画の {}x{} のうち、{}x{} が見えています", s.width, s.height, px(seen.width()).min(s.width), px(seen.height()).min(s.height));
+            ui.interact(badge, egui::Id::unique("dots-badge"), egui::Sense::hover()).on_hover_text(tip);
+        }
+        // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットでは、ドラッグは見る位置を動かすのに使うので、出さない
         let mut tmsg = None;
         // 見回している向き（インスペクターの「見ている向きに置く」）
         vr_space::note_look(ui.ctx(), look.then_some((self.look.yaw, self.look.pitch)));
         // VR のタイムラインの空間に置いた平らな絵は、見回していても動かせる
-        let floating = vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
+        let floating = dots || vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
         // (ほかはどちらも平らな絵の上の位置で動かすので、見回している間は出さない)
         if !look {
             // VR から切り出したクリップを選んでいれば、ドラッグは向きを変える
-            if !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
+            if !dots && !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
                 self.transform.overlay(ui, pic, doc, &mut tmsg);
             }
             // カラー: 分割表示の境・ワイプ・ウィンドウの形
@@ -3162,15 +3206,16 @@ impl App {
         // 文字起こしの字幕（プレビューだけの表示。書き出しには入らない）
         let sub = self.transcript.overlay_text(doc, pos);
         if !sub.is_empty() {
-            let font = egui::FontId::proportional((pic.height() * 0.05).clamp(12.0, 36.0));
-            let galley = painter.layout(sub, font, Color32::from_rgb(255, 255, 180), pic.width() * 0.9);
-            let at = egui::pos2(pic.center().x - galley.size().x / 2.0, pic.bottom() - galley.size().y - pic.height() * 0.13);
+            let font = egui::FontId::proportional((seen.height() * 0.05).clamp(12.0, 36.0));
+            let galley = painter.layout(sub, font, Color32::from_rgb(255, 255, 180), seen.width() * 0.9);
+            let at = egui::pos2(seen.center().x - galley.size().x / 2.0, seen.bottom() - galley.size().y - seen.height() * 0.13);
             painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(5.0), 4.0, Color32::from_black_alpha(150));
             painter.galley(at, galley, Color32::WHITE);
         }
         if s.vr.is_vr() && self.look.choice(ui, area, s.vr, Some(tr!("この向きで普通の画面に切り出す..."))) {
             self.vr_cut = Some(vr_ui::Cut::new(doc, &self.look));
         }
+        ui.set_clip_rect(clip);
         // 操作バー
         let bar = egui::Rect::from_min_max(egui::pos2(avail.left(), avail.bottom() - ctrl_h), avail.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
@@ -3229,6 +3274,12 @@ impl App {
                 cr.response.on_hover_text(tr!("プレビューの再生の速さ (書き出しには影響しません)\n巻き戻しの印が付いたものは逆向きの再生。素材によっては映像が間引かれます\nJ: 巻き戻し / K: 停止 / L: 再生 (続けて押すと速くなる)"));
                 if sp != doc.speed {
                     doc.set_speed(sp);
+                }
+                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください");
+                if button(ui, Icon::Dots, self.prefs.preview_dots, tip).clicked() {
+                    self.prefs.preview_dots = !self.prefs.preview_dots;
+                    self.preview_dots = Default::default();
+                    self.prefs.save();
                 }
                 // プロキシがないときは押せない「プロキシ OFF」(元素材で表示している)
                 let on = doc.use_proxy && has_proxy;
@@ -4300,6 +4351,30 @@ impl App {
                 }
             }
             ctx.request_repaint();
+            return;
+        }
+        if at.dots {
+            match at.stage {
+                0 if el > 2.0 => {
+                    self.prefs.preview_dots = true;
+                    at.start = Some(Instant::now());
+                    at.stage = 1;
+                }
+                1 if el > 2.0 => {
+                    let p = self.preview_place.map_or(egui::Pos2::ZERO, |r| r.center());
+                    println!("autotest: [ドットバイドット] 絵の場所 {:?} (拡大率 {})", self.preview_place, ctx.pixels_per_point());
+                    at.play(long_drag(0.0, p, p - egui::vec2(150.0, 60.0), 0.0));
+                    at.start = Some(Instant::now());
+                    at.stage = 2;
+                }
+                2 if at.script_done(0.6) => {
+                    println!("autotest: [ドットバイドット] 左へ 150・上へ 60 ドラッグ → {:?}", self.preview_place);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 3;
+                }
+                _ => {}
+            }
             return;
         }
         if at.look {
