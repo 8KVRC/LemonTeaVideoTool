@@ -136,7 +136,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | OS に聞くマウスの位置 | △ | △ | `ui/src/os_pointer.rs`。ほかのアプリからファイルを運んでくる間、窓にポインターの動きが届かないときに使う。ない OS では egui の位置で代わりにする |
 | ペン (筆圧) | × | × | マウスと同じ描き方はできる。今使っている winit 0.30 は、Linux (X11) と macOS では筆圧を渡さない (`Touch::force` がいつも空)。winit の側が先に要る。受ける側は ARCHITECTURE.md の「ペン」。`editor/src/draw/pen.rs` は Windows の合図を消すだけで、ほかの OS では要らない |
 | フォルダを開く・ファイルの場所を開く・ごみ箱へ移す | △ | △ | `ui/src/os_shell.rs`。書いてあるが、実機では確かめていない (`xdg-open`・`gio trash` / `open`・Finder) |
-| 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く |
+| 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く。タイ文字と、アクセントの付いたギリシャ文字は、同梱のフォントにない (字幕では、タイ文字は OS のフォントを探して使う。ギリシャ文字は、まだ探さない) |
 | スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit` (GNOME では `gnome-session-inhibit` も)、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
 | ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |

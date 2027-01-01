@@ -131,7 +131,8 @@ mod tests {
         for id in [FontId::proportional(13.0), FontId::monospace(13.0)] {
             let mut wide = |s: String| fonts.layout_no_wrap(s, id.clone(), Color32::WHITE).size().x;
             let (with, without) = (wide(text.clone()), wide(words.concat()));
-            assert!((with - without).abs() < 1.0, "{id:?}: {with} と {without}");
+            // 切れ目をまたぐ字詰めがなくなる分だけは違う (Tahoma で 0.6 %。空白の幅があれば 1 割より広くなる)
+            assert!((with - without).abs() < without * 0.01, "{id:?}: {with} と {without}");
             let g = fonts.layout(text.clone(), id.clone(), Color32::WHITE, 90.0);
             assert!(g.rows.len() >= 3, "{}", g.rows.len());
             let mut rest = text.chars();
