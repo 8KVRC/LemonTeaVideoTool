@@ -24,6 +24,21 @@ pub fn is_cyrillic_or_greek(c: char) -> bool {
     matches!(c, '\u{370}'..='\u{52f}' | '\u{1f00}'..='\u{1fff}')
 }
 
+/// 句読点と閉じる括弧（行の頭に置かない）
+pub fn is_closing(c: char) -> bool {
+    "，。、！？；：,.!?;:）)」』”’》〉…—·%".contains(c)
+}
+
+/// 開く括弧（行の終わりに置かない）
+pub fn is_opening(c: char) -> bool {
+    "（(「『“‘《〈".contains(c)
+}
+
+/// 続く 2 字の間で、タイ文字の字のまとまりが切れるか: `c` が前の字に付く（母音・声調などの記号と「ๆ」「ฯ」）か、`p` が後ろの字に付く（เ แ โ ใ ไ）
+pub fn thai_joined(p: char, c: char) -> bool {
+    matches!(c, '\u{e2f}'..='\u{e3a}' | '\u{e45}'..='\u{e4e}') || matches!(p, '\u{e40}'..='\u{e44}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

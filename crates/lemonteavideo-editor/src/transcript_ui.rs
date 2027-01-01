@@ -15,7 +15,7 @@ use eframe::egui::{self, RichText};
 use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_core::command::Command;
 use lemonteavideo_core::lyrics::{self, LyricLine};
-use lemonteavideo_core::script::{is_han, is_hangul, is_kana};
+use lemonteavideo_core::script::{is_closing, is_han, is_hangul, is_kana, is_opening, thai_joined};
 use lemonteavideo_core::transcript::{self, Filter, PlacedSegment};
 use lemonteavideo_core::{ClipSource, Rational, TextStyle, TrackKind, TranscriptSegment};
 use lemonteavideo_render::text::TextRenderer;
@@ -922,7 +922,8 @@ fn place_text_clips(doc: &mut Doc, rows: Vec<TextRow>, name: &str) -> Result<usi
 }
 
 /// 字幕の文と書式を、その言葉に合わせる: 字のあるフォントを選び、`max`（画素）より長い文は折り返す（英語の 1 文は 80〜120 字になり、
-/// 1 行では画面からはみ出す）。折り返しても、いちばん下の行の高さは変えない。日本語の文は今までどおり 1 行のまま
+/// 1 行では画面からはみ出す）。折り返しても、いちばん下の行の高さは変えない。かなのある行は、今までどおり 1 行のまま
+/// （漢字だけの行は、日本語でも折り返す。中国語と見分けられないため。縦長の動画では 11 字から）
 fn fit_text(r: &mut TextRenderer, style: &TextStyle, text: String, language: &str, max: f64) -> (String, TextStyle) {
     let mut style = style.clone();
     style.font = r.covering(&text, &lemonteavideo_render::fonts::specs_for_line(&text, language));
@@ -942,6 +943,14 @@ fn fit_text(r: &mut TextRenderer, style: &TextStyle, text: String, language: &st
         if parts.iter().all(|p| p.1 + edge <= max) {
             break;
         }
+    }
+    // タイ語は語の間に空白を書かないので、まだ収まらない部分だけを、知っている語の間 → 字のまとまりの間で分ける
+    let finer: [fn(&str) -> Vec<&str>; 2] = [lemonteavideo_i18n::thai_words, thai_clusters];
+    for split in finer {
+        parts = parts
+            .into_iter()
+            .flat_map(|(t, w)| if w + edge <= max { vec![(t, w)] } else { split(t).into_iter().map(|t| (t, width(t) - edge)).collect() })
+            .collect();
     }
     let out = wrap(&parts, max - edge);
     style.y -= style.size * style.line_height * (out.lines().count().max(1) - 1) as f64 / 2.0;
@@ -983,26 +992,38 @@ fn wrap(parts: &[(&str, f64)], max: f64) -> String {
 /// 文を、折り返してよい所で分けたもの（空白は前に付ける）。先のものから試す: 中国語（漢字があって、ハングルのない行）は
 /// 句読点のあと → 字の間、ほかは語の間の空白
 fn breaks(text: &str) -> Vec<Vec<&str>> {
-    let cut = |ok: &dyn Fn(char, char) -> bool| {
-        let mut v = Vec::new();
-        let mut from = 0;
-        for ((_, p), (i, c)) in text.char_indices().zip(text.char_indices().skip(1)) {
-            if ok(p, c) {
-                v.push(&text[from..i]);
-                from = i;
-            }
-        }
-        v.push(&text[from..]);
-        v
-    };
     if !text.chars().any(is_han) || text.chars().any(is_hangul) {
-        return vec![cut(&|p, c| p.is_whitespace() && !c.is_whitespace())];
+        // 前の語に付く記号は、前に空白があっても（フランス語の「Ça va ?」、タイ語の「มาก ๆ」）、行の頭に置かない
+        return vec![cut(text, |p, c, _| p.is_whitespace() && !c.is_whitespace() && !is_closing(c) && !thai_joined(p, c))];
     }
-    // 句読点と閉じる括弧は行の頭に、開く括弧は行の終わりに置かない。英数字の途中（3.5・Beyoncé・It’s なども）では分けない
-    let ends = |c: char| c.is_whitespace() || "，。、！？；：,.!?;:）)」』”’》〉…—·%".contains(c);
+    // 英数字の途中（3.5・Beyoncé・It’s なども）では分けない
+    let ends = |c: char| c.is_whitespace() || is_closing(c);
     let letter = |c: char| c.is_alphanumeric() && (c as u32) < 0x1100;
     let inside = |p: char, c: char| letter(c) && (letter(p) || ".,'’".contains(p));
-    vec![cut(&|p, c| ends(p) && !ends(c) && !inside(p, c)), cut(&|p, c| !ends(c) && !inside(p, c) && !"（(「『“‘《〈".contains(p))]
+    vec![cut(text, |p, c, _| ends(p) && !ends(c) && !inside(p, c)), cut(text, |p, c, _| !ends(c) && !inside(p, c) && !is_opening(p))]
+}
+
+/// タイ語の文を、字のまとまりの間で分ける。読まない字（เบียร์ の ร์）の前と、英数字・記号の続く所でも分けない
+fn thai_clusters(text: &str) -> Vec<&str> {
+    let thai = |c: char| matches!(c, '\u{e01}'..='\u{e3a}' | '\u{e40}'..='\u{e4e}');
+    let letter = |c: char| thai(c) || c.is_alphanumeric();
+    cut(text, |p, c, next| (thai(p) || thai(c)) && letter(p) && letter(c) && !thai_joined(p, c) && next != Some('\u{e4c}'))
+}
+
+/// 文を、`ok`（前の字, 次の字, その次の字）の所で分ける
+fn cut(text: &str, ok: impl Fn(char, char, Option<char>) -> bool) -> Vec<&str> {
+    let (mut parts, mut from) = (Vec::new(), 0);
+    let mut chars = text.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = chars.next() {
+        if prev.is_some_and(|p| ok(p, c, chars.peek().map(|n| n.1))) {
+            parts.push(&text[from..i]);
+            from = i;
+        }
+        prev = Some(c);
+    }
+    parts.push(&text[from..]);
+    parts
 }
 
 /// 話している言葉の表示名（言葉の名前は、その言葉のまま出す）
@@ -1498,6 +1519,30 @@ mod tests {
         assert!(t.lines().count() > 2 && r.measure(&t, &st).unwrap().0 <= 972, "{t}");
     }
 
+    /// タイ語は、語の間に空白がなくても、画面に収まる（横長・縦長の動画と、大きい字）。知っている語だけの文は、語の途中で折り返さない
+    #[test]
+    fn thai_subtitles_fit() {
+        let mut r = TextRenderer::default();
+        if r.covers("あ", "").is_err() {
+            return; // フォントのない環境
+        }
+        let known = "ไฟล์ที่เลือกอ่านไม่ได้เพราะเสียหายและโฟลเดอร์ที่เลือกไว้บันทึกไม่ได้".repeat(2);
+        let spoken = "วันนี้อากาศดีมากเลยค่ะพวกเราไปเดินเล่นที่สวนสาธารณะแล้วก็กินก๋วยเตี๋ยวเรือด้วยกันอร่อยมาก ๆ เลยนะคะ".repeat(2);
+        // 行の終わりの、文の中での位置
+        let ends = |v: &[&str]| v.iter().scan(0, |n, t| { *n += t.len(); Some(*n) }).collect::<Vec<_>>();
+        let words = ends(&lemonteavideo_i18n::thai_words(&known));
+        for (size, max) in [(54.0, 1728.0), (96.0, 972.0), (200.0, 972.0)] {
+            for th in [&known, &spoken] {
+                let (t, st) = fit_text(&mut r, &TextStyle { size, ..Default::default() }, th.clone(), "th", max);
+                assert!(t.lines().count() > 1 && r.measure(&t, &st).unwrap().0 as f64 <= max, "{t}");
+                assert_eq!(t.replace(['\n', ' '], ""), th.replace(' ', ""));
+                let bad = |l: &str| l.starts_with(|c| matches!(c, '\u{e2f}'..='\u{e3a}' | '\u{e45}'..='\u{e4e}')) || l.ends_with(|c| matches!(c, '\u{e40}'..='\u{e44}'));
+                assert!(!t.lines().any(bad), "{t}");
+                assert!(*th != known || ends(&t.lines().collect::<Vec<_>>()).iter().all(|e| words.contains(e)), "{t}");
+            }
+        }
+    }
+
     /// 収まるいちばん少ない行数で、長さをそろえて折り返す
     #[test]
     fn lines_are_balanced() {
@@ -1519,6 +1564,16 @@ mod tests {
         assert_eq!(zh("他说：“你好！”然后走了")[0], ["他说：", "“你好！”", "然后走了"]);
         assert_eq!(zh("用iPhone 17拍的（真的）3.5倍")[1], ["用", "iPhone ", "17", "拍", "的", "（真", "的）", "3.5", "倍"]);
         assert_eq!(zh("听Beyoncé的It’s")[1], ["听", "Beyoncé", "的", "It’s"]);
+    }
+
+    /// タイ語の字のまとまり: 付く記号・読まない字・英数字を、前の字や語から離さない
+    #[test]
+    fn thai_clusters_stay_whole() {
+        assert_eq!(thai_clusters("เบียร์นี้เย็นจริงๆ"), ["เบี", "ยร์", "นี้", "เย็", "น", "จ", "ริ", "งๆ"]);
+        assert_eq!(thai_clusters("ใช้iPhone๑๗ได้(จริง)฿100"), ["ใช้", "iPhone๑๗", "ได้(จ", "ริ", "ง)฿100"]);
+        assert_eq!(thai_clusters("https://example.invalid/"), ["https://example.invalid/"]);
+        assert_eq!(breaks("อร่อยมาก ๆ เลย 3 จาน"), [["อร่อยมาก ๆ ", "เลย ", "3 ", "จาน"]]);
+        assert_eq!(breaks("Ça va ? Oui, à 50 %"), [["Ça ", "va ? ", "Oui, ", "à ", "50 %"]]);
     }
 
     /// 選べる言葉の名前は、画面のフォントで読める（タイ語は、OS のフォントを足している画面だけ）

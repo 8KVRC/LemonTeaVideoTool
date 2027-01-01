@@ -52,11 +52,6 @@ pub fn name(code: &str) -> String {
     c.next().into_iter().flat_map(char::to_uppercase).chain(c).collect()
 }
 
-/// 語の間に空白を書く言葉か（書かない言葉では、行を語の切れ目で折り返したり、語の途中かを見分けたりできない）
-pub fn spaces_words(code: &str) -> bool {
-    !matches!(code, "ja" | "zh" | "yue" | "th" | "lo" | "km" | "my" | "bo")
-}
-
 /// 中国語を、画面と同じ繁体字で書くように、始めに見せる文（whisper は、何も見せないと、おもに簡体字で書く）
 pub(crate) fn prompt(code: &str, screen: Lang) -> Option<&'static str> {
     (code == "zh" && screen == Lang::ZhHant).then_some("以下是普通話的句子。")
@@ -86,7 +81,6 @@ mod tests {
             assert_eq!(code(n), c, "{n:?}");
         }
         assert_eq!([name("sv"), name("??"), name("")], ["Swedish", "??", ""]);
-        assert!(spaces_words("en") && spaces_words("ko") && !spaces_words("ja") && !spaces_words("th"));
         assert!(prompt("zh", Lang::ZhHant).is_some() && prompt("zh", Lang::ZhHans).is_none() && prompt("yue", Lang::ZhHant).is_none());
     }
 }

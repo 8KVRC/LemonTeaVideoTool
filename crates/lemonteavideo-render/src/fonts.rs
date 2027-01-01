@@ -277,11 +277,12 @@ pub fn specs_for_line(text: &str, spoken: &str) -> Vec<String> {
         ko
     } else if has(is_thai) {
         th.as_str()
-    } else if has(is_cyrillic_or_greek) {
-        // 日本語・繁体字のフォントのキリル文字・ギリシャ文字は全角の幅で、間のびする
-        latin
     } else if has(is_han) {
+        // 中国語の行に混ざる「α」などは、中国語のフォントにもある
         if spoken == "ja" { "" } else { zh }
+    } else if has(is_cyrillic_or_greek) {
+        // 日本語のフォントのキリル文字・ギリシャ文字は全角の幅で、間のびする
+        latin
     } else {
         match spoken {
             "ja" => "",
@@ -290,6 +291,8 @@ pub fn specs_for_line(text: &str, spoken: &str) -> Vec<String> {
             "th" => th.as_str(),
             // 日本語・中国語・韓国語のフォントには、声調の記号の付いた字の一部がなく、行ごとに違うフォントになってしまう
             "vi" => latin,
+            // キリル文字・ギリシャ文字の行とそろえる
+            "ru" | "uk" | "be" | "bg" | "mk" | "sr" | "kk" | "tg" | "tt" | "ba" | "mn" | "el" => latin,
             _ => screen.as_str(),
         }
     };
@@ -463,6 +466,12 @@ mod tests {
             ("en", "谢谢大家", "msyhbd.ttc"),
             // 英字だけの行は、まわりの行とそろえる
             ("ko", "OK", "malgunbd.ttf"),
+            ("ru", "OK, 2027", "segoeuib.ttf"),
+            ("el", "YouTube", "segoeuib.ttf"),
+            // 中国語の行に混ざる、ギリシャ文字・キリル文字
+            ("zh", "α 和 β 的区别", "msyhbd.ttc"),
+            ("yue", "α 同 β 嘅分別", "msjhbd.ttc"),
+            ("zh", "Я 是俄语字母", "msyhbd.ttc"),
         ] {
             let specs = specs_for_line(text, lang);
             let chosen = r.covering(text, &specs);

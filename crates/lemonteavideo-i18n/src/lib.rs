@@ -149,6 +149,30 @@ pub fn flat(s: &str) -> Cow<'_, str> {
     if index() == TH && s.contains(BREAK) { Cow::Owned(s.replace(BREAK, "")) } else { Cow::Borrowed(s) }
 }
 
+/// タイ語の文を、知っている語（画面の訳に出る語の一覧）の間で分ける。つなぐと、もとの文に戻る。画面の言語によらない（文字起こしの行を分ける所と、字幕を折り返す所に使う）。
+/// 知らない語が続く所は 1 つのまま。1 字だけ残る所も、知らない語のかけらなので、前後とつなぐ（ชนะ が、一覧にある นะ の前で切れるなど）
+pub fn thai_words(s: &str) -> Vec<&str> {
+    // 短い文には切れ目が入らないので、長い文を後ろに足して渡す
+    let marked = thai::with_breaks(&format!("{s}\n{}", "ก".repeat(99)));
+    let (mut cuts, mut at) = (vec![0], 0);
+    for c in marked.chars() {
+        if at == s.len() {
+            break;
+        }
+        // もとの文にない字が、切れ目
+        if s[at..].starts_with(c) {
+            at += c.len_utf8();
+        } else {
+            cuts.push(at);
+        }
+    }
+    cuts.push(s.len());
+    let letter = |c: &char| ('\u{e01}'..='\u{e4e}').contains(c);
+    let whole = |w: &&[usize]| s[w[0]..w[1]].chars().rev().take_while(letter).count() != 1 && s[w[1]..w[2]].chars().take_while(letter).count() != 1;
+    let mut from = 0;
+    cuts.windows(3).filter(whole).map(|w| w[1]).chain([s.len()]).map(|to| &s[std::mem::replace(&mut from, to)..to]).collect()
+}
+
 /// やさしい日本語の画面に出ている文 `shown` の、言い換える前の文（同じ言い換えのものが 2 つ以上あれば、空白でつなぐ）。
 /// 検索で、ふつうの言葉でも探せるように使う。ほかの言語の画面と、言い換えていない文では空
 pub fn original(shown: &str) -> &'static str {
@@ -323,6 +347,18 @@ mod tests {
         }
         assert!(bad.is_empty(), "lang/th.json: {} 件\n{}", bad.len(), bad.into_iter().take(40).collect::<Vec<_>>().join("\n"));
         assert!(unknown.is_empty(), "折り返す所を決める語の一覧 (lang/th-words.txt) に、次の所の語を足してください: {} 件\n{}", unknown.len(), unknown.into_iter().take(40).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// 字幕などのタイ語の文: 短い文も、知っている語の間で分ける。知らない語の途中で分けない
+    #[test]
+    fn thai_sentences_are_split_into_words() {
+        assert_eq!(thai_words("ไฟล์ที่เลือก"), ["ไฟล์", "ที่", "เลือก"]);
+        assert_eq!(thai_words("ไฟล์อื่นๆ 4K อ่านไม่ได้ (เสียหาย)"), ["ไฟล์", "อื่นๆ 4K อ่าน", "ไม่", "ได้ (เสียหาย)"]);
+        assert_eq!(thai_words("ไฟล์ฃฃฃไฟล์ฃไฟล์ที่เลือก"), ["ไฟล์", "ฃฃฃ", "ไฟล์ฃไฟล์", "ที่", "เลือก"]);
+        // 切れ目と同じ字が、もとの文にあっても、なくならない
+        let s = format!("ไฟล์ที่{BREAK}เลือก");
+        assert_eq!(thai_words(&s), ["ไฟล์", &format!("ที่{BREAK}เลือก")]);
+        assert_eq!((thai_words(""), thai_words("no Thai")), (vec![""], vec!["no Thai"]));
     }
 
     /// プロジェクトやファイルの名前になる文には、折り返すための空白を入れない（ほかのソフトでは、幅のある空白に見えるため）
