@@ -89,7 +89,7 @@ typedef struct ltv_host {
        作ったスレッドの最初で enter_thread_placement(host, 返った値) を呼ぶと、そのスレッドを同じ載せ先に載せる。どちらもどのスレッドから呼んでもよい */
     uint64_t (*thread_placement)(const struct ltv_host *host, uint32_t *thread_count);
     void (*enter_thread_placement)(const struct ltv_host *host, uint64_t placement);
-    /* 1.8 から (struct_size で有無を確かめる): 今の画面の言語 ("ja"・"en"・"zh-Hans"・"zh-Hant"・"ko"。あとの版で増えることがあるので、
+    /* 1.8 から (struct_size で有無を確かめる): 今の画面の言語 ("ja"・"en"・"zh-Hans"・"zh-Hant"・"ko"・"th"。あとの版で増えることがあるので、
        知らない言語には英語で返す)。エラー・進み具合の文、出力先・曲の名前などをその言語で返すために、文を作るたびに聞く
        (動いているあいだに変わることがある)。どのスレッドから呼んでもよい。返る文字列はずっと有効 */
     const char *(*language)(const struct ltv_host *host);

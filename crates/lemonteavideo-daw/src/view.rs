@@ -203,6 +203,10 @@ pub enum Drag {
     Band { at: (f64, f32), keep: Vec<String> },
     /// くり返しの範囲
     Cycle { from: Tick },
+    /// コードを動かす・端を動かす: ほかのコードと、もとのコード・つかんだ時刻・つかんだ所
+    Chord { rest: Vec<lemonteavideo_song::ChordAt>, home: lemonteavideo_song::ChordAt, grab: f64, part: crate::strips::Part, copy: bool, moved: bool },
+    /// 場面の始まりを動かす: もとの並びと、つかんだものの番目・つかんだ時刻
+    Scene { from: Vec<lemonteavideo_song::Section>, index: usize, grab: f64, moved: bool },
     Seek,
     /// 段の高さ
     Height { id: String },
@@ -292,6 +296,8 @@ pub struct View {
     pub smooth: f32,
     /// ピアノロールのドラッグを始めたときの、クリップの長さ
     pub roll_len: Tick,
+    /// そのとき隠れていた音符（`roll::hidden`）
+    pub roll_hidden: Vec<(u32, Tick)>,
     /// 次に描く音符の長さと強さ（最後に触ったものに合わせる）
     pub last_len: Tick,
     pub last_vel: u8,
@@ -311,6 +317,10 @@ pub struct View {
     pub roll_fit: Option<String>,
     /// 試しに鳴らしている音（トラック, 高さ）
     pub touch: Option<(String, u8, Instant)>,
+    /// 音を切らずに進めた先（`Cx::nudge`）
+    pub nudged: Option<f64>,
+    /// ステップ入力で進んだ（ピアノロールが追いかけたら、false に戻す）
+    pub stepped: bool,
     /// 1 音ずつに分けるように頼んだクリップ
     pub sing_ask: Option<String>,
     pub compose: crate::compose::Compose,
@@ -337,6 +347,10 @@ pub struct View {
     /// スライサーの切り分ける窓と、映像の窓を出すか
     pub slicer: crate::slicer_ui::Look,
     pub film: bool,
+    /// 場面の一覧の窓を出すか
+    pub scenes: bool,
+    /// 次に描くとき、ここが見えるように、タイムラインを動かす
+    pub aim: Option<Tick>,
     /// MIDI の機器で弾いているもの
     pub midi: crate::midi_in::Look,
     /// 試しに鳴らしている和音
@@ -397,6 +411,7 @@ impl Default for View {
             grab: None,
             smooth: crate::setting(SMOOTH, |v| v.as_f64()).map_or(crate::curve::SMOOTH, |v| v.clamp(0.0, 100.0) as f32),
             roll_len: 0,
+            roll_hidden: vec![],
             last_len: TICKS,
             last_vel: 100,
             cursor: 0.0,
@@ -408,6 +423,8 @@ impl Default for View {
             fit: true,
             roll_fit: None,
             touch: None,
+            nudged: None,
+            stepped: false,
             sing_ask: None,
             compose: Default::default(),
             transpose: Default::default(),
@@ -424,6 +441,8 @@ impl Default for View {
             rec: Default::default(),
             slicer: Default::default(),
             film: false,
+            scenes: false,
+            aim: None,
             midi: Default::default(),
             strum: None,
         }
@@ -477,14 +496,15 @@ impl Cx {
             r.asks();
         }
         // 試しに鳴らしている音を止める
+        self.still();
         crate::voice::hush(self);
         self.player.hold(None);
         self.player.listen(None);
         self.player.play(false, Some(0));
-        self.player.set_song(doc.song());
-        let snaps = (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film);
+        self.player.open_song(doc.song());
+        let snaps = (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film, self.view.scenes);
         self.view = View::default();
-        (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film) = snaps;
+        (self.view.snap, self.view.roll_snap, self.view.follow, self.view.lane_h, self.view.film, self.view.scenes) = snaps;
         self.levels.clear();
         self.doc = doc;
         self.sent = (self.doc.editor.revision(), None);
@@ -597,6 +617,7 @@ impl Cx {
         if on && self.taping() {
             return;
         }
+        self.still();
         if on {
             let map = self.doc.map();
             self.player.play(true, Some(self.sample(&map, self.view.cursor)));
@@ -610,9 +631,27 @@ impl Cx {
         if self.taping() {
             return;
         }
-        self.view.cursor = t.max(0.0);
+        self.still();
+        (self.view.cursor, self.view.nudged) = (t.max(0.0), None);
         let map = self.doc.map();
         self.player.seek(self.sample(&map, self.view.cursor));
+    }
+
+    /// 止まっている間に、位置だけを進める（鳴らしている音は切らない。並べたコードや、ステップ入力の音符の次へ）
+    pub fn nudge(&mut self, t: f64) {
+        (self.view.cursor, self.view.nudged) = (t.max(0.0), Some(t.max(0.0)));
+        let map = self.doc.map();
+        self.player.place(self.sample(&map, self.view.cursor));
+    }
+
+    /// 試しに鳴らしている音（画面の鍵盤・スライス・和音）を全部止める
+    fn still(&mut self) {
+        if let Some((t, key, _)) = self.view.touch.take() {
+            self.quiet(&t, key);
+        }
+        if let Some(s) = self.view.strum.take() {
+            self.hush(&s);
+        }
     }
 
     /// 試しに鳴らした音を止める（離しても最後まで鳴らすスライスも。曲の音は、そのまま）

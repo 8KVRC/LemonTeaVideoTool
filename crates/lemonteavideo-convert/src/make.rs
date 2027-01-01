@@ -708,6 +708,10 @@ impl Make {
 
     /// 元の読み方を、試す順に
     pub fn decodes(&self, e: Encoder) -> Vec<Decode> {
+        // 幅か高さが奇数のもの (画面の録画など) は、GPU が偶数に切り上げて渡し、右と下の端に黒い線が 1 本足されるので、CPU で読む
+        if self.work.source.0 % 2 != 0 || self.work.source.1 % 2 != 0 {
+            return vec![Decode::Cpu];
+        }
         match e {
             Encoder::Nvenc if self.work.on_gpu() => vec![Decode::Cuda, Decode::Gpu("cuda"), Decode::Cpu],
             Encoder::Nvenc | Encoder::Cpu | Encoder::Spare => vec![Decode::Gpu("cuda"), Decode::Cpu],
@@ -2294,6 +2298,11 @@ mod tests {
         let f = m.args(&[], Decode::Cpu, None).join(" ");
         assert!(f.contains("bwdif=mode=send_field:parity=tff") && f.contains("scale=w=1920:h=1080") && f.contains("setsar=1"), "{f}");
         assert!(!m.decodes(Encoder::Nvenc).contains(&Decode::Cuda));
+        // 幅か高さが奇数なら、どのエンコーダーでも CPU で読む
+        for (size, gpu) in [((1440, 1080), true), ((1441, 1080), false), ((1440, 1081), false)] {
+            let m = Make { work: Work { source: size, ..m.work.clone() }, ..m.clone() };
+            assert!([Encoder::Nvenc, Encoder::Amf].iter().all(|e| (m.decodes(*e) != [Decode::Cpu]) == gpu), "{size:?}");
+        }
         // 直さない: 大きさも形式も合っているので、そのまま写す
         let keep = l.first_choice();
         let d = decide(&l, &keep, Fix { deinterlace: false, aspect: false, letterbox: true }, &want(Purpose::Any), AacEncoder::Ffmpeg);

@@ -226,9 +226,17 @@ impl SongRec {
         let sample = map.secs(at as f64) * rate;
         let roll = roll(&map, song.tempo.first().map_or(120.0, |t| t.bpm), rate, at, self.lead);
         let mut job = Job { track, made, at, sample, cycle: cycle.map(|(a, b)| map.secs(b as f64) - map.secs(a as f64)), breaks: 0, roll, early: false };
-        if let Err(e) = cx.player.open_timed() {
-            self.undo(cx, &job);
-            return cx.complain(tf!("録音のための出力を開けません: {e}"));
+        match cx.player.open_timed() {
+            Ok(None) => {}
+            // 既定の機器で流すので、機器の遅れも、その機器で測ったものを使う
+            Ok(Some(w)) => {
+                self.gear.output = Some(String::new());
+                cx.complain(w);
+            }
+            Err(e) => {
+                self.undo(cx, &job);
+                return cx.complain(tf!("録音のための出力を開けません: {e}"));
+            }
         }
         let Some(clock) = cx.player.clock(sample.round() as i64) else { return };
         job.breaks = cx.player.breaks();
@@ -419,7 +427,7 @@ impl SongRec {
         let on = self.recording() || playing;
         let tip = match midi {
             _ if on => tr!("録音を止める (R)").to_string(),
-            Some(t) => tf!("録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方"),
+            Some(t) => tf!("録音 (R): MIDI キーボードで弾いたものを、「{t}」の音符にします。くり返しがオンなら、その範囲で何度でも重ねられます。右クリックで、始める前の数え方と、マイクでの録音"),
             None => tr!("録音 (R): 再生位置から、曲を流しながら録ります。くり返しがオンなら、その範囲をくり返しながら録ります。右クリックで設定").to_string(),
         };
         let r = ui.add_enabled_ui(!matches!(self.state, State::Stopping(..)), |ui| icons::button(ui, if on { Icon::Stop } else { Icon::Record }, false, &tip)).inner;
@@ -494,7 +502,7 @@ impl SongRec {
                 ui.horizontal_wrapped(|ui| {
                     if !saved
                         && ui.button(tr!("変更...")).clicked()
-                        && let Some(d) = rfd::FileDialog::new().set_title(tr!("保存先のフォルダを選ぶ")).pick_folder()
+                        && let Some(d) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("保存先のフォルダを選ぶ"))).pick_folder()
                     {
                         set.dir = d;
                     }
@@ -537,7 +545,7 @@ impl SongRec {
             self.gear.keep(set);
         }
         if changed.again {
-            self.gear.refresh(ctx);
+            self.gear.reload(ctx);
         } else if changed.device {
             self.gear.look(ctx);
         }

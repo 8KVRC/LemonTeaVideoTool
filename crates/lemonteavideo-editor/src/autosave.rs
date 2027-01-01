@@ -352,10 +352,10 @@ impl AutoSaver {
         self.file = Some(file.clone());
         self.written_rev = Some(doc.editor.revision);
         self.last_write = Some(Instant::now());
-        let (project, view) = (doc.shared(), doc.view_state());
+        let (project, view, turn) = (doc.shared(), doc.view_state(), turn());
         let source = doc.path.as_ref().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
         // 書くのは別のスレッドで（大きなプロジェクト・遅いドライブで画面を止めない）
-        self.job = Some(std::thread::spawn(move || write(&Project { view: Some(view), ..(*project).clone() }, source.as_deref(), &file).map_err(|e| tf!("自動保存できません: {} ({e})", file.display()))));
+        self.job = Some(std::thread::spawn(move || write(&Project { view: Some(view), ..(*project).clone() }, source.as_deref(), &file, turn).map_err(|e| tf!("自動保存できません: {} ({e})", file.display()))));
     }
 }
 
@@ -392,7 +392,28 @@ impl AutoSaver {
     }
 }
 
-pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path) -> std::io::Result<()> {
+/// 書く中身を決めた順番（中身を取り出したときに取る）
+pub(crate) fn turn() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// ファイルごとの、書いた中身の順番
+static WROTE: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// 自動保存に書く。書くのは 1 つずつ（裏の自動保存と、終わるときのものが重なると、同じ一時ファイルに混ざって書いて、両方とも読めなくなる）。
+/// もっと新しい中身を書いたあとなら、書かない
+pub(crate) fn write(project: &Project, source: Option<&Path>, file: &Path, turn: u64) -> std::io::Result<()> {
+    let mut wrote = WROTE.lock().unwrap_or_else(|e| e.into_inner());
+    if wrote.get(file).is_some_and(|t| *t > turn) {
+        return Ok(());
+    }
+    put(project, source, file)?;
+    wrote.insert(file.to_path_buf(), turn);
+    Ok(())
+}
+
+fn put(project: &Project, source: Option<&Path>, file: &Path) -> std::io::Result<()> {
     let mut p = project.clone();
     p.extra.insert(
         KEY.into(),
@@ -421,7 +442,7 @@ mod tests {
         let src = dir.join("proj.ltvproj");
         let file = dir.join(DIR_NAME).join("proj.ltvproj");
         let p = Project::new("テスト", Default::default());
-        write(&p, Some(&src), &file).unwrap();
+        write(&p, Some(&src), &file, turn()).unwrap();
         // 自分 (動いているプロセス) が書いたものは候補にしない
         assert!(list(&[dir.join(DIR_NAME)]).is_empty());
         // 終わったプロセスが書いたものとして
@@ -495,6 +516,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 裏の自動保存が、終わるときのものより遅れて書きに来ても、新しい方が残る。そのあとの編集は、また書ける
+    #[test]
+    fn the_newest_edit_stays() {
+        let file = std::env::temp_dir().join(format!("ltv-autosave-turn-{}", std::process::id())).join("a.ltvproj");
+        let named = |n: &str| Project::new(n, Default::default());
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let (old, new) = (turn(), turn());
+        write(&named("新しい"), None, &file, new).unwrap();
+        write(&named("古い"), None, &file, old).unwrap();
+        assert!(read().contains("新しい") && !read().contains("古い"));
+        write(&named("続き"), None, &file, turn()).unwrap();
+        assert!(read().contains("続き"));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
     /// 編集すると Auto Save に書き、保存すると消える。名前を付けて保存したら前のものも消える
     #[test]
     fn saver_follows_doc() {
@@ -535,7 +571,7 @@ mod tests {
         // 前に落ちた動画編集が残した、同じプロジェクトの古い自動保存: 保存すると消える。ほかのプロジェクトのものは残る
         let stale = |name: &str, source: &Path| {
             let f = dir.join(DIR_NAME).join(name);
-            write(&doc.editor.project, Some(source), &f).unwrap();
+            write(&doc.editor.project, Some(source), &f, turn()).unwrap();
             let s = std::fs::read_to_string(&f).unwrap().replace(&format!("\"pid\": {}", std::process::id()), "\"pid\": 0");
             std::fs::write(&f, s).unwrap();
             std::fs::File::options().write(true).open(&f).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();

@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
-# 画面の言語 (日本語・英語・簡体字中国語・繁体字中国語・韓国語)
+# 画面の言語 (日本語・英語・簡体字中国語・繁体字中国語・韓国語・タイ語)
 
 [dependencies]
 lemonteavideo-i18n-macros = { path = "../lemonteavideo-i18n-macros" }

@@ -16,6 +16,9 @@
 #   8. (2026-12-30 に追加) 合成の試験のプログラム (gpu_check.exe。トランジション・文字の動き・エフェクト・VR などの全種を GPU と CPU で比べる)、
 #      新しい機能の版の書き出しと再生、VP9 と AV1 のデコード、書き出しの種類 (legacy・web・ProRes・FFV1・アルファマット・HTML)、変換、
 #      音声編集と録音の画面・100 トラックの曲の重さ。コアが 1 種類だけの CPU では「CPU の使い分け」を飛ばす
+#   9. (2027-01-01 に追加) 読んだ絵が伸びたりずれたりしないか (place_check.exe。読み方ごとに、CPU で読んだ絵と比べる)、
+#      Vulkan での、GPU とメモリの間の写し方の比べ (読むときと、ProRes を作るとき)。できた動画の大きさ (MB) も書く
+#   10. (2027-01-01 に追加) 操作してから画面に出るまでの遅れ (latency_check.exe。前の順と新しい順)
 #
 # 結果は RESULT.txt（と画像の RESULT_images.zip）にまとめる。
 # この PC の設定は変えない: ソフトの設定・キャッシュは展開したフォルダの work の中に作る（APPDATA / LOCALAPPDATA / TEMP をこのスクリプトの中だけ差し替える）。
@@ -36,7 +39,9 @@ $media = Join-Path $root 'testmedia'
 $work = Join-Path $root 'work'
 $shots = Join-Path $work 'images'
 # 足りないファイル (展開が途中で終わった・中身だけを写した) があれば、始める前に知らせる。exe は DLL がないと何も言わずに終わる
-$missing = @('bin\lemonteavideo.exe', 'bin\gpu_check.exe', 'bin\avcodec-*.dll', 'bin\cublasLt64_*.dll', 'bin\msvcp140.dll', 'testmedia\cam1.mov', 'testmedia\Proxies\cam1_Proxy.mov', 'testmedia\compose_new.ltvproj') | Where-Object { -not (Test-Path (Join-Path $root $_)) }
+$need = @('bin\lemonteavideo.exe', 'bin\gpu_check.exe', 'bin\avcodec-*.dll', 'bin\cublasLt64_*.dll', 'bin\msvcp140.dll', 'testmedia\cam1.mov', 'testmedia\Proxies\cam1_Proxy.mov', 'testmedia\compose_new.ltvproj')
+if (-not $Shaders) { $need += 'bin\place_check.exe' }
+$missing = $need | Where-Object { -not (Test-Path (Join-Path $root $_)) }
 if ($missing) {
     Write-Host ''
     Write-Host '足りないファイルがあるので、確かめを始められません:' -ForegroundColor Yellow
@@ -54,7 +59,7 @@ $env:PATH = "$bin;$env:PATH"
 $env:LTV_TEST_ROOT = $root  # gpu_check.exe が testmedia を探す所
 # インターネットから落とした ZIP を展開すると exe に「ブロック」の印が付くことがあるので外す（このフォルダの中だけ）
 Get-ChildItem -Recurse -File $root -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
-foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_VULKAN_IMPORT', 'LEMONTEAVIDEO_D3D12_READ', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT', 'LTV_TEST_FILM')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+foreach ($k in @('LEMONTEAVIDEO_DECODE_PATH', 'LEMONTEAVIDEO_PACE', 'LEMONTEAVIDEO_VULKAN_IMPORT', 'LEMONTEAVIDEO_D3D12_READ', 'LEMONTEAVIDEO_DECODE_DEVICE', 'LEMONTEAVIDEO_HW_FAIL_AT', 'LEMONTEAVIDEO_GPU_FAIL_AT', 'LEMONTEAVIDEO_GPU_LOSE_AT', 'LEMONTEAVIDEO_HW_BLANK_AT', 'LEMONTEAVIDEO_FFMPEG', 'LEMONTEAVIDEO_MAX_TEXTURE', 'LEMONTEAVIDEO_WINDOW_SIZE', 'LEMONTEAVIDEO_CPU_POLICY', 'LEMONTEAVIDEO_PROXY_ENCODER', 'LEMONTEAVIDEO_PROXY_JOBS', 'WGPU_BACKEND', 'LEMONTEAVIDEO_TILE_GPUS', 'LEMONTEAVIDEO_EXPORT_GPUS', 'LEMONTEAVIDEO_TILE_ENCODE', 'LEMONTEAVIDEO_GPU_SHARE', 'LEMONTEAVIDEO_COMPOSE_GPU', 'LEMONTEAVIDEO_SCREEN_GPU', 'LTV_LANG', 'LTV_THEME', 'LTV_TEST_PLUGINS', 'LTV_TEST_OUTPUT', 'LTV_TEST_FILM')) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
 if ($Gpu) { $env:LEMONTEAVIDEO_COMPOSE_GPU = $Gpu; $env:LEMONTEAVIDEO_SCREEN_GPU = $Gpu }
 
 # Windows の表示の倍率 (100% = 96 dpi)。動画編集の画面のプレビューの大きさが変わるので、結果に書き、100% 相当でも見比べる
@@ -114,7 +119,7 @@ function Run([string]$exe, [string[]]$argv, [hashtable]$envs = @{}, [int]$timeou
             $p = Start-Process -FilePath $exe -NoNewWindow -PassThru -RedirectStandardOutput $so -RedirectStandardError $se
         }
         $null = $p.Handle
-        if (-not $p.WaitForExit($timeoutSec * 1000)) { $timedOut = $true; try { $p.Kill() } catch {} }
+        if (-not $p.WaitForExit($timeoutSec * 1000)) { $timedOut = $true; try { $p.Kill() } catch { $Error.RemoveAt(0) } }
         $p.WaitForExit()
         $code = $p.ExitCode
     } catch {
@@ -207,6 +212,8 @@ $projNew = Join-Path $media 'compose_new.ltvproj'
 $projVr = Join-Path $media 'compose_vr.ltvproj'
 $song = Join-Path $media 'song_100.ltvsong'
 $seek = Join-Path $bin 'seek_check.exe'
+$place = Join-Path $bin 'place_check.exe'
+$latency = Join-Path $bin 'latency_check.exe'
 $ffprobe = Join-Path $bin 'ffprobe.exe'
 if ($Shaders) { . (Join-Path $PSScriptRoot 'shader_check.ps1'); return }
 # DirectX 12 で読んで縮めた絵は、どの会社の GPU でも 1 ビットも違わない (縮小は自前のシェーダー)。開発用の PC で読んだ絵の要約 (d3d12.txt) と比べる
@@ -245,12 +252,14 @@ function KeepBadFrame([string]$a, [string]$b, [string]$tag, [string]$cmp) {
         $null = Run $ffmpeg @('-hide_banner', '-v', 'error', '-y', '-i', $p.F, '-vf', "select=eq(n\,$worst)", '-frames:v', '1', (Join-Path $shots ("match_{0}_{1:D3}_{2}.png" -f $tag, $worst, $p.T)))
     }
 }
-# 動画の形式 (コーデック・画素の形式・プロファイル) とフレーム数
+# 動画の形式 (コーデック・画素の形式・プロファイル)・フレーム数・ファイルの大きさ (画質の設定が、別のエンコーダーに替わっても引き継がれたかの目安)
 function VideoInfo([string]$f) {
     if (-not (Test-Path $f)) { return '動画ができませんでした' }
     $p = Run $ffprobe @('-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=codec_name,profile,pix_fmt,width,height,nb_read_packets:stream_tags=encoder', '-of', 'compact=p=0:nk=0', $f)
-    return ($p.Out.Trim() -replace '\|', ' ' -replace 'tag:encoder=Lavc[\d.]+ ', '使ったエンコーダー ')
+    return (($p.Out.Trim() -replace '\|', ' ' -replace 'tag:encoder=Lavc[\d.]+ ', '使ったエンコーダー ') + (' {0:N2} MB' -f ((Get-Item -LiteralPath $f).Length / 1MB)))
 }
+
+$cards = try { @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join ' / ' } catch { '' }
 
 Log 'LemonTea Video Tool GPU の確かめの結果'
 Log ("開始 {0:yyyy-MM-dd HH:mm:ss}  フォルダ {1}" -f $started, $root)
@@ -314,11 +323,14 @@ $clips = @(
     @{ Name = '4K AV1 (第 11 世代までの Intel・RX 5000 までの Radeon は CPU で読むはず)'; File = 'av1_4k.mp4'; W = 960; H = 540 },
     @{ Name = '1080 HEVC 4:4:4 (D3D12VA・Vulkan では CPU で読むはず)'; File = 'i444.mov'; W = 960; H = 540 }
 )
+# この PC では、その経路で 1 枚も読めないもの (下の 4 本同時のときに、失敗と数えない)
+$never = @{}
 foreach ($c in $clips) {
     foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $r = Run $decode @((Join-Path $media $c.File), "$($c.W)", "$($c.H)", 'yuv', '300') @{ LEMONTEAVIDEO_DECODE_PATH = $path }
         $name = "{0} → {1}x{2} / 設定 {3}" -f $c.Name, $c.W, $c.H, $path
         LogRun $name $r '経路|fps|飛び|失敗|panicked|error'
+        if ($r.Out -match '最後の経路 CPU / GPU で処理 0 枚') { $never["$($c.File) $path"] = $true }
         if ($path -eq 'd3d12va' -and $right[$c.File] -and $r.Out -match '最後の経路 DirectX 12') {
             if ($r.Out -match "要約 $($right[$c.File])") { Log '   絵: 開発用の PC と 1 ビットも違わない' } else { Mark $name '絵が、開発用の PC で読んだものと違います' }
         }
@@ -347,12 +359,51 @@ foreach ($path in @('cuda', 'd3d12va', 'vulkan', 'cpu')) {
         $e = [IO.File]::ReadAllText((Join-Path $work "par$i.err.txt"), [Text.Encoding]::UTF8)
         $name = "8K を 4 本同時に / 設定 $path / $i 本目"
         if ($ps[$i - 1].ExitCode -ne 0 -or -not $k.Success) { Mark $name "読めませんでした (終了コード $($ps[$i - 1].ExitCode))" }
-        elseif ("$t$e" -match 'でのデコードに失敗したので、CPU で開き直します') { Mark $name 'GPU のデコーダーが途中で失敗して、CPU で開き直しました' }
+        elseif ("$t$e" -match 'でのデコードに失敗したので、CPU で開き直します' -and -not $never["cam1.mov $path"]) { Mark $name 'GPU のデコーダーが途中で失敗して、CPU で開き直しました' }
     }
     Log ("-- 8K を 4 本同時に 960x540 / 設定 {0}: {1:N1} 秒 / 1 本ずつ {2}" -f $path, $sw.Elapsed.TotalSeconds, ($fps -join '、'))
 }
-# Vulkan で、GPU からメモリへ写すやり方を変えて比べる (FFmpeg の PR 24816: Radeon では、FFmpeg のはじめのやり方が遅いという報告。大きな絵では逆だという測定もある)。
-# 交互に 2 回ずつ。Vulkan で読めない PC では、CPU で読んだ速さになる (「最後の経路」に出る)
+
+# ---------------------------------------------------------------------------
+Section '読んだ絵が、伸びたりずれたりしないか (読み方ごとに、CPU で読んだ絵と比べる。H.264・H.265・VP9・AV1)'
+# 開発で使っている試験のプログラム。右下へなだらかに明るくなる絵を、いろいろな大きさで読む: 場所が少しでもずれると、明るさが違ってくる。
+# NVIDIA の GPU では、Vulkan で読むと、大きさによって絵が 0.7 % ほど伸びて端が切れていた (1.1.1 で直した)。GPU の会社で絵の置き方が違うので、ほかの GPU でも見る
+# 1 つずつ読む (Intel の UHD 630 は、DirectX 12 で同時に読むと、GPU ごと使えなくなったことがある)。形式ごとに別のプログラムとして動かす: ドライバーの中で落ちても、残りは分かる
+# 幅か高さが奇数のもの (画面の録画など) は、GPU を使わずに CPU で読む (「は読めない」と出て正しい。落ちないことを見る)
+$out = ''
+$tests = [ordered]@{ 'H.264' = 'h264_keeps'; 'H.265' = 'h265_keeps'; 'VP9' = 'vp9_keeps'; 'AV1' = 'av1_keeps'; '幅か高さが奇数 (VP9・AV1)' = 'odd_sizes' }
+foreach ($f in $tests.Keys) {
+    $r = Run $place @($tests[$f], '--test-threads', '1', '--nocapture') @{ LEMONTEAVIDEO_FFMPEG = $ffmpeg } 120
+    LogRun $f $r '^test .*FAILED|panicked|試験を飛ばす|でのデコードに失敗した'
+    # 要るものが見つからないと、試験は何もせずに「ok」で終わる
+    if ("$($r.Out)$($r.Err)" -match '試験を飛ばす' -or $r.Out -notmatch 'test result: (?:ok\. 1|FAILED\. 0) passed') { Mark "絵の場所の試験 ($f)" '最後まで試していません' }
+    $out += "$($r.Out)`n"
+}
+$x = [regex]::Matches($out, '(\S+) (\d+x\d+) → (\d+x\d+) (CUDA|DirectX 12|Vulkan): (?:最大 (\d+) 平均 ([\d.]+)|GPU で読めない)')
+foreach ($k in 'CUDA', 'DirectX 12', 'Vulkan') {
+    $tried = @($x | Where-Object { $_.Groups[4].Value -eq $k })
+    $m = @($tried | Where-Object { $_.Groups[5].Success })
+    if ($m.Count -eq 0) { Log "   ${k}: この PC では、どれも読めない"; continue }
+    # 形式ごとに、読めた数。その形式を GPU が読めないのはふつう。大きさによって読めないのは、おかしい
+    $of = @(foreach ($g in ($tried | Group-Object { $_.Groups[1].Value } | Sort-Object Name)) {
+        $n = @($g.Group | Where-Object { $_.Groups[5].Success }).Count
+        if ($n -gt 0 -and $n -lt $g.Count) {
+            $first = @($g.Group | Where-Object { -not $_.Groups[5].Success })[0]
+            Mark "絵の場所の試験 ($k)" "$($g.Name) を、途中から GPU で読めなくなりました (はじめは $($first.Groups[2].Value) → $($first.Groups[3].Value)。$($g.Count) 通りのうち $n 通りだけ読めた)"
+        }
+        if ($n -eq 0) { "$($g.Name) は読めない" } else { "$($g.Name) $n 通り" }
+    }) -join '、'
+    $same = ($m | Where-Object { $_.Groups[2].Value -eq $_.Groups[3].Value } | ForEach-Object { [int]$_.Groups[5].Value } | Measure-Object -Maximum).Maximum
+    $worst = ($m | ForEach-Object { [int]$_.Groups[5].Value } | Measure-Object -Maximum).Maximum
+    $mean = ($m | ForEach-Object { [double]::Parse($_.Groups[6].Value, [Globalization.CultureInfo]::InvariantCulture) } | Measure-Object -Maximum).Maximum
+    Log ("   {0} ({1}): {2}。0〜255 の差は、同じ大きさで 最大 {3} (0 のはず)、縮めたものも入れて 最大 {4}・平均の最大 {5:N3} (4 と 0.6 まで)" -f $k, [regex]::Match($out, "$k の GPU: (.+)").Groups[1].Value.Trim(), $of, $same, $worst, $mean)
+}
+
+# ---------------------------------------------------------------------------
+Section 'Vulkan での、GPU からメモリへの写し方を比べる (読むとき)'
+# FFmpeg の PR 24816: Windows の Radeon では、host import (メモリを GPU から直に見えるようにする。NVIDIA 以外の GPU では、FFmpeg のはじめのやり方) が遅いという
+# 報告。大きな絵では逆だという測定もある。送る方は、書き出しの種類のあとで。交互に 2 回ずつ。Vulkan で読めない PC では、CPU で読んだ速さになる (括弧の中に出る)
+$vkGpu = ''  # Vulkan で使う GPU (ffmpeg も同じ 0 番の GPU を使う)
 foreach ($size in @(@(960, 540), @(3840, 2160), @(7680, 4320))) {
     $got = @{ '1' = @(); '0' = @() }
     foreach ($way in @('1', '0', '1', '0')) {
@@ -360,8 +411,9 @@ foreach ($size in @(@(960, 540), @(3840, 2160), @(7680, 4320))) {
         $m = [regex]::Match($r.Out, '([\d.]+) fps')
         $k = [regex]::Match($r.Out, '最後の経路 (.+?) / GPU')
         $got[$way] += ("{0} fps ({1})" -f $m.Groups[1].Value, $k.Groups[1].Value)
+        if ($k.Groups[1].Value -match '^Vulkan \((.+)\)$') { $vkGpu = $matches[1] }
     }
-    Log ("-- Vulkan の写し方 / 8K → {0}x{1}: はじめのやり方 (host import) {2} / 写しを挟む {3}" -f $size[0], $size[1], ($got['1'] -join '、'), ($got['0'] -join '、'))
+    Log ("-- 8K → {0}x{1}: host import {2} / 写しを挟む {3}" -f $size[0], $size[1], ($got['1'] -join '、'), ($got['0'] -join '、'))
 }
 
 # ---------------------------------------------------------------------------
@@ -373,6 +425,7 @@ $pair = @('cam1.mov', 'cam3.mov')
 $seen = @{ new = @{}; old = @{} }
 $runs = @{ new = 0; old = 0 }
 $noOld = $false
+$fails = 0
 $sw = [Diagnostics.Stopwatch]::StartNew()
 for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     $way = if ($i % 4 -eq 0 -and -not $noOld) { 'old' } else { 'new' }
@@ -383,12 +436,16 @@ for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) {
         if ($way -eq 'old') { $noOld = $true; Log '   前の読み方では読めないので、今の読み方だけで続けます'; continue }
         LogRun "DirectX 12 で 2 本同時に ($i 回目)" $r '経路|frames|失敗|panicked|error'
-        if ($runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$i 回目で、DirectX 12 で読めなくなりました" } else { Log '   この GPU では、DirectX 12 で読めないので飛ばします' }
+        # たまに失敗するだけのこともあるので (アプリは CPU に切り替えて続ける)、3 回までは続ける
+        $fails++
+        if ($fails -lt 3) { continue }
+        if ($runs.new -eq 0) { Log '   この GPU では、DirectX 12 で読めないので飛ばします' }
         break
     }
     $runs[$way]++
     foreach ($m in $found) { $k = "$($m.Groups[3].Value) $($m.Groups[2].Value)"; $seen[$way][$k] = 1 + $seen[$way][$k] }
 }
+if ($fails -gt 0 -and $runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$($runs.new + $fails) 回のうち $fails 回、DirectX 12 で読めずに CPU に切り替わりました" }
 foreach ($way in @('new', 'old')) {
     $name = if ($way -eq 'new') { '今の読み方' } else { '前の読み方 (1.0.0。比べる用)' }
     $bad = 0
@@ -750,10 +807,13 @@ foreach ($c in $fCases) {
     $size = if ($c.Size) { $c.Size } else { 'fhd' }
     $want = @{ 'fhd' = '1920x1080'; '480' = '720x400'; '240' = '352x198' }[$size]
     $more = if ($c.Fps) { @('--fps', $c.Fps) } else { @() }
-    LogRun $c.Name (Run $cli (@('export', $proj, '-o', $o, '--from', '4', '--duration', '2', '--proxy', '--size', $size) + $more + $c.Args)) '使えないので|にしてしまうので|書き出しました|失敗|Error|error|panicked'
+    LogRun $c.Name (Run $cli (@('export', $proj, '-o', $o, '--from', '4', '--duration', '2', '--proxy', '--size', $size) + $more + $c.Args) @{ LEMONTEAVIDEO_PROFILE = '1' }) '使えないので|にしてしまうので|作ってみて|書き出しました|失敗|Error|error|panicked'
     $info = VideoInfo $o
     Log ("   形式: {0}" -f $info)
     CheckVideo $c.Name $info $want $(if ($c.Fps) { 60 } else { 120 })
+    if ($c.Name -eq 'master ProRes 422 HQ') { $onGpu = $info -match 'prores_ks_vulkan' }
+    # Intel の新しいドライバーでは、ProRes のシェーダーの準備が終わらないので、CPU で作る (それで正しい)
+    if ($info -match 'prores_ks(?!_vulkan)' -and $vkGpu -match 'AMD|Radeon|NVIDIA') { Mark $c.Name "GPU ($vkGpu) で作れるはずの ProRes が、CPU になりました" }
     if ($c.Alpha) {
         $info = VideoInfo $a
         Log ("   アルファマット: {0}" -f $info)
@@ -761,6 +821,14 @@ foreach ($c in $fCases) {
     }
     Remove-Item $o, $a -ErrorAction SilentlyContinue
 }
+# 8K の ProRes (VR のタイムライン、0.2 秒)。試すときのメモリの上限 (4 GB + 1 画素に 200 バイト。RTX 5090 の測定から決めた) が、大きな絵でも、この GPU で足りるか
+$o = Join-Path $work 'out\prores8k.mov'
+LogRun 'master ProRes 4444 を 8K で' (Run $cli @('export', $projVr, '-o', $o, '--from', '1.5', '--duration', '0.2', '--preset', 'master', '--format', 'prores-4444') @{ LEMONTEAVIDEO_PROFILE = '1' }) '作ってみて|書き出しました|失敗|Error|error|panicked'
+$info = VideoInfo $o
+Log ("   形式: {0}" -f $info)
+CheckVideo 'master ProRes 4444 を 8K で' $info '7680x3840' 6
+if ($onGpu -and $info -match 'prores_ks(?!_vulkan)') { Mark 'master ProRes 4444 を 8K で' '1920x1080 では GPU で作れたのに、CPU になりました' }
+Remove-Item $o -ErrorAction SilentlyContinue
 # HTML への書き出し: 映像は WebM (AV1 か VP9。GPU で作れなければ CPU)、文字とアニメーションはベクターのまま
 foreach ($h in @(@{ Name = 'HTML (動画は AV1、全体)'; Set = '{"video_cap":1920}' }, @{ Name = 'HTML (動画は VP9、全体)'; Set = '{"video_cap":1920,"video":"vp9"}' })) {
     $dir = Join-Path $work 'out\html'
@@ -772,6 +840,34 @@ foreach ($h in @(@{ Name = 'HTML (動画は AV1、全体)'; Set = '{"video_cap":
         CheckVideo $h.Name $info '1920x1080'
     }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------------------
+Section 'Vulkan での、メモリから GPU への写し方を比べる (ProRes を GPU で作るとき)'
+# FFmpeg の PR 24816 の、送る方 (Radeon で 1920x1080 を送る測定では、108 → 525 fps)。アプリが ffmpeg に渡すのと同じ引数で、生の絵 8 枚をくり返して渡す。
+# 交互に 2 回ずつ。シェーダーの準備の時間も入る。「読むだけ」は、生の絵をファイルから読むだけの速さ (これより速くはならない)
+if (-not $onGpu) {
+    Log '-- ProRes を GPU で作れないので飛ばします'
+} else {
+    $raw = Join-Path $work 'out\raw.yuv'
+    foreach ($s in @(@{ W = 1920; H = 1080; N = 480 }, @{ W = 3840; H = 2160; N = 192 })) {
+        $null = Run $ffmpeg @('-hide_banner', '-v', 'error', '-y', '-i', (Join-Path $media 'cam1.mov'), '-frames:v', '8', '-vf', "scale=$($s.W):$($s.H),format=yuv422p10le", '-f', 'rawvideo', $raw)
+        $in = @('-stream_loop', "$($s.N / 8 - 1)", '-f', 'rawvideo', '-pix_fmt', 'yuv422p10le', '-s', "$($s.W)x$($s.H)", '-r', '60', '-i', $raw)
+        $got = @{ read = @(); '0' = @(); '1' = @() }
+        foreach ($way in @('read', '0', '1', '0', '1')) {
+            $argv = if ($way -eq 'read') { $in } else { @('-init_hw_device', "vulkan=vk:,avoid_host_import=$way", '-filter_hw_device', 'vk') + $in + @('-vf', 'hwupload', '-c:v', 'prores_ks_vulkan', '-profile:v', '3') }
+            $r = Run $ffmpeg (@('-hide_banner', '-benchmark', '-nostats') + $argv + @('-f', 'null', '-')) @{} 120
+            $t = [regex]::Match($r.Err, 'rtime=([\d.]+)s')
+            if ($r.Code -eq 0 -and $t.Success) { $got[$way] += '{0:N0} fps' -f ($s.N / [double]::Parse($t.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)) }
+            else {
+                $got[$way] += '失敗'
+                Mark "ProRes $($s.W)x$($s.H) ($(@{ read = '読むだけ'; '0' = 'host import'; '1' = '写しを挟む' }[$way]))" $(if ($r.TimedOut) { '時間切れ' } else { "終了コード $($r.Code)" })
+                foreach ($l in (CleanLines $r.Err | Select-Object -Last 3)) { Log "   $l" }
+            }
+        }
+        Log ("-- ProRes 422 HQ {0}x{1} を {2} 枚: host import {3} / 写しを挟む {4} / 読むだけ {5}" -f $s.W, $s.H, $s.N, ($got['0'] -join '、'), ($got['1'] -join '、'), ($got['read'] -join '、'))
+    }
+    Remove-Item $raw -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------------------
@@ -811,7 +907,6 @@ foreach ($v in @('amf', 'qsv', 'nvenc')) {
 $eCases += @{ Enc = 'vp9_qsv'; Depth = '8' }
 # その PC の GPU の会社のエンコーダーが替わったら、気になる所に (AV1・VP9 は、作れない世代の GPU があるので除く)
 $maker = @{ amf = 'AMD|Radeon'; qsv = 'Intel'; nvenc = 'NVIDIA' }
-$cards = try { @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join ' / ' } catch { '' }
 foreach ($c in $eCases) {
     $o = Join-Path $work ("out\enc_{0}_{1}.mp4" -f $c.Enc, $c.Depth)
     Remove-Item $o -ErrorAction SilentlyContinue
@@ -913,9 +1008,11 @@ Log ("   形式: {0}" -f $info)
 CheckVideo '画面からの書き出し' $info '3840x2160' 120
 
 # ---------------------------------------------------------------------------
-Section '動画編集の画面: 再生の速さ (プロキシ、3 秒)'
+Section '動画編集の画面: 再生の速さ (3 秒)'
 LogRun 'GPU で合成' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_gpu.png'), '--at', '4.0', '--play', '3', '--no-live-switch') @{} 180) '再生中のプレビュー|再生中のマルチカメラ|経過|panicked'
 LogRun 'CPU で合成' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_cpu.png'), '--at', '4.0', '--play', '3', '--no-live-switch', '--cpu-compose') @{} 180) '再生中のプレビュー|再生中のマルチカメラ|経過|panicked'
+# プロキシを使わずに、8K の元素材を読みながら (つなぎ目のない所。読み方は「自動」)。はじめに 8K を開き直す時間も入る
+LogRun '元素材 (プロキシ OFF、8K) を GPU で合成' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_original.png'), '--at', '6.0', '--play', '3', '--no-live-switch', '--proxy-off') @{} 180) '再生中のプレビュー|経過|panicked'
 # 新しい機能の再生 (GPU で合成): 飾りのあるトランジション (10〜13 秒)、形で切り替えるもの (24〜27 秒)、VR の切り出し (37〜40 秒)、VR のタイムライン
 foreach ($p in @(@{ Name = '飾りのあるトランジション'; Proj = $projNew; At = '10'; Tag = 'decor' }, @{ Name = '形で切り替えるトランジション'; Proj = $projNew; At = '24'; Tag = 'shape' }, @{ Name = 'VR から普通の画面への切り出し'; Proj = $projNew; At = '36.5'; Tag = 'cutout' }, @{ Name = 'VR のタイムライン'; Proj = $projVr; At = '0.5'; Tag = 'vr' })) {
     LogRun ("{0} (GPU で合成)" -f $p.Name) (Run $editor @($p.Proj, '--autotest', (Join-Path $shots "play_$($p.Tag).png"), '--at', $p.At, '--play', '3', '--no-live-switch') @{} 180) '再生中のプレビュー|経過|panicked|GPU のエラー|サーフェス'
@@ -924,6 +1021,15 @@ foreach ($p in @(@{ Name = '飾りのあるトランジション'; Proj = $projN
 LogRun '再生中のシークの反応' (Run $editor @($proj, '--autotest', (Join-Path $shots 'play_seek.png'), '--autotest-play-seek', '--at', '1', '--autotest-seek-to', '11') @{} 180) 'autotest|シーク|押して|ms|panicked|サーフェス|GPU のエラー'
 
 # ---------------------------------------------------------------------------
+Section '操作してから画面に出るまでの遅れ (画面の右下に小さな窓が出て、自動で閉じます。20 秒ほど)'
+Log '前の順は 1.1.0 までの描き方、新しい順は今の描き方 (小さいほど速い。モニターそのものの遅れは入らない)。マウスは動かさず、窓の中の 1 行だけを読む'
+$r = Run $latency @() @{} 120
+LogRun '画面の遅れ' $r
+if ($r.Out -match '新しい順: 真ん中 ([\d.]+) ms') {
+    $new = [double]$Matches[1]
+    if ($r.Out -match '前の順: 真ん中 ([\d.]+) ms' -and $new -gt [double]$Matches[1] + 2) { Mark '画面の遅れ' '新しい順のほうが遅い' }
+} elseif ($r.Out -notmatch 'この画面では測れません') { Mark '画面の遅れ' '測れませんでした' }
+
 Section '音声の出力 (WASAPI の排他モード → 共有モード、無音で 2 秒ずつ。音は出ません)'
 # 既定の出力デバイスを排他モードで開けるか (Windows の設定で排他モードを許可していなければ共有モードに戻るのが正しい)。この PC の設定は変えない
 LogRun '既定のデバイス' (Run $editor @($proj, '--autotest', (Join-Path $shots 'audio_output.png'), '--autotest-audio-output') @{} 180) 'autotest|出力|排他|共有|kHz|途切れ|注意|失敗|panicked'
@@ -941,6 +1047,19 @@ Remove-Item $o -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------------------
 Section 'まとめ'
+# この手順そのものの誤り (黒い画面にしか出ない)。この手順の関数への渡し方の誤りも。Get-ChildItem などの命令が出したものは除く
+# $Error は新しい順なので、起きた順に直し、同じ行のものは 1 つだけ
+# 調べている間の命令の失敗も $Error に足されて、列挙が途中で止まるので、先に写しを取り、失敗を残さない形 (Ignore) で調べる
+$errors = @($Error)
+$own = @($errors | Where-Object { $_ -is [Management.Automation.ErrorRecord] -and (-not $_.CategoryInfo.Activity -or (Get-Command $_.CategoryInfo.Activity -CommandType Function -ErrorAction Ignore | Where-Object { -not $_.Source })) })
+[array]::Reverse($own)
+$told = @{}
+foreach ($e in $own) {
+    $n = $e.InvocationInfo.ScriptLineNumber
+    if ($told[$n] -or $told.Count -ge 5) { continue }
+    $told[$n] = $true
+    Mark "手順の誤り ($n 行目)" "$e"
+}
 if ($marks.Count -eq 0) { Log '気になる所: なし' } else { Log "気になる所: $($marks.Count) 件"; foreach ($m in $marks) { Log "  ★ $m" } }
 $zip = Join-Path $root 'RESULT_images.zip'
 Remove-Item $zip -ErrorAction SilentlyContinue

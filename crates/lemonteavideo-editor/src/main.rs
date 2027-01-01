@@ -127,6 +127,8 @@ struct AutoTest {
     proxy_menu: bool,
     /// プレビュー上の位置・サイズの枠の確認（`--autotest-transform`）
     transform: bool,
+    /// プレビューのドットバイドットの確認（`--autotest-dots`。真ん中をつかんで引き、絵の動いた分を書く）
+    dots: bool,
     /// アニメーションの作画の画面の確認（`--autotest-animation`。自作のトランジションは `--autotest-own-transition`、文字の出し方は `--autotest-own-text`。`draw::auto` の台本。
     /// 途中を `<出力>_<名前>.png` に撮る）
     animation: std::collections::VecDeque<draw::auto::Step>,
@@ -573,6 +575,8 @@ struct App {
     preview_updates: u64,
     /// プレビューを合成する大きさ
     preview_fit: preview_size::Fit,
+    /// ドットバイドットで見ている位置
+    preview_dots: preview_size::Dots,
     /// LEMONTEAVIDEO_DEBUG_VIEW で表示した最後のプレビューの大きさ
     debug_view: Option<(u32, u32, bool)>,
     /// プレビューの読み込み方の判定 ((表示の版, プロキシ ON) → (映像の素材すべてをプロキシで読むか, 元素材が見つからずプロキシで代わりに読む素材の数))。
@@ -686,6 +690,8 @@ struct App {
     ai: Option<lemonteavideo_mcp::link::Host>,
     /// 前のフレームでウィンドウが前面にあったか
     ai_focused: bool,
+    /// 前に出ている（`follow_shared`）
+    front: bool,
 }
 
 use lemonteavideo_ui::os_pointer::os_pointer_pos;
@@ -1020,6 +1026,7 @@ fn main() -> eframe::Result<()> {
         proxy: args.iter().any(|a| a == "--autotest-proxy" || a == "--autotest-proxy-menu"),
         proxy_menu: args.iter().any(|a| a == "--autotest-proxy-menu"),
         transform: args.iter().any(|a| a == "--autotest-transform"),
+        dots: args.iter().any(|a| a == "--autotest-dots"),
         look: args.iter().any(|a| a == "--autotest-look"),
         animation: if args.iter().any(|a| a == "--autotest-animation") { draw::auto::steps().into() } else if args.iter().any(|a| a == "--autotest-own-transition") { draw::auto::switch_steps().into() } else if args.iter().any(|a| a == "--autotest-own-text") { draw::auto::letter_steps().into() } else { Default::default() },
         folders: args.iter().any(|a| a == "--autotest-folders"),
@@ -2303,6 +2310,10 @@ impl App {
                 {
                     self.prefs.save();
                 }
+                if ui.checkbox(&mut self.prefs.preview_dots, tr!("プレビューをドットバイドットで表示")).changed() {
+                    self.preview_dots = Default::default();
+                    self.prefs.save();
+                }
                 let Some(doc) = self.doc.as_mut() else { return };
                 if doc.editor.project.media.iter().any(|m| m.proxy.is_some()) && ui.checkbox(&mut doc.use_proxy, tr!("プレビューをプロキシで表示")).on_hover_text(tr!("プレビューの下の「プロキシ ON / OFF」のボタンと同じです (起動のたびに ON に戻ります)")).changed() {
                     self.shown = None;
@@ -2395,8 +2406,13 @@ impl App {
 
     /// MIDI キーボードやパッドで押されたもの
     fn midi_keys(&mut self, ctx: &egui::Context) {
-        // （起動画面では、機器を開かない。このあと開く音声編集などのもの）
+        // （起動画面では、機器を開かない。このあと開く音声編集などのもの。環境設定を開いている間は、押して決められるように）
         if self.launcher {
+            if self.show_prefs {
+                self.midi.tick(ctx, false, false, true);
+            } else {
+                self.midi.release();
+            }
             return;
         }
         if !self.show_prefs {
@@ -2404,9 +2420,10 @@ impl App {
         }
         let free = !dialog_win::in_use(ctx) && !self.draw.is_open() && !self.asking(ctx);
         let playing = self.doc.as_ref().is_some_and(|d| d.playing);
-        for (t, ago) in self.midi.tick(ctx, free, playing) {
+        for (t, at) in self.midi.tick(ctx, free, playing, self.show_prefs) {
             let Some(doc) = self.doc.as_mut() else { continue };
-            if let Some(m) = self.midi.play(doc, t, ago) {
+            // （押してからの時間は、1 つずつ数える。前のものの編集にかかった分も入るように）
+            if let Some(m) = self.midi.play(doc, t, midi_ui::ago(at)) {
                 self.message = m;
             }
         }
@@ -2752,7 +2769,7 @@ impl App {
                         }
                     }
                     media_ui::MediaAction::ImportAnimation => {
-                        let d = rfd::FileDialog::new().set_title(tr!("アニメーションに取り込むファイル"));
+                        let d = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("アニメーションに取り込むファイル")));
                         if let Some(files) = d.add_filter(tr!("SVG・アニメーション・トランジション"), &animation_ui::FILES).pick_files() {
                             *msg = Some(match animation_ui::import(&files, doc.fps(), &doc.seq_id).and_then(|(c, say)| doc.apply_batch(c).map(|_| say)) {
                                 Ok(say) | Err(say) => say,
@@ -2769,10 +2786,11 @@ impl App {
             }
             Panel::Transcript => {
                 let doc = self.doc.as_mut().unwrap();
-                self.transcript.from_original = self.prefs.transcribe_from_original;
+                self.transcript.take_prefs(&self.prefs);
                 self.transcript.ui(ui, doc, self.timeline.area_w);
-                if self.transcript.from_original != self.prefs.transcribe_from_original {
+                if self.transcript.from_original != self.prefs.transcribe_from_original || self.transcript.language != self.prefs.transcribe_language {
                     self.prefs.transcribe_from_original = self.transcript.from_original;
+                    self.prefs.transcribe_language.clone_from(&self.transcript.language);
                     self.prefs.save();
                 }
             }
@@ -3028,8 +3046,31 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         // 見回す表示は、タイムラインの縦横比によらず、空いている所いっぱいに描く。ふつうの表示は、画面の画素にぴったり合わせて置く
         let look = self.look.active(s.vr);
-        let (pic, shown) = if look { (area, (0, 0)) } else { preview_size::place(area, aspect, ppp) };
+        // ドットバイドット: 動画の 1 画素をモニターの 1 画素に。はみ出す分は、ドラッグかホイールで動かして見る
+        let dots = self.prefs.preview_dots && !look;
+        let (whole, by) = preview_size::Dots::size((s.width, s.height));
+        if dots && preview_size::Dots::is_over(area, whole, ppp) {
+            let r = ui.interact(area, egui::Id::unique("preview-dots"), egui::Sense::drag());
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(if r.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            let wheel = if r.contains_pointer() { ui.input(|i| i.smooth_scroll_delta) } else { egui::Vec2::ZERO };
+            self.preview_dots.drag(r.drag_delta() + wheel, ppp);
+        }
+        let (pic, shown) = if look {
+            (area, (0, 0))
+        } else if dots {
+            (self.preview_dots.place(area, whole, ppp), whole)
+        } else {
+            preview_size::place(area, aspect, ppp)
+        };
         self.preview_place = Some(pic);
+        // はみ出した絵が、ほかの所に重ならないように（下の操作バーの前に戻す）
+        let clip = ui.clip_rect();
+        if dots {
+            ui.set_clip_rect(clip.intersect(area));
+        }
+        let seen = pic.intersect(area);
         let painter = ui.painter().clone();
         // 映像の外の帯: テーマに合わせる (ダークは黒に近く、ライトは白に近く)
         painter.rect_filled(area, 0.0, Pal::of(ui).gray(12));
@@ -3062,6 +3103,8 @@ impl App {
             let want = self.look.need_width(s.vr, pic.size() * ppp).min(8192.0).min(cap).max(160.0);
             let rw = (((want / 512.0).ceil() * 512.0).min(cap) as u32) & !1;
             (rw, ((rw as f32 / aspect) as u32).max(2) & !1)
+        } else if dots {
+            whole
         } else {
             let (size, more) = self.preview_fit.size(shown, preview_size::cap(s.width, over, limit), (s.width, s.height), ui.input(|i| i.time), doc.playing);
             if more {
@@ -3115,14 +3158,14 @@ impl App {
             painter.image(id, pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         if let Some(e) = doc.preview.error() {
-            lemonteavideo_ui::paint_error(&painter, pic, &e);
+            lemonteavideo_ui::paint_error(&painter, seen, &e);
         }
         // 「プロキシ」の印: 表示中のフレームの合成に、プロキシで読んだ素材が 1 つでも含まれるときだけ (元素材が見つからず
         // プロキシで代わりに表示しているものも含む)。元素材だけで表示しているときは何も出さない
         if shown_tex.is_some() && self.shown_proxy {
             let font = egui::FontId::proportional(13.0);
             let galley = painter.layout_no_wrap(tr!("プロキシ").into(), font, Color32::WHITE);
-            let badge = egui::Rect::from_min_size(pic.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(16.0, 6.0));
+            let badge = egui::Rect::from_min_size(seen.left_top() + egui::vec2(8.0, 8.0), galley.size() + egui::vec2(16.0, 6.0));
             painter.rect_filled(badge, 4.0, Color32::from_rgba_unmultiplied(30, 100, 190, 220));
             painter.galley(badge.min + egui::vec2(8.0, 3.0), galley, Color32::WHITE);
             let tip = if !doc.use_proxy && proxy_only > 0 {
@@ -3132,16 +3175,26 @@ impl App {
             };
             ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(tip);
         }
-        // 選択中のクリップの位置・サイズ（ドラッグで調整）
+        if dots {
+            let galley = painter.layout_no_wrap(format!("1:{by}"), egui::FontId::proportional(13.0), Color32::WHITE);
+            let size = galley.size() + egui::vec2(16.0, 6.0);
+            let badge = egui::Rect::from_min_size(egui::pos2(seen.right() - 8.0 - size.x, seen.top() + 8.0), size);
+            painter.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
+            painter.galley(badge.min + egui::vec2(8.0, 3.0), galley, Color32::WHITE);
+            let px = |v: f32| (v * ppp).round() as u32 * by;
+            let tip = tf!("動画の {}x{} のうち、{}x{} が見えています", s.width, s.height, px(seen.width()).min(s.width), px(seen.height()).min(s.height));
+            ui.interact(badge, egui::Id::unique("dots-badge"), egui::Sense::hover()).on_hover_text(tip);
+        }
+        // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットでは、ドラッグは見る位置を動かすのに使うので、出さない
         let mut tmsg = None;
         // 見回している向き（インスペクターの「見ている向きに置く」）
         vr_space::note_look(ui.ctx(), look.then_some((self.look.yaw, self.look.pitch)));
         // VR のタイムラインの空間に置いた平らな絵は、見回していても動かせる
-        let floating = vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
+        let floating = dots || vr_space::overlay(ui, pic, Some(&self.look).filter(|_| look), doc, &mut self.transform, &mut tmsg);
         // (ほかはどちらも平らな絵の上の位置で動かすので、見回している間は出さない)
         if !look {
             // VR から切り出したクリップを選んでいれば、ドラッグは向きを変える
-            if !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
+            if !dots && !floating && !vr_ui::overlay(ui, pic, doc, &mut tmsg) {
                 self.transform.overlay(ui, pic, doc, &mut tmsg);
             }
             // カラー: 分割表示の境・ワイプ・ウィンドウの形
@@ -3153,15 +3206,16 @@ impl App {
         // 文字起こしの字幕（プレビューだけの表示。書き出しには入らない）
         let sub = self.transcript.overlay_text(doc, pos);
         if !sub.is_empty() {
-            let font = egui::FontId::proportional((pic.height() * 0.05).clamp(12.0, 36.0));
-            let galley = painter.layout(sub, font, Color32::from_rgb(255, 255, 180), pic.width() * 0.9);
-            let at = egui::pos2(pic.center().x - galley.size().x / 2.0, pic.bottom() - galley.size().y - pic.height() * 0.13);
+            let font = egui::FontId::proportional((seen.height() * 0.05).clamp(12.0, 36.0));
+            let galley = painter.layout(sub, font, Color32::from_rgb(255, 255, 180), seen.width() * 0.9);
+            let at = egui::pos2(seen.center().x - galley.size().x / 2.0, seen.bottom() - galley.size().y - seen.height() * 0.13);
             painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(5.0), 4.0, Color32::from_black_alpha(150));
             painter.galley(at, galley, Color32::WHITE);
         }
         if s.vr.is_vr() && self.look.choice(ui, area, s.vr, Some(tr!("この向きで普通の画面に切り出す..."))) {
             self.vr_cut = Some(vr_ui::Cut::new(doc, &self.look));
         }
+        ui.set_clip_rect(clip);
         // 操作バー
         let bar = egui::Rect::from_min_max(egui::pos2(avail.left(), avail.bottom() - ctrl_h), avail.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
@@ -3220,6 +3274,12 @@ impl App {
                 cr.response.on_hover_text(tr!("プレビューの再生の速さ (書き出しには影響しません)\n巻き戻しの印が付いたものは逆向きの再生。素材によっては映像が間引かれます\nJ: 巻き戻し / K: 停止 / L: 再生 (続けて押すと速くなる)"));
                 if sp != doc.speed {
                     doc.set_speed(sp);
+                }
+                let tip = tr!("ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください");
+                if button(ui, Icon::Dots, self.prefs.preview_dots, tip).clicked() {
+                    self.prefs.preview_dots = !self.prefs.preview_dots;
+                    self.preview_dots = Default::default();
+                    self.prefs.save();
                 }
                 // プロキシがないときは押せない「プロキシ OFF」(元素材で表示している)
                 let on = doc.use_proxy && has_proxy;
@@ -3468,13 +3528,18 @@ impl App {
 
     /// 終了が決まった: 動いている作業を中止し、途中のファイルが片付くのを待ってから閉じる (`guard_close`)
     fn leave(&mut self, ctx: &egui::Context) {
+        self.stop_jobs();
+        self.closing = Some(Instant::now());
+        ctx.request_repaint();
+    }
+
+    /// 動いている作業を中止する（途中のファイルは、それぞれのスレッドが片付ける）
+    fn stop_jobs(&mut self) {
         self.export.cancel();
         self.proxies.cancel();
         self.package.cancel();
         self.html.cancel();
         self.transcript.cancel_all();
-        self.closing = Some(Instant::now());
-        ctx.request_repaint();
     }
 
     /// ほかのモーダル (「ようこそ」・変換中など) の後ろに隠れないように、これもモーダルで、最後に出す
@@ -4286,6 +4351,30 @@ impl App {
                 }
             }
             ctx.request_repaint();
+            return;
+        }
+        if at.dots {
+            match at.stage {
+                0 if el > 2.0 => {
+                    self.prefs.preview_dots = true;
+                    at.start = Some(Instant::now());
+                    at.stage = 1;
+                }
+                1 if el > 2.0 => {
+                    let p = self.preview_place.map_or(egui::Pos2::ZERO, |r| r.center());
+                    println!("autotest: [ドットバイドット] 絵の場所 {:?} (拡大率 {})", self.preview_place, ctx.pixels_per_point());
+                    at.play(long_drag(0.0, p, p - egui::vec2(150.0, 60.0), 0.0));
+                    at.start = Some(Instant::now());
+                    at.stage = 2;
+                }
+                2 if at.script_done(0.6) => {
+                    println!("autotest: [ドットバイドット] 左へ 150・上へ 60 ドラッグ → {:?}", self.preview_place);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    at.stage = 3;
+                }
+                _ => {}
+            }
             return;
         }
         if at.look {
@@ -6810,6 +6899,7 @@ impl App {
                 0 => {
                     doc.set_playing(false);
                     self.layout.pending_focus = Some(layout::Panel::Transcript);
+                    self.transcript.take_prefs(&self.prefs);
                     self.transcript.test_queue(doc, &[(at.at, at.at + 20.0), (at.at + 60.0, at.at + 80.0)]);
                     println!("autotest: {}", self.transcript.status);
                     at.stage = 1;
@@ -6848,6 +6938,7 @@ impl App {
                     doc.set_playing(false);
                     let r = (at.at, at.at + 30.0);
                     self.layout.pending_focus = Some(layout::Panel::Transcript);
+                    self.transcript.take_prefs(&self.prefs);
                     self.transcript.test_start(doc, r);
                     println!("autotest: 文字起こし開始 {}", self.transcript.status);
                     at.stage = 1;
@@ -8603,10 +8694,6 @@ impl App {
                     // 環境設定の方式に戻す
                     self.prefs.audio_output_mode = at.names.first().cloned().unwrap_or_default();
                     self.prefs.audio_output_device = at.names.get(1).cloned().unwrap_or_default();
-                    // 途中でほかの設定と一緒に保存されていたら、元の方式で書き直す
-                    if prefs::Prefs::load().audio_output_mode != self.prefs.audio_output_mode {
-                        self.prefs.save();
-                    }
                     let mode = OutputMode::from_str(&self.prefs.audio_output_mode);
                     doc.reopen_audio(&OutputSettings { mode, device: self.prefs.audio_output_device.clone() });
                     at.done.store(true, std::sync::atomic::Ordering::Release);
@@ -10740,7 +10827,19 @@ impl App {
         }
     }
 
-    /// 環境設定の画面（左に項目の一覧、右に選んだ項目の設定）
+    /// 音声編集で変えた、共通の設定（音声の出力・MCP）に合わせる。前に出てきたときと、環境設定を開いたときに
+    fn follow_shared(&mut self) {
+        let before = self.output_settings();
+        self.prefs.take_shared();
+        let now = self.output_settings();
+        if let Some(d) = self.doc.as_mut().filter(|_| now != before) {
+            d.reopen_audio(&now);
+            if let Some(w) = d.audio.as_ref().and_then(|a| a.warning.as_ref()) {
+                self.message = w.replace('\n', " / ");
+            }
+        }
+    }
+
     /// 環境設定の音声の出力（方式とデバイス）
     fn output_settings(&self) -> lemonteavideo_playback::output::OutputSettings {
         use lemonteavideo_playback::output::{OutputMode, OutputSettings};
@@ -10873,6 +10972,7 @@ impl App {
             if m == OutputMode::Asio {
                 plugin_ui::normalize_output_device(m, &mut self.prefs.audio_output_device);
                 let changed = ui.indent("output-asio", |ui| lemonteavideo_ui::asio::settings(ui, &self.prefs.audio_output_device, 360.0)).inner;
+                note(ui, tr!("使う出力・バッファの大きさなどの値は、すぐに保存して使います (「適用」は要りません)"));
                 if let Some(c) = changed {
                     if let lemonteavideo_ui::asio::Change::Driver(d) = c {
                         self.prefs.audio_output_device = d;
@@ -10948,6 +11048,9 @@ impl App {
                 self.cache_measuring = false;
             }
             return;
+        }
+        if self.prefs_draft.is_none() && self.autotest.is_none() {
+            self.follow_shared();
         }
         // 画面では下書きを変え、「適用」を押すまで反映しない。閉じたら下書きを捨てる (タイムライン設定と同じ)。
         // 描く間だけ下書きを self.prefs に入れる (項目を描く関数がそのまま下書きを変えるように)
@@ -11287,7 +11390,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                             ui.radio_value(&mut r, k, tf!("{}{def}: 長辺 {} px", k.as_str(), k.long_side()));
                         }
                         self.prefs.proxy_resolution = r.as_str().to_string();
-                        note(ui, tr!("短辺は縦横比に合わせます (16:9 なら 640x360 / 854x480 / 1280x720)。縦長の素材も長辺で決めます。元より大きくはしません"));
+                        note(ui, tr!("短辺は縦横比に合わせます (16:9 なら 426x240 / 640x360 / 854x480 / 1280x720)。縦長の素材も長辺で決めます。元より大きくはしません"));
                         ui.add_space(12.0);
                         ui.label(RichText::new(tr!("音声")).strong());
                         let mut a = ProxyAudio::from_str(&self.prefs.proxy_audio);
@@ -11327,7 +11430,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                 ui.add(egui::Label::new(RichText::new(&name).monospace().small()).truncate()).on_hover_text(&name);
                                 ui.horizontal(|ui| {
                                     if ui.button(tr!("フォルダを選ぶ...")).clicked() {
-                                        let mut dlg = rfd::FileDialog::new().set_title(tr!("プロキシを作るフォルダ"));
+                                        let mut dlg = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("プロキシを作るフォルダ")));
                                         if dir.is_dir() {
                                             dlg = dlg.set_directory(&dir);
                                         }
@@ -11465,7 +11568,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                             // レイアウトも既定に戻す (別窓もしまい、ロックする。スコープ・カラーはベテランを選んだときだけ出す)
                             self.layout.reset(layout::default_dock());
                             self.layout.locked = true;
-                            self.midi.reset();
+                            self.midi.reset(ctx);
                             self.prefs_reset_ask = false;
                             apply = true;
                         }
@@ -11496,11 +11599,16 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
         self.show_prefs = false;
         self.prefs_draft = None;
         self.prefs_ai_trust = None;
+        // 画面を開いている間に、音声編集で共通の設定を変えていれば、そちらに合わせてから（触っていないものを、古い値で書き戻さないように）
+        if self.autotest.is_none() {
+            self.follow_shared();
+        }
         let before = self.prefs.clone();
         self.prefs.merge_changes(&base, &draft);
         plugin_ui::save_mcp_trust(self.prefs.allow_ai, Some(ai_trust));
         if self.prefs != before {
             self.prefs.save();
+            self.prefs.save_shared(&before);
             lemonteavideo_media::drive_queue::set_mode(lemonteavideo_media::drive_queue::ReadMode::from_str(&self.prefs.read_mode));
             lemonteavideo_media::hw::set_path(lemonteavideo_media::hw::DecodePath::from_str(&self.prefs.decode_path));
             lemonteavideo_media::proxy::use_spare_dir(self.prefs.proxy_spare, &self.prefs.proxy_spare_dir);
@@ -12280,6 +12388,13 @@ impl eframe::App for App {
         if self.autotest.is_none() && !self.allow_close && self.closing.is_none() {
             self.autosaver.arm_session_end(self.doc.as_ref());
             session_end::write_now();
+            // 動いている作業を中止して、書き出しの途中のファイルが片付くのを待つ
+            self.stop_jobs();
+            let t = Instant::now();
+            while self.export.busy() && t.elapsed() < lemonteavideo_ui::close_guard::WAIT {
+                self.export.poll();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
 
@@ -12321,7 +12436,13 @@ impl eframe::App for App {
     /// 画面を描かなくても続けること (閉じる確認・自動保存・AI の操作・文字起こしの続き・書き出しの終わり) はここで進める
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.guard_close(ctx);
+        let front = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        if front && !std::mem::replace(&mut self.front, front) && self.autotest.is_none() {
+            self.follow_shared();
+        }
+        self.front = front;
         self.poll_ai(ctx);
+        lemonteavideo_ui::playing(self.doc.as_ref().is_some_and(|d| d.playing));
         // 素材の映像の処理（向き・クロップなど）は、サムネイルなどを読み始める前に登録する（開いてすぐの 1 つ目が、処理なしの絵で残らないように）
         if let Some(d) = self.doc.as_ref() {
             lemonteavideo_media::source_fx::sync_project(&d.editor.project);
@@ -12451,6 +12572,7 @@ impl eframe::App for App {
             lemonteavideo_ui::credits::window(ctx, &mut self.show_credits);
             self.autosave_dialogs(ctx);
             // 読み込まなかったときの案内から開く
+            self.midi_keys(ctx);
             self.prefs_window(ctx);
             if let Some(at) = self.autotest.as_mut() {
                 at.frames += 1;

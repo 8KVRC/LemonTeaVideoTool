@@ -99,6 +99,8 @@ pub struct Host {
     port: u16,
     token: String,
     enabled: Arc<AtomicBool>,
+    /// 要求が来たときに見る、許可の設定
+    allowed: Option<fn() -> bool>,
     clients: Arc<AtomicUsize>,
     file: Option<PathBuf>,
     /// ファイルに書いた内容（タイトル, パス）
@@ -136,7 +138,7 @@ impl Host {
                 }
             })?;
         }
-        Ok(Host { kind, rx, port, token, enabled, clients, file: None, written: None, active_at: now_ms() })
+        Ok(Host { kind, rx, port, token, enabled, allowed: None, clients, file: None, written: None, active_at: now_ms() })
     }
 
     pub fn enabled(&self) -> bool {
@@ -151,6 +153,11 @@ impl Host {
         }
     }
 
+    /// 要求が来るたびに、許可の設定 `f` も見る（ほかのアプリの画面で、受け付けないことにしたときも、すぐに効くように）
+    pub fn ask_first(&mut self, f: fn() -> bool) {
+        self.allowed = Some(f);
+    }
+
     /// つながっている MCP サーバーの数
     pub fn clients(&self) -> usize {
         self.clients.load(Ordering::SeqCst)
@@ -159,11 +166,14 @@ impl Host {
     /// 次の要求（なければ None）
     /// 時間切れになった要求は捨てる（AI には実行していないと答えてある。あとから実行すると、やり直した分と 2 回掛かる）。
     /// 受け付けない設定に変わったあとのものは断る
-    pub fn try_recv(&self) -> Option<Request> {
+    pub fn try_recv(&mut self) -> Option<Request> {
         loop {
             let r = self.rx.try_recv().ok()?;
             if r.state.compare_exchange(WAITING, TAKEN, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 continue;
+            }
+            if self.enabled() && self.allowed.is_some_and(|f| !f()) {
+                self.set_enabled(false);
             }
             if self.enabled() {
                 return Some(r);

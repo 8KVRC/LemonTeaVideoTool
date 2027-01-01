@@ -207,7 +207,7 @@ impl SheetUi {
     fn write(&self, cx: &mut Cx, song: &Song, title: &str, ext: &str) {
         let o = self.options(song, title);
         let name = lemonteavideo_sound::export::file_name(if o.title.is_empty() { title } else { &o.title });
-        let mut d = rfd::FileDialog::new().set_title(tr!("楽譜の保存先")).add_filter(ext.to_uppercase(), &[ext]).set_file_name(format!("{name}.{ext}"));
+        let mut d = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("楽譜の保存先"))).add_filter(ext.to_uppercase(), &[ext]).set_file_name(format!("{name}.{ext}"));
         if let Some(f) = cx.doc.path.as_ref().and_then(|p| p.parent()) {
             d = d.set_directory(f);
         }

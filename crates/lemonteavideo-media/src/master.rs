@@ -323,22 +323,46 @@ fn slices(size: (u32, u32)) -> u32 {
     [24, 48].into_iter().find(|n| all / *n as u64 <= 8 << 24).unwrap_or(96)
 }
 
+/// 1 枚作ってみる ffmpeg に使わせる、メモリの上限（バイト）。
+///
+/// 新しいドライバーの Intel の GPU では、ProRes のシェーダーの準備が終わらず、絵の大きさに関係なく、ふくらみ続ける
+/// （UHD 770、ドライバー 32.0.101.7095。2 秒で 4 GB、8 分で 235 GB になり、PC 全体が固まりかけた。FFV1 では起きない）。
+/// ffmpeg は 0 番の GPU を使うので、NVIDIA などの GPU もある PC でも、画面を Intel の GPU で出していれば起きる。
+/// ふつうに使う量は、RTX 5090 の ProRes で、1920x1080 が 1.4 GB、4K が 2.4 GB、8K が 5〜7 GB、16K が 8〜12 GB（4:2:2 10 ビット〜透過つきの 4:4:4 12 ビット）。FFV1 は 16K で 4 GB
+fn trial_memory(size: (u32, u32)) -> u64 {
+    (4 << 30) + size.0 as u64 * size.1 as u64 * 200
+}
+
 fn usable(ffmpeg: &std::path::Path, args: &[String], size: (u32, u32), pix_fmt: &str) -> (Vec<String>, Option<String>) {
+    /// 1 枚作ってみるのを待つ長さ（はじめはシェーダーの準備に、遅い PC で数秒かかる）
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
     /// 作れなかったことは、しばらくで忘れる（GPU のメモリが、そのときだけ足りなかったのかもしれない）
     const FORGET: std::time::Duration = std::time::Duration::from_secs(300);
     static SEEN: std::sync::Mutex<Vec<(String, bool, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
     let Some(e) = encoder(args).filter(|e| PAIRS.iter().any(|p| p.0 == *e)) else { return (args.to_vec(), None) };
-    let picture = format!("color=gray:s={}x{}:r=5:d=0.2,format={pix_fmt}", size.0, size.1);
-    let key = format!("{e} {picture} {}", ffmpeg.display());
-    let known = SEEN.lock().unwrap().iter().rev().find(|s| s.0 == key && (s.1 || s.2.elapsed() < FORGET)).map(|s| s.1);
-    let ok = known.unwrap_or_else(|| {
-        let mut c = std::process::Command::new(ffmpeg);
-        crate::vapoursynth::no_window(&mut c).args(["-v", "error", "-f", "lavfi", "-i", &picture]).args(UPLOAD).args(["-c:v", e, "-f", "null", "-"]);
-        let ok = c.stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success());
-        SEEN.lock().unwrap().push((key, ok, std::time::Instant::now()));
-        ok
-    });
-    if ok { (args.to_vec(), None) } else { (to_cpu(args), Some(tf!("GPU のエンコーダー ({e}) では作れなかったので、CPU で作りました"))) }
+    let works = |size: (u32, u32)| {
+        let picture = format!("color=gray:s={}x{}:r=5:d=0.2,format={pix_fmt}", size.0, size.1);
+        let key = format!("{e} {picture} {}", ffmpeg.display());
+        let known = SEEN.lock().unwrap().iter().rev().find(|s| s.0 == key && (s.1 || s.2.elapsed() < FORGET)).map(|s| s.1);
+        known.unwrap_or_else(|| {
+            let mut c = std::process::Command::new(ffmpeg);
+            crate::vapoursynth::no_window(&mut c).args(["-v", "error", "-f", "lavfi", "-i", &picture]).args(UPLOAD).args(["-c:v", e, "-f", "null", "-"]);
+            let r = crate::child::succeeds_within(&mut c, trial_memory(size), PATIENCE);
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            match &r {
+                Err(why) => eprintln!("{e} で {}x{} ({pix_fmt}) を 1 枚作ってみて、作れなかった: {why}", size.0, size.1),
+                // 上限までの余裕は、GPU の会社で違うかもしれない（確かめ用）
+                Ok(used) if std::env::var_os("LEMONTEAVIDEO_PROFILE").is_some() => eprintln!("{e} で {}x{} ({pix_fmt}) を 1 枚作ってみて、作れた。メモリ {:.1} GB (上限 {:.1} GB)", size.0, size.1, gb(*used), gb(trial_memory(size))),
+                Ok(_) => {}
+            }
+            SEEN.lock().unwrap().push((key, r.is_ok(), std::time::Instant::now()));
+            r.is_ok()
+        })
+    };
+    // 大きな ProRes は、先に小さな絵で。そこで駄目なドライバーなら、大きな絵の上限（8K なら 10 GB ほど）までふくらませずに済む。
+    // 1920x1080 くらいまでは上限がほとんど同じなので、しない（1 回に 0.6 秒ほどかかる）
+    let big = e.starts_with("prores") && size.0 as u64 * size.1 as u64 > 1920 * 1200;
+    if (!big || works((512, 256))) && works(size) { (args.to_vec(), None) } else { (to_cpu(args), Some(tf!("GPU のエンコーダー ({e}) では作れなかったので、CPU で作りました"))) }
 }
 
 #[cfg(test)]

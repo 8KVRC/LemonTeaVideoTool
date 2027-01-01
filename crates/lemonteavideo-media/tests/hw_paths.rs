@@ -73,35 +73,94 @@ fn probe_and_decode_each_path() {
 }
 
 /// どの経路でも、どんな大きさでも、絵が伸びたりずれたりしない。同じ大きさなら、CPU と 1 つも違わない。
-/// (NVIDIA の Vulkan では、横 64・縦 16 の倍数でないと、伸びて端が切れていた)
-#[test]
-fn pictures_keep_their_place() {
-    let dir = std::env::temp_dir().join(format!("ltv_hw_place_{}", std::process::id()));
+/// (NVIDIA の Vulkan では、横 64・縦 16 の倍数でないと、伸びて端が切れていた。GPU の会社で、絵の置き方の刻みは違う)
+///
+/// 右下へ、なだらかに明るくなる絵を `encoder` で作って読む: 場所が少しずれただけで、明るさがずれる。縮め方の違いは出ない。
+/// 1 つ違っても止まらずに、全部の組み合わせを見てから、違ったものをまとめて出す (ほかの PC で走らせたときに、1 回で分かるように: `scripts/radeon_test`)。
+/// 戻り値は、GPU で読めた組の数
+#[track_caller]
+fn keeps_its_place(format: &str, encoder: &'static str, args: &[&str], sizes: &[(u32, u32)], outs: &[(u32, u32)]) -> usize {
+    use lemonteavideo_core::testsupport::{codec_or_skip, encoder_here};
+    let encoder = encoder_here(encoder);
+    if !codec_or_skip(encoder) {
+        return 0;
+    }
+    // 1 つずつ読む (Intel の UHD 630 は、DirectX 12 で同時に読むと、GPU ごと使えなくなったことがある)
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("ltv_hw_place_{}_{encoder}_{}", std::process::id(), sizes[0].0));
     std::fs::create_dir_all(&dir).unwrap();
-    for (sw, sh) in [(1920u32, 1080u32), (1440, 1080), (854, 480), (1280, 720)] {
-        // 右下へ、なだらかに明るくなる絵: 場所が少しずれただけで、明るさがずれる。縮め方の違いは出ない
+    let (mut bad, mut read) = (Vec::new(), 0);
+    for &(sw, sh) in sizes {
         let p = dir.join(format!("{sw}x{sh}.mp4"));
         let picture = format!("nullsrc=s={sw}x{sh}:r=5:d=0.6,format=yuv420p,geq=lum='20+100*X/W+100*Y/H':cb='60+130*X/W':cr='60+130*Y/H'");
         let mut ff = std::process::Command::new(lemonteavideo_media::builder::find_ffmpeg());
-        let o = ff.args(["-v", "error", "-y", "-f", "lavfi", "-i", &picture, "-c:v", lemonteavideo_core::testsupport::encoder_here("libopenh264"), "-b:v", "20M"]).arg(&p).output().unwrap();
+        lemonteavideo_media::ffmpeg_exe::avoid_kvazaar_crash(&mut ff);
+        let o = ff.args(["-v", "error", "-y", "-f", "lavfi", "-i", &picture, "-c:v", encoder]).args(args).arg(&p).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        for (w, h) in [(sw, sh), (928, 522), (640, 360), (426, 240), (321, 181)] {
-            if w > sw {
-                continue;
-            }
+        for (w, h) in std::iter::once((sw, sh)).chain(outs.iter().copied().filter(|o| o.0 <= sw)) {
             let (_, cpu) = frame(&p, &[], w, h, 0.2);
             for k in HwKind::ALL {
                 let (used, f) = frame(&p, &[k], w, h, 0.2);
                 if used != Some(k) {
+                    println!("{format} {sw}x{sh} → {w}x{h} {}: GPU で読めない", k.label());
                     continue;
                 }
+                assert_eq!((f.width, f.height, f.data.len()), (cpu.width, cpu.height, cpu.data.len()));
                 let worst = f.data.iter().zip(&cpu.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
                 let mean = mean_diff(&f.data, &cpu.data, cpu.data.len());
-                println!("{sw}x{sh} → {w}x{h} {}: 最大 {worst} 平均 {mean:.3}", k.label());
-                assert!((f.width, f.height, f.data.len()) == (cpu.width, cpu.height, cpu.data.len()));
-                assert!(if (w, h) == (sw, sh) { worst == 0 } else { worst <= 4 && mean < 0.6 }, "{sw}x{sh} → {w}x{h} {}: 最大 {worst} 平均 {mean}", k.label());
+                let line = format!("{format} {sw}x{sh} → {w}x{h} {}: 最大 {worst} 平均 {mean:.3}", k.label());
+                println!("{line}");
+                read += 1;
+                if !(if (w, h) == (sw, sh) { worst == 0 } else { worst <= 4 && mean < 0.6 }) {
+                    bad.push(line);
+                }
             }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+    for (k, name) in HwKind::ALL.into_iter().filter_map(|k| Some((k, hw::gpu_name(k)?))) {
+        println!("{} の GPU: {name}", k.label());
+    }
+    assert!(bad.is_empty(), "CPU で読んだ絵と違う:\n{}", bad.join("\n"));
+    read
+}
+
+const OUTS: [(u32, u32); 4] = [(928, 522), (640, 360), (426, 240), (321, 181)];
+
+#[test]
+fn h264_keeps_its_place() {
+    keeps_its_place("H.264", "libopenh264", &["-b:v", "20M"], &[(1920, 1080), (1440, 1080), (854, 480), (1280, 720)], &OUTS);
+}
+
+/// 大きさは 8 の倍数だけ (Kvazaar で作れるもの)
+#[test]
+fn h265_keeps_its_place() {
+    keeps_its_place("H.265", "libkvazaar", &["-b:v", "20M"], &[(1920, 1080), (1000, 600)], &OUTS[1..]);
+}
+
+#[test]
+fn vp9_keeps_its_place() {
+    keeps_its_place("VP9", "libvpx-vp9", &["-b:v", "20M", "-deadline", "realtime", "-cpu-used", "8"], &[(1920, 1080), (854, 480)], &OUTS[1..]);
+}
+
+#[test]
+fn av1_keeps_its_place() {
+    keeps_its_place("AV1", "libsvtav1", &["-preset", "10", "-crf", "20"], &[(1920, 1080), (854, 480)], &OUTS[1..]);
+}
+
+/// 幅か高さが奇数のもの (画面の録画など) は、どの経路でも、GPU を使わずに CPU で読む (CUDA は端が壊れ、DirectX 12 は作れず、Intel の Vulkan は AV1 で落ちる)
+#[test]
+fn odd_sizes_are_read_by_the_cpu() {
+    let n = keeps_its_place("VP9-奇数", "libvpx-vp9", &["-b:v", "20M", "-deadline", "realtime", "-cpu-used", "8"], &[(1281, 721), (1280, 721)], &OUTS[1..])
+        + keeps_its_place("AV1-奇数", "libaom-av1", &["-cpu-used", "8", "-crf", "20"], &[(1281, 721), (1281, 720)], &OUTS[1..]);
+    assert_eq!(n, 0, "GPU で読んだ");
+}
+
+/// とても細長いもの (32:9 の小さいプロキシなど) も、CPU で読む。GPU のデコーダーは高さ 120 を断り、断られると、ほかの素材まで GPU で読まなくなる
+#[test]
+fn very_narrow_ones_are_read_by_the_cpu() {
+    let n = keeps_its_place("VP9-細い", "libvpx-vp9", &["-b:v", "20M", "-deadline", "realtime", "-cpu-used", "8"], &[(426, 120), (120, 426)], &OUTS[1..])
+        + keeps_its_place("AV1-細い", "libsvtav1", &["-preset", "10", "-crf", "20"], &[(426, 120)], &OUTS[1..]);
+    assert_eq!(n, 0, "GPU で読んだ");
 }

@@ -3,7 +3,7 @@
 LemonTea Video Tool は Windows 11 用のソフトです。Linux と macOS では、**組み立てられて、試験が走り、画面が開くところまで**を GitHub の自動の確かめ
 (`.github/workflows/unix.yml`) で見ています。ふだん使える状態ではありません。足りないものの一覧と、足すときに触るファイルをここにまとめます。
 
-作者の手元には Linux と Mac の環境がありません。実機での開発と確かめは、協力してくださる方にお願いしています。
+作者の手元には Linux と Mac の実機がありません。実機での開発と確かめは、協力してくださる方にお願いしています。
 
 - はじめの 1 歩: 下の「組み立てて動かす」
 - 何をすればよいか: 下の「機能ごとの今の状態」。上から順に大事です
@@ -92,11 +92,12 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | したいこと | 部品 |
 |---|---|
 | 設定・作業用のデータの場所、同梱のフォントの場所 | `lemonteavideo_core::dirs` |
+| 画面と楽譜のタイ文字のフォント (同梱のフォントにないので、OS のもの) | `lemonteavideo_core::dirs::thai_font` |
 | ビデオ・ミュージック・ドキュメントの場所、ドライブの空き | `lemonteavideo_media::folders` |
 | 今の日時 (現地の時刻)、世界標準時との差、音と MIDI の位置を突き合わせる時計 (`ticks`) | `lemonteavideo_media::clock` |
 | つながっている MIDI の機器と、その入力 | `lemonteavideo_media::midi` |
 | ffmpeg の実行ファイル (名前・探し方) | `lemonteavideo_media::ffmpeg_exe` |
-| 子のプロセスを、別のスレッドから止める・アプリと一緒に終わらせる | `lemonteavideo_media::child` |
+| 子のプロセスを、別のスレッドから止める・アプリと一緒に終わらせる・メモリと時間の上限を付けて試す (メモリの上限は Windows だけ) | `lemonteavideo_media::child` |
 | 書き出しの間、スリープを止める | `lemonteavideo_media::awake` |
 | ほかから開けないロックのファイル | `lemonteavideo_core::io::lock_file` |
 | ほかのプロセスが動いているか・いつ始まったか | `lemonteavideo_link::process` |
@@ -121,7 +122,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | GPU での合成・プレビュー | ○ | ○ | 共通の実装 (wgpu)。Linux は Vulkan (CI では、CPU で動く Mesa の lavapipe)、macOS は Metal (CI では、仮想の GPU)。CPU の合成と同じ絵になることを、50 あまりの試験で見ている |
 | 音声の出力 (共有モード) | △ | △ | `playback/src/output.rs`。cpal で鳴らす作りは共通だが、**実際の機器で鳴るかは確かめていない** (GitHub の環境には機器がない)。Linux は今 ALSA で、同じ機器がいくつもの名前で一覧に並ぶ。PipeWire にするなら cpal の機能 `pipewire`。方式の名前の「WASAPI 共有モード」などの文も、OS に合わせて変える |
 | 録音と、伴奏を流しながらの録音 | × | × | `playback/src/input.rs` と `speaker.rs` の、それぞれの `mod wasapi` (Windows のほかは「まだ使えません」を返すだけ)。下の「録音」 |
-| MIDI キーボードの入力 | ○ | ○ | `media/src/midi/alsa.rs` (ALSA のシーケンサー)・`coremidi.rs` (CoreMIDI)。見つける・開く・受け取る・抜くを、OS の仮の機器で試験している。本物の機器では確かめていない。弾いて録った音符の位置は、出力の遅れ (cpal の答える値) が合っているかによる。動画編集が前に出ている間、音声編集が機器を譲るのは Windows だけ (`ui/src/midi.rs` の `front`。ほかの OS では、両方が受け取る) |
+| MIDI キーボードの入力 | ○ | ○ | `media/src/midi/alsa.rs` (ALSA のシーケンサー)・`coremidi.rs` (CoreMIDI)。見つける・開く・受け取る・抜くを、OS の仮の機器で試験している (`midi::tests::a_virtual_device_of_the_os`。GitHub の Linux の環境のカーネルには音の部品がなくて飛ばすので、Linux は 2026-12-31 に、Ubuntu 24.04 の仮想マシンで通した)。本物の機器では確かめていない。弾いて録った音符の位置は、出力の遅れ (cpal の答える値) が合っているかによる。動画編集と音声編集が、鍵を取り合わないようにする仕組み (`ui/src/midi.rs` の `Sign`・`front`) は Windows だけで、ほかの OS では両方が受け取る |
 | GPU でのデコード | △ | × | `media/src/hw.rs` の `HwKind`。下の「GPU のデコード」 |
 | GPU での書き出し | △ | × | `media/src/presets.rs` の `Backend`。下の「GPU の書き出し」 |
 | 配布物 (パッケージ) | × | × | 下の「配るとき」 |
@@ -135,12 +136,12 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | OS に聞くマウスの位置 | △ | △ | `ui/src/os_pointer.rs`。ほかのアプリからファイルを運んでくる間、窓にポインターの動きが届かないときに使う。ない OS では egui の位置で代わりにする |
 | ペン (筆圧) | × | × | マウスと同じ描き方はできる。今使っている winit 0.30 は、Linux (X11) と macOS では筆圧を渡さない (`Touch::force` がいつも空)。winit の側が先に要る。受ける側は ARCHITECTURE.md の「ペン」。`editor/src/draw/pen.rs` は Windows の合図を消すだけで、ほかの OS では要らない |
 | フォルダを開く・ファイルの場所を開く・ごみ箱へ移す | △ | △ | `ui/src/os_shell.rs`。書いてあるが、実機では確かめていない (`xdg-open`・`gio trash` / `open`・Finder) |
-| 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く |
-| スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit`、macOS は `caffeinate` |
+| 文字のフォント | ○ | ○ | `render/src/fonts.rs`。既定は、Linux は Noto Sans CJK Bold (なければ同梱の Regular)、macOS はヒラギノ角ゴシック W6。Windows のフォントを使ったプロジェクトは、既定のフォントで描く。タイ文字と、アクセントの付いたギリシャ文字は、同梱のフォントにない (字幕では、タイ文字は OS のフォントを探して使う。ギリシャ文字は、まだ探さない) |
+| スリープを止める | △ | △ | `media/src/awake.rs`。Linux は `systemd-inhibit` (GNOME では `gnome-session-inhibit` も)、macOS は `caffeinate` |
 | 終わったら PC をシャットダウン | △ | △ | `editor/src/queue_app.rs` の `shutdown_command`。実際に切って確かめてはいない |
 | ログアウトのときの自動保存 | △ | △ | `editor/src/session_end.rs`。終わる合図 (SIGTERM など) を受けて書く |
-| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換と高速編集は、作業を中止して、途中のファイルを片付けてから終わる。動画編集の書き出しの途中では、仮の名前 (`~` で始まる) のファイルが残る。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
-| 落ちたときの報告 | △ | △ | `media/src/crash.rs`。パニックは報告を書く。ほかの落ち方 (SIGSEGV など) は、まだ書かない |
+| macOS の Cmd+Q・Dock の「終了」 | ― | △ | **閉じてよいかを聞く窓を出せず、保存していない編集は自動保存に書いて終わる** (`on_exit`。次に開いたときに戻せる)。変換・高速編集・動画編集の書き出しは、中止して、途中のファイルを片付けてから終わる (動画編集の、HTML・協力者に渡す・プロキシの途中のものは、仮の名前で残ることがある)。winit 0.30 の作るメニューの「Quit」が、窓に知らせずに終わらせるため。自前のメニューにして、窓を閉じるのと同じ流れにしたい |
+| 落ちたときの報告 | ○ | ○ | `media/src/crash.rs`。パニックと、ほかの部品が落ちたとき (SIGSEGV・SIGBUS・SIGILL・SIGFPE・SIGABRT・SIGTRAP) に、報告を書く。本当に落とす試験 (`media/tests/crash.rs`) がある。動いている所 (ディストリビューション・カーネル・glibc・X11 / Wayland、macOS の版・機種・Rosetta、CPU・メモリ) は `media/src/platform.rs`。スタックの使い過ぎは書けず、Rust の標準ライブラリーの知らせ (「has overflowed its stack」) も出なくなる。メモリを管理する所そのものが壊れたときも、書けないことがある |
 | 子のプロセスを一緒に終わらせる | △ | △ | `media/src/child.rs` の `tie`。ふつうに終わるときだけ。下の「子のプロセス」 |
 | 新しい版のお知らせ | △ | △ | `editor/src/update_check.rs`。`curl` で GitHub に聞く。配るときに、行き先を OS に合わせる |
 
@@ -149,10 +150,12 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 機能 | Linux | macOS | 触る所と、足すもの |
 |---|---|---|---|
 | デコードした映像を GPU の上のまま合成へ渡す | × | × | `media/src/gpu_share.rs` (渡す側) と `render/src/share.rs` (受ける側)。Windows は CUDA と DirectX 12。Linux の NVIDIA なら CUDA と Vulkan の外部メモリ。macOS は VideoToolbox の CVPixelBuffer と Metal のテクスチャ。ない間は CPU のメモリを通すだけで、結果は同じ |
+| 操作してから画面に出るまでの遅れを減らす | × | × | `ui/src/pace.rs`。Windows の DirectX 12 だけ。ほかの OS では eframe の順のまま描くので、動きは正しいが、更新 1 回分ほど遅れて見える。画面の空きを先に待つ方法が、Vulkan と Metal では違う |
 | GPU のメモリの空き | × | × | `media/src/vram.rs`。分からないときは、控えめに使う |
 | 8K より大きい書き出し (タイル) | △ | × | `render/src/tile_pipes.rs`。パイプは作ってある。使う NVENC が Linux で動くかは確かめていない |
 | CPU の構成 (コアの種類) の読み取り | × | × | `media/src/cpu.rs`。測るための機能で、既定では載せ分けをしない。スレッドの優先度 (`set_priority`) もここ |
 | HDD を速く読む・順番に読む | × | × | `media/src/bulk_io.rs`・`fast_io.rs`・`drive_queue.rs`。ない間は、ふつうの読み書き |
+| 大きな一時ファイルの置き場所 | △ | ○ | 書き出しの音声・長い曲の音・変換の途中のものを、`std::env::temp_dir()` に書く (`render/src/lib.rs`・`sound/src/far.rs`・`convert/src/exec.rs`)。Linux の `/tmp` は、メモリの上にあることが多い (Fedora・Debian 13 など)。何 GB にもなるものは `/var/tmp` にしたい |
 | 文字起こしを GPU で | × | × | `crates/lemonteavideo-transcribe`。Linux の CUDA・Vulkan は `Cargo.toml` の機能がそのまま使えるはず (確かめていない)。macOS は whisper-rs の `metal` を足す |
 
 ### 4. 特別な機能

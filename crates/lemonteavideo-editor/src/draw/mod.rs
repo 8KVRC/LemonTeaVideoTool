@@ -284,7 +284,7 @@ impl Here {
     /// 紙に見せる絵（`a` は、今のアニメーションか、描いている途中の写し）。前・次の映像の所には、見本の絵を入れる。`edit` は、今のレイヤーが
     /// マスクなら、その形を薄い色で重ねる（マスクの形は、ふつうは見えない）
     fn nodes(&self, a: &Animation, f: f64, edit: bool) -> Vec<Node> {
-        let mut v = samples(a.nodes(&self.s().id, f), a.width, a.height);
+        let mut v = samples(a.nodes(&self.s().id, f), a.width, a.height, crate::animation_ui::sample_font());
         if edit && self.s().is_mask(&self.at().layer().id) {
             v.extend(switch::veil(a.layer_nodes(&self.s().id, self.l, f)));
         }
@@ -297,7 +297,7 @@ impl Here {
     /// レイヤー `l` の、今の絵の中のもの 1 つずつ
     fn parts(&self, a: &Animation, l: usize) -> Vec<Part> {
         let v = a.parts(&self.s().id, l, self.f as f64);
-        v.into_iter().map(|p| Part { m: p.m, nodes: samples(p.nodes, a.width, a.height) }).collect()
+        v.into_iter().map(|p| Part { m: p.m, nodes: samples(p.nodes, a.width, a.height, crate::animation_ui::sample_font()) }).collect()
     }
 }
 

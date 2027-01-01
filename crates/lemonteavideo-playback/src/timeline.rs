@@ -2048,5 +2048,11 @@ mod edit_tests {
         inner.rate_bits.store(2.0f64.to_bits(), Ordering::Release);
         inner.played.store(4800, Ordering::Release);
         assert!((inner.position() - 10.16).abs() < 1e-9);
+        // 少し前の時刻（2 倍速）。始めた所より前にはならない
+        let g = inner.generation.load(Ordering::Acquire);
+        inner.tick.mark(g, 48_000, 4_800, SR);
+        let (now, ago) = (inner.heard_position(0.0), inner.heard_position(0.1));
+        assert!(now > 10.5 && (0.15..0.25).contains(&(now - ago)), "{now} {ago}");
+        assert_eq!(inner.heard_position(5.0), 10.0);
     }
 }

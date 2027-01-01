@@ -323,6 +323,30 @@ fn starts_again_when_asked() {
     h.until(|l| l == "nopanel").unwrap();
 }
 
+/// 本体で大きさを選んでいても、ドライバーの設定画面で変えたら、変えた大きさに従う (変えていなければ、選んだまま)
+#[test]
+fn follows_the_size_set_in_the_panel() {
+    let mut h = Host::play("pref2=512", &["--buffer", "128"]);
+    assert_eq!(h.buffer, 128);
+    h.send("panel\n");
+    h.until(|l| l == "follow").unwrap();
+    h.until(|l| l.starts_with("open ")).unwrap();
+    assert_eq!((h.buffer, h.latency), (512, 1024));
+    let mut h = Host::play("pref2=256;reset=30", &["--buffer", "128"]);
+    let l = h.until(|l| l.starts_with("open ") || l == "follow").unwrap();
+    assert!(l.starts_with("open ") && h.buffer == 128, "{l}");
+}
+
+/// 使うビット数が変わったら、本体に開き直してもらう (録音の伴奏では、そのまま続ける)
+#[test]
+fn tells_when_the_format_changes() {
+    // 18 = ASIOSTInt32LSB、16 = ASIOSTInt16LSB
+    let mut h = Host::play("reset=30;type=18;type2=16", &[]);
+    assert_eq!(h.until(|l| l.starts_with("open ")).unwrap_err(), "error changed 48000");
+    let mut h = Host::play("reset=30;type=18;type2=16", &["--steady"]);
+    assert!(h.until(|l| l.starts_with("open ")).unwrap().contains("bits=16"));
+}
+
 /// 頼んでいない分まで送ってくる・音の数が合わない相手には、付き合わない
 #[test]
 fn refuses_a_broken_app() {
@@ -497,7 +521,7 @@ fn lists_and_describes() {
     assert_eq!((v[0].as_str(), v.last().unwrap().as_str()), ("lemonteavideo-for-asio 1", "end"));
     assert!(v[1..v.len() - 1].iter().all(|l| l.starts_with("driver ") && l.contains('\t')), "{v:?}");
     let v = say(&["info", "--driver", "fake:outs=3;pref=480;min=48;max=4800;step=48"]);
-    assert_eq!(v[1..], ["driver Fake Driver", "outputs 3", "output 0 Out 1", "output 1 Out 2", "output 2 Out 3", "buffers 48 4800 480 48", "rates 44100 48000 96000", "end"]);
+    assert_eq!(v[1..], ["driver Fake Driver", "outputs 3", "output 0 Out 1", "output 1 Out 2", "output 2 Out 3", "buffers 48 4800 480 48", "rates 44100 48000 96000", "rate 48000", "end"]);
     let v = say(&["--help"]).join("\n");
     assert!(v.contains("General Public License") && v.contains("registered trademark of Steinberg Media Technologies GmbH"));
 }

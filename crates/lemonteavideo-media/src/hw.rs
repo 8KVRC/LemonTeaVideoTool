@@ -812,6 +812,12 @@ fn on_video_engine(id: ffi::AVCodecID, kind: HwKind) -> bool {
     kind != HwKind::Vulkan || matches!(id, AV_CODEC_ID_H264 | AV_CODEC_ID_HEVC | AV_CODEC_ID_AV1 | AV_CODEC_ID_VP9)
 }
 
+/// 読もうとすると FFmpeg の中で落ちて、アプリごと終わる組み合わせか。Windows の Intel の GPU の Vulkan で AV1
+/// （UHD 770、ドライバー 32.0.101.7095。ffmpeg だけで読んでも落ちる。DirectX 12 では読める）
+pub(crate) fn crashes(id: ffi::AVCodecID, kind: HwKind, gpu: Option<&str>) -> bool {
+    cfg!(windows) && kind == HwKind::Vulkan && id == ffi::AVCodecID::AV_CODEC_ID_AV1 && gpu.is_some_and(|g| g.contains("Intel"))
+}
+
 /// コーデック `id` のデコーダーのうち、経路 `kind` に対応しているもの
 fn hw_decoder(id: ffi::AVCodecID, kind: HwKind) -> Option<*const ffi::AVCodec> {
     if !on_video_engine(id, kind) {
@@ -958,6 +964,10 @@ mod lean {
     }
 }
 
+/// HEVC・VP9・AV1 の GPU のデコーダーが読める、いちばん小さい縦横（画素。HEVC は 144、ほかは 128）。
+/// RTX 5090 では、CUDA・DirectX 12・Vulkan のどれも、高さ 120 を断った
+pub const SMALLEST: u32 = 144;
+
 impl HwPipe {
     /// その経路の装置を作り、デコーダーのコンテキスト（open 前）に設定する。
     /// 付けられなければ、その理由（`NoHw`）
@@ -967,9 +977,17 @@ impl HwPipe {
         }
         // SAFETY: 開く前のコーデックの文脈の、大きさを読むだけ
         let (w, h) = unsafe { ((*ctx.as_ptr()).width, (*ctx.as_ptr()).height) };
-        // DirectX 12 の NV12・P010 は、幅か高さが奇数だと作れない（VP9・AV1 の画面の録画など）。失敗すると GPU の失敗とみなされ、
-        // ほかの素材にも使われなくなるので、はじめから使わない
-        if kind == HwKind::D3d12 && (w % 2 != 0 || h % 2 != 0) {
+        // 幅か高さが奇数のもの（VP9・AV1 の画面の録画など）は、CPU で読む（CUDA の 4:4:4 を除く）。CUDA は、右端の 1 列と下端の 1 行が壊れる。
+        // DirectX 12 は NV12・P010 を作れず、失敗すると GPU の失敗とみなされて、ほかの素材にも使われなくなる。Vulkan は NVIDIA では正しく読めるが、
+        // ほかの GPU では確かめていない
+        if (w % 2 != 0 || h % 2 != 0) && !(kind == HwKind::Cuda && src.yuv444) {
+            return Err(NoHw::Unfit);
+        }
+        // とても小さいものも、CPU で読む。デコーダーが断ると「この形式は読めない」と覚えて、ほかの素材にも使われなくなる
+        // SAFETY: 開く前のコーデックの文脈の、種類を読むだけ
+        let id = unsafe { (*ctx.as_ptr()).codec_id };
+        let narrow = (1..SMALLEST as i32).contains(&w.min(h));
+        if narrow && matches!(id, ffi::AVCodecID::AV_CODEC_ID_HEVC | ffi::AVCodecID::AV_CODEC_ID_VP9 | ffi::AVCodecID::AV_CODEC_ID_AV1) {
             return Err(NoHw::Unfit);
         }
         if kind != HwKind::Cuda && !has_room(w, h) {
@@ -977,9 +995,17 @@ impl HwPipe {
         }
         unsafe {
             // その経路に対応しているデコーダーを探す（AV1 は、既定の libdav1d が GPU に対応していないので、FFmpeg 自身の av1 を使う）
-            let codec = hw_decoder((*ctx.as_ptr()).codec_id, kind).ok_or(NoHw::Unfit)?;
+            let codec = hw_decoder(id, kind).ok_or(NoHw::Unfit)?;
+            // 前に作った装置の名前で分かれば、装置を作らずに断る（作るのに 1 秒近くかかる）
+            if crashes(id, kind, gpu_name(kind).as_deref()) {
+                return Err(NoHw::Unfit);
+            }
             // 前に作れた装置を作れないのは、GPU のメモリが足りないとき
-            let (dev, gpu) = create_device(kind, false).ok_or(if WORKED.load(Ordering::Relaxed) & (1 << kind as u8) != 0 { NoHw::Full } else { NoHw::Unfit })?;
+            let (mut dev, gpu) = create_device(kind, false).ok_or(if WORKED.load(Ordering::Relaxed) & (1 << kind as u8) != 0 { NoHw::Full } else { NoHw::Unfit })?;
+            if crashes(id, kind, gpu.as_deref()) {
+                ffi::av_buffer_unref(&mut dev);
+                return Err(NoHw::Unfit);
+            }
             (*ctx.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(dev);
             if kind == HwKind::Cuda {
                 (*ctx.as_mut_ptr()).get_format = Some(lean::get_format);
@@ -1592,6 +1618,17 @@ mod tests {
         }
         println!("比べた組: {tried} ({:?})", gpu_name(HwKind::D3d12));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intel の GPU の Vulkan では、AV1 を読まない（FFmpeg の中で落ちる）。ほかの GPU・形式・経路はそのまま
+    #[test]
+    fn av1_is_kept_off_intel_vulkan() {
+        use ffi::AVCodecID::{AV_CODEC_ID_AV1 as AV1, AV_CODEC_ID_HEVC as HEVC};
+        let intel = Some("Intel(R) UHD Graphics 770 (integrated)");
+        assert_eq!(crashes(AV1, HwKind::Vulkan, intel), cfg!(windows));
+        for (id, kind, gpu) in [(HEVC, HwKind::Vulkan, intel), (AV1, HwKind::D3d12, intel), (AV1, HwKind::Vulkan, Some("AMD Radeon RX 7900 XTX (discrete)")), (AV1, HwKind::Vulkan, None)] {
+            assert!(!crashes(id, kind, gpu), "{kind:?} {gpu:?}");
+        }
     }
 
     /// Vulkan の縮小は、一度に半分より小さくしない（双線形で元の画素を飛ばさないように）。どの段も、決まった刻みの大きさに（`VULKAN_GRID`）

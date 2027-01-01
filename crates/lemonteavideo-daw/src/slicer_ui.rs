@@ -369,7 +369,7 @@ impl Look {
         let Some(id) = self.track.clone() else { return };
         let Some(t) = cx.doc.song().track(&id).filter(|t| t.slicer().is_some()).cloned() else { return self.close(cx, reels) };
         let title = tf!("スライサー: {} - {}", crate::doc::track_name(&t), lemonteavideo_ui::APP_TITLE);
-        let b = egui::ViewportBuilder::default().with_title(title).with_inner_size([1180.0, 720.0]).with_min_inner_size([760.0, 480.0]).with_icon(Arc::new(lemonteavideo_ui::app_icon()));
+        let b = egui::ViewportBuilder::default().with_title(lemonteavideo_i18n::flat(&title)).with_inner_size([1180.0, 720.0]).with_min_inner_size([760.0, 480.0]).with_icon(Arc::new(lemonteavideo_ui::app_icon()));
         let mut open = true;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daw-slicer"), b, |ui, _class| {
             let v = ui.ctx().clone();
@@ -578,7 +578,7 @@ impl Look {
         if delete {
             self.remove(cx, t, p);
         }
-        if undo || redo {
+        if (undo || redo) && !cx.taping() {
             cx.doc.undo(redo);
         }
         if all {
@@ -1081,6 +1081,9 @@ impl Look {
             // 別の素材のパッドを鳴らしたとき
             (m, t) = (x, Some(if s.reverse { s.end() - at } else { s.from + at }));
             ui.ctx().request_repaint();
+        }
+        if t.is_some() {
+            lemonteavideo_ui::playing(true);
         }
         let edge = if let Drag::Edge { id, right, .. } = self.drag { p.slice(id).map(|s| if right { s.end() - 0.02 } else { s.from }) } else { None };
         let t = t.or(edge).or_else(|| picked.filter(|s| s.media == m.id).map(|s| if s.reverse { s.end() - 0.02 } else { s.from })).unwrap_or(self.range.map_or(self.cursor, |r| r.0));

@@ -43,7 +43,7 @@ pub fn pick(ui: &mut egui::Ui, id: &str, (key, shown): (&str, &str), filter: &mu
             r.request_focus();
         }
         let words: Vec<String> = filter.to_lowercase().split_whitespace().map(String::from).collect();
-        let hit = |text: &str| { let t = text.to_lowercase(); words.iter().all(|w| t.contains(w)) };
+        let hit = |text: &str| { let t = lemonteavideo_i18n::flat(text).to_lowercase(); words.iter().all(|w| t.contains(w)) };
         let mut first = None;
         egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
             for (head, items) in groups {

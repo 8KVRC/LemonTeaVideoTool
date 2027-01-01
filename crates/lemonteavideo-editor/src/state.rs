@@ -241,6 +241,8 @@ pub struct Doc {
     wall: Option<(Instant, f64)>,
     /// `back_by` の間だけ: 再生位置を、この秒数だけ前の時刻で答える
     ago: f64,
+    /// 終わりまで再生して自動で止まった時刻と、そのときの位置（そのあと動かしていなければ）
+    ended: Option<(i64, f64)>,
     /// タイムライン表示: 左端の時刻と 1 秒あたりのピクセル数
     pub view_start: f64,
     pub px_per_sec: f64,
@@ -585,6 +587,7 @@ impl Doc {
             shown_frame: None,
             wall: None,
             ago: 0.0,
+            ended: None,
             view_start: 0.0,
             px_per_sec: 20.0,
             selected,
@@ -1664,6 +1667,7 @@ impl Doc {
     pub fn seek(&mut self, t: f64) {
         let t = self.snap(t.clamp(0.0, self.duration().max(0.0) + 3600.0)).as_f64();
         self.paused_pos = t;
+        self.ended = None;
         if let Some(a) = &self.audio {
             a.seek(t);
         }
@@ -1676,6 +1680,7 @@ impl Doc {
         if play == self.playing {
             return;
         }
+        self.ended = None;
         // 出力先がなくなって音なしになっていれば、再生を始めるときにもう一度試す
         if play && self.audio.is_none() && self.audio_retry.0 > 0 {
             self.reopen_audio(&lemonteavideo_playback::output::OutputSettings::load());
@@ -1703,7 +1708,8 @@ impl Doc {
         }
         let n = if since.is_some_and(|s| s > 60.0) { 0 } else { n };
         self.audio_retry = (n + 1, Some(Instant::now()));
-        if n < 3 {
+        // （ASIO は、何度も止まれば、開く方 (`asio::Stream::open`) が断って、共有モードに替わる。設定画面でレートやビット数を何度か変えただけで、音なしにしない）
+        if n < 3 || self.audio.as_ref().is_some_and(|a| a.mode == lemonteavideo_playback::output::OutputMode::Asio) {
             self.reopen_audio(&lemonteavideo_playback::output::OutputSettings::load());
         } else {
             let pos = self.position();
@@ -1790,6 +1796,7 @@ impl Doc {
             if self.position() <= start {
                 self.set_playing(false);
                 self.seek(start);
+                self.ended = Some((lemonteavideo_media::clock::ticks(), start));
             }
             return;
         }
@@ -1799,6 +1806,7 @@ impl Doc {
                 // 最後のフレームを出し終えたら、そのフレームで止める (終わりの境目には映すフレームがない)
                 self.set_playing(false);
                 self.seek(self.last_frame_before(end));
+                self.ended = Some((lemonteavideo_media::clock::ticks(), end));
             }
         }
     }
@@ -3126,9 +3134,21 @@ impl Doc {
     /// 再生位置のマルチカメラクリップのアングルを切り替える。返すのは利用者への知らせ。
     /// - 再生中（または環境設定でカットを入れる設定のとき）: 再生位置でカットを入れ、そこから先（次のカットまで）を切り替える
     /// - 再生していないとき: カットを入れず、再生位置にあるクリップ（カットで分かれた区間）全体を切り替える
+    ///
+    /// 終わりまで再生して自動で止まったすぐあとは、再生中のつもりで押したものなので、最後のカットから後ろを全部替えてしまわないように、
+    /// 止まる前に押したものは、そのときの所でカットを入れ、止まってから押したものでは、何もしない
     pub fn switch_angle(&mut self, idx: usize) -> Result<String, String> {
-        let cut = self.playing || self.angle_cut_when_stopped;
-        let pos = self.position();
+        /// 止まってから、これだけの間（秒）
+        const LATE: f64 = 0.7;
+        let (mut cut, mut pos) = (self.playing || self.angle_cut_when_stopped, self.position());
+        if let Some((at, end)) = self.ended.filter(|_| !self.playing) {
+            let since = (lemonteavideo_media::clock::ticks() - at) as f64 / 1e7;
+            if self.ago > since {
+                (cut, pos) = (true, (end - (self.ago - since) * self.speed).max(0.0));
+            } else if since < LATE {
+                return Err(tr!("再生が終わったところなので、切り替えていません").into());
+            }
+        }
         let at = self.snap(pos);
         // タイルに出しているマルチカメラと同じクリップを切り替える (マルチカメラとして使っていないグループは対象にしない)
         if let Some((track_id, clip)) = self.multicam_clip_at(pos) {
@@ -5750,6 +5770,21 @@ mod edit_fix_tests {
         play(&mut d, 7.0, 0.01);
         d.back_by(0.03, |d| d.switch_angle(0)).unwrap();
         assert_eq!(cuts(&d)[2], 7.0);
+        // 終わりまで再生して自動で止まった: 止まる前に押したものは、そのときの所で。すぐあとのものでは、最後のカットから後ろを替えない
+        let end = d.play_end();
+        play(&mut d, end - 1.0, 1.5);
+        d.tick();
+        assert!(!d.playing && d.ended.is_some());
+        let at = |ago: f64| Some((lemonteavideo_media::clock::ticks() - (ago * 1e7) as i64, end));
+        d.ended = at(0.1);
+        d.back_by(0.5, |d| d.switch_angle(1)).unwrap();
+        let c = cuts(&d);
+        assert!(c.len() == 4 && (c[3] - (end - 0.4)).abs() < 0.1, "{c:?} {end}");
+        d.ended = at(0.1);
+        assert!(d.switch_angle(0).is_err() && cuts(&d) == c);
+        // しばらくしてからなら、いつもどおり（カットを入れずに、そのクリップを替える）
+        d.ended = at(1.0);
+        assert!(d.switch_angle(0).is_ok() && cuts(&d) == c);
         // 止まっていれば、時刻は関係ない
         d.playing = false;
         d.seek(9.0);

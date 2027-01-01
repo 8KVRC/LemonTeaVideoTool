@@ -48,6 +48,7 @@ mod sheet_ui;
 mod slicer_ui;
 mod song_rec;
 mod sounds;
+mod strips;
 mod takes;
 mod tags_ui;
 mod takes_ui;
@@ -61,7 +62,7 @@ use crate::view::{Cx, Hand, Pane, Tool};
 use eframe::egui::{self, Key, RichText, vec2};
 use lemonteavideo_media::midi::State;
 use lemonteavideo_song::model::{Click, KeyAt};
-use lemonteavideo_song::{Meter, Op, Scale, Song, Tempo, Tick, Tonality, io, theory};
+use lemonteavideo_song::{Meter, Op, Scale, Song, Tempo, Tick, Tonality, io};
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::{Pal, primary_button};
 use std::path::{Path, PathBuf};
@@ -517,6 +518,9 @@ impl App {
                 if ui.checkbox(&mut self.lags, tr!("遅れの内訳")).on_hover_text(tr!("弾いてから聞こえるまでの長さと、トラック・エフェクトごとの遅れを出します")).clicked() {
                     ui.close();
                 }
+                if ui.checkbox(&mut self.cx.view.scenes, tr!("場面の一覧")).on_hover_text(tr!("イントロ・サビなどの場面を並べて出します。押すと、そこへ移ります")).clicked() {
+                    ui.close();
+                }
                 if ui.checkbox(&mut self.cx.view.film, tr!("スライサーの映像")).on_hover_text(tr!("鳴っているスライスの映像を、曲に合わせて別の窓に出します")).clicked() {
                     ui.close();
                 }
@@ -547,9 +551,23 @@ impl App {
         }
     }
 
-    fn undo(&mut self, redo: bool) {
-        // 弾いて録っていれば、止めてから（取り消すのは、録ったもの）
+    /// 閉じる前に、弾いて録っているものを終える
+    fn end_take(&mut self) {
+        if self.midi_rec.on() {
+            // 窓をしまっている間は描かれないので、その間に弾いたものを受け取ってから
+            let ctx = self.midi.ctx();
+            self.midi.tick(&ctx, &mut self.cx, true);
+            self.midi_rec.tick(&mut self.cx);
+        }
         self.midi_rec.stop(&mut self.cx);
+    }
+
+    fn undo(&mut self, redo: bool) {
+        // 弾いて録っていれば、止めてから（取り消すのは、録ったもの。まだ何も弾いていなければ、止めるだけ）
+        if self.midi_rec.on() && !self.midi_rec.stop(&mut self.cx) {
+            return;
+        }
+        self.midi_rec.done = false;
         match self.cx.doc.undo(redo) {
             Some(w) => self.cx.say(if redo { tf!("やり直しました: {w}") } else { tf!("取り消しました: {w}") }),
             None => self.cx.say(if redo { tr!("やり直すものがありません") } else { tr!("取り消すものがありません") }),
@@ -658,7 +676,7 @@ impl App {
                     let to = if k == Key::ArrowRight { map.bar_start(bar + 1) } else if beat > 0 || rest > 0 { map.bar_start(bar) } else { map.bar_start((bar - 1).max(0)) };
                     self.cx.seek(to as f64);
                 }
-                (Key::Space, false, _) if self.midi_rec.on() => self.midi_rec.stop(&mut self.cx),
+                (Key::Space, false, _) if self.midi_rec.on() => _ = self.midi_rec.stop(&mut self.cx),
                 (Key::Space, false, _) if self.rec.busy() => {
                     if self.rec.recording() {
                         self.rec.stop(ctx, &mut self.cx);
@@ -686,7 +704,8 @@ impl App {
                 (Key::B, false, _) => (self.cx.view.tool, self.cx.view.hand) = (Tool::Draw, Hand::Draw),
                 (Key::V, false, _) => (self.cx.view.tool, self.cx.view.hand) = (Tool::Select, Hand::Select),
                 (Key::E, false, _) => self.cx.view.tool = Tool::Erase,
-                (Key::Q, false, _) if roll => {
+                // （録り終わったあとは、並びの側に触っていても、選んである録った音符をそろえられる）
+                (Key::Q, false, _) if roll || self.cx.view.pane == Pane::Roll && !self.cx.doc.notes.is_empty() => {
                     let map = self.cx.doc.map();
                     roll::quantize(&mut self.cx, &map, 1.0, false);
                 }
@@ -747,7 +766,7 @@ impl App {
                 r.context_menu(|ui| {
                     self.rec.lead_menu(ui);
                     ui.separator();
-                    if ui.button(tr!("マイクで録る...")).clicked() {
+                    if ui.add_enabled(!self.midi_rec.on() && !self.rec.busy(), egui::Button::new(tr!("マイクで録る..."))).clicked() {
                         self.rec.show_window(ui.ctx(), &self.cx);
                         ui.close();
                     }
@@ -807,6 +826,15 @@ impl App {
 
     /// 下の行の、つながっている MIDI の機器。届くと光り、押すと環境設定が開く
     fn midi_label(&mut self, ui: &mut egui::Ui) {
+        // （機器を抜いても、効いたまま）
+        let odd = self.midi.odd();
+        if !odd.is_empty() {
+            let text = odd.iter().map(|(n, v)| format!("{} {v}", lemonteavideo_i18n::tr(n))).collect::<Vec<_>>().join(" / ");
+            let r = ui.add(egui::Label::new(RichText::new(text).small().color(Pal::of(ui).warn())).sense(egui::Sense::click()));
+            if r.on_hover_text(tr!("MIDI キーボードのつまみの値が、選んでいるトラックに効いています (曲には入っていません)。クリックすると、はじめの値に戻します")).clicked() {
+                self.midi.calm();
+            }
+        }
         let list: Vec<_> = self.midi.devices().into_iter().filter(|d| d.1 != State::Off).collect();
         let Some((name, _)) = list.first() else { return };
         let last = self.midi.last.as_ref().filter(|l| l.1.elapsed().as_secs_f32() < 0.2).map(|l| l.0.as_str());
@@ -1004,6 +1032,7 @@ impl App {
         let (kind, id) = what.split_once(':').unwrap_or((&what, ""));
         let title = match kind {
             "chord" => tr!("コード"),
+            "section" => tr!("場面の名前"),
             "lyric" => tr!("歌詞"),
             _ => tr!("名前"),
         };
@@ -1015,6 +1044,7 @@ impl App {
             r.request_focus();
             match kind {
                 "chord" => drop(ui.label(RichText::new(tr!("例: C、Am7、F#m7b5、G/B。空にすると消します")).small().weak())),
+                "section" => drop(ui.label(RichText::new(tr!("例: サビ 2、語り、転調。空にすると、種類の名前 (A メロなど) に戻します")).small().weak())),
                 "lyric" => drop(ui.label(RichText::new(tr!("選んだ音符に、頭から順に割り当てます。空白で区切るか、続けて書くと 1 文字ずつになります (小さい「ゃ」などは前の文字と一緒)。「_」の所は、歌詞を付けません")).small().weak())),
                 _ => {}
             }
@@ -1054,19 +1084,13 @@ impl App {
             }
             "chord" => {
                 let Ok(at) = id.parse::<Tick>() else { return };
-                let song = self.cx.doc.song().clone();
-                let map = self.cx.doc.map();
-                let old = song.chords.iter().find(|c| c.at == at).cloned();
-                let len = old.as_ref().map_or_else(|| arrange::gap(&song, &map, at).1 - at, |c| c.len);
-                let chords = if text.is_empty() {
-                    vec![]
-                } else {
-                    match theory::Chord::parse(text) {
-                        Some(chord) => vec![lemonteavideo_song::ChordAt { at, len, chord }],
-                        None => return self.cx.complain(tf!("コード「{s}」が読めません", s = text)),
-                    }
-                };
-                self.cx.doc.apply(Op::SetChords { chords, from: Some(at), to: Some(at + len) });
+                if !strips::write_chord(&mut self.cx, at, text) {
+                    self.cx.complain(tf!("コード「{s}」が読めません", s = text));
+                }
+            }
+            "section" => {
+                let Ok(at) = id.parse::<Tick>() else { return };
+                strips::name_scene(&mut self.cx, at, text);
             }
             _ => {}
         }
@@ -1137,13 +1161,14 @@ impl App {
         self.sheet.show(ctx, &mut self.cx);
         self.plugs.show(ctx, &mut self.cx);
         lag_ui::show(ctx, &mut self.cx, &mut self.lags);
+        strips::list(ctx, &mut self.cx);
         self.export.show(ctx, &mut self.cx);
         if let Some(t) = self.batch.show(ctx, &mut self.cx) {
             self.export.open_clips(&self.cx, t);
         }
         let mut on = self.ai.enabled();
         if self.prefs.show(ctx, &mut self.cx.player, &mut self.midi, &mut on) {
-            self.cx.player.open();
+            self.cx.player.reopen();
         }
         self.ai.set_enabled(on);
         lemonteavideo_ui::credits::window(ctx, &mut self.credits);
@@ -1222,8 +1247,8 @@ fn lyrics(text: &str) -> Vec<String> {
         return text.split_whitespace().map(String::from).collect();
     }
     let small = "ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ";
-    // アルファベットは単語のまま、日本語は 1 文字ずつ
-    if text.is_ascii() {
+    // アルファベットとタイ文字は単語のまま（音節で歌うので、分けるときは空白で区切って書く）、日本語は 1 文字ずつ
+    if text.is_ascii() || text.contains(|c| ('\u{0e01}'..='\u{0e4e}').contains(&c)) {
         return if text.is_empty() { vec![] } else { vec![text.into()] };
     }
     let mut v: Vec<String> = Vec::new();
@@ -1249,6 +1274,7 @@ impl eframe::App for App {
     #[cfg(not(windows))]
     fn on_exit(&mut self) {
         if self.test.is_none() && !self.leave {
+            self.end_take();
             self.autosave.last(&self.cx.doc);
         }
     }
@@ -1262,6 +1288,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.export.poll();
         self.poll_ai(ctx);
+        // 映像やカラオケ表示を動かしているときは、それを描く所で知らせ直す (音だけなら、再生しながらの操作も速く見えるように)
+        lemonteavideo_ui::playing(false);
         voice::poll(ctx, &mut self.cx);
         compose::poll(&mut self.cx);
         ara_ui::poll(ctx, &mut self.cx);
@@ -1289,7 +1317,7 @@ impl eframe::App for App {
             self.close.logic(ctx, self.export.busy());
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.leave && self.test.is_none() && !self.export.busy() {
-            self.midi_rec.stop(&mut self.cx);
+            self.end_take();
             plugs::settle(&mut self.cx);
             if ctx.input(|i| i.viewport().minimized) == Some(true) && (self.rec.busy() || self.cx.doc.dirty()) {
                 // 確認の窓が見えるように
@@ -1325,14 +1353,20 @@ impl eframe::App for App {
             self.receive(dropped, at);
         }
         self.cx.tick();
-        self.midi.tick(ctx, &mut self.cx, self.rec.busy() || self.midi_rec.on());
+        self.midi.tick(ctx, &mut self.cx, self.midi_rec.on());
         self.cx.view.rec.hand = self.midi_track();
         self.midi_rec.tick(&mut self.cx);
+        if std::mem::take(&mut self.midi_rec.done) && self.cx.view.pane != Pane::Roll {
+            // （隠れている間は休んでいたステップ入力が、動き出さないように）
+            (self.cx.view.pane, self.cx.view.midi.step) = (Pane::Roll, false);
+        }
         self.rec.tick(ctx, &mut self.cx);
         if self.checked.elapsed().as_secs_f32() > 1.0 {
             self.checked = Instant::now();
-            if self.cx.player.recover() {
-                self.cx.say(tr!("音声の出力先を開き直しました"));
+            if self.cx.player.recover(self.focused) {
+                // （ほかの方式に替わったときは、そのわけも）
+                let why = self.cx.player.output().and_then(|o| o.warning.as_ref()).map(|w| format!(" / {}", w.replace('\n', " / "))).unwrap_or_default();
+                self.cx.say(format!("{}{why}", tr!("音声の出力先を開き直しました")));
             }
             self.prefs.keep(&self.cx.player);
             self.cx.player.bank().tidy(self.cx.doc.song());
@@ -1467,6 +1501,8 @@ mod tests {
         assert_eq!(lyrics("きゃっとしっぽ"), ["きゃ", "っ", "と", "し", "っ", "ぽ"]);
         assert_eq!(lyrics("la la  loo"), ["la", "la", "loo"]);
         assert_eq!((lyrics("love"), lyrics("")), (vec!["love".to_string()], vec![]));
+        // タイ語は、母音や声調の記号だけの音符にならない
+        assert_eq!((lyrics("น้ำตา"), lyrics("น้ำ ตา")), (vec!["น้ำตา".to_string()], vec!["น้ำ".to_string(), "ตา".to_string()]));
         // 打つ欄に出した文字を、そのまま決めても変わらない（歌詞のない音符が混ざっていても）
         let n = |l: Option<&str>| lemonteavideo_song::Note { lyric: l.map(Into::into), ..lemonteavideo_song::Note::new(0, 1, 60, 90) };
         assert_eq!(lyrics(&roll::lyric_text(&[n(Some("がっ")), n(None), n(Some("い"))])), ["がっ", roll::NO_LYRIC, "い"]);

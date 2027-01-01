@@ -1,6 +1,6 @@
 # 使っているほかの部品のライセンス
 
-[LICENSE](LICENSE) (Unlicense) が効くのは、このプロジェクトのソースコードだけです。ほかの部品は、それぞれのライセンスに従います。おもなもの:
+[LICENSE](LICENSE) (Unlicense) が効くのは、このプロジェクトのソースコード (`asio` フォルダを除く) だけです。ほかの部品は、それぞれのライセンスに従います。おもなもの:
 
 - FFmpeg: LGPL 3.0 以降 (同梱しているビルド)。手を加えていない DLL と exe のまま同梱していて、差し替えられます。ソースの入手先: <https://ffmpeg.org/download.html>
 - whisper.cpp / ggml: MIT
@@ -19,7 +19,7 @@
 
 ## English
 
-The license in [LICENSE](LICENSE) applies only to the source code of this project. Third-party components keep their own licenses, for example:
+The license in [LICENSE](LICENSE) applies only to the source code of this project, except the `asio` folder (GNU GPL v3). Third-party components keep their own licenses, for example:
 
 - FFmpeg (the bundled build: LGPL 3.0 or later), bundled as unmodified DLLs and executables. Source: <https://ffmpeg.org/download.html>
 - whisper.cpp / ggml (MIT), egui / eframe (MIT or Apache-2.0), and the Rust crates listed in Cargo.lock under their respective licenses

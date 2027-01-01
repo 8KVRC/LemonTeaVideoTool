@@ -4,7 +4,7 @@
 
 /// (ページの番号, 項目の名前, 説明・関連する言葉)
 pub const INDEX: &[(usize, &str, &str)] = &[
-    (0, nt!("言語"), nt!("言語 日本語 英語 中国語 韓国語 Language English 中文 한국어 表示")),
+    (0, nt!("言語"), nt!("言語 日本語 英語 中国語 韓国語 タイ語 Language English 中文 한국어 ไทย 表示")),
     (0, nt!("テーマ"), nt!("ライト ダーク 配色 明るい 暗い 色")),
     (0, nt!("プレビューと書き出しを GPU で合成する"), nt!("GPU CPU 合成 重ね合わせ 色の変換 速さ グラフィック")),
     (0, nt!("プレビューの背景"), nt!("市松模様 黒 透明 背景 プレビュー タイムライン グループ マルチカメラ")),
@@ -33,14 +33,14 @@ pub const INDEX: &[(usize, &str, &str)] = &[
     (7, nt!("インターレース素材は自動で解除"), nt!("インターレース 解除 自動 確認 横じま フィールド 高品質 読み込み")),
     (7, nt!("16K動画読み込み(ベータ)"), nt!("16K 15360x8640 高解像度 大きい 動画 プロジェクト 読み込み オン オフ ベータ タイル")),
     (7, nt!("32K動画読み込み(ベータ)"), nt!("32K 30720x17280 高解像度 大きい 動画 プロジェクト 読み込み オン オフ ベータ タイル")),
-    (8, nt!("プロキシの解像度"), nt!("プロキシ 解像度 360 480 720 長辺")),
+    (8, nt!("プロキシの解像度"), nt!("プロキシ 解像度 240 360 480 720 長辺")),
     (8, nt!("プロキシの音声"), nt!("プロキシ 音声 圧縮 ロスレス Opus FLAC")),
     (8, nt!("追加した動画のプロキシを自動で作成する"), nt!("プロキシ 自動 作成 追加 読み込み インターレース")),
     (8, nt!("素材の隣に書けないときのプロキシのフォルダ"), nt!("プロキシ 保存先 フォルダ 場所 読み取り専用 書き込めない カード")),
     (8, nt!("プロキシの作り方"), nt!("プロキシ 作り方 エンコーダー")),
     (9, nt!("書き出しの画面を開いたとき"), nt!("書き出し 通常 動画サイト 投稿 最初 画面 開く")),
     (9, nt!("書き出しに使う FFmpeg"), nt!("FFmpeg GPL LGPL x264 x265 winget 書き出し")),
-    (10, nt!("音声出力の方式"), nt!("WASAPI 共有モード 排他モード 音声出力 サンプリングレート")),
+    (10, nt!("音声出力の方式"), nt!("WASAPI 共有モード 排他モード ASIO ドライバー バッファ 遅れ 音声出力 サンプリングレート")),
     (10, nt!("出力デバイス"), nt!("デバイス スピーカー ヘッドホン オーディオ 既定")),
     (11, nt!("キャッシュの場所と容量"), nt!("キャッシュ 場所を開く 容量 サムネイル ラウドネス 手ブレ補正")),
     (11, nt!("キャッシュを削除"), nt!("キャッシュ 削除 消す 波形 peaks")),
@@ -72,7 +72,8 @@ pub fn search(query: &str, pages: &[&str]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, (page, name, desc))| {
-            let hay = norm(&format!("{} {} {} {name} {desc}", lemonteavideo_i18n::tr(pages.get(*page).copied().unwrap_or("")), lemonteavideo_i18n::tr(name), lemonteavideo_i18n::tr(desc)));
+            let hay = format!("{} {} {} {name} {desc}", lemonteavideo_i18n::tr(pages.get(*page).copied().unwrap_or("")), lemonteavideo_i18n::tr(name), lemonteavideo_i18n::tr(desc));
+            let hay = norm(&lemonteavideo_i18n::flat(&hay));
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .map(|(i, _)| i)

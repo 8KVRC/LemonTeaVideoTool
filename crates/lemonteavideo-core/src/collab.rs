@@ -302,7 +302,7 @@ pub fn give_back(p: &Project) -> Result<Bundle, String> {
     let added_fonts: Vec<String> = used_fonts(p).into_iter().filter(|f| !had_fonts.contains(f.as_str())).collect();
     let mut notes = Vec::new();
     if !added_plugins.is_empty() || !added_fonts.is_empty() {
-        notes.push((lemonteavideo_i18n::tr(NOTE_NAME).to_string(), note_text(&added_plugins, &added_fonts)));
+        notes.push((lemonteavideo_i18n::flat(lemonteavideo_i18n::tr(NOTE_NAME)).into_owned(), note_text(&added_plugins, &added_fonts)));
     }
     Ok(Bundle { files: pl.files, project: q, notes, skipped, added_plugins, added_fonts, ai_plugins: Vec::new(), refused_plugins: Vec::new(), stale_proxies: 0 })
 }
@@ -322,7 +322,7 @@ pub fn note_text(plugins: &[(String, String)], fonts: &[String]) -> String {
             s += &format!("- {f}\r\n");
         }
     }
-    s
+    lemonteavideo_i18n::flat(&s).into_owned()
 }
 
 /// プロジェクトで使っている外部プラグイン: ID → 名前。
@@ -397,8 +397,8 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
         Ok(s) => s.lines().map(str::to_string).collect(),
         Err(_) => {
             // OS が自動で作るものは数えない (USB メモリーの一番上など)
-            let own = ["desktop.ini", "thumbs.db", "system volume information", "$recycle.bin", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd", ".directory", "lost+found"];
-            let other = std::fs::read_dir(dir).map_err(|e| io_err(dir, e))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| !own.contains(&n.to_lowercase().as_str()) && !n.starts_with(".Trash-"));
+            let own = ["desktop.ini", "thumbs.db", "system volume information", "$recycle.bin", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd", ".temporaryitems", ".documentrevisions-v100", ".apdisk", ".volumeicon.icns", ".directory", "lost+found"];
+            let other = std::fs::read_dir(dir).map_err(|e| io_err(dir, e))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| !own.contains(&n.to_lowercase().as_str()) && !n.starts_with(".Trash-") && !n.starts_with("._"));
             if let Some(n) = other {
                 return Err(tf!("フォルダが空ではありません ({n} など): {}。同じ名前のファイルを置き換えないように、空のフォルダを選んでください", dir.display()));
             }
@@ -428,6 +428,10 @@ pub fn write_folder(b: &Bundle, project_name: &str, dir: &Path, progress: &mut d
             w.open(&tmp, f.same_hdd)?;
             w.copy(&mut src, &mut |_| {}, progress)?;
             w.finish(progress)?;
+            // 途中で切れたものを、できたことにしない
+            if std::fs::metadata(&tmp)?.len() != src.size()? {
+                return Err(std::io::Error::other(tr!("途中までしか写せませんでした")));
+            }
             std::fs::rename(&tmp, &dst)
         })();
         if let Err(e) = r {

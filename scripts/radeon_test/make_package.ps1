@@ -4,9 +4,9 @@
 #
 # 必要なもの:
 #   - リリースビルド: cargo build --release --workspace --exclude lemonteavideo-mcp
-#     と例 (decode_bench・hw_check・seek_check・compose_bench・pipe_bench): cargo build --release --workspace --exclude lemonteavideo-mcp --examples
-#   - 合成の試験のプログラム: cargo test --workspace --no-run (target\debug の lemonteavideo_render-*.exe のいちばん新しいもの。
-#     元のファイルより古ければ止まる)
+#     と例 (decode_bench・hw_check・seek_check・compose_bench・pipe_bench・latency_check): cargo build --release --workspace --exclude lemonteavideo-mcp --examples
+#   - 合成と、読んだ絵の場所の試験のプログラム: cargo test --workspace --no-run (target\debug の lemonteavideo_render-*.exe と hw_paths-*.exe の
+#     いちばん新しいもの。元のファイルより古ければ止まる)
 #   - deps/ffmpeg (FFmpeg の共有ビルド)、deps/gm (音声編集の GM の音色)、testmedia/ (scripts/gen_testmedia.ps1 で作った素材と compose_test.ltvproj)
 #   - CUDA の DLL (exe が読み込むので Radeon の PC でも必要)、VC++ の DLL
 #   - NVENC (4K の試験用の動画を作るのに使う)、7-Zip か NanaZip の 7z.exe (LZMA2 の圧縮レベル 9)
@@ -14,7 +14,7 @@
 # できるもの (ファイル名はすべて英数字):
 #   LemonTeaVideo_GPU_Test\
 #     run_test.bat  README_JA.txt
-#     bin\       exe・DLL・ffmpeg.exe と計測用の小さな exe、合成の試験のプログラム (gpu_check.exe)
+#     bin\       exe・DLL・ffmpeg.exe と計測用の小さな exe、合成の試験のプログラム (gpu_check.exe)、読んだ絵の場所の試験のプログラム (place_check.exe)
 #     testmedia\ testmedia の素材を 12 秒に切ったもの、4K の試験用の動画、MPEG-2 の .ts、360 度の動画、
 #                compose_test.ltvproj と色拡張・HDR・新しい機能の版 (make_variants.py)、100 トラックの曲 (make_song.py)。どれも相対パスで開く
 #     tools\     run_test.ps1
@@ -63,15 +63,21 @@ $media = Join-Path $pkg 'testmedia'
 $exes = @('lemonteavideo.exe', 'lemonteavideo-cli.exe', 'examples\pipe_bench.exe') | ForEach-Object { Join-Path $rel $_ }
 if (-not $Shaders) {
     $exes += @('lemonteavideo-fast.exe', 'lemonteavideo-convert.exe', 'lemonteavideo-daw.exe') | ForEach-Object { Join-Path $rel $_ }
-    $exes += @('decode_bench.exe', 'hw_check.exe', 'compose_bench.exe', 'seek_check.exe') | ForEach-Object { Join-Path $rel "examples\$_" }
+    $exes += @('decode_bench.exe', 'hw_check.exe', 'compose_bench.exe', 'seek_check.exe', 'latency_check.exe') | ForEach-Object { Join-Path $rel "examples\$_" }
 }
 foreach ($f in $exes) { Need $f; Copy-Item $f $bin }
-# 合成の試験のプログラム (GPU と CPU の絵を、トランジション・文字の動き・エフェクト・VR などの全種で比べる)
-$check = Get-ChildItem (Join-Path $repo 'target\debug\build\lemonteavideo-render\*\out\lemonteavideo_render-*.exe') -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
-if (-not $check) { throw '合成の試験のプログラムがありません (cargo test --workspace --no-run)' }
-$src = Get-ChildItem -Recurse -File (Join-Path $repo 'crates\lemonteavideo-render\src'), (Join-Path $repo 'crates\lemonteavideo-core\src') | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
-if ($src.LastWriteTimeUtc -gt $check.LastWriteTimeUtc) { throw "合成の試験のプログラムが古い: $($src.FullName) の方が新しい (cargo test --workspace --no-run)" }
-Copy-Item $check.FullName (Join-Path $bin 'gpu_check.exe')
+# 試験のプログラム。元のファイルより古ければ止まる
+function Copy-Check([string]$crate, [string]$name, [string[]]$from, [string]$to) {
+    $check = Get-ChildItem (Join-Path $repo "target\debug\build\$crate\*\out\$name-*.exe") -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+    if (-not $check) { throw "試験のプログラムがありません: $name (cargo test --workspace --no-run)" }
+    $src = Get-ChildItem -Recurse -File ($from | ForEach-Object { Join-Path $repo "crates\$_" }) | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+    if ($src.LastWriteTimeUtc -gt $check.LastWriteTimeUtc) { throw "試験のプログラムが古い: $name より $($src.FullName) の方が新しい (cargo test --workspace --no-run)" }
+    Copy-Item $check.FullName (Join-Path $bin $to)
+}
+# 合成 (GPU と CPU の絵を、トランジション・文字の動き・エフェクト・VR などの全種で比べる)
+Copy-Check 'lemonteavideo-render' 'lemonteavideo_render' @('lemonteavideo-render\src', 'lemonteavideo-core\src') 'gpu_check.exe'
+# 読んだ絵が、伸びたりずれたりしないか
+if (-not $Shaders) { Copy-Check 'lemonteavideo-media' 'hw_paths' @('lemonteavideo-media\src', 'lemonteavideo-media\tests\hw_paths.rs', 'lemonteavideo-core\src') 'place_check.exe' }
 Get-ChildItem $ffdir -Filter '*.dll' | Copy-Item -Destination $bin
 foreach ($f in @('ffmpeg.exe', 'ffprobe.exe')) { Copy-Item (Join-Path $ffdir $f) $bin }
 foreach ($pat in 'cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll') {

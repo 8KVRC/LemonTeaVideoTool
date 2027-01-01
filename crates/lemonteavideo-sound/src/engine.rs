@@ -863,7 +863,8 @@ impl<S: Float> Core<S> {
         self.levels.clear();
         for (i, level) in &order {
             let t = &song.tracks[*i];
-            let (mut n, mut fresh) = match old.remove(&t.id) {
+            // （別の曲の、同じ番号の違う種類のトラックを、使い回さない。前の曲の音符や歌が鳴る）
+            let (mut n, mut fresh) = match old.remove(&t.id).filter(|n| n.track.kind == t.kind) {
                 Some(n) => (n, false),
                 None => (Node::new(t), true),
             };
@@ -1019,8 +1020,21 @@ impl<S: Float> Core<S> {
         self.cycle = c.filter(|c| c.1 > c.0);
     }
 
-    /// 移る。鳴っている曲の音は止める
+    /// 移る。鳴っている曲の音と、手で鳴らしてもう離した音を止める
     pub fn seek(&mut self, pos: i64) {
+        self.jump(pos);
+        self.nodes.iter_mut().for_each(Node::hush_hand);
+    }
+
+    /// 止まっている間に、位置だけを移す（鳴っている音は、そのまま。オートメーションの値は、移った先のもの）
+    pub fn place(&mut self, pos: i64) {
+        if !self.playing {
+            self.pos = pos;
+        }
+    }
+
+    /// くり返しの頭に戻るときの `seek`。手で鳴らした音は、そのまま
+    fn jump(&mut self, pos: i64) {
         self.pos = pos;
         for n in &mut self.nodes {
             n.release();
@@ -1121,7 +1135,7 @@ impl<S: Float> Core<S> {
             let mut m = (n - at).min(BLOCK);
             if let Some((a, b)) = self.cycle.filter(|_| self.playing) {
                 if self.pos >= b {
-                    self.seek(a + (self.pos - b) % (b - a));
+                    self.jump(a + (self.pos - b) % (b - a));
                 }
                 m = m.min((b - self.pos).max(1) as usize);
             }
@@ -1201,6 +1215,11 @@ impl Engine {
         each!(self, e => e.set_song(song, parts))
     }
 
+    /// 別の曲を開く前に: 前の曲のトラックの音源・残った音・手で動かした値を、全部捨てる（すぐあとに `set_song` をする）
+    pub fn forget(&mut self) {
+        each!(self, e => e.nodes.clear())
+    }
+
     pub fn rate(&self) -> f64 {
         each!(self, e => e.rate())
     }
@@ -1239,6 +1258,10 @@ impl Engine {
 
     pub fn seek(&mut self, pos: i64) {
         each!(self, e => e.seek(pos))
+    }
+
+    pub fn place(&mut self, pos: i64) {
+        each!(self, e => e.place(pos))
     }
 
     pub fn play(&mut self, on: bool) {
@@ -1691,6 +1714,47 @@ pub(crate) mod tests {
         assert!((at(&play(&mut x, 0.1)[0], 0.05) - 0.4).abs() < 1e-9);
         x.send(&id[0], Kind::Off { note: a, key: 40 });
         assert_eq!(at(&play(&mut x, 0.1)[0], 0.05), 0.0);
+    }
+
+    /// 別の曲の、同じ番号の違う種類のトラックに、前の曲の音符は残らない
+    #[test]
+    fn another_song_does_not_keep_old_notes() {
+        let (e, id) = song(vec![track("0", &[(0.0, 4.0, 30)])]);
+        let mut x = engine(&e);
+        assert!((at(&play(&mut x, 0.2)[0], 0.1) - 0.3).abs() < 1e-9);
+        let mut other = Song::clone(e.song());
+        let t = Arc::make_mut(&mut other.tracks[0]);
+        (t.kind, t.clips) = (TrackKind::Bus, vec![]);
+        assert_eq!(t.id, id[0]);
+        x.set_song(&Arc::new(other), &Test);
+        assert_eq!(at(&play(&mut x, 0.2)[0], 0.1), 0.0);
+        // 手で動かした値も、別の曲を開けば残らない
+        x.set_song(e.song(), &Test);
+        x.play(false);
+        x.send(&id[0], Kind::Bend(1.0));
+        play(&mut x, 0.05);
+        x.forget();
+        x.set_song(e.song(), &Test);
+        x.send(&id[0], Kind::press(HAND + 1, 30, 1.0));
+        assert!((at(&play(&mut x, 0.2)[0], 0.1) - 0.3).abs() < 1e-9);
+    }
+
+    /// 止まっている間に位置だけを移しても、手で鳴らしている音は続く。オートメーションの値は、移った先のもの
+    #[test]
+    fn placing_keeps_what_is_ringing() {
+        let (mut e, id) = song(vec![track("0", &[])]);
+        let hold = |at: i64, value: f64| Point { at, value, shape: Shape::Hold };
+        e.apply(Op::SetLane { track: id[0].clone(), param: "gain".into(), points: vec![hold(0, 0.0), hold(TICKS * 2, -20.0)], on: true }).unwrap();
+        let mut x = engine(&e);
+        x.play(false);
+        x.send(&id[0], Kind::press(HAND + 1, 50, 1.0));
+        assert!((at(&play(&mut x, 0.1)[0], 0.09) - 0.5).abs() < 1e-6);
+        x.place(48000);
+        assert!((at(&play(&mut x, 0.1)[0], 0.09) - 0.05).abs() < 1e-6 && x.pos() == 48000);
+        // 流している間は、何もしない
+        x.play(true);
+        x.place(0);
+        assert_eq!(x.pos(), 48000);
     }
 
     /// 途中から鳴らしても、音は 1 つずつ。鳴っている間に高さを変えた音も、止まる

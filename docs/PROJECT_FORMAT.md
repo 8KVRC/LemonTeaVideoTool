@@ -167,7 +167,8 @@ Project
 ├─ transcripts[]       文字起こし (素材ごと。時刻は素材内の時刻)
 │   ├─ media_id / stream_index   対象の素材と音声ストリーム
 │   ├─ range_start / range_end   文字起こしした範囲
-│   ├─ language / model
+│   ├─ language           話していた言葉 (whisper の短い名前。ja・en・zh など)。自動で見分けたときは、いちばん長く話していたもの
+│   ├─ model              使ったモデルの名前
 │   └─ segments[] {start, end, text, hidden}   hidden = 字幕に使わない (誤認識など)
 ├─ collaboration       「協力者に渡す」で渡したときの記録 (渡した ZIP・フォルダのプロジェクトにだけある。省略可)
 │                      {media: [渡した素材の ID], plugins: [使っていた外部プラグインの ID], fonts: [使っていたフォント], luts: [渡した LUT の元のパス]}

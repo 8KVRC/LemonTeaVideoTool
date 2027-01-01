@@ -105,6 +105,40 @@ pub struct OutputSettings {
 
 impl OutputSettings {
     pub const DEVICE_KEY: &'static str = "audio_output_device";
+    /// 方式ごとに、最後に選んでいた機器
+    const LAST_KEY: &'static str = "audio_output_last";
+
+    /// ほかの方式に替える前に、選んでいた機器を覚える（`back` で戻す）
+    pub fn leave(device: &str) {
+        lemonteavideo_media::ffmpeg_exe::edit_setting(Self::LAST_KEY, |old| {
+            let mut all = old.clone().filter(|v| v.is_object()).unwrap_or_default();
+            all[OutputMode::of_device(device).as_str()] = device.into();
+            if let Some((plugin, _)) = parse_plugin_device(device) {
+                all[plugin] = device.into();
+            }
+            (old.as_ref() != Some(&all)).then_some(all)
+        });
+    }
+
+    /// 出力のプラグイン `id` で、最後に選んでいた機器
+    pub fn back_to(id: &str) -> Option<String> {
+        Self::there(OutputMode::Plugin, id)
+    }
+
+    /// 方式 `mode` で、最後に選んでいた機器（今はないものなら None）
+    pub fn back(mode: OutputMode) -> Option<String> {
+        Self::there(mode, if mode == OutputMode::Exclusive { OutputMode::Shared } else { mode }.as_str())
+    }
+
+    fn there(mode: OutputMode, key: &str) -> Option<String> {
+        let d = lemonteavideo_media::ffmpeg_exe::read_setting(Self::LAST_KEY)?[key].as_str()?.to_string();
+        let there = match mode {
+            OutputMode::Asio => asio::drivers().iter().any(|x| asio::device(&x.0) == d),
+            OutputMode::Plugin => plugin_outputs().iter().any(|(p, v)| v.as_ref().is_ok_and(|v| v.iter().any(|x| plugin_device(&p.id, &x.id) == d))),
+            _ => d.is_empty() || list_devices().iter().any(|x| x.id == d),
+        };
+        there.then_some(d)
+    }
 
     /// 設定ファイルから読む（無ければ既定: 共有モード・既定のデバイス）
     pub fn load() -> Self {

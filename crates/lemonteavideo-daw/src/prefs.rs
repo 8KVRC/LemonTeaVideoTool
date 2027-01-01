@@ -70,27 +70,28 @@ impl Prefs {
                 let methods = output::plugin_output_methods();
                 let used = (now.mode == OutputMode::Plugin).then(|| output::parse_plugin_device(&now.device)).flatten().and_then(|(id, _)| methods.iter().find(|m| m.0.id == id));
                 let mut put = |mode: OutputMode, device: &str| {
+                    OutputSettings::leave(&now.device);
                     write_setting(OutputMode::KEY, mode.as_str().into());
                     write_setting(OutputSettings::DEVICE_KEY, device.into());
                     again = true;
                 };
                 ui.label(tr!("音声の出力"));
                 egui::ComboBox::from_id_salt("out-mode").width(300.0).selected_text(used.map_or(now.mode.label(), |m| m.1.as_str())).show_ui(ui, |ui| {
-                    // WASAPI の機器は、共有モードと排他モードで同じ
-                    let keep = if OutputMode::ALL.contains(&now.mode) { now.device.as_str() } else { "" };
+                    // WASAPI の機器は、共有モードと排他モードで同じ。ほかの方式からは、前に選んでいたもの
                     for m in OutputMode::ALL {
                         if ui.selectable_label(now.mode == m, m.label()).clicked() && now.mode != m {
-                            put(m, keep);
+                            let keep = if OutputMode::ALL.contains(&now.mode) { now.device.clone() } else { OutputSettings::back(m).unwrap_or_default() };
+                            put(m, &keep);
                         }
                     }
                     let m = OutputMode::Asio;
                     if asio::available() && ui.selectable_label(now.mode == m, m.label()).on_hover_text(output::asio_note()).clicked() && now.mode != m {
-                        put(m, &asio::first());
+                        put(m, &OutputSettings::back(m).unwrap_or_else(asio::first));
                     }
                     for m in &methods {
                         let on = used.is_some_and(|u| u.0.id == m.0.id);
                         if ui.selectable_label(on, &m.1).on_hover_text(format!("{} ({})", m.0.name, m.0.vendor)).clicked() && !on {
-                            put(OutputMode::Plugin, &outputs::first(&m.0));
+                            put(OutputMode::Plugin, &OutputSettings::back_to(&m.0.id).unwrap_or_else(|| outputs::first(&m.0)));
                         }
                     }
                 });
@@ -151,7 +152,7 @@ impl Prefs {
                     }
                 });
                 ui.end_row();
-                ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。録音のボタンで、弾いたとおりに音符にできます")));
+                ui.vertical(|ui| ui.label(tr!("MIDI キーボード")).on_hover_text(tr!("USB などでつないだ MIDI キーボードやパッドで、選んでいる楽器のトラックを弾けます。一度弾いてみてから録音のボタンを押すと、そのあと弾いたとおりに音符になります")));
                 ui.vertical(|ui| {
                     if let Some(s) = lemonteavideo_ui::midi::settings(ui, &midi.devices(), &midi.settings(), true) {
                         midi.change(s);
@@ -241,6 +242,8 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
         (nt!("Ctrl+ホイール"), nt!("拡大・縮小")),
         (nt!("何もない所のダブルクリック"), nt!("空のクリップを置く")),
         (nt!("クリップの端のドラッグ"), nt!("長さを変える")),
+        (nt!("コード・場面のドラッグ"), nt!("動かす (コードは、端を引くと長さが変わる)")),
+        (nt!("コード・場面の段のダブルクリック"), nt!("書く・書き直す・名前を付ける")),
         (nt!("Alt+ドラッグ"), nt!("写しを作る")),
         ("V / C", nt!("選ぶ / カット (クリックで分ける・なぞった所を切り取る)")),
         ("B", nt!("描く (オートメーションの段に、なぞって曲線を描く)")),

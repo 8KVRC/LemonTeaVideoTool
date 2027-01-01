@@ -65,7 +65,7 @@ fn on_failure(err: &str) {
     }
     eprintln!("{text}");
     if std::env::args().all(|a| a != "--autotest") {
-        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(crate::APP_TITLE).set_description(text).show();
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(crate::APP_TITLE).set_description(lemonteavideo_i18n::flat(&text)).show();
     }
     std::process::exit(1)
 }

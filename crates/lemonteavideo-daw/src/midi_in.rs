@@ -8,15 +8,15 @@
 use crate::player::Hands;
 use crate::view::{Cx, Pane};
 use eframe::egui;
-use lemonteavideo_i18n::tr;
+use lemonteavideo_i18n::{nt, tr};
 use lemonteavideo_media::clock::ticks;
 use lemonteavideo_media::ffmpeg_exe::{read_setting, write_setting};
 use lemonteavideo_media::midi::{Hub, Message, Settings, State, What};
 use lemonteavideo_song::Song;
-use lemonteavideo_song::model::TrackKind;
+use lemonteavideo_song::model::{Source, Track, TrackKind};
 use lemonteavideo_sound::event::{HAND, Kind};
-use lemonteavideo_ui::midi::{Front, front};
-use std::collections::{BTreeSet, HashMap};
+use lemonteavideo_ui::midi::{Front, Sign, front};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -57,6 +57,8 @@ pub struct Look {
     pub ready: bool,
     /// ペダルを踏んでいる
     pub pedal: bool,
+    /// 弾く先のトラックと、そこに手で送って、今も効いている値（ペダル・ベンド・つまみ）
+    pub moved: (Option<String>, Vec<What>),
     /// ステップ入力（止めたまま、弾いた音符を 1 つずつ並べる。`midi_rec::Steps`）
     pub step: bool,
 }
@@ -78,6 +80,8 @@ struct Route {
     hands: Mutex<Hands>,
     state: Mutex<Way>,
     ctx: egui::Context,
+    /// 自己テスト（ほかのアプリの印を見ない・印を出さない）
+    test: bool,
 }
 
 #[derive(Default)]
@@ -86,8 +90,8 @@ struct Way {
     to: Option<String>,
     /// 押している鍵の、鳴らしているトラックと番号（弾く先を替えても、押したときのトラックで離す）
     held: HashMap<(String, u8, u8), (String, u32)>,
-    /// 弾く先に送った、効き続ける値（`Kind::control` の番号）。弾く先を替えるとき・譲るときに、戻す
-    moved: BTreeSet<u8>,
+    /// 弾く先に送った、効き続ける値（`Kind::control` の番号と、最後のもの）。弾く先を替えるとき・譲るときに、戻す
+    moved: BTreeMap<u8, What>,
     pedal: bool,
     count: u32,
     seen: Vec<Played>,
@@ -100,6 +104,11 @@ struct Way {
     keep: bool,
     /// 窓をしまっている（流していれば、しまっていないものとする）
     hidden: bool,
+    /// 弾く先のトラック（音源を替えたことに気付くため）と、`Player::renewed`
+    track: Option<Arc<Track>>,
+    renewed: u64,
+    /// 最後に前に出た音声編集である印
+    latest: Option<Sign>,
 }
 
 impl Way {
@@ -107,7 +116,7 @@ impl Way {
     fn leave(&mut self, hands: &Hands) {
         let moved = std::mem::take(&mut self.moved);
         if let Some(t) = &self.to {
-            moved.into_iter().for_each(|id| hands.play(t, Kind::Rest(id)));
+            moved.into_iter().filter(|(_, w)| known(w)).for_each(|(id, _)| hands.play(t, Kind::Rest(id)));
         }
     }
 
@@ -118,29 +127,54 @@ impl Way {
         }
         self.leave(hands);
         self.to = to;
-        if let Some(t) = self.to.as_ref().filter(|_| self.pedal) {
-            hands.play(t, Kind::Cc { cc: PEDAL, value: 1.0 });
-            self.moved.insert(PEDAL);
+        if let Some(t) = self.to.clone().filter(|_| self.pedal) {
+            self.press_pedal(hands, &t);
         }
+    }
+
+    fn press_pedal(&mut self, hands: &Hands, to: &str) {
+        hands.play(to, Kind::Cc { cc: PEDAL, value: 1.0 });
+        self.moved.insert(PEDAL, What::Cc { cc: PEDAL, value: 127 });
     }
 }
 
 impl Route {
-    /// 動画編集が前に出ているので、弾いたものは、そちらのもの（アングルの切り替えなど）
+    /// 動画編集か、もう 1 つの音声編集のものか（アングルの切り替えなど）。自分が録っている間は、いつも自分のもの。
+    /// 音声編集をいくつか開いているときは、録っているもの、なければ、最後に前に出たものだけが鳴る
     fn theirs(&self) -> bool {
-        !self.state.lock().unwrap().keep && front(&self.ctx) == Front::Editor
+        // （自己テストの偽の機器は、いつも自分のもの）
+        if self.test {
+            return false;
+        }
+        let front = front(&self.ctx);
+        let mut w = self.state.lock().unwrap();
+        match front {
+            _ if w.keep => return false,
+            Front::Me if w.latest.is_none() => w.latest = Some(Sign::latest()),
+            Front::Song => w.latest = None,
+            _ => {}
+        }
+        matches!(front, Front::Editor | Front::Song) || Sign::is_recording() || w.latest.is_none() && Sign::is_latest()
     }
 
-    /// 機器を、ほかのアプリに譲ってよい
+    /// 機器を、ほかのアプリに譲ってよい（本体をしまっていても、映像の窓やプラグインの画面を前に出していれば、使っている）
     fn away(&self) -> bool {
-        self.theirs() || self.state.lock().unwrap().hidden
+        let theirs = self.theirs();
+        let front = front(&self.ctx);
+        let mut w = self.state.lock().unwrap();
+        let gone = w.hidden && front != Front::Me;
+        if gone {
+            // もう 1 つの音声編集が鳴れるように
+            w.latest = None;
+        }
+        theirs || gone
     }
 
     fn told(&self, device: &str, m: Message) {
         self.heard(device, m, self.theirs());
     }
 
-    /// `theirs` は、動画編集のものか
+    /// `theirs` は、前に出ているほかのアプリのものか
     fn heard(&self, device: &str, m: Message, theirs: bool) {
         let hands = self.hands.lock().unwrap().clone();
         let mut w = self.state.lock().unwrap();
@@ -151,7 +185,6 @@ impl Route {
         if theirs && !matches!(m.what, What::Off { .. }) {
             return w.leave(&hands);
         }
-        let part = |v: u8| v as f32 / 127.0;
         let mut to = None;
         match m.what {
             What::On { key, vel } => {
@@ -179,15 +212,11 @@ impl Route {
                 }
             }
             What::Cc { .. } | What::Bend(_) | What::Pressure(_) => {
-                let k = match m.what {
-                    What::Cc { cc, value } => Kind::Cc { cc, value: part(value) },
-                    What::Bend(v) => Kind::Bend(v),
-                    What::Pressure(v) => Kind::Pressure(part(v)),
-                    _ => return,
-                };
+                let Some(k) = kind(&m.what) else { return };
                 if let Some(t) = w.to.clone() {
                     hands.play(&t, k);
-                    w.moved.extend(k.control());
+                    // （バンク・音源の決まりを変える番号は、戻すと、かえって変わってしまう）
+                    w.moved.extend(k.control().filter(|id| !setup(*id)).map(|id| (id, m.what)));
                     to = Some((t, 0));
                 }
             }
@@ -208,14 +237,18 @@ pub struct MidiIn {
     pub last: Option<(String, Instant)>,
     /// 弾く先がないことを、知らせた時刻
     told: Option<Instant>,
+    /// 弾いたものを録っている間の、動画編集への印
+    sign: Option<Sign>,
+    /// 鍵を使っている印（もう 1 つ開いた音声編集への）
+    keys: Option<Sign>,
 }
 
 impl MidiIn {
     /// `test` なら、機器を開かない
     pub fn new(ctx: &egui::Context, hands: Hands, test: bool) -> MidiIn {
         let known = read_setting(KNOWN).filter(|_| !test).and_then(|v| Some(v.as_array()?.iter().filter_map(|n| n.as_str().map(String::from)).collect())).unwrap_or_default();
-        let route = Arc::new(Route { hands: Mutex::new(hands), state: Mutex::new(Way { known, ..Default::default() }), ctx: ctx.clone() });
-        let mut m = MidiIn { test, hub: None, route, last: None, told: None };
+        let route = Arc::new(Route { hands: Mutex::new(hands), state: Mutex::new(Way { known, ..Default::default() }), ctx: ctx.clone(), test });
+        let mut m = MidiIn { test, hub: None, route, last: None, told: None, sign: None, keys: None };
         if !test {
             m.open();
         }
@@ -227,6 +260,7 @@ impl MidiIn {
         if self.hub.is_some() {
             return;
         }
+        self.keys = (!self.test).then(Sign::song);
         let (told, away, ctx) = (self.route.clone(), self.route.clone(), self.route.ctx.clone());
         self.hub = Some(Hub::new(self.test.then(Settings::default), Arc::new(move |d, m| told.told(d, m)), move || ctx.request_repaint(), move || away.away()));
     }
@@ -248,6 +282,26 @@ impl MidiIn {
         devices.iter().any(|d| d.1 == State::On && w.known.contains(&d.0))
     }
 
+    /// 弾く先に手で送って、はじめの値と違うつまみ（画面の名前, 値）。曲に入っていないのに効いているので、下の行に出す
+    pub fn odd(&self) -> Vec<(&'static str, u8)> {
+        let of = |m: &What| {
+            let What::Cc { cc, value } = *m else { return None };
+            let (name, usual) = match cc {
+                PEDAL => return None,
+                RESONANCE => (nt!("レゾナンス"), 64.0),
+                _ => crate::roll::LANES.iter().find(|l| l.0 == format!("cc{cc}")).map(|l| (l.1, l.4))?,
+            };
+            (value as f64 != usual).then_some((name, value))
+        };
+        self.route.state.lock().unwrap().moved.values().filter_map(of).collect()
+    }
+
+    /// 手で送った値を、はじめの値に戻す
+    pub fn calm(&self) {
+        let hands = self.route.hands.lock().unwrap().clone();
+        self.route.state.lock().unwrap().leave(&hands);
+    }
+
     pub fn settings(&self) -> Settings {
         self.hub.as_ref().map(Hub::settings).unwrap_or_default()
     }
@@ -258,17 +312,34 @@ impl MidiIn {
         }
     }
 
-    /// 毎フレーム: 弾く先を決めて、届いたものを `cx.view.midi` に入れる。`keep` は、録っているか
+    /// 毎フレーム: 弾く先を決めて、届いたものを `cx.view.midi` に入れる。`keep` は、弾いたものを録っているか
     pub fn tick(&mut self, ctx: &egui::Context, cx: &mut Cx, keep: bool) {
+        // （録り始めは、印を出す前に。録り終わりは、印を消してから。自分の印を見て、ほかのもののと思わないように）
+        if keep {
+            self.route.state.lock().unwrap().keep = true;
+        }
+        if keep != self.sign.is_some() && !self.test {
+            self.sign = keep.then(Sign::recording);
+        }
         let hands = cx.player.hands();
         *self.route.hands.lock().unwrap() = hands.clone();
-        let to = goal(ctx, cx);
-        let (fresh, last, known, pedal) = {
+        let (to, song) = (goal(ctx, cx), cx.doc.song().clone());
+        let (fresh, last, known, pedal, moved) = {
             let mut w = self.route.state.lock().unwrap();
+            // 別の曲を開いた・音源を替えた: 送った値は、音源の側で、はじめの値に戻っている（踏んでいるペダルは、もう一度送る）
+            let track = to.as_ref().and_then(|t| song.tracks.iter().find(|x| x.id == *t)).cloned();
+            let made = std::mem::replace(&mut w.renewed, cx.player.renewed()) != cx.player.renewed();
+            if made || w.to == to && !w.track.iter().zip(&track).all(|(a, b)| Arc::ptr_eq(a, b) || same_voice(&a.source, &b.source)) {
+                w.moved.clear();
+                if let Some(t) = to.as_ref().filter(|_| w.pedal && w.to == to) {
+                    w.press_pedal(&hands, t);
+                }
+            }
+            w.track = track;
             w.turn(&hands, to);
             w.keep = keep;
             let grown = std::mem::take(&mut w.grown);
-            (std::mem::take(&mut w.seen), w.last.take(), grown.then(|| w.known.clone()), w.pedal)
+            (std::mem::take(&mut w.seen), w.last.take(), grown.then(|| w.known.clone()), w.pedal, (w.to.clone(), w.moved.values().copied().collect()))
         };
         if let Some(k) = known.filter(|_| !self.test) {
             write_setting(KNOWN, k.into_iter().collect());
@@ -278,7 +349,7 @@ impl MidiIn {
         }
         let ready = self.ready();
         let look = &mut cx.view.midi;
-        (look.ready, look.pedal) = (ready, pedal);
+        (look.ready, look.pedal, look.moved) = (ready, pedal, moved);
         for p in &fresh {
             match (&p.what, &p.to) {
                 (What::On { key, vel }, Some((t, note))) => look.down.push(Down { track: t.clone(), note: *note, key: *key, vel: *vel, at: p.at }),
@@ -294,7 +365,12 @@ impl MidiIn {
         }
     }
 
-    /// 窓をしまっているか（しまっている間は描かれないので、`tick` とは別に、毎フレーム）
+    /// 画面（閉じるときに、残りを受け取るため）
+    pub fn ctx(&self) -> egui::Context {
+        self.route.ctx.clone()
+    }
+
+    /// 窓をしまって、曲を止めているか（しまっている間は描かれないので、`tick` とは別に、毎フレーム）
     pub fn hide(&self, on: bool) {
         self.route.state.lock().unwrap().hidden = on;
     }
@@ -316,6 +392,47 @@ fn goal(ctx: &egui::Context, cx: &Cx) -> Option<String> {
     if cx.view.midi.stepping(cx.view.pane) { opened.or(picked) } else { picked.or(opened) }
 }
 
+/// 内蔵のシンセのフィルターのレゾナンス（CC71）
+const RESONANCE: u8 = 71;
+
+/// 音源を `a` から `b` に替えても、鳴らしているものが続くか（`sound::engine` の `set_song` と同じ分け方）
+fn same_voice(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (Source::Synth { preset: a, .. }, Source::Synth { preset: b, .. }) => a == b,
+        (Source::Plugin { plugin: a }, Source::Plugin { plugin: b }) => a.id == b.id,
+        (Source::Slicer { .. }, Source::Slicer { .. }) => true,
+        _ => a == b,
+    }
+}
+
+/// はじめの値に戻してよいもの（音色などに割り当てて使うつまみは、はじめの値が分からない。戻すと、作った音が変わってしまう）
+fn known(w: &What) -> bool {
+    match *w {
+        What::Cc { cc, .. } => matches!(cc, 1 | 7 | 10 | 11 | PEDAL | 66 | 67 | 69 | RESONANCE | 74),
+        What::Bend(_) | What::Pressure(_) => true,
+        _ => false,
+    }
+}
+
+fn part(v: u8) -> f32 {
+    v as f32 / 127.0
+}
+
+/// 音源に送る形（音符のほか）
+pub fn kind(w: &What) -> Option<Kind> {
+    Some(match *w {
+        What::Cc { cc, value } => Kind::Cc { cc, value: part(value) },
+        What::Bend(v) => Kind::Bend(v),
+        What::Pressure(v) => Kind::Pressure(part(v)),
+        _ => return None,
+    })
+}
+
+/// 音色のバンクや、ベンドの幅などの決まりを変えるコントロールチェンジか（鍵盤が、つないだときなどに送る。動きではないので、戻しも録りもしない）
+pub fn setup(cc: u8) -> bool {
+    matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
+}
+
 /// 音符で鳴るトラックか
 pub fn plays(song: &Song, track: &str) -> bool {
     song.track(track).is_some_and(|t| t.kind == TrackKind::Notes)
@@ -331,7 +448,7 @@ mod tests {
     use super::*;
     use crate::doc::Doc;
     use crate::player::{Ahead, Player};
-    use lemonteavideo_song::model::{Source, Track};
+    use lemonteavideo_song::edit::Op;
     use std::time::Duration;
 
     /// 2 つのトラックのある曲と、弾く部品（機器は開かない）
@@ -360,6 +477,15 @@ mod tests {
         read()
     }
 
+    /// 鳴っているか・止まったか（混んでいる PC でも確かめられるように、しばらく待つ）
+    fn rings(cx: &Cx, t: &str) -> bool {
+        (0..30).any(|_| loud(cx, t) > 0.05)
+    }
+
+    fn hushed(cx: &Cx, t: &str) -> bool {
+        (0..30).any(|_| loud(cx, t) < 0.01)
+    }
+
     fn on(key: u8) -> What {
         What::On { key, vel: 100 }
     }
@@ -372,23 +498,82 @@ mod tests {
         send(&m, What::Cc { cc: 64, value: 127 });
         send(&m, on(60));
         send(&m, What::Off { key: 60 });
-        assert!(loud(&cx, &t[0]) > 0.05, "ペダルで伸びる");
+        assert!(rings(&cx, &t[0]), "ペダルで伸びる");
         cx.doc.track = Some(t[1].clone());
         m.tick(&ctx, &mut cx, false);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(loud(&cx, &t[0]) < 0.01, "前のトラックは止まる");
+        assert!(hushed(&cx, &t[0]), "前のトラックは止まる");
         send(&m, on(64));
         send(&m, What::Off { key: 64 });
-        assert!(loud(&cx, &t[1]) > 0.05, "新しい方で効く");
+        assert!(rings(&cx, &t[1]), "新しい方で効く");
         // 動画編集に移ってから離しても、止まる（鍵を離したことは届く）
         send(&m, on(67));
         m.route.heard("keys", Message { at: 0, channel: 0, what: What::Cc { cc: 64, value: 0 } }, true);
         m.route.heard("keys", Message { at: 0, channel: 0, what: on(72) }, true);
         m.route.heard("keys", Message { at: 0, channel: 0, what: What::Off { key: 67 } }, true);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(loud(&cx, &t[1]) < 0.01);
+        assert!(hushed(&cx, &t[1]));
         m.tick(&ctx, &mut cx, false);
         assert!(cx.view.midi.down.is_empty() && !cx.view.midi.pedal);
+    }
+
+    /// 下げたままの音量は、下の行に出て、戻せる。音色に割り当てたつまみは出さない
+    #[test]
+    fn lowered_knobs_are_shown() {
+        let (mut m, mut cx, _) = stage();
+        let ctx = egui::Context::default();
+        [What::Cc { cc: 7, value: 64 }, What::Cc { cc: 11, value: 127 }, What::Cc { cc: 21, value: 9 }, What::Cc { cc: PEDAL, value: 127 }].into_iter().for_each(|w| send(&m, w));
+        m.tick(&ctx, &mut cx, false);
+        assert_eq!(m.odd().iter().map(|o| o.1).collect::<Vec<_>>(), [64]);
+        m.calm();
+        assert!(m.odd().is_empty() && !known(&What::Cc { cc: 21, value: 9 }));
+        // 音源を替えると、音源の側で、はじめの値に戻る。値だけを変えたときは、続く
+        let knob = |m: &MidiIn| send(m, What::Cc { cc: 71, value: 9 });
+        knob(&m);
+        m.tick(&ctx, &mut cx, false);
+        assert_eq!(m.odd().iter().map(|o| o.1).collect::<Vec<_>>(), [9]);
+        let id = cx.doc.track.clone().unwrap();
+        for (preset, left) in [("organ", 1), ("lead", 0)] {
+            let track = cx.doc.song().track(&id).unwrap().clone();
+            let values = [("mix".to_string(), 0.3)].into_iter().collect();
+            cx.doc.apply(Op::SetTrack { id: track.id.clone(), name: None, color: None, source: Some(Source::Synth { preset: preset.into(), values }), fixed: None, index: None });
+            m.tick(&ctx, &mut cx, false);
+            assert_eq!(m.odd().len(), left, "{preset}");
+        }
+        // 別の曲（トラックの番号も音源も同じ）
+        knob(&m);
+        m.tick(&ctx, &mut cx, false);
+        assert_eq!(m.odd().len(), 1);
+        let doc = Doc::new(Song::clone(cx.doc.song()), None);
+        cx.swap(doc);
+        cx.doc.track = Some(id);
+        m.tick(&ctx, &mut cx, false);
+        assert!(m.odd().is_empty());
+    }
+
+    /// 試しの音を鳴らしたまま、止める・移る・別の曲を開いても、鳴り続けない
+    #[test]
+    fn a_try_is_stopped_with_the_song() {
+        let (_m, mut cx, t) = stage();
+        let ring = |cx: &mut Cx| {
+            cx.touch_for(&t[0], 60, 100, 20.0);
+            cx.strum(&t[1], vec![(vec![60, 64], 20.0)]);
+            cx.tick();
+            assert!(rings(cx, &t[0]) && rings(cx, &t[1]));
+        };
+        let still = |cx: &Cx, what: &str| {
+            assert!(hushed(cx, &t[0]) && hushed(cx, &t[1]), "{what}");
+        };
+        ring(&mut cx);
+        cx.play(false);
+        still(&cx, "止める");
+        ring(&mut cx);
+        cx.seek(0.0);
+        still(&cx, "移る");
+        ring(&mut cx);
+        let song = cx.doc.song().as_ref().clone();
+        cx.swap(Doc::new(song, None));
+        still(&cx, "別の曲");
     }
 
     /// 離す前に同じ鍵がもう一度届いたら、前の音を離したことも伝える。替える前に押した鍵は、押したトラックで離す

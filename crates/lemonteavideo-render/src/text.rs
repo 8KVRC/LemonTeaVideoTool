@@ -2,6 +2,8 @@
 //! シャドウは文字と縁取りの形をずらしてぼかし（箱形のぼかしを 3 回。ほぼガウスぼかし）、後ろに敷く。
 //! 画像はシャドウの分も上下左右に同じだけ広げるので、画像の中心は文字ブロックの中心のまま。
 
+pub use crate::text_row::joins_previous;
+use crate::text_row::{Row, Shaper, needs_shaping};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::{Context, Result, bail};
 use lemonteavideo_core::{TextAlign, TextStyle};
@@ -58,9 +60,20 @@ pub fn font_available(spec: &str) -> bool {
     spec.is_empty() || font_path(crate::fonts::split_spec(spec).0).is_some()
 }
 
+/// 指定のフォントのファイルと書体の番号。このパソコンになければ既定のフォント
+fn font_file(name: &str) -> Result<(PathBuf, u32)> {
+    let (file, index) = crate::fonts::split_spec(name);
+    if let Some(p) = Some(file).filter(|f| !f.is_empty()).and_then(font_path) {
+        return Ok((p, index));
+    }
+    Ok((DEFAULT_FONTS.iter().find_map(|n| font_path(n)).context(tr!("既定のフォントが見つかりません"))?, 0))
+}
+
 #[derive(Default)]
 pub struct TextRenderer {
     fonts: HashMap<String, FontArc>,
+    /// タイ文字の形づくりの部品（タイ文字を描いたフォントの分だけ）
+    shapers: HashMap<String, Option<Arc<Shaper>>>,
     /// 塗り・縁取り・2 重の縁取りの濃さ（色によらない形）。色送りで色だけが毎フレーム変わるとき、形を描き直さない
     /// （最近使ったものから `SHAPE_PX` 画素・`SHAPE_COUNT` 個まで）
     shapes: Vec<(String, Arc<Shape>)>,
@@ -454,28 +467,41 @@ impl TextRenderer {
         if let Some(f) = self.fonts.get(name) {
             return Ok(f.clone());
         }
-        let (file, index) = crate::fonts::split_spec(name);
-        let found = if name.is_empty() { None } else { font_path(file).map(|p| (p, index)) };
-        let font = match found {
-            Some((path, index)) => load_font(&path, index)?,
-            None => {
-                let path = DEFAULT_FONTS.iter().find_map(|n| font_path(n)).context(tr!("既定のフォントが見つかりません"))?;
-                load_font(&path, 0)?
-            }
-        };
+        let (path, index) = font_file(name)?;
+        let font = load_font(&path, index)?;
         self.fonts.insert(name.to_string(), font.clone());
         Ok(font)
+    }
+
+    /// `text` にタイ文字があれば、そのフォントの形づくりの部品
+    fn shaper(&mut self, name: &str, text: &str) -> Option<Arc<Shaper>> {
+        if !text.contains(needs_shaping) {
+            return None;
+        }
+        if !self.shapers.contains_key(name) {
+            let made = font_file(name).ok().and_then(|(path, index)| Shaper::new(std::fs::read(path).ok()?, index)).map(Arc::new);
+            self.shapers.insert(name.to_string(), made);
+        }
+        self.shapers.get(name).cloned().flatten()
     }
 
     /// 読み込んだフォントを捨てる（たくさんのフォントの見本を描くとき、覚えすぎないように）
     pub fn clear(&mut self) {
         self.fonts.clear();
+        self.shapers.clear();
     }
 
     /// そのフォントに、文字（空白以外）の字形がすべてあるか
     pub fn covers(&mut self, text: &str, font: &str) -> Result<bool> {
         let f = self.font(font)?;
         Ok(text.chars().filter(|c| !c.is_whitespace()).all(|c| f.glyph_id(c).0 != 0))
+    }
+
+    /// フォントの指定の候補 `specs` のうち、文字の字形がすべてある最初のもの。どれにもなければ先頭。見えない字と壊れた字 (U+FFFD) は数えない
+    pub fn covering(&mut self, text: &str, specs: &[String]) -> String {
+        let text: String = text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{fffd}')).collect();
+        let hit = specs.iter().find(|s| self.covers(&text, s).unwrap_or(false));
+        hit.or(specs.first()).cloned().unwrap_or_default()
     }
 
     /// 描いたときの画像の大きさ（幅, 高さ。縁取りを含む）。描かずに求めるので速い（`render` の画像と同じ大きさ）
@@ -502,7 +528,7 @@ impl TextRenderer {
     /// 行の箱（文字ブロックの中心からの画素。表示比率 `xy` を掛けた形）。グラデーション・色送りの範囲に使う。
     /// 横は行の頭・終わりの空白を除いた字の送りの範囲（空白だけの行は幅 0。色送りが空白で止まって見えないように）
     pub fn line_boxes_xy(&mut self, text: &str, style: &TextStyle, xy: [f64; 2]) -> Result<LineBoxes> {
-        let Layout { font, scale, line_h, lines, widths, block_w, vert, .. } = self.layout_xy(text, style, xy)?;
+        let Layout { font, scale, line_h, lines, rows, widths, block_w, vert, .. } = self.layout_xy(text, style, xy)?;
         if let Some(v) = vert {
             return Ok(v.line_boxes());
         }
@@ -519,20 +545,11 @@ impl TextRenderer {
                 let cy = line_h * li as f32 + box_h / 2.0 - block_h / 2.0;
                 // 空白でない字の左端と右端
                 let (mut a, mut b) = (f32::MAX, f32::MIN);
-                let mut x = 0.0;
-                let mut prev = None;
-                for ch in lines[li].chars() {
-                    let g = font.glyph_id(ch);
-                    if let Some(p) = prev {
-                        x += sf.kern(p, g);
-                    }
-                    let adv = sf.h_advance(g);
+                for (ch, x, adv) in rows[li].at(0.0) {
                     if !ch.is_whitespace() {
                         a = a.min(x);
                         b = b.max(x + adv);
                     }
-                    x += adv;
-                    prev = Some(g);
                 }
                 if a > b {
                     let c = x0 + widths[li] / 2.0;
@@ -619,28 +636,15 @@ impl TextRenderer {
             let (bw, bh) = (v.block_w.ceil() as i32, v.block_h.ceil() as i32);
             let (w, h) = size(bw, bh)?;
             let widths = v.cols.iter().map(|c| c.last().map_or(0.0, |g| g.y0 + g.adv) - c.first().map_or(0.0, |g| g.y0)).collect();
-            return Ok(Layout { font, scale, ow, pad, line_h: pitch, lines, widths, block_w: bw, w, h, vert: Some(v) });
+            return Ok(Layout { font, scale, ow, pad, line_h: pitch, lines, rows: Vec::new(), widths, block_w: bw, w, h, vert: Some(v) });
         }
-        let widths: Vec<f32> = lines
-            .iter()
-            .map(|l| {
-                let mut w = 0.0;
-                let mut prev = None;
-                for ch in l.chars() {
-                    let g = font.glyph_id(ch);
-                    if let Some(p) = prev {
-                        w += sf.kern(p, g);
-                    }
-                    w += sf.h_advance(g);
-                    prev = Some(g);
-                }
-                w
-            })
-            .collect();
+        let shaper = self.shaper(&style.font, text);
+        let rows: Vec<Row> = lines.iter().map(|l| Row::new(&font, shaper.as_deref(), scale, l)).collect();
+        let widths: Vec<f32> = rows.iter().map(Row::width).collect();
         let block_w = widths.iter().cloned().fold(0.0, f32::max).ceil() as i32;
         let block_h = (line_h * (lines.len() as f32 - 1.0) + sf.ascent() - sf.descent()).ceil() as i32;
         let (w, h) = size(block_w, block_h)?;
-        Ok(Layout { font, scale, ow, pad, line_h, lines, widths, block_w, w, h, vert: None })
+        Ok(Layout { font, scale, ow, pad, line_h, lines, rows, widths, block_w, w, h, vert: None })
     }
 
     /// 文字のまとまり（1 文字 / 単語 / 行。`kind` が 0 / 1 / 2）ごとの、文字ブロックの中心からのまとまりの中心のずれ（画素）。
@@ -651,7 +655,7 @@ impl TextRenderer {
 
     /// 表示比率 `xy` を掛けたときのまとまり（`render_xy` で描くまとまりの画像に合う）
     pub fn units_xy(&mut self, text: &str, style: &TextStyle, kind: u32, xy: [f64; 2]) -> Result<Vec<TextUnit>> {
-        let Layout { font, scale, line_h, lines, widths, block_w, vert, .. } = self.layout_xy(text, style, xy)?;
+        let Layout { font, scale, line_h, lines, rows, widths, block_w, vert, .. } = self.layout_xy(text, style, xy)?;
         if let Some(v) = vert {
             return Ok(v.units(kind));
         }
@@ -669,19 +673,7 @@ impl TextRenderer {
             };
             let cy = line_h * li as f32 + (sf.ascent() - sf.descent()) / 2.0 - block_h / 2.0;
             // 文字ごとの左端と送り
-            let mut xs = Vec::new();
-            let mut x = 0.0;
-            let mut prev = None;
-            for ch in l.chars() {
-                let g = font.glyph_id(ch);
-                if let Some(p) = prev {
-                    x += sf.kern(p, g);
-                }
-                let adv = sf.h_advance(g);
-                xs.push((ch, x, adv));
-                x += adv;
-                prev = Some(g);
-            }
+            let xs = rows[li].at(0.0);
             let mut push = |s: String, start: usize, a: f32, b: f32, out: &mut Vec<TextUnit>| {
                 if s.trim().is_empty() {
                     return;
@@ -691,8 +683,10 @@ impl TextRenderer {
             };
             match kind {
                 0 => {
-                    for (i, (ch, a, adv)) in xs.iter().enumerate() {
-                        push(ch.to_string(), i, *a, a + adv, &mut out);
+                    for (i, (ch, a, adv)) in xs.iter().enumerate().filter(|(i, _)| !rows[li].steps[*i].joined) {
+                        // 上下に付く記号（タイ文字）は、付く字と一緒に
+                        let marks = rows[li].steps[i + 1..].iter().take_while(|s| s.joined).map(|s| s.ch);
+                        push(std::iter::once(*ch).chain(marks).collect(), i, *a, a + adv, &mut out);
                     }
                 }
                 1 => {
@@ -721,40 +715,30 @@ impl TextRenderer {
     /// 行ごとの、まとまり（1 文字 / 単語。`kind` が 0 / 1）の (左端, 右端)（文字ブロックの中心からの画素。空白は入れない）。
     /// 色送りを 1 文字ずつ・単語ずつ進めるときの区切り
     pub fn unit_spans_xy(&mut self, text: &str, style: &TextStyle, kind: u32, xy: [f64; 2]) -> Result<Vec<Vec<(f64, f64)>>> {
-        let Layout { font, scale, lines, widths, block_w, vert, .. } = self.layout_xy(text, style, xy)?;
+        let Layout { rows, widths, block_w, vert, .. } = self.layout_xy(text, style, xy)?;
         if let Some(v) = vert {
             return Ok(v.spans(kind));
         }
-        let sf = font.as_scaled(scale);
-        let mut out = Vec::with_capacity(lines.len());
-        for (li, l) in lines.iter().enumerate() {
+        let mut out = Vec::with_capacity(rows.len());
+        for (li, row) in rows.iter().enumerate() {
             let x0 = match style.align {
                 TextAlign::Left => 0.0,
                 TextAlign::Center => (block_w as f32 - widths[li]) / 2.0,
                 TextAlign::Right => block_w as f32 - widths[li],
             } - block_w as f32 / 2.0;
             let mut spans: Vec<(f64, f64)> = Vec::new();
-            let mut x = 0.0;
-            let mut prev = None;
             let mut in_word = false;
-            for ch in l.chars() {
-                let g = font.glyph_id(ch);
-                if let Some(p) = prev {
-                    x += sf.kern(p, g);
-                }
-                let adv = sf.h_advance(g);
+            for ((ch, x, adv), s) in row.at(0.0).into_iter().zip(&row.steps) {
                 if ch.is_whitespace() {
                     in_word = false;
                 } else if kind == 1 && in_word {
                     if let Some(last) = spans.last_mut() {
                         last.1 = (x0 + x + adv) as f64;
                     }
-                } else {
+                } else if !s.joined {
                     spans.push(((x0 + x) as f64, (x0 + x + adv) as f64));
                     in_word = true;
                 }
-                x += adv;
-                prev = Some(g);
             }
             out.push(spans);
         }
@@ -765,18 +749,17 @@ impl TextRenderer {
     /// 上端〜下端（全部の行）の真ん中が上にいくつあるか。見た目で真ん中に置くには、画像をこの分だけ下へずらす。字がなければ 0。
     /// 文章全体と書式だけで決まる（文字のアニメーションの途中の形によらないので、ちらつかない）
     pub fn ink_offset_xy(&mut self, text: &str, style: &TextStyle, xy: [f64; 2]) -> Result<f64> {
-        let Layout { font, scale, pad, line_h, lines, h, vert, .. } = self.layout_xy(text, style, xy)?;
+        let Layout { font, scale, pad, line_h, rows, h, vert, .. } = self.layout_xy(text, style, xy)?;
         // 縦書きは字の箱 (1 全角) で並べるので、見た目の中心と箱の中心は同じとする
         if vert.is_some() {
             return Ok(0.0);
         }
         let sf = font.as_scaled(scale);
         let (mut top, mut bottom) = (f32::MAX, f32::MIN);
-        for (li, l) in lines.iter().enumerate() {
+        for (li, row) in rows.iter().enumerate() {
             let baseline = pad as f32 + sf.ascent() + line_h * li as f32;
-            for ch in l.chars() {
-                let id = font.glyph_id(ch);
-                let glyph = id.with_scale_and_position(scale, ab_glyph::point(0.0, baseline));
+            for m in &row.marks {
+                let glyph = m.id.with_scale_and_position(scale, ab_glyph::point(0.0, baseline - m.up));
                 if let Some(o) = font.outline_glyph(glyph) {
                     let b = o.px_bounds();
                     top = top.min(b.min.y);
@@ -820,7 +803,7 @@ impl TextRenderer {
             return Ok((key, sh));
         }
         let join = under.and(join).unwrap_or([0.0; 2]).map(|v| v.max(0.0) as f32);
-        let Layout { font, scale, ow, pad, line_h, lines, widths, block_w, w, h, vert } = self.layout_pad(text, style, xy, border + join[0].max(join[1]) as f64)?;
+        let Layout { font, scale, ow, pad, line_h, lines, rows, widths, block_w, w, h, vert } = self.layout_pad(text, style, xy, border + join[0].max(join[1]) as f64)?;
         let sf = font.as_scaled(scale);
         let (kx, ky) = (xy[0].max(1e-4) as f32, xy[1].max(1e-4) as f32);
         // 行ごとに塗りの濃さを描く（行が要らなければ全部を 1 枚に）
@@ -844,7 +827,7 @@ impl TextRenderer {
             }
             first += col.len() + 1;
         }
-        for (li, l) in lines.iter().enumerate().filter(|_| vert.is_none()) {
+        for (li, row) in rows.iter().enumerate() {
             plot.at = if per_line { li } else { 0 };
             let x0 = match style.align {
                 TextAlign::Left => 0.0,
@@ -852,32 +835,18 @@ impl TextRenderer {
                 TextAlign::Right => block_w as f32 - widths[li],
             } + pad as f32;
             let baseline = pad as f32 + sf.ascent() + line_h * li as f32;
-            // 字ごとの (字, 字形, 左端, 送り)
-            let mut x = x0;
-            let mut prev = None;
-            let glyphs: Vec<(char, ab_glyph::GlyphId, f32, f32)> = l
-                .chars()
-                .map(|ch| {
-                    let id = font.glyph_id(ch);
-                    if let Some(p) = prev {
-                        x += sf.kern(p, id);
-                    }
-                    let (at, adv) = (x, sf.h_advance(id));
-                    x += adv;
-                    prev = Some(id);
-                    (ch, id, at, adv)
-                })
-                .collect();
+            // 字ごとの (字, 左端, 送り)
+            let glyphs = row.at(x0);
             // 下線を先に引き、字を上に重ねる（下線に掛かる g・y などの字の色が隠れない）
             if let Some(u) = under {
                 let (a, b) = under_edges(u, kx, ky, style);
-                for (x0, x1, k) in under_runs(glyphs.iter().map(|g| (g.0, g.2, g.3)), (li, first), inks.as_ref(), join) {
+                for (x0, x1, k) in under_runs(glyphs.iter().copied(), (li, first), inks.as_ref(), join) {
                     plot.rect(x0, baseline + a, x1, baseline + b, k);
                 }
             }
-            for (i, (_, id, x, _)) in glyphs.iter().enumerate() {
-                let k = ink(first + i);
-                if let Some(o) = font.outline_glyph(id.with_scale_and_position(scale, ab_glyph::point(*x, baseline))) {
+            for m in &row.marks {
+                let k = ink(first + m.at);
+                if let Some(o) = font.outline_glyph(m.id.with_scale_and_position(scale, ab_glyph::point(glyphs[m.at].1 + m.dx, baseline - m.up))) {
                     let b = o.px_bounds();
                     o.draw(|gx, gy, c| plot.add(b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, c, k));
                 }
@@ -934,7 +903,7 @@ impl TextRenderer {
     pub fn outlines(&mut self, text: &str, style: &TextStyle) -> Result<Outlines> {
         use lemonteavideo_core::animation::{Gradient, GradientKind, Paint, PathData, Rgba, Seg, Stop};
         let one = [1.0, 1.0];
-        let Layout { font, scale, pad, line_h, lines, widths, block_w, w, h, vert, .. } = self.layout_xy(text, style, one)?;
+        let Layout { font, scale, pad, line_h, rows, widths, block_w, w, h, vert, .. } = self.layout_xy(text, style, one)?;
         let mut inks = Inks::of(text, style);
         if let Some(k) = inks.as_mut().filter(|k| k.has_gradient()) {
             k.place(&self.part_boxes_xy(text, style, one)?, 0);
@@ -1010,33 +979,24 @@ impl TextRenderer {
             }
             first += col.len() + 1;
         }
-        for (li, l) in lines.iter().enumerate().filter(|_| vert.is_none()) {
-            let mut x = pad
+        for (li, line) in rows.iter().enumerate() {
+            let x = pad
                 + match style.align {
                     TextAlign::Left => 0.0,
                     TextAlign::Center => (block_w as f32 - widths[li]) / 2.0,
                     TextAlign::Right => block_w as f32 - widths[li],
                 };
             let base = pad + sf.ascent() + line_h * li as f32;
-            let mut prev = None;
-            let mut row: Vec<(char, ab_glyph::GlyphId, f32, f32)> = Vec::new();
-            for ch in l.chars() {
-                let id = font.glyph_id(ch);
-                if let Some(p) = prev {
-                    x += sf.kern(p, id);
-                }
-                row.push((ch, id, x, sf.h_advance(id)));
-                x += sf.h_advance(id);
-                prev = Some(id);
-            }
+            let row = line.at(x);
             if let Some(u) = under {
                 let (a, b) = under_edges(u, 1.0, 1.0, style);
-                for (x0, x1, k) in under_runs(row.iter().map(|g| (g.0, g.2, g.3)), (li, first), inks.as_ref(), [0.0; 2]) {
+                for (x0, x1, k) in under_runs(row.iter().copied(), (li, first), inks.as_ref(), [0.0; 2]) {
                     rect(&mut out, k, [x0, base + a, x1, base + b]);
                 }
             }
-            for (i, (_, id, x, _)) in row.iter().enumerate() {
-                glyph(&mut out, ink(first + i), *id, &|u, v| [x + u * sf.h_scale_factor(), base - v * sf.v_scale_factor()]);
+            for m in &line.marks {
+                let (x, base) = (row[m.at].1 + m.dx, base - m.up);
+                glyph(&mut out, ink(first + m.at), m.id, &|u, v| [x + u * sf.h_scale_factor(), base - v * sf.v_scale_factor()]);
             }
             first += row.len() + 1;
         }
@@ -1348,6 +1308,8 @@ struct Layout {
     pad: i32,
     line_h: f32,
     lines: Vec<String>,
+    /// 行ごとの字の並べ方（縦書きでは空）
+    rows: Vec<Row>,
     widths: Vec<f32>,
     block_w: i32,
     w: usize,
@@ -2481,6 +2443,35 @@ mod tests {
             let img = r.render(t, &style).unwrap();
             assert_eq!(r.measure(t, &style).unwrap(), (img.w, img.h));
         }
+    }
+
+    /// タイ文字: 声調の記号は、母音の記号の上に重ねて描く（同じ所に重ならない）。上下に付く記号は、前の字と 1 つのまとまりになる
+    #[test]
+    fn thai_marks_stack_and_stay_with_their_letter() {
+        let Some(font) = ["LeelaUIb.ttf", "tahoma.ttf", "NotoSansThai-Bold.ttf", "NotoSansThai-Regular.ttf"].into_iter().find(|f| font_available(f)) else {
+            return lemonteavideo_core::testsupport::skip_optional("タイ文字のフォント");
+        };
+        let st = TextStyle { font: font.into(), size: 100.0, outline_width: 0.0, shadow: None, ..Default::default() };
+        let mut r = TextRenderer::default();
+        let text = "น้ำใส ที่นี้ 4K";
+        let units = r.units(text, &st, 0).unwrap();
+        assert_eq!(units.iter().map(|u| u.text.as_str()).collect::<Vec<_>>(), ["น้ำ", "ใ", "ส", "ที่", "นี้", "4", "K"]);
+        assert_eq!(units.iter().map(|u| u.start).collect::<Vec<_>>(), [0, 3, 4, 6, 9, 13, 14]);
+        assert_eq!(text.chars().filter(|c| !c.is_whitespace() && !joins_previous(*c)).count(), units.len());
+        // 色送りの区切りも同じ数・同じ所。記号は幅を取らない
+        let spans = r.unit_spans_xy(text, &st, 0, [1.0, 1.0]).unwrap().remove(0);
+        assert_eq!(spans.len(), units.len());
+        for (s, u) in spans.iter().zip(&units) {
+            assert!(((s.0 + s.1) / 2.0 - u.cx).abs() < 0.01 && (s.1 - s.0 - u.len).abs() < 0.01, "{s:?} {u:?}");
+        }
+        assert_eq!(r.measure("นี้", &st).unwrap(), r.measure("น", &st).unwrap());
+        // 塗った一番上の行（字の大きさは 100）
+        let mut top = |t: &str| {
+            let i = r.render(t, &st).unwrap();
+            (0..(i.w * i.h) as usize).find(|p| i.data[p * 4 + 3] > 128).unwrap() / i.w as usize
+        };
+        let (plain, vowel, tone, both) = (top("น"), top("นี"), top("น้"), top("นี้"));
+        assert!(both + 10 < vowel && both + 10 < tone && vowel < plain, "声調が母音の上にない: {plain} {vowel} {tone} {both}");
     }
 
     #[test]

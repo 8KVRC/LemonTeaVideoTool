@@ -308,11 +308,15 @@ impl Test {
             5 if ready => {
                 app.cx.view.pane = Pane::Compose;
                 app.cx.view.fx = None;
+                // 場面の一覧も一緒に
+                crate::strips::name_scene(&mut app.cx, TICKS * 24, "語り");
+                app.cx.view.scenes = true;
                 app.cx.doc.track = app.cx.doc.song().tracks.iter().find(|t| matches!(t.source, Source::Gm { program: 0, drums: false, .. })).map(|t| t.id.clone());
                 self.next();
             }
             6 if t > 0.5 => self.shot(ctx, "compose"),
             7 if ready => {
+                app.cx.view.scenes = false;
                 app.karaoke.open = true;
                 self.next();
             }

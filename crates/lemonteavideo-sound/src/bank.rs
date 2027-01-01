@@ -1422,6 +1422,30 @@ pub(crate) mod tests {
         run(&mut g, 3000);
         same(&run(&mut g, 3000), &kept[48000 + 8000..48000 + 11000]);
         g.play(false);
+        run(&mut g, 4000);
+        // 手で弾いた、離しても最後まで鳴るスライス: 止める・移ると消える。鍵を押している間は、止めても鳴り続ける
+        let (hand, key) = (crate::event::HAND + 9, FIRST);
+        let loud = |v: Vec<f64>| v.iter().any(|v| v.abs() > 0.01);
+        for stop in [false, true] {
+            g.send(&t, crate::event::Kind::press(hand, key, 1.0));
+            g.send(&t, crate::event::Kind::Off { note: hand, key });
+            assert!(loud(run(&mut g, 3000)));
+            if stop {
+                g.play(true);
+                g.play(false);
+            } else {
+                g.seek(96000);
+            }
+            run(&mut g, 2400);
+            assert!(!loud(run(&mut g, 2400)), "{stop}");
+        }
+        g.send(&t, crate::event::Kind::press(hand, key, 1.0));
+        g.play(true);
+        g.play(false);
+        run(&mut g, 2400);
+        assert!(loud(run(&mut g, 2400)));
+        g.send(&t, crate::event::Kind::Off { note: hand, key });
+        g.seek(0);
         // 片付けても、使っているものは残る。素材がなければ、鳴らさずに知らせる
         bank.tidy(&e.song());
         assert!(bank.complete(&e.song()) && bank.pending() == 0);

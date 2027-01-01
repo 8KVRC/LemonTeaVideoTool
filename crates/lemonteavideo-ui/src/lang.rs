@@ -1,6 +1,6 @@
 //! 画面の言語の設定（全機能で共通）。
 //!
-//! - 設定ファイルの `language`（"auto" か `Lang::code`）。既定は `auto` で、OS の表示言語に合わせる（5 つにない言語は英語）
+//! - 設定ファイルの `language`（"auto" か `Lang::code`）。既定は `auto` で、OS の表示言語に合わせる（対応していない言語は英語）
 //! - どの機能も起動したらすぐに `load` で読む（窓の名前・エラーの文にも使うので、画面を作る前に）
 //! - 訳の表は `lemonteavideo-i18n` の `lang/*.json`
 //! - 初めて起動したときに「初心者」を選ぶと、日本語の画面なら「やさしい日本語」になる（`follow_experience`）
@@ -52,6 +52,23 @@ fn for_experience(now: Lang, beginner: bool, system: Lang) -> Option<Option<Lang
 /// 言語の表示名（言語の名前は、その言語のまま出す）
 pub fn label(l: Option<Lang>) -> &'static str {
     l.map_or(tr!("システムの設定に合わせる"), Lang::native_name)
+}
+
+/// タイ語の画面でコピーした文から、折り返すための幅のない空白を除く（`lemonteavideo_i18n::flat`）。`install_ui_font` が付ける
+pub(crate) struct Flatten;
+
+impl egui::Plugin for Flatten {
+    fn debug_name(&self) -> &'static str {
+        "lang-flatten"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        for c in &mut output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(s) | egui::OutputCommand::TextSelectionSettled(s) = c {
+                *s = lemonteavideo_i18n::flat(s).into_owned();
+            }
+        }
+    }
 }
 
 fn key() -> egui::Id {
@@ -107,7 +124,7 @@ struct Check {
 fn foreign(l: Lang, s: &str) -> bool {
     s.chars().any(|c| match c {
         'ぁ'..='ゖ' | 'ァ'..='ヺ' => !l.is_ja(),
-        '\u{4e00}'..='\u{9fff}' => matches!(l, Lang::En | Lang::Ko),
+        '\u{4e00}'..='\u{9fff}' => matches!(l, Lang::En | Lang::Ko | Lang::Th),
         _ => false,
     })
 }
@@ -124,7 +141,7 @@ impl Check {
                 }
                 for (kind, hit) in [("ja", foreign(lemonteavideo_i18n::lang(), text)), ("cut", r.right() > clip.right() + 1.0), ("short", t.galley.elided)] {
                     if hit && self.seen.insert((kind, text.to_string())) {
-                        out.push_str(&format!("{kind}\t{}\n", text.replace('\n', "\\n")));
+                        out.push_str(&format!("{kind}\t{}\n", lemonteavideo_i18n::flat(text).replace('\n', "\\n")));
                     }
                 }
             }
@@ -161,7 +178,7 @@ mod tests {
         for system in [Lang::Ja, Lang::En] {
             assert_eq!(for_experience(Lang::Ja, true, system), Some(Some(Lang::JaEasy)));
             assert_eq!((for_experience(Lang::Ja, false, system), for_experience(Lang::JaEasy, true, system)), (None, None));
-            for l in [Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko] {
+            for l in [Lang::En, Lang::ZhHans, Lang::ZhHant, Lang::Ko, Lang::Th] {
                 assert_eq!((for_experience(l, true, system), for_experience(l, false, system)), (None, None));
             }
         }

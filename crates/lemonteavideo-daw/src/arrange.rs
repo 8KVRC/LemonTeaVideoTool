@@ -6,12 +6,13 @@
 
 use crate::autos;
 use crate::parts::{self, alpha, mix, on_color, text_in, track_color};
+use crate::strips;
 use crate::view::{Cx, Drag, Hand, Span, grid, snap, snap_down};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, UiBuilder, pos2, vec2};
 use lemonteavideo_i18n::{tf, tr};
 use lemonteavideo_song::edit::{ChannelChange, ClipChange, MIN_DB};
-use lemonteavideo_song::model::{AudioClip, Body, SectionKind, Track, TrackKind};
-use lemonteavideo_song::{Clip, Note, Op, Section, Song, TICKS, Tick, TimeMap};
+use lemonteavideo_song::model::{AudioClip, Body, Track, TrackKind};
+use lemonteavideo_song::{Clip, Note, Op, Song, TICKS, Tick, TimeMap};
 use lemonteavideo_sound::level::MOST;
 use lemonteavideo_ui::icons::{self, Icon};
 use lemonteavideo_ui::theme::Pal;
@@ -37,20 +38,6 @@ pub fn kind_icon(t: &Track) -> Icon {
         TrackKind::Audio => Icon::Mic,
         TrackKind::Bus => Icon::Bus,
     }
-}
-
-pub fn section_color(k: SectionKind) -> Color32 {
-    let [r, g, b] = parts::COLORS[match k {
-        SectionKind::Intro => 5,
-        SectionKind::Verse => 0,
-        SectionKind::PreChorus => 2,
-        SectionKind::Chorus => 1,
-        SectionKind::Bridge => 3,
-        SectionKind::Solo => 7,
-        SectionKind::Break => 9,
-        SectionKind::Outro => 10,
-    }];
-    Color32::from_rgb(r, g, b)
 }
 
 struct Rows {
@@ -128,6 +115,12 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx) -> Rect {
         cx.view.fit = false;
         let end = song.end(&map).max(map.bar_start(8));
         cx.view.span.fit(0.0, end as f64, body.width());
+    }
+    if let Some(t) = cx.view.aim.take() {
+        let x = cx.view.span.x(t as f64);
+        if !(0.0..body.width() * 0.9).contains(&x) {
+            cx.view.span.scroll(x - body.width() * 0.04);
+        }
     }
     if let Some(r) = cx.view.reveal.take().and_then(|id| song.track_index(&id)).and_then(|i| rows(cx, &song, body).list.iter().find(|r| r.0 == i).copied()) {
         cx.view.top += (r.1 + r.2 - body.bottom()).max(0.0) - (body.top() - r.1).max(0.0);
@@ -812,6 +805,8 @@ fn drag(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, rows: &
                 cx.view.cycle_on = true;
             }
         }
+        Drag::Chord { rest, home, grab, part, copy, moved } => strips::drag_chord(ui, cx, map, t, mods.command, rest, *home, *grab, *part, *copy, moved),
+        Drag::Scene { from, index, grab, moved } => strips::drag_scene(ui, cx, map, t, mods.command, from, *index, *grab, moved),
         Drag::Seek => cx.seek(if step > 1 && mods.shift { snap(map, t, step) as f64 } else { t }),
         Drag::Height { id } => {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
@@ -1029,100 +1024,9 @@ fn top(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, time: Re
         cx.seek(s.t(o.x - time.left()).max(0.0));
         cx.view.drag = Drag::Seek;
     }
-    sections(ui, cx, song, map, sec, time);
-    chords(ui, cx, song, map, cho, time);
+    strips::scenes(ui, cx, song, map, sec);
+    strips::chords(ui, cx, song, map, cho);
     p.line_segment([cho.left_bottom(), cho.right_bottom()], Stroke::new(1.0, pal.gray(16)));
-}
-
-fn sections(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, r: Rect, time: Rect) {
-    let s = cx.view.span;
-    let p = ui.painter_at(r);
-    let end = song.end(map).max(song.sections.last().map_or(0, |x| map.bar_start(map.bar_beat(x.at).0 + 1)));
-    let resp = ui.interact(r, Id::unique("section-strip"), Sense::click());
-    for (i, x) in song.sections.iter().enumerate() {
-        let to = song.sections.get(i + 1).map_or(end, |n| n.at).max(x.at + 1);
-        let b = Rect::from_min_max(pos2(time.left() + s.x(x.at as f64) + 0.5, r.top() + 1.0), pos2(time.left() + s.x(to as f64) - 0.5, r.bottom() - 1.0));
-        let c = section_color(x.kind);
-        p.rect_filled(b, 2.0, alpha(c, 200));
-        text_in(&p, Rect::from_min_max(pos2(b.left().max(r.left()) + 5.0, b.top()), pos2(b.right() - 2.0, b.bottom())), x.label(), 10.5, on_color(c));
-    }
-    if song.sections.is_empty() && resp.hovered() {
-        p.text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, tr!("右クリックで、イントロ・サビなどの場面を付ける"), FontId::proportional(10.5), Pal::of(ui).text_weak());
-    }
-    let id = Id::unique("section-at");
-    if resp.secondary_clicked()
-        && let Some(o) = resp.interact_pointer_pos()
-    {
-        let t = map.bar_of(s.t(o.x - time.left()).max(0.0) as Tick).0;
-        ui.data_mut(|d| d.insert_temp(id, t));
-    }
-    if resp.clicked()
-        && let Some(o) = resp.interact_pointer_pos()
-    {
-        let t = s.t(o.x - time.left()) as Tick;
-        if let Some(x) = song.section_at(t) {
-            cx.seek(x.at as f64);
-        }
-    }
-    resp.context_menu(|ui| {
-        let at = ui.data(|d| d.get_temp::<Tick>(id)).unwrap_or(0);
-        ui.label(egui::RichText::new(tf!("{} 小節から", map.bar_beat(at).0 + 1)).weak());
-        let here = song.sections.iter().position(|x| x.at == at);
-        for k in SectionKind::ALL {
-            if ui.selectable_label(here.is_some_and(|i| song.sections[i].kind == k), k.label()).clicked() {
-                let mut v = song.sections.clone();
-                v.retain(|x| x.at != at);
-                v.push(Section { at, kind: k, name: String::new() });
-                cx.doc.apply(Op::SetSections { sections: v });
-                ui.close();
-            }
-        }
-        // そこに掛かっている場面を消す
-        if let Some(x) = song.section_at(at)
-            && ui.button(tf!("「{}」を消す", x.label())).clicked()
-        {
-            let v = song.sections.iter().filter(|y| y.at != x.at).cloned().collect();
-            cx.doc.apply(Op::SetSections { sections: v });
-            ui.close();
-        }
-    });
-}
-
-fn chords(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, map: &TimeMap, r: Rect, time: Rect) {
-    let pal = Pal::of(ui);
-    let s = cx.view.span;
-    let p = ui.painter_at(r);
-    let resp = ui.interact(r, Id::unique("chord-strip"), Sense::click());
-    for x in &song.chords {
-        let b = Rect::from_min_max(pos2(time.left() + s.x(x.at as f64) + 0.5, r.top() + 1.0), pos2(time.left() + s.x((x.at + x.len) as f64) - 0.5, r.bottom() - 1.0));
-        if b.right() < r.left() || b.left() > r.right() {
-            continue;
-        }
-        p.rect_filled(b, 2.0, pal.gray(58));
-        let key = song.key_at(x.at);
-        text_in(&p, Rect::from_min_max(pos2(b.left().max(r.left()) + 4.0, b.top()), pos2(b.right() - 1.0, b.bottom())), &x.chord.name(key.flats()), 11.0, pal.text());
-    }
-    if song.chords.is_empty() && resp.hovered() {
-        p.text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, tr!("ダブルクリックで、コードを書く"), FontId::proportional(10.5), pal.text_weak());
-    }
-    if resp.double_clicked()
-        && let Some(o) = resp.interact_pointer_pos()
-    {
-        let t = s.t(o.x - time.left()).max(0.0) as Tick;
-        let (at, text) = match song.chords.iter().find(|x| (x.at..x.at + x.len).contains(&t)) {
-            Some(x) => (x.at, x.chord.name(song.key_at(x.at).flats())),
-            None => (gap(song, map, t).0, String::new()),
-        };
-        cx.view.rename = Some((format!("chord:{at}"), text));
-    }
-}
-
-/// `t` の小節の中の、コードのない所（始まりと終わり）
-pub fn gap(song: &Song, map: &TimeMap, t: Tick) -> (Tick, Tick) {
-    let (a, b) = map.bar_of(t);
-    let from = song.chords.iter().map(|c| c.at + c.len).filter(|e| *e <= t && *e > a).max().unwrap_or(a);
-    let to = song.chords.iter().map(|c| c.at).filter(|s| *s > t && *s < b).min().unwrap_or(b);
-    (from, to)
 }
 
 /// 左の見出し
@@ -1134,7 +1038,8 @@ fn heads(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, rows: &Rows, head: Re
     // 上の角: 合わせる間隔・行の名前
     let corner = Rect::from_min_max(head.min, pos2(head.right(), body.top()));
     let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(corner.min + vec2(6.0, 4.0), vec2(HEAD - 12.0, 26.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    snap_picker(&mut c, "arrange-snap", &mut cx.view.snap);
+    let tip = tr!("タイムラインで動かすときに合わせる間隔: クリップ・コード・場面・くり返しの範囲・オートメーションの点\n「自動」は、拡大に合わせて変わります (コードは拍、場面は小節より細かくはしません)\nCtrl を押している間は、合わせません");
+    snap_picker(&mut c, "arrange-snap", &mut cx.view.snap, tip);
     icons_toggle(&mut c, Icon::Follow, &mut cx.view.follow, tr!("再生位置を追いかける"));
     if icons::button_narrow(&mut c, Icon::ZoomFit, false, tr!("全体を表示")).clicked() {
         cx.view.fit = true;
@@ -1154,6 +1059,7 @@ fn heads(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, rows: &Rows, head: Re
             cx.view.set_smooth(s);
         }
     }
+    icons_toggle(&mut c, Icon::List, &mut cx.view.scenes, tr!("場面の一覧 (押すと、その場面へ移る)"));
     for (i, t) in [tr!("場面"), tr!("コード")].into_iter().enumerate() {
         p.text(pos2(head.right() - 8.0, corner.top() + CYCLE + BARS + ROW * (i as f32 + 0.5)), Align2::RIGHT_CENTER, t, FontId::proportional(10.5), pal.text_weak());
     }
@@ -1179,7 +1085,7 @@ fn heads(ui: &mut egui::Ui, cx: &mut Cx, song: &Arc<Song>, rows: &Rows, head: Re
     p.line_segment([head.right_top(), head.right_bottom()], Stroke::new(1.0, pal.gray(16)));
 }
 
-pub fn snap_picker(ui: &mut egui::Ui, id: &str, v: &mut crate::view::Snap) {
+pub fn snap_picker(ui: &mut egui::Ui, id: &str, v: &mut crate::view::Snap, tip: &str) {
     egui::ComboBox::from_id_salt(id)
         .width(96.0)
         .selected_text(tf!("合わせる: {}", v.label()))
@@ -1190,7 +1096,7 @@ pub fn snap_picker(ui: &mut egui::Ui, id: &str, v: &mut crate::view::Snap) {
             }
         })
         .response
-        .on_hover_text(tr!("動かすときに合わせる間隔。Ctrl を押している間は、合わせません"));
+        .on_hover_text(tip);
 }
 
 fn icons_toggle(ui: &mut egui::Ui, i: Icon, v: &mut bool, tip: &str) {
@@ -1402,11 +1308,11 @@ mod tests {
         let mut s = Song::default();
         let map = s.map();
         let c = |at: Tick, len: Tick| lemonteavideo_song::ChordAt { at, len, chord: lemonteavideo_song::Chord::parse("C").unwrap() };
-        assert_eq!(gap(&s, &map, TICKS * 5), (TICKS * 4, TICKS * 8));
+        assert_eq!(strips::gap(&s, &map, TICKS * 5), (TICKS * 4, TICKS * 8));
         s.chords = vec![c(0, TICKS * 6)];
-        assert_eq!(gap(&s, &map, TICKS * 7), (TICKS * 6, TICKS * 8));
+        assert_eq!(strips::gap(&s, &map, TICKS * 7), (TICKS * 6, TICKS * 8));
         s.chords = vec![c(TICKS * 6, TICKS * 2)];
-        assert_eq!(gap(&s, &map, TICKS * 5), (TICKS * 4, TICKS * 6));
+        assert_eq!(strips::gap(&s, &map, TICKS * 5), (TICKS * 4, TICKS * 6));
     }
 
     #[test]
@@ -1641,6 +1547,131 @@ mod tests {
             a.secs = 1.0;
         }
         assert_eq!(at(&s, &c, 5.1, false), t(5.1));
+    }
+
+    /// コードのブロックを動かす・端を引く。重なった所は、動かしたものが残る
+    #[test]
+    fn chords_are_moved_and_stretched() {
+        use crate::view::Snap;
+        let mut s = Screen::new(&[]);
+        let chord = |at: i64, c: &str| lemonteavideo_song::ChordAt { at: at * TICKS, len: 4 * TICKS, chord: lemonteavideo_song::Chord::parse(c).unwrap() };
+        s.cx.doc.apply(Op::SetChords { chords: vec![chord(0, "C"), chord(4, "G"), chord(12, "Am")], from: None, to: None });
+        s.frame(vec![], NONE);
+        let list = |s: &Screen| s.cx.doc.song().chords.iter().map(|c| (c.chord.name(false), c.at as f64 / TICKS as f64, c.len as f64 / TICKS as f64)).collect::<Vec<_>>();
+        let of = |v: &[(&str, f64, f64)]| v.iter().map(|x| (x.0.to_string(), x.1, x.2)).collect::<Vec<_>>();
+        let at = |s: &Screen, t: f64| pos2(s.body.left() + s.cx.view.span.x(t * TICKS as f64), s.body.top() - ROW / 2.0);
+        let px = vec2(3.0, 0.0);
+        let first = of(&[("C", 0.0, 4.0), ("G", 4.0, 4.0), ("Am", 12.0, 4.0)]);
+        // 押しただけでは動かない
+        s.drag(at(&s, 5.0), at(&s, 5.0), NONE, 1);
+        assert_eq!(list(&s), first);
+        let try_it = |s: &mut Screen, a: Pos2, b: Pos2, m: egui::Modifiers, want: &[(&str, f64, f64)]| {
+            s.drag(a, b, m, 1);
+            assert_eq!(list(s), of(want));
+            // 1 回の取り消しで戻る
+            s.cx.doc.undo(false);
+            s.frame(vec![], NONE);
+            assert_eq!(list(s), first);
+        };
+        let (a, b) = (at(&s, 5.0), at(&s, 9.1));
+        try_it(&mut s, a, b, NONE, &[("C", 0.0, 4.0), ("G", 8.0, 4.0), ("Am", 12.0, 4.0)]);
+        // 前のコードに重ねると、前のコードが縮む。隠れると、なくなる
+        let b = at(&s, 2.9);
+        try_it(&mut s, a, b, NONE, &[("C", 0.0, 2.0), ("G", 2.0, 4.0), ("Am", 12.0, 4.0)]);
+        let b = at(&s, 1.0);
+        try_it(&mut s, a, b, NONE, &[("G", 0.0, 4.0), ("Am", 12.0, 4.0)]);
+        // Alt で写す
+        let b = at(&s, 9.0);
+        try_it(&mut s, a, b, egui::Modifiers::ALT, &[("C", 0.0, 4.0), ("G", 4.0, 4.0), ("G", 8.0, 4.0), ("Am", 12.0, 4.0)]);
+        // 端: 次のコードの手前まで伸ばす・重ねる・縮める（なくならない）
+        let end = at(&s, 8.0) - px;
+        let b = at(&s, 10.2);
+        try_it(&mut s, end, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 6.0), ("Am", 12.0, 4.0)]);
+        let b = at(&s, 14.0);
+        try_it(&mut s, end, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 10.0), ("Am", 14.0, 2.0)]);
+        let b = at(&s, 1.0);
+        try_it(&mut s, end, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 1.0), ("Am", 12.0, 4.0)]);
+        let (a2, b) = (at(&s, 12.0) + px, at(&s, 10.0));
+        try_it(&mut s, a2, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 4.0), ("Am", 10.0, 6.0)]);
+        let b = at(&s, 30.0);
+        try_it(&mut s, a2, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 4.0), ("Am", 15.0, 1.0)]);
+        // 「合わせる」のとおりに。Ctrl で、好きな所に
+        s.cx.view.snap = Snap::Len(TICKS * 2);
+        let b = at(&s, 8.3);
+        try_it(&mut s, a, b, NONE, &[("C", 0.0, 4.0), ("G", 8.0, 4.0), ("Am", 12.0, 4.0)]);
+        s.drag(a, at(&s, 5.5), egui::Modifiers { ctrl: true, command: true, ..Default::default() }, 1);
+        assert!((list(&s)[1].1 - 4.5).abs() < 0.05, "{:?}", list(&s));
+        s.cx.doc.undo(false);
+        // 「自動」は、どんなに拡大しても、拍より細かくしない
+        s.cx.view.snap = Snap::Auto;
+        s.cx.view.span.px = 90.0;
+        let (a, b) = (at(&s, 5.0), at(&s, 6.2));
+        try_it(&mut s, a, b, NONE, &[("C", 0.0, 4.0), ("G", 5.0, 4.0), ("Am", 12.0, 4.0)]);
+        // 何もない所のダブルクリックで書く。「合わせる」で間隔を決めてあれば、その長さに
+        for (snap, t, from, len) in [(Snap::Auto, 10.5, 8.0, 4.0), (Snap::Len(TICKS * 2), 10.5, 10.0, 2.0), (Snap::Len(TICKS / 4), 9.3, 9.25, 1.0)] {
+            s.cx.view.snap = snap;
+            let p = at(&s, t);
+            s.drag(p, p, NONE, 2);
+            let (what, _) = s.cx.view.rename.take().unwrap();
+            let tick: Tick = what.strip_prefix("chord:").unwrap().parse().unwrap();
+            assert!(strips::write_chord(&mut s.cx, tick, "F") && !strips::write_chord(&mut s.cx, tick, "どれみ"));
+            assert_eq!(list(&s)[2], ("F".to_string(), from, len));
+            assert!(strips::write_chord(&mut s.cx, tick, ""));
+            assert_eq!(list(&s), first);
+        }
+    }
+
+    /// 場面: 好きな名前を付ける・始まりを動かす（隣は越えない）・押すと移る
+    #[test]
+    fn scenes_are_named_and_moved() {
+        use crate::view::Snap;
+        use lemonteavideo_song::{Section, SectionKind};
+        let mut s = Screen::new(&[(0, 0, 60)]);
+        (s.cx.view.snap, s.cx.view.span.px) = (Snap::Auto, 20.0);
+        let scene = |at: i64, kind| Section { at: at * TICKS, kind, name: String::new() };
+        s.cx.doc.apply(Op::SetSections { sections: vec![scene(0, SectionKind::Intro), scene(16, SectionKind::Verse), scene(32, SectionKind::Solo)] });
+        s.frame(vec![], NONE);
+        let list = |s: &Screen| s.cx.doc.song().sections.iter().map(|x| (x.at / TICKS, x.kind, x.name.clone())).collect::<Vec<_>>();
+        let starts = |s: &Screen| list(s).iter().map(|x| x.0).collect::<Vec<_>>();
+        let at = |s: &Screen, t: f64| pos2(s.body.left() + s.cx.view.span.x(t * TICKS as f64), s.body.top() - ROW * 1.5);
+        let (a, b) = (at(&s, 18.0), at(&s, 25.0));
+        // 押すと、場面の頭へ
+        s.drag(a, a, NONE, 1);
+        assert_eq!((s.cx.now(), starts(&s)), ((16 * TICKS) as f64, vec![0, 16, 32]));
+        // 「自動」では小節に合わせる。隣の場面は越えない
+        s.drag(a, b, NONE, 1);
+        assert_eq!(starts(&s), [0, 24, 32]);
+        s.cx.doc.undo(false);
+        for (to, want) in [(38.0, 28), (1.0, 4)] {
+            let b = at(&s, to);
+            s.drag(a, b, NONE, 1);
+            assert_eq!(starts(&s), [0, want, 32]);
+            s.cx.doc.undo(false);
+            s.frame(vec![], NONE);
+        }
+        s.cx.view.snap = Snap::Len(TICKS);
+        let b = at(&s, 15.0);
+        s.drag(a, b, NONE, 1);
+        assert_eq!(starts(&s), [0, 13, 32]);
+        s.cx.doc.undo(false);
+        // ダブルクリックで名前を変える。種類は、名前から分かれば合わせる
+        s.drag(a, a, NONE, 2);
+        assert_eq!(s.cx.view.rename.take(), Some((format!("section:{}", 16 * TICKS), "A メロ".into())));
+        for (at, name, want) in [(16, "サビ 2", (16, SectionKind::Chorus, "サビ 2")), (16, " 語り ", (16, SectionKind::Chorus, "語り")), (16, "", (16, SectionKind::Chorus, "")), (16, "B メロ", (16, SectionKind::PreChorus, ""))] {
+            strips::name_scene(&mut s.cx, at * TICKS, name);
+            assert_eq!(list(&s)[1], (want.0, want.1, want.2.to_string()));
+        }
+        // 何もない所（新しい曲）にも。空なら作らない
+        strips::name_scene(&mut s.cx, 48 * TICKS, "");
+        assert_eq!(list(&s).len(), 3);
+        strips::name_scene(&mut s.cx, 48 * TICKS, "転調");
+        assert_eq!(list(&s)[3], (48, SectionKind::Verse, "転調".to_string()));
+        // 一覧から移ると、見えていない所でも、タイムラインが動く
+        s.cx.view.span.px = 200.0;
+        s.cx.view.aim = Some(48 * TICKS);
+        s.frame(vec![], NONE);
+        let x = s.cx.view.span.x((48 * TICKS) as f64);
+        assert!(s.cx.view.aim.is_none() && (0.0..s.body.width() * 0.5).contains(&x), "{x}");
     }
 
     /// マイクの行は、録音に使うトラックだけに。押すと、選ぶ窓を開く

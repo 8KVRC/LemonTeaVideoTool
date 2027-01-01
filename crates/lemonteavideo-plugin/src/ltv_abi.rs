@@ -74,7 +74,7 @@ pub struct ltv_host {
     pub thread_placement: Option<unsafe extern "C" fn(host: *const ltv_host, thread_count: *mut u32) -> u64>,
     /// 1.2: 自分で作ったスレッドの最初で呼ぶ。そのスレッドを `thread_placement` が返した載せ先に載せる
     pub enter_thread_placement: Option<unsafe extern "C" fn(host: *const ltv_host, placement: u64)>,
-    /// 1.8: 今の画面の言語（"ja"・"en"・"zh-Hans"・"zh-Hant"・"ko"。あとの版で増えることがある）。エラー・進み具合の文などを
+    /// 1.8: 今の画面の言語（"ja"・"en"・"zh-Hans"・"zh-Hant"・"ko"・"th"。あとの版で増えることがある）。エラー・進み具合の文などを
     /// その言語で返すために、文を作るたびに聞く（動いているあいだに変わることがある）。どのスレッドから呼んでもよい。返る文字列はずっと有効
     pub language: Option<unsafe extern "C" fn(host: *const ltv_host) -> *const c_char>,
 }

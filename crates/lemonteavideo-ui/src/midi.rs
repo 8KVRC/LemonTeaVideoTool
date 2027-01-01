@@ -41,8 +41,10 @@ pub fn settings(ui: &mut egui::Ui, devices: &[(String, State)], set: &Settings, 
 pub enum Front {
     /// このアプリ（プラグインの画面なども）
     Me,
-    /// 動画編集（音声編集から見たとき。動画編集が前なら `Me`）
+    /// MIDI の鍵を使っている動画編集（音声編集から見たとき。書き出しのキューの窓や、起動画面は違う）
     Editor,
+    /// もう 1 つ開いた音声編集
+    Song,
     /// ほかのアプリか、分からない
     Other,
 }
@@ -51,52 +53,128 @@ pub enum Front {
 pub fn front(ctx: &egui::Context) -> Front {
     #[cfg(windows)]
     {
-        use std::sync::Mutex;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         let _ = ctx;
         let mut id = 0;
         // SAFETY: id は書ける。窓がなければ、何も書かれない
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut id) };
-        if id == 0 || id == std::process::id() {
-            return if id == 0 { Front::Other } else { Front::Me };
+        match id {
+            0 => Front::Other,
+            id if id == std::process::id() => Front::Me,
+            id if Sign::seen(&editing(id)) => Front::Editor,
+            id if Sign::seen(&singing(id)) => Front::Song,
+            _ => Front::Other,
         }
-        // （同じアプリが前にある間は、名前を調べ直さない）
-        static LAST: Mutex<(u32, bool)> = Mutex::new((0, false));
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.0 != id {
-            *last = (id, name(id).is_some_and(|n| n.eq_ignore_ascii_case("lemonteavideo.exe")));
-        }
-        if last.1 { Front::Editor } else { Front::Other }
     }
     #[cfg(not(windows))]
     if ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true))) { Front::Me } else { Front::Other }
 }
 
-/// プロセス `id` の、実行ファイルの名前
-#[cfg(windows)]
-fn name(id: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    let (mut buf, mut n) = ([0u16; 1024], 1024u32);
-    // SAFETY: 開いたものは閉じる。書き込む先は、渡した長さまで
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        if h.is_null() {
-            return None;
-        }
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
-        CloseHandle(h);
-        ok.then_some(())?;
+/// 印の名前: プロセス `id` の動画編集が、鍵を使っている
+fn editing(id: u32) -> String {
+    format!("keys-{id}")
+}
+
+/// 印の名前: プロセス `id` は、音声編集
+fn singing(id: u32) -> String {
+    format!("song-{id}")
+}
+
+/// 動画編集と音声編集（2 つ開いた音声編集どうしも）の間の印。持っている間だけ、ほかのアプリから見える（Windows だけ。ほかの OS では、いつも見えない）
+pub struct Sign(#[cfg(windows)] windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: ミューテックスのハンドルは、どのスレッドで閉じてもよい
+unsafe impl Send for Sign {}
+// SAFETY: 持っているだけで、何もしない
+unsafe impl Sync for Sign {}
+
+impl Sign {
+    /// 動画編集が、鍵を使い始めた
+    pub fn editor() -> Sign {
+        Sign::new(&editing(std::process::id()))
     }
-    String::from_utf16_lossy(&buf[..n as usize]).rsplit(['\\', '/']).next().map(String::from)
+
+    /// 音声編集が、鍵を使い始めた
+    pub fn song() -> Sign {
+        Sign::new(&singing(std::process::id()))
+    }
+
+    /// 音声編集が、弾いたものを録っている
+    pub fn recording() -> Sign {
+        Sign::new("recording")
+    }
+
+    /// 音声編集が、弾いたものを録っているか（動画編集から。録っている間の鍵は、音声編集のもの）
+    pub fn is_recording() -> bool {
+        Sign::seen("recording")
+    }
+
+    /// 音声編集のうち、最後に前に出たもの
+    pub fn latest() -> Sign {
+        Sign::new("latest")
+    }
+
+    /// `latest` を持っている音声編集があるか
+    pub fn is_latest() -> bool {
+        Sign::seen("latest")
+    }
+
+    #[cfg(windows)]
+    fn name(name: &str) -> Vec<u16> {
+        format!("Local\\LemonTeaVideoTool-midi-{name}\0").encode_utf16().collect()
+    }
+
+    fn new(name: &str) -> Sign {
+        #[cfg(windows)]
+        // SAFETY: 名前は 0 で終わる。作れなくても、印が見えないだけ
+        return Sign(unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, Sign::name(name).as_ptr()) });
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            Sign()
+        }
+    }
+
+    fn seen(name: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+            // SAFETY: 名前は 0 で終わる。開いたものは閉じる
+            unsafe {
+                let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, Sign::name(name).as_ptr());
+                !h.is_null() && CloseHandle(h) != 0
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Sign {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 自分で作ったもの
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
+    use super::*;
+
     #[test]
-    fn the_name_of_a_process() {
-        let me = std::env::current_exe().unwrap();
-        assert_eq!(super::name(std::process::id()).as_deref(), me.file_name().and_then(|n| n.to_str()));
-        assert_eq!(super::name(0), None);
+    fn a_sign_is_seen_while_it_is_held() {
+        let id = std::process::id();
+        assert!(!Sign::seen(&editing(id)));
+        let s = Sign::editor();
+        assert!(Sign::seen(&editing(id)) && !Sign::seen(&editing(id + 1)));
+        drop(s);
+        assert!(!Sign::seen(&editing(id)));
     }
 }

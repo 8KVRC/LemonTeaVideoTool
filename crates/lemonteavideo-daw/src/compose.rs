@@ -153,7 +153,7 @@ fn chords(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap) {
             };
             cx.doc.apply(Op::SetChords { chords: vec![ChordAt { at, len, chord: c }], from: Some(at), to: Some(at + len) });
             if !cx.player.playing() {
-                cx.view.cursor = (at + len) as f64;
+                cx.nudge((at + len) as f64);
             }
         }
     }
@@ -273,7 +273,7 @@ fn progressions(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap) {
                     let (a, b) = (map.bar_start(bar), map.bar_start(bar + cx.view.compose.bars));
                     cx.doc.apply(Op::SetChords { chords: backing::lay_chords(song, &list, a, b), from: Some(a), to: Some(b) });
                     if !cx.player.playing() {
-                        cx.view.cursor = b as f64;
+                        cx.nudge(b as f64);
                     }
                 }
             });

@@ -285,7 +285,7 @@ impl RelinkUi {
 
     /// フォルダを選んで、素材 `ids` をまとめて探し始める
     pub fn pick_folder(&mut self, ctx: &egui::Context, doc: &Doc, ids: &[String]) {
-        let mut dlg = rfd::FileDialog::new().set_title(tr!("素材を探すフォルダを選ぶ (下のフォルダも探します)"));
+        let mut dlg = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("素材を探すフォルダを選ぶ (下のフォルダも探します)")));
         if let Some(d) = self.start_dir(doc, ids.first().map(|s| s.as_str())) {
             dlg = dlg.set_directory(d);
         }

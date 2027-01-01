@@ -55,6 +55,8 @@ pub struct Prefs {
     pub autosave_minutes: u32,
     /// 文字起こしを元素材から読む（オフ（既定）なら、同じ並びの音声があるプロキシから読む）
     pub transcribe_from_original: bool,
+    /// 文字起こしで選んだ、話している言葉（`lemonteavideo_transcribe::language` の名前か "auto"。空（既定）ならまだ選んでいない: 画面の言語と同じ）
+    pub transcribe_language: String,
     /// プレビューと書き出しを GPU で合成する（既定）。オフなら CPU で合成する。GPU で合成できないときは自動で CPU で合成する
     pub gpu_compose: bool,
     /// 起動時に新しい版を確かめる（6 時間に 1 回まで。`update_check`）
@@ -71,7 +73,7 @@ pub struct Prefs {
     pub audio_output_mode: String,
     /// 音声の出力デバイス（WASAPI のエンドポイントの ID。空なら Windows の既定のデバイス。"audio_output_device"）
     pub audio_output_device: String,
-    /// プロキシの解像度（`lemonteavideo_media::proxy::ProxyResolution::as_str`: 360 / 480 / 720。全機能共通の設定ファイルの "proxy_resolution"）
+    /// プロキシの解像度（`lemonteavideo_media::proxy::ProxyResolution::as_str`: 240 / 360 / 480 / 720。全機能共通の設定ファイルの "proxy_resolution"）
     pub proxy_resolution: String,
     /// プロキシの音声（`ProxyAudio::as_str`: compressed / lossless。"proxy_audio"）
     pub proxy_audio: String,
@@ -100,6 +102,8 @@ pub struct Prefs {
     pub checker_group: bool,
     /// プレビューを、タイムライン設定の解像度を超えて、表示の大きさまで細かく描く（オフ (既定) なら、タイムライン設定の解像度まで = 書き出した動画と同じ細かさ）
     pub preview_over_timeline: bool,
+    /// プレビューをドットバイドットで表示する（動画の 1 画素をモニターの 1 画素に。オフ (既定) なら、全体が入る大きさに）
+    pub preview_dots: bool,
     /// 16K・32K の動画と、その解像度のものがあるプロジェクトを読み込む（ベータ。既定はどちらもオフ。`lemonteavideo_media::large` が設定ファイルから読む）
     pub load_16k: bool,
     pub load_32k: bool,
@@ -124,7 +128,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { preview_over_timeline: false, proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: "360".into(), proxy_audio: "compressed".into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), draw: Default::default(), others: Default::default() }
+        Prefs { preview_over_timeline: false, preview_dots: false, proxy_spare: true, proxy_spare_dir: String::new(), fine_wheel: true, link_av: true, snapping: true, wheel_zoom_step: 1.25, wheel_vertical: false, new_color_extended: false, new_edit_extended: false, recent: Vec::new(), ffmpeg_path: String::new(), monitor_split: 0.48, multicam_full_quality: false, multicam_cut_when_stopped: false, read_mode: "auto".into(), allow_ai: true, marker_frames: false, roll_edit: false, roll_gap_clip: false, roll_gap_multicam: false, audio_sample_edit: false, monitor_volume_db: 0.0, meter_loudness: false, autosave: true, autosave_minutes: 5, transcribe_from_original: false, transcribe_language: String::new(), gpu_compose: true, update_check: true, decode_path: "auto".into(), layout_adjust: true, layout_adjust_mode: Default::default(), preview_audio_source: "follow_proxy".into(), audio_output_mode: "wasapi_shared".into(), audio_output_device: String::new(), proxy_resolution: "360".into(), proxy_audio: "compressed".into(), default_video_transition: lemonteavideo_core::TransitionKind::CrossDissolve, default_audio_transition: lemonteavideo_core::TransitionKind::ConstantPower, fx_favorites: Vec::new(), font_favorites: Vec::new(), export_dir: String::new(), timeline_thumbs: true, unread: Vec::new(), auto_deinterlace: true, panel_sort: Default::default(), checker_timeline: false, checker_group: true, load_16k: false, load_32k: false, export_site_first: false, auto_proxy: true, auto_proxy_interlaced: false, experience: String::new(), draw: Default::default(), others: Default::default() }
     }
 }
 
@@ -197,6 +201,7 @@ impl Prefs {
     pub fn take_convert_experience(&mut self) -> Option<Experience> {
         let v = self.others.remove(lemonteavideo_ui::experience::CONVERT_KEY)?;
         if let Some(p) = path() {
+            let _one = lemonteavideo_media::ffmpeg_exe::settings_lock();
             if let Some(mut all) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok()) {
                 all.remove(lemonteavideo_ui::experience::CONVERT_KEY);
                 let _ = lemonteavideo_media::ffmpeg_exe::write_whole(&p, &serde_json::to_string_pretty(&all).unwrap_or_default());
@@ -227,8 +232,10 @@ impl Prefs {
         let (Ok(Value::Object(b)), Ok(Value::Object(e)), Ok(Value::Object(mut cur))) = (serde_json::to_value(base), serde_json::to_value(edited), serde_json::to_value(&*self)) else {
             return;
         };
+        // （音声の出力の方式と機器は、組で 1 つの設定。片方だけを写すと、開いている間に音声編集で変えていたとき、合わない組になる）
+        let output = Self::OUTPUT.iter().any(|k| b.get(*k) != e.get(*k));
         for (k, v) in e {
-            if b.get(&k) != Some(&v) {
+            if b.get(&k) != Some(&v) || output && Self::OUTPUT.contains(&k.as_str()) {
                 cur.insert(k, v);
             }
         }
@@ -238,9 +245,41 @@ impl Prefs {
         }
     }
 
+    /// 音声編集でも変えられる項目。読み込んだあとに、音声編集で変えていることがあるので、`save` では書かず、ここで変えたときだけ書く（`save_shared`）
+    const SHARED: [&str; 3] = ["audio_output_mode", "audio_output_device", "allow_ai"];
+    /// 音声の出力の方式と機器（いつも組で）
+    const OUTPUT: [&str; 2] = ["audio_output_mode", "audio_output_device"];
+
+    /// 音声編集でも変えられる項目のうち、`before`（ファイルの今の値。`take_shared` のあとのもの）から変えたものを保存する
+    pub fn save_shared(&self, before: &Prefs) {
+        let v = |p: &Prefs| serde_json::to_value(p).unwrap_or_default();
+        let (a, b) = (v(before), v(self));
+        let changed = |k: &str| a[k] != b[k];
+        let output = Self::OUTPUT.iter().any(|k| changed(k));
+        for k in Self::SHARED.iter().filter(|k| if Self::OUTPUT.contains(k) { output } else { changed(k) }) {
+            lemonteavideo_media::ffmpeg_exe::write_setting(k, b[*k].clone());
+        }
+    }
+
+    /// 音声編集でも変えられる項目を、ファイルにある今の値にする
+    pub fn take_shared(&mut self) {
+        let get = |k: &str| lemonteavideo_media::ffmpeg_exe::read_setting(k);
+        let text = |k: &str| get(k).and_then(|v| v.as_str().map(String::from));
+        if let Some(v) = text(Self::SHARED[0]) {
+            self.audio_output_mode = v;
+        }
+        if let Some(v) = text(Self::SHARED[1]) {
+            self.audio_output_device = v;
+        }
+        if let Some(v) = get(Self::SHARED[2]).and_then(|v| v.as_bool()) {
+            self.allow_ai = v;
+        }
+    }
+
     /// 保存する。ほかの機能（変換・テーマの切り替えなど）が読み込んだあとに書いた項目は、ファイルにある今の値を残す
     pub fn save(&self) {
         if let Some(p) = path() {
+            let _one = lemonteavideo_media::ffmpeg_exe::settings_lock();
             let text = std::fs::read_to_string(&p).ok();
             let (out, broken) = self.merged_file(text.as_deref());
             if broken {
@@ -265,7 +304,8 @@ impl Prefs {
         if let Ok(Value::Object(mine)) = serde_json::to_value(&me) {
             for (k, v) in mine {
                 let untouched = self.unread.contains(&k) && defaults.as_ref().and_then(|d| d.get(&k)) == Some(&v) && all.contains_key(&k);
-                if !untouched {
+                let shared = Self::SHARED.contains(&k.as_str()) && all.contains_key(&k);
+                if !untouched && !shared {
                     all.insert(k, v);
                 }
             }
@@ -277,6 +317,19 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 音声編集で変えた出力と MCP の設定を、読み込んだときの古い値で書き戻さない
+    #[test]
+    fn shared_items_are_left_alone() {
+        let p = Prefs { snapping: false, ..Default::default() };
+        let (out, broken) = p.merged_file(Some(r#"{"audio_output_mode": "asio", "audio_output_device": "asio:x", "allow_ai": false, "snapping": true}"#));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((v["audio_output_mode"].as_str(), v["audio_output_device"].as_str(), v["allow_ai"].as_bool(), v["snapping"].as_bool(), broken), (Some("asio"), Some("asio:x"), Some(false), Some(false), false));
+        // まだ書かれていなければ、書く
+        let v: serde_json::Value = serde_json::from_str(&p.merged_file(None).0).unwrap();
+        assert_eq!((v["audio_output_mode"].as_str(), v["allow_ai"].as_bool()), (Some("wasapi_shared"), Some(true)));
+        assert!(Prefs::SHARED.iter().all(|k| v.get(k).is_some()));
+    }
 
     #[test]
     fn merge_changes_keeps_other_updates() {
@@ -292,6 +345,11 @@ mod tests {
         assert!(live.wheel_vertical && live.new_color_extended && !live.new_edit_extended);
         assert_eq!(live.monitor_split, 0.3);
         assert_eq!(live.recent, vec!["a.ltvproj".to_string()]);
+        // 音声の出力は、機器だけを変えても、方式と組で写す
+        let out = |m: &str, d: &str| Prefs { audio_output_mode: m.into(), audio_output_device: d.into(), ..base.clone() };
+        let mut live = out("asio", "asio:x");
+        live.merge_changes(&out("wasapi_shared", "a"), &out("wasapi_shared", "b"));
+        assert_eq!((live.audio_output_mode.as_str(), live.audio_output_device.as_str()), ("wasapi_shared", "b"));
         // 変えていない項目は写さない
         let mut live2 = Prefs { snapping: false, ..base.clone() };
         live2.merge_changes(&base, &edited);

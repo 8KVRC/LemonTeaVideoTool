@@ -52,6 +52,7 @@ pub mod parts;
 pub mod passes;
 pub mod peaks;
 pub mod pcm_reader;
+pub mod platform;
 pub mod presets;
 pub mod probe;
 pub mod proxy;

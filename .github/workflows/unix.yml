@@ -10,7 +10,7 @@ name: CI (Linux・macOS)
 
 on:
   push:
-    branches: [main, port-linux-mac]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -62,39 +62,69 @@ jobs:
         run: brew install $(bash scripts/setup_unix.sh --packages)
       - name: FFmpeg と環境の確認
         run: bash scripts/setup_unix.sh
-      - name: MIDI の試験 (macOS)
-        if: runner.os == 'macOS'
-        run: cargo test -p lemonteavideo-media --no-default-features --locked --lib midi -- --nocapture --test-threads 1
-      - name: 試験を組み立てる (Linux)
-        if: runner.os == 'Linux'
+      # target は取っておかない: リポジトリのキャッシュは合わせて 10 GB までで、Windows の分 (ci.yml) を追い出してしまう
+      - name: ビルド
+        run: cargo build --workspace --no-default-features --locked
+      - name: 試験の素材 (小さいもの)
+        shell: pwsh
+        run: ./scripts/gen_testmedia.ps1 -Small -Duration 20
+      - name: 試験
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
+          LTV_TEST_REQUIRE: ffmpeg
+        # 試験の記録は、成果物 (logs-*) に残す。止まったままの試験があれば、60 分で切り上げる (記録の終わりに、その試験の名前が出る)
+        timeout-minutes: 60
+        shell: bash
+        run: cargo test --workspace --no-default-features --locked --no-fail-fast 2>&1 | tee test.log
+      - name: 飛ばした試験の数
+        if: always()
+        env:
+          LTV_TEST_SKIP_LOG: ${{ runner.temp }}/ltv-skips.log
         run: |
-          cargo test -p lemonteavideo-media --no-default-features --locked --lib --no-run 2>&1 | tee build.log
-          grep Executable build.log | tail -1 | sed 's/.*(\(.*\)).*/\1/' > bin.txt
-          cat bin.txt; ls -l $(cat bin.txt)
-      - name: 仮想マシンの用意 (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 qemu-utils busybox-static linux-image-generic kmod
-          V=$(ls /lib/modules | grep generic | sort -V | tail -1); echo "カーネル $V"
-          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$V" || true
-          find /lib/modules/$V -name 'snd-seq*' | head
-          echo "$V" > kernel.txt
-          sudo chmod a+r /boot/vmlinuz-*
-          ls -l /dev/kvm || true
-          vng --version || true
-      - name: 仮想マシンで MIDI の試験 (Linux)
-        if: runner.os == 'Linux'
+          touch "$LTV_TEST_SKIP_LOG"
+          {
+            echo "### 飛ばした試験: $(grep -c . "$LTV_TEST_SKIP_LOG" || true) 件"
+            cut -f1 "$LTV_TEST_SKIP_LOG" | sort | uniq -c | sed 's/^ *\([0-9]*\) \(.*\)/- \2: \1 件/'
+            echo '<details><summary>一覧</summary>'; echo; echo '```'
+            sort -u "$LTV_TEST_SKIP_LOG"
+            echo '```'; echo '</details>'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # 各アプリを開いて、画面を画像に撮って閉じる (自己テスト)。設定は、この実行だけのフォルダに置く
+      - name: 画面の写真
+        if: always()
         timeout-minutes: 15
         run: |
-          V=$(cat kernel.txt); B=$PWD/$(cat bin.txt)
-          cat > run.sh <<EOF2
-          #!/bin/bash
-          uname -r
-          modprobe snd-seq; ls -l /dev/snd
-          export LD_LIBRARY_PATH=$PWD/target/debug:$PWD/deps/ffmpeg/lib
-          timeout 300 $B midi --nocapture --test-threads 1
-          echo "終わり rc=\$?"
-          EOF2
-          chmod +x run.sh; cat run.sh
-          K=""; [ -e /dev/kvm ] || K="--disable-kvm"
-          sudo script -q -e -c "vng $K --verbose --run /boot/vmlinuz-$V --user root --memory 2G --cpus 2 --rw -- $PWD/run.sh" /dev/null 2>&1 | tail -150
+          mkdir -p shots
+          export APPDATA="$RUNNER_TEMP/app" LOCALAPPDATA="$RUNNER_TEMP/local"
+          bad=0
+          shot() {
+            local name=$1; shift
+            echo "::group::$name"
+            # macOS には timeout がないので、perl の alarm で止める (アプリのすぐ外側に付ける。xvfb-run に付けても、アプリは止まらない)
+            set -- perl -e 'alarm 240; exec @ARGV or die "起動できない: $!"' "$@"
+            if [ "$RUNNER_OS" = Linux ]; then set -- xvfb-run -a -s '-screen 0 1920x1200x24' "$@"; fi
+            "$@" 2>&1 | tail -60 || true
+            echo "::endgroup::"
+            ls "shots/$name"*.png > /dev/null 2>&1 || { echo "::warning::$name の画面を撮れません"; bad=1; }
+          }
+          shot launcher target/debug/lemonteavideo --autotest shots/launcher.png --autotest-launcher
+          shot editor target/debug/lemonteavideo testmedia/cam1.mov --autotest shots/editor.png --autotest-still
+          shot daw target/debug/lemonteavideo-daw --autotest shots/daw.png
+          shot convert target/debug/lemonteavideo-convert testmedia/cam1.mov --autotest shots/convert.png
+          shot fast target/debug/lemonteavideo-fast testmedia/cam1.mov --autotest shots/fast.png
+          ls -l shots
+          exit $bad
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.name }}
+          path: test.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-${{ matrix.name }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 14

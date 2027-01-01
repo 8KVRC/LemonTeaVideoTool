@@ -19,6 +19,11 @@ fn hms(t: f64) -> String {
     ops::hms(Rational::from_seconds_f64(t.max(0.0), 1000))
 }
 
+/// MCP からの操作を受け付けるか（音声編集の環境設定と共通の設定）
+fn allowed() -> bool {
+    lemonteavideo_media::ffmpeg_exe::read_setting("allow_ai").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 impl App {
     /// 待ち受けを始める（自己テストのときは始めない）
     pub(crate) fn start_ai(&mut self, ctx: &egui::Context) {
@@ -30,6 +35,7 @@ impl App {
         match lemonteavideo_mcp::link::Host::start(lemonteavideo_mcp::link::Kind::Video, move || c.request_repaint()) {
             Ok(mut h) => {
                 h.set_enabled(self.prefs.allow_ai);
+                h.ask_first(allowed);
                 self.ai = Some(h);
             }
             Err(e) => self.message = tf!("MCP からの操作を受け付けられません: {e}"),
@@ -44,6 +50,10 @@ impl App {
     /// 届いた要求を処理する（毎フレーム。最小化している間も `App::logic` から呼ばれる）
     pub(crate) fn poll_ai(&mut self, ctx: &egui::Context) {
         let Some(host) = self.ai.as_mut() else { return };
+        // 音声編集の環境設定で、受け付けないことにしたかもしれない
+        if self.prefs.allow_ai && !host.enabled() {
+            self.prefs.allow_ai = allowed();
+        }
         if host.enabled() != self.prefs.allow_ai {
             host.set_enabled(self.prefs.allow_ai);
         }
@@ -61,9 +71,11 @@ impl App {
             return;
         }
         for _ in 0..16 {
-            let Some(req) = self.ai.as_ref().and_then(|h| h.try_recv()) else { return };
+            let Some(req) = self.ai.as_mut().and_then(|h| h.try_recv()) else { return };
             let r = self.ai_run(&req.tool, &req.args);
-            req.reply(r);
+            // 折り返すための空白（タイ語）は、返事には要らない
+            let plain = |s: String| lemonteavideo_i18n::flat(&s).into_owned();
+            req.reply(r.map(|v| if let Value::String(s) = v { Value::String(plain(s)) } else { v }).map_err(plain));
         }
         ctx.request_repaint();
     }

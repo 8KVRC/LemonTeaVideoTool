@@ -19,6 +19,30 @@ use std::sync::Arc;
 /// submits work meanwhile. The guard lets the application hold back those submissions.
 pub static CONFIGURE_GUARD: std::sync::OnceLock<fn(&mut dyn FnMut())> = std::sync::OnceLock::new();
 
+/// LemonTea Video Tool: lets the application wait for the display *before* it reads the input,
+/// so that what it paints isn't a refresh older than it has to be.
+///
+/// Only used with DirectX 12, where a swap chain has an object to wait for. Each image must be waited
+/// for exactly once, so the application also has to create the instance with
+/// [`wgpu::Dx12UseFrameLatencyWaitableObject::DontWait`].
+///
+/// `window` is the `HWND`, and `root` tells if it is the one of [`ViewportId::ROOT`]. Everything is
+/// called on the thread of the event loop.
+pub trait FramePacer: Sync {
+    /// The next image of the window is about to be taken. Waits until the display has room for it,
+    /// unless that has been done for this image already.
+    ///
+    /// `waitable` belongs to the swap chain: duplicate it to keep it. Another swap chain can take the
+    /// place of the last one at any time (e.g. after an error), and then it is another object.
+    fn wait(&self, window: isize, root: bool, waitable: *mut core::ffi::c_void);
+
+    /// An image of the window was handed to the display.
+    fn presented(&self, window: isize, root: bool);
+}
+
+/// LemonTea Video Tool: see [`FramePacer`].
+pub static FRAME_PACER: std::sync::OnceLock<&'static dyn FramePacer> = std::sync::OnceLock::new();
+
 cfg_select! {
     all(target_os = "windows", feature = "windows-present-above-child-windows") => {
         mod topmost_visual;
@@ -53,6 +77,35 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
+    /// LemonTea Video Tool: the [`FramePacer`] of the application, the `HWND` of `window` and the
+    /// object to wait for, if there is one. It is valid until the surface is configured again.
+    fn pacer(
+        &self,
+        window: &winit::window::Window,
+    ) -> Option<(&'static dyn FramePacer, isize, *mut core::ffi::c_void)> {
+        cfg_select! {
+            target_os = "windows" => {
+                use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+                let pacer = *FRAME_PACER.get()?;
+                let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+                    return None;
+                };
+                // SAFETY: `as_hal::<Dx12>()` returns `None` for the other backends, and the handle is
+                // only used while this surface is borrowed.
+                let waitable = unsafe {
+                    self.surface
+                        .as_hal::<wgpu::hal::api::Dx12>()?
+                        .waitable_handle()?
+                };
+                Some((pacer, handle.hwnd.get(), waitable.0))
+            }
+            _ => {
+                _ = (self, window);
+                None
+            }
+        }
+    }
+
     /// Makes a Metal surface present in the current Core Animation transaction, or not.
     ///
     /// Does nothing for other surfaces.
@@ -1102,10 +1155,16 @@ impl Painter {
             surface_state.needs_reconfigure = false;
         }
 
+        // LemonTea Video Tool: see `FramePacer`
+        let pacer = surface_state.pacer(window);
+
         let output_frame = {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
             let start = web_time::Instant::now();
+            if let Some((pacer, window, waitable)) = pacer {
+                pacer.wait(window, viewport_id == ViewportId::ROOT, waitable);
+            }
             let output_frame = surface_state.surface.get_current_texture();
             vsync_sec += start.elapsed().as_secs_f32();
             output_frame
@@ -1306,6 +1365,9 @@ impl Painter {
             let start = web_time::Instant::now();
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
+            if let Some((pacer, window, _)) = pacer {
+                pacer.presented(window, viewport_id == ViewportId::ROOT);
+            }
         }
 
         cfg_select! {

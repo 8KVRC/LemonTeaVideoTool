@@ -125,6 +125,14 @@ impl Told {
         }
     }
 
+    /// 1 回に頼まれる長さ（フレーム。プラグインは言わないので、遅れの長さとみなす）
+    fn block(&self) -> u32 {
+        match self {
+            Told::Plugin(s) => s.latency_frames(),
+            Told::Asio(s) => s.buffer(),
+        }
+    }
+
     /// 使えなくなった。`quiet` は、最後に音を頼まれてからの長さ（100 ナノ秒）
     fn lost(&self, quiet: i64) -> bool {
         match self {
@@ -211,6 +219,11 @@ impl Speaker {
     /// 渡した音が聞こえるまで（フレーム）。出力のプラグイン・ASIO のドライバーの、自分で言う遅れ
     pub fn latency_frames(&self) -> u32 {
         self.stream.as_ref().map_or(0, Told::latency)
+    }
+
+    /// 鳴った時刻が分かるまでの長さ（秒）。大きなバッファでは、何秒もかかる（`Zero` が落ち着くまで）
+    pub fn settles(&self) -> f64 {
+        self.stream.as_ref().map_or(0.3, |s| (Zero::ENOUGH as f64 * s.block() as f64 / s.rate().max(1) as f64).clamp(0.3, 20.0))
     }
 
     /// 今鳴っている所（秒。流し始めは負のこともある）

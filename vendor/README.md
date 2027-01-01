@@ -19,5 +19,10 @@
 - `src/winit.rs` の先頭: 使わない機能 (`windows-present-above-child-windows`) の警告を消す
 - スクリーンショットの読み戻しを待つスレッド (0.38.1 で増えた `readback_waiter`) も、開き直すときに捨てる (失った装置を待ち続けないように)
 
+変えた所 (3): 画面の空き (スワップチェーンの、待つためのオブジェクト) を、アプリが先に待てるようにする (`FRAME_PACER` を決めたアプリだけ。Windows の DirectX 12)。
+待ってから入力を読む順にして、画面の遅れを減らすため (`lemonteavideo-ui` の `pace.rs`)。
+
+- `src/winit.rs`: `FramePacer`・`FRAME_PACER`・`SurfaceState::pacer`。描くところ (`paint_and_update_textures`) で、空きを待つのと、画面に渡したことを知らせる
+
 egui を新しい版に上げるときは、同じ版の egui-wgpu を写し直して、`LemonTea Video Tool` と書いた所を全部移す。
 `git merge-file -p <ここのファイル> <元の古い版> <元の新しい版>` で突き合わせると早い (元は `~/.cargo/registry/src` にある)。

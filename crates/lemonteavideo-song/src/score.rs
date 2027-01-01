@@ -478,9 +478,19 @@ impl Pen {
     }
 }
 
-/// 文字の幅の見込み
+/// 幅を取らない字か（タイ文字の、上下に付く母音・声調の記号）
+pub(crate) fn no_width(c: char) -> bool {
+    matches!(c, '\u{0e31}' | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}')
+}
+
+/// 文字の幅の見込み（タイ文字は細く、上下に付く記号は幅を取らない）
 fn wide(s: &str, size: f32) -> f32 {
-    s.chars().map(|c| if c.is_ascii() { 0.56 } else { 1.0 }).sum::<f32>() * size
+    let one = |c: char| match c {
+        c if no_width(c) => 0.0,
+        '\0'..='\u{7f}' | '\u{0e00}'..='\u{0e7f}' => 0.56,
+        _ => 1.0,
+    };
+    s.chars().map(one).sum::<f32>() * size
 }
 
 /// 長い名前を、区切りか真ん中で 2 つに
@@ -489,7 +499,9 @@ fn halves(name: &str) -> (String, Option<String>) {
     if wide(name, 1.0) < 6.5 {
         return (name.into(), None);
     }
-    let mid = v.len() / 2;
+    // タイ文字は、前の字に付く母音・記号の前と、後ろの字に付く母音の後ろでは切らない
+    let free = |i: &usize| !matches!(v[*i], '\u{0e2f}'..='\u{0e3a}' | '\u{0e45}'..='\u{0e4e}') && !matches!(v[*i - 1], '\u{0e40}'..='\u{0e44}');
+    let mid = (1..v.len()).filter(free).min_by_key(|i| i.abs_diff(v.len() / 2)).unwrap_or(v.len() / 2);
     let at = (1..v.len()).filter(|i| matches!(v[i - 1], ' ' | '・' | '-' | '_' | '(')).min_by_key(|i| i.abs_diff(mid)).filter(|i| i.abs_diff(mid) <= v.len() / 4 + 1).unwrap_or(mid);
     (v[..at].iter().collect::<String>().trim().into(), Some(v[at..].iter().collect::<String>().trim().into()))
 }
@@ -1126,6 +1138,15 @@ mod tests {
 
     fn parts_of(from: i64, to: i64) -> Vec<(i64, i64)> {
         cut(from, to, 48, 12, false)
+    }
+
+    /// 長い名前は真ん中で 2 つに。タイ語は、母音や声調の記号の前で切らない
+    #[test]
+    fn long_names_are_cut_between_letters() {
+        assert_eq!(halves("あいうえおかきく"), ("あいうえ".into(), Some("おかきく".into())));
+        assert_eq!(halves("ออร์แกน"), ("ออร์แกน".into(), None));
+        let (a, b) = halves("เครื่องเป่าที่ดังที่สุดในวง");
+        assert!(wide(&a, 1.0) > 3.0 && !matches!(b.unwrap().chars().next().unwrap(), '\u{0e2f}'..='\u{0e3a}' | '\u{0e45}'..='\u{0e4e}'), "{a}");
     }
 
     #[test]

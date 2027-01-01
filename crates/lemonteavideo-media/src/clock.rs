@@ -54,9 +54,17 @@ impl Fine {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Fine {
         #[cfg(windows)]
-        // SAFETY: 落とすときに、同じ値で戻す
-        unsafe {
-            windows_sys::Win32::Media::timeBeginPeriod(1);
+        {
+            use windows_sys::Win32::System::Threading::*;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            // Windows 11 は、窓が全部隠れている間、この頼みを聞かないことがある（音は鳴らし続けているのに）。いつでも聞いてもらう
+            ONCE.call_once(|| {
+                let s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, StateMask: 0 };
+                // SAFETY: s は、呼んでいる間生きていて、大きさも合っている
+                unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&s as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of_val(&s) as u32) };
+            });
+            // SAFETY: 落とすときに、同じ値で戻す
+            unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
         }
         Fine(())
     }

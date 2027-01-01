@@ -9,7 +9,7 @@
 //!
 //! ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 
-use crate::ffmpeg_exe::{read_setting, write_setting};
+use crate::ffmpeg_exe::{edit_setting, read_setting};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -203,9 +203,11 @@ impl Choice {
     }
 
     pub fn save(self, key: &str) {
-        let mut all = read_setting(Self::KEY).filter(Value::is_object).unwrap_or_else(|| json!({}));
-        all[key] = self.to_json();
-        write_setting(Self::KEY, all);
+        edit_setting(Self::KEY, |all| {
+            let mut all = all.filter(Value::is_object).unwrap_or_else(|| json!({}));
+            all[key] = self.to_json();
+            Some(all)
+        });
         forgive(key);
     }
 }
@@ -221,6 +223,8 @@ pub struct Facts {
     pub sizes: (i64, i64, i64, i64),
     /// 受け付けるサンプリングレート（鳴らしている間に知ったものには、ない）
     pub rates: Vec<u32>,
+    /// そのときのサンプリングレート（分からなければ 0）
+    pub rate: u32,
 }
 
 impl Facts {
@@ -236,10 +240,20 @@ impl Facts {
                     self.sizes = (a, b, c, d);
                 }
             }
+            "rate" => self.rate = rest.parse().unwrap_or(0),
             "rates" => self.rates = rest.split(' ').filter_map(|n| n.parse().ok()).collect(),
             _ => return false,
         }
         true
+    }
+
+    fn of(lines: &[String]) -> Facts {
+        let mut f = Facts::default();
+        for l in lines {
+            let (word, rest) = l.split_once(' ').unwrap_or((l, ""));
+            f.read(word, rest);
+        }
+        f
     }
 
     /// 選べるバッファの大きさ（選べないドライバーなら空）
@@ -270,6 +284,19 @@ fn know(key: &str, f: Option<Result<Facts, String>>) {
     all.push((key.to_string(), f));
 }
 
+/// 調べて、だめだったことを忘れる（次の `facts` で、もう一度調べる）
+pub fn ask_again(key: &str) {
+    lock(&FACTS).retain(|x| x.0 != key || !matches!(x.1, Some(Err(_))));
+}
+
+/// ドライバーの設定画面で、バッファの大きさを変えた: 次からも、ドライバーのものを使う
+fn follow(key: &str) {
+    let c = Choice::load(key);
+    if c.buffer != 0 {
+        Choice { buffer: 0, ..c }.save(key);
+    }
+}
+
 /// ドライバーのこと。まだ分かっていなければ、裏で調べて None（分かったら `done`）。できなければ、そのわけ
 pub fn facts(key: &str, done: impl FnOnce() + Send + 'static) -> Option<Result<Facts, String>> {
     // 鳴らしている間は、そのプログラムの言ったこと（調べるために、もう 1 つ起動しない）
@@ -283,16 +310,7 @@ pub fn facts(key: &str, done: impl FnOnce() + Send + 'static) -> Option<Result<F
     let key = key.to_string();
     std::thread::spawn(move || {
         let r = allowed(&key).map_or_else(|e| Some(Err(e)), |_| side(&key, false));
-        let r = r.map(|r| {
-            r.map(|lines| {
-                let mut f = Facts::default();
-                for l in &lines {
-                    let (word, rest) = l.split_once(' ').unwrap_or((l, ""));
-                    f.read(word, rest);
-                }
-                f
-            })
-        });
+        let r = r.map(|r| r.map(|lines| Facts::of(&lines)));
         // 調べている間に鳴らし始めていれば、そちらで分かったものを残す。鳴らすために途中でやめたなら、分からないままにして、次に聞かれたときに
         let known = lock(&FACTS).iter().any(|x| x.0 == key && x.1.is_some());
         match r {
@@ -358,8 +376,11 @@ fn explain(why: &str) -> String {
             "not-present" => tr!("機器が見つかりません"),
             "malfunction" => tr!("機器の異常です"),
             "mode" => tr!("今の状態ではできません"),
-            "clock" => tr!("クロックがありません"),
+            "clock" => tr!("機器のクロック (同期の信号) が来ていません。同期の設定を確かめてください"),
             "memory" => tr!("メモリが足りません"),
+            "parameter" => tr!("ドライバーが受け付けない値です"),
+            "position" => tr!("機器が動いていません"),
+            "other" => tr!("理由は分かりません"),
             c => c,
         };
         if text.is_empty() { code.to_string() } else { format!("{code} ({text})") }
@@ -468,7 +489,7 @@ static ENDING: Mutex<Vec<(String, JoinHandle<()>)>> = Mutex::new(Vec::new());
 /// 前に開いたときのサンプリングレート
 static RATES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// 途中で止まった時刻
-static STOPPED: Mutex<Option<HashMap<String, Vec<Instant>>>> = Mutex::new(None);
+static STOPPED: Mutex<Option<HashMap<String, Vec<(Instant, u32)>>>> = Mutex::new(None);
 
 /// 閉じたばかりのものを止めて、機器が離れるまで待つ。ほかの方式や、ほかのドライバーで、同じ機器を開けるように（機器を占有するドライバーが多い）。
 /// `keep` は、止めずにおくドライバー（同じ形なら、続けて使える）。返ってこないドライバーでも、待つのは 3 秒まで
@@ -507,9 +528,9 @@ pub fn forgive(key: &str) {
     lock(&RATES).retain(|x| x.0 != key);
 }
 
-/// 1 分のうちに 3 回止まったドライバーは、開き直さない
+/// 1 分のうちに 3 回止まったドライバーは、開き直さない（レートや形式が変わっただけなら、6 回まで。ほかのアプリと、レートを取り合っていることがある）
 fn trusted(key: &str) -> bool {
-    lock(&STOPPED).get_or_insert_default().get(key).is_none_or(|v| v.iter().filter(|t| t.elapsed() < Duration::from_secs(60)).count() < 3)
+    lock(&STOPPED).get_or_insert_default().get(key).is_none_or(|v| v.iter().filter(|t| t.0.elapsed() < Duration::from_secs(60)).map(|t| t.1).sum::<u32>() < 3 * CRASH)
 }
 
 fn live(key: &str) -> Option<Arc<Shared>> {
@@ -603,7 +624,7 @@ impl Stream {
         // （ドライバーを読み込んでいる途中で消さない。向こうは、返ってきたら片付けて、返ってこなければ、しばらくして自分から終わる）
         let hung = |r: Running| {
             r.end();
-            stopped(key);
+            stopped(key, CRASH);
             Err(explain("hung"))
         };
         match rx.recv_timeout(PATIENCE) {
@@ -635,6 +656,11 @@ impl Stream {
     /// 作った音が聞こえるまで（フレーム）
     pub fn latency(&self) -> u32 {
         self.shared.latency.load(Relaxed)
+    }
+
+    /// バッファの大きさ（フレーム）
+    pub fn buffer(&self) -> u32 {
+        self.shared.buffer.load(Relaxed)
     }
 
     /// 鳴らせなくなった（ドライバーが落ちた・機器を外した・レートが変わった）。開き直すまで鳴らない
@@ -709,11 +735,14 @@ impl Running {
     }
 }
 
-fn stopped(key: &str) {
+/// 止まったことの重さ。レートや形式が変わっただけ（設定画面で変えたなど）なら 1
+const CRASH: u32 = 2;
+
+fn stopped(key: &str, weight: u32) {
     let mut all = lock(&STOPPED);
     let v = all.get_or_insert_default().entry(key.to_string()).or_default();
-    v.retain(|t| t.elapsed() < Duration::from_secs(60));
-    v.push(Instant::now());
+    v.retain(|t| t.0.elapsed() < Duration::from_secs(60));
+    v.push((Instant::now(), weight));
 }
 
 /// 頼まれた分の音を作って渡し、知らせを受け取る。相手が終わるまで続ける
@@ -721,7 +750,7 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
     pro_audio();
     let mut from = BufReader::new(from);
     let (mut line, mut sound, mut bytes) = (String::new(), Vec::<f32>::new(), Vec::<u8>::new());
-    let (mut facts, mut now, mut why, mut started) = (Facts::default(), Opened::default(), None, false);
+    let (mut facts, mut now, mut why, mut started, mut calm) = (Facts::default(), Opened::default(), None, false, false);
     loop {
         line.clear();
         if !matches!(from.read_line(&mut line), Ok(1..)) {
@@ -750,7 +779,10 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
                 s.buffer.store(number("buffer"), Relaxed);
                 s.latency.store(number("latency"), Relaxed);
                 s.bits.store(o.bits.into(), Relaxed);
+                // （本当の速さは、作り直すたびに測り直す）
+                s.speed.store(0, Relaxed);
                 s.rate.store(o.rate, Release);
+                facts.rate = o.rate;
                 *lock(&s.facts) = facts.clone();
                 know(key, Some(Ok(facts.clone())));
                 if now == Opened::default() && o.rate > 0 && o.channels > 0 {
@@ -765,9 +797,15 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
             "latency" => s.latency.store(rest.parse().unwrap_or(0), Relaxed),
             "gaps" => s.gaps.store(rest.parse().unwrap_or(0), Relaxed),
             "speed" => s.speed.store(rest.parse().unwrap_or(0), Relaxed),
+            // （音を待たせないように、裏で書く）
+            "follow" => {
+                let key = key.to_string();
+                std::thread::spawn(move || follow(&key));
+            }
             "nopanel" => *lock(&PANEL) = Some((key.to_string(), explain("nopanel"))),
             // （ドライバーの片付けに時間がかかることがあるので、終わるのは待たない）
             "error" => {
+                calm = rest.starts_with("changed");
                 why = Some(explain(rest));
                 break;
             }
@@ -782,7 +820,7 @@ fn run(from: ChildStdout, key: &str, s: &Shared, tx: &mpsc::Sender<Result<Step, 
     if !quit() {
         s.dead.store(true, Release);
         if started {
-            stopped(key);
+            stopped(key, if calm { 1 } else { CRASH });
         }
     }
     let _ = tx.send(Err(why.unwrap_or_else(|| tr!("ドライバーが落ちました").into())));
@@ -835,11 +873,28 @@ pub fn panel(key: &str, done: impl FnOnce() + Send + 'static) {
         match live {
             Some(s) => s.send(b"panel\n"),
             None => {
+                let before = lock(&FACTS).iter().find(|x| x.0 == key).and_then(|x| x.1.clone()?.ok());
                 if let Some(Err(e)) = allowed(&key).map_or_else(|e| Some(Err(e)), |_| side(&key, true)) {
                     *lock(&PANEL) = Some((key.clone(), e));
                 }
-                // 変えたかもしれないので、調べ直す
-                lock(&FACTS).retain(|x| x.0 != key);
+                let forget = || lock(&FACTS).retain(|x| x.0 != key);
+                // 変えたかもしれないので、調べ直す。本体で大きさを選んでいれば、ここで調べて、変えたものに従う（レートも変わったときは、そのせいかもしれないので、従わない）
+                match before.filter(|_| Choice::load(&key).buffer != 0) {
+                    Some(b) => {
+                        know(&key, None);
+                        match side(&key, false) {
+                            Some(r) => {
+                                let r = r.map(|l| Facts::of(&l));
+                                if r.as_ref().is_ok_and(|f| f.rate == b.rate && f.sizes.2 != b.sizes.2) {
+                                    follow(&key);
+                                }
+                                know(&key, Some(r));
+                            }
+                            None => forget(),
+                        }
+                    }
+                    None => forget(),
+                }
             }
         }
         done();
@@ -889,11 +944,11 @@ mod tests {
     #[test]
     fn facts_are_read() {
         let mut f = Facts::default();
-        for l in ["driver Some Driver", "outputs 2", "output 0 Analog Out 1", "output 1 ", "buffers 64 2048 256 -1", "rates 44100 48000"] {
+        for l in ["driver Some Driver", "outputs 2", "output 0 Analog Out 1", "output 1 ", "buffers 64 2048 256 -1", "rates 44100 48000", "rate 44100"] {
             let (w, r) = l.split_once(' ').unwrap();
             assert!(f.read(w, r), "{l}");
         }
-        assert_eq!(f, Facts { outputs: vec!["Analog Out 1".into(), "".into()], sizes: (64, 2048, 256, -1), rates: vec![44100, 48000] });
+        assert_eq!(f, Facts { outputs: vec!["Analog Out 1".into(), "".into()], sizes: (64, 2048, 256, -1), rates: vec![44100, 48000], rate: 44100 });
         assert!(!f.read("something", "new"));
     }
 

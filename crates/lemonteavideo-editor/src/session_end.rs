@@ -14,13 +14,15 @@ struct Pending {
     project: Arc<Project>,
     source: Option<PathBuf>,
     file: PathBuf,
+    /// `autosave::turn`
+    turn: u64,
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// 今の編集を預ける。`None` なら保存していない変更はない
 pub fn update(p: Option<(Arc<Project>, Option<PathBuf>, PathBuf)>) {
-    *PENDING.lock().unwrap() = p.map(|(project, source, file)| Pending { project, source, file });
+    *PENDING.lock().unwrap() = p.map(|(project, source, file)| Pending { project, source, file, turn: crate::autosave::turn() });
 }
 
 /// 預かっている編集を自動保存に書く
@@ -30,7 +32,7 @@ pub fn write_now() {
 
 fn write(p: Option<Pending>) {
     let Some(p) = p else { return };
-    if let Err(e) = crate::autosave::write(&p.project, p.source.as_deref(), &p.file) {
+    if let Err(e) = crate::autosave::write(&p.project, p.source.as_deref(), &p.file, p.turn) {
         eprintln!("終了の前の自動保存に失敗しました: {} ({e})", p.file.display());
     }
 }
@@ -43,7 +45,7 @@ pub fn write_on_panic() {
         prev(info);
         if std::thread::current().id() == main {
             // 預けている途中で落ちたときは、待たずにあきらめる。受け止めて続けることもあるので、預かったものは残す
-            let p = PENDING.try_lock().ok().and_then(|g| g.as_ref().map(|p| Pending { project: p.project.clone(), source: p.source.clone(), file: p.file.clone() }));
+            let p = PENDING.try_lock().ok().and_then(|g| g.as_ref().map(|p| Pending { project: p.project.clone(), source: p.source.clone(), file: p.file.clone(), turn: p.turn }));
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(p)));
         }
     }));

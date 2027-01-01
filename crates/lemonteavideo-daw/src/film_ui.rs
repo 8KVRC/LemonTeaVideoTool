@@ -189,14 +189,17 @@ impl Film {
         let tick = cx.now();
         let t = cx.doc.map().secs(tick);
         let playing = cx.player.playing();
-        // 止めたまま動かしたら、曲のその所を出す
-        if !playing && (t - self.last).abs() > 1e-6 {
+        // 止めたまま動かしたら、曲のその所を出す（ステップ入力で進んだだけなら、弾いた映像を続ける）
+        if !playing && (t - self.last).abs() > 1e-6 && cx.view.nudged != Some(tick) {
             self.moved = ticks();
         }
         self.last = t;
         let late = cx.player.output_ms() / 1000.0;
         let struck = self.hear(&song, &cx.view.midi.fresh);
         let moving = self.plays.iter().any(|p| p.now(late).is_some_and(|(s, t)| t < s.stop));
+        if playing || moving {
+            lemonteavideo_ui::playing(true);
+        }
         if let Some(m) = &self.made
             && (struck || moving || self.asked.is_none_or(|a| (a - t).abs() > 0.2))
         {

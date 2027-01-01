@@ -152,7 +152,7 @@ pub fn show<R>(ctx: &egui::Context, key: &'static str, title: &str, size: [f32; 
     static ICON: std::sync::OnceLock<std::sync::Arc<egui::IconData>> = std::sync::OnceLock::new();
     let icon = ICON.get_or_init(|| std::sync::Arc::new(lemonteavideo_ui::app_icon())).clone();
     let mut b = egui::ViewportBuilder::default()
-        .with_title(title.clone())
+        .with_title(lemonteavideo_i18n::flat(&title))
         .with_inner_size(born.1)
         .with_icon(icon)
         .with_resizable(!fit)
