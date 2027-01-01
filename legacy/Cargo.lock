@@ -1376,6 +1376,9 @@ dependencies = [
 [[package]]
 name = "legacy-compat"
 version = "0.0.0"
+dependencies = [
+ "parking_lot",
+]
 
 [[package]]
 name = "legacy-convert"

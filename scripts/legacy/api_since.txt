@@ -1379,6 +1379,7 @@ WerGetFlagsWorker
 WerSetFlagsWorker
 Wow64SetThreadDefaultGuestMachine
 [ntdll 500]
+LdrGetProcedureAddress
 RtlGetVersion
 [ntdll 600]
 wow64

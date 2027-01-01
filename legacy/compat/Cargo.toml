@@ -6,5 +6,9 @@ edition = "2024"
 license = "Unlicense"
 publish = false
 
+[dev-dependencies]
+# egui (epaint) が使うロック。2000・XP の待ち方で、止まらず・落ちずに動くかを確かめる
+parking_lot = "0.12"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_family, values("rust9x"))'] }

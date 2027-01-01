@@ -16,6 +16,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 type P = *mut c_void;
 
+mod keyed;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn TlsAlloc() -> u32;
@@ -25,7 +27,6 @@ unsafe extern "system" {
     fn InitializeCriticalSectionAndSpinCount(cs: P, spin: u32) -> i32;
     fn LoadLibraryA(n: *const u8) -> P;
     fn LoadLibraryW(n: *const u16) -> P;
-    fn GetProcAddress(m: P, n: *const u8) -> P;
     fn GetModuleHandleW(n: *const u16) -> P;
     fn GetModuleFileNameW(m: P, b: *mut u16, n: u32) -> u32;
     fn VirtualQuery(a: *const c_void, b: P, n: usize) -> usize;
@@ -33,6 +34,18 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetSystemDirectoryW(b: *mut u16, n: u32) -> u32;
     fn CreateWaitableTimerW(attr: P, manual: i32, name: *const u16) -> P;
+    fn GetEnvironmentVariableA(n: *const u8, b: *mut u8, len: u32) -> u32;
+}
+// `GetProcAddress` は下で差し替えるので、中の関数を直に使う (NT 4.0 からある)
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn LdrGetProcedureAddress(m: P, name: *const AnsiString, ordinal: u32, out: *mut P) -> i32;
+}
+#[repr(C)]
+struct AnsiString {
+    len: u16,
+    max: u16,
+    text: *const u8,
 }
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -63,6 +76,22 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const CR_CALL_NOT_IMPLEMENTED: u32 = 0x34;
 
+/// DLL の関数を探す。`name` が 65,536 より小さければ、番号
+unsafe fn find(m: P, name: *const u8) -> P {
+    let mut out: P = core::ptr::null_mut();
+    // SAFETY: 名前は 0 で終わる。m が null なら、この exe
+    let ok = unsafe {
+        let m = if m.is_null() { GetModuleHandleW(core::ptr::null()) } else { m };
+        if (name as usize) < 0x1_0000 {
+            LdrGetProcedureAddress(m, core::ptr::null(), name as usize as u32, &mut out)
+        } else {
+            let n = CStr::from_ptr(name.cast()).count_bytes().min(0xFFFE) as u16;
+            LdrGetProcedureAddress(m, &AnsiString { len: n, max: n + 1, text: name }, 0, &mut out)
+        }
+    };
+    if ok >= 0 { out } else { core::ptr::null_mut() }
+}
+
 /// 本物の関数。なければ 0 (一度調べたら覚える)
 fn real(slot: &AtomicUsize, dll: &CStr, name: &CStr) -> usize {
     match slot.load(Ordering::Relaxed) {
@@ -70,7 +99,7 @@ fn real(slot: &AtomicUsize, dll: &CStr, name: &CStr) -> usize {
             // SAFETY: どちらも 0 で終わる文字列。DLL は読んだままにする (OS のものだけ)
             let p = unsafe {
                 let m = LoadLibraryA(dll.as_ptr().cast());
-                if m.is_null() { 0 } else { GetProcAddress(m, name.as_ptr().cast()) as usize }
+                if m.is_null() { 0 } else { find(m, name.as_ptr().cast()) as usize }
             };
             slot.store(if p == 0 { 1 } else { p }, Ordering::Relaxed);
             p
@@ -122,10 +151,58 @@ macro_rules! through {
 
 type LoadLibraryEx = unsafe extern "system" fn(*const u16, P, u32) -> P;
 type OpenProcess = unsafe extern "system" fn(u32, i32, u32) -> P;
+type GetProc = unsafe extern "system" fn(P, *const u8) -> P;
 
 through! {
+    GetProcAddress / 8 = get_proc: GetProc;
     LoadLibraryExW / 12 = load_library: LoadLibraryEx;
     OpenProcess / 12 = open_process: OpenProcess;
+}
+
+/// 待ち方の試験用の切り替え: 環境変数 `LEMONTEAVIDEO_WAIT` が `xp` なら Windows 8 からの関数を、`2000` なら XP からのものも、ないことにする
+fn pretend() -> u32 {
+    static MODE: AtomicUsize = AtomicUsize::new(0);
+    match MODE.load(Ordering::Relaxed) {
+        0 => {
+            let mut b = [0u8; 8];
+            // SAFETY: 書き込む先は、渡した大きさまで
+            let n = unsafe { GetEnvironmentVariableA(c"LEMONTEAVIDEO_WAIT".as_ptr().cast(), b.as_mut_ptr(), 8) } as usize;
+            let m = match b.get(..n) {
+                Some(b"xp") => 2,
+                Some(b"2000") => 3,
+                _ => 1,
+            };
+            MODE.store(m, Ordering::Relaxed);
+            m as u32
+        }
+        m => m as u32,
+    }
+}
+
+/// 実行時に探される「待ち方」の関数。egui のロックは、どれもないと落ちるので、2000 では自分のものを渡す (`keyed`)
+unsafe extern "system" fn get_proc(m: P, name: *const u8) -> P {
+    const ERROR_PROC_NOT_FOUND: u32 = 127;
+    const KEYED: [&CStr; 3] = [c"NtCreateKeyedEvent", c"NtWaitForKeyedEvent", c"NtReleaseKeyedEvent"];
+    // SAFETY: 引数は GetProcAddress の決まりのとおり
+    unsafe {
+        let named = if (name as usize) < 0x1_0000 { c"" } else { CStr::from_ptr(name.cast()) };
+        let p = if let Some(i) = KEYED.iter().position(|k| *k == named) {
+            // 本物と自分のものを混ぜると、待つ人と起こす人が出会えない。本物は、3 つそろっているときだけ使う
+            if pretend() < 3 && KEYED.iter().all(|k| !find(m, k.as_ptr().cast()).is_null()) {
+                find(m, name)
+            } else {
+                [keyed::create as *const () as P, keyed::wait_for as *const () as P, keyed::release as *const () as P][i]
+            }
+        } else if matches!(named.to_bytes(), b"WaitOnAddress" | b"WakeByAddressSingle" | b"WakeByAddressAll") && pretend() > 1 {
+            core::ptr::null_mut()
+        } else {
+            find(m, name)
+        };
+        if p.is_null() {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+        }
+        p
+    }
 }
 
 /// DLL を探す場所の指定 (`LOAD_LIBRARY_SEARCH_...`) は、Windows 8 と、更新を入れた Vista・7 から
@@ -310,15 +387,88 @@ unsafe fn reg_get(key: P, sub: *const u16, name: *const u16, flags: u32, kind: *
 mod tests {
     use super::*;
 
+    /// 差し替えた `GetProcAddress` は、ふつうの名前・番号・ないもので、今までと同じ答えを返す
+    #[test]
+    fn functions_are_found_as_before() {
+        unsafe {
+            let k = GetModuleHandleW(wide("kernel32.dll").as_ptr());
+            let tick = core::mem::transmute::<P, unsafe extern "system" fn() -> u32>(get_proc(k, c"GetTickCount".as_ptr().cast()));
+            assert!(tick() > 0 && get_proc(k, c"LtvNoSuchFunction".as_ptr().cast()).is_null() && GetLastError() == 127);
+            let w = LoadLibraryA(c"ws2_32.dll".as_ptr().cast());
+            assert_eq!(get_proc(w, 115 as *const u8), get_proc(w, c"WSAStartup".as_ptr().cast()), "番号でも探せる");
+            // XP からの Windows には、本物がある
+            let n = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+            assert!(!get_proc(n, c"NtCreateKeyedEvent".as_ptr().cast()).is_null() && get_proc(n, c"NtCreateKeyedEvent".as_ptr().cast()) != keyed::create as *const () as P || pretend() == 3);
+            // 2000 のように本物がなければ、自分のもの (名前だけを見るので、ほかの DLL で試せる)
+            assert_eq!(get_proc(k, c"NtReleaseKeyedEvent".as_ptr().cast()), keyed::release as *const () as P);
+        }
+    }
+
+    /// egui が使うロックが、2000・XP の待ち方でも動く (待ち方は、プロセスごとに初めの 1 回で決まるので、自分をもう 1 度動かす)
+    #[test]
+    fn locks_wait_as_on_old_windows() {
+        for mode in ["2000", "xp", ""] {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = c.args(["--ignored", "--exact", "tests::contended_locks", "--nocapture"]).env("LEMONTEAVIDEO_WAIT", mode).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{mode}: {text}{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    #[test]
+    #[ignore = "locks_wait_as_on_old_windows が、環境変数を付けて動かす"]
+    fn contended_locks() {
+        use parking_lot::{Condvar, Mutex, RwLock};
+        use std::time::{Duration, Instant};
+        let (sum, pair, turn) = (Mutex::new(0u32), RwLock::new([0u32; 2]), Condvar::new());
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (sum, pair, turn) = (&sum, &pair, &turn);
+                s.spawn(move || {
+                    for i in 0..400 {
+                        let mut g = sum.lock();
+                        *g += 1;
+                        // 持ったまま休むと、ほかのスレッドは眠って待つことになる
+                        if i % 50 == t {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        drop(g);
+                        turn.notify_one();
+                        if t % 2 == 0 {
+                            let mut p = pair.write();
+                            p[0] += 1;
+                            std::thread::yield_now();
+                            p[1] += 1;
+                        } else {
+                            let p = pair.read();
+                            assert_eq!(p[0], p[1]);
+                        }
+                    }
+                });
+            }
+            // 起こされるか、時間切れになるまで待つ
+            let mut g = sum.lock();
+            while *g < 8 * 400 {
+                turn.wait_for(&mut g, Duration::from_millis(5));
+            }
+        });
+        assert_eq!((*sum.lock(), *pair.read()), (3200, [1600; 2]));
+        // 誰も起こさなければ、決めた時間で戻る
+        let t = Instant::now();
+        assert!(turn.wait_for(&mut sum.lock(), Duration::from_millis(30)).timed_out() && t.elapsed() >= Duration::from_millis(25), "{:?}", t.elapsed());
+        let own = keyed::USED.load(Ordering::Relaxed);
+        assert_eq!(own > 0, pretend() == 3, "自分で作ったものを通るのは、2000 のときだけ ({own} 回)");
+    }
+
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
 
-    /// 2000・XP で通る道を、この PC でも通してみる
+    /// 2000・XP で通る道を、今の Windows でも通してみる
     #[test]
     fn libraries_load_without_the_new_flags() {
         unsafe {
-            let f = core::mem::transmute::<usize, LoadLibraryEx>(GetProcAddress(GetModuleHandleW(wide("kernel32.dll").as_ptr()), c"LoadLibraryExW".as_ptr().cast()) as usize);
+            let f = core::mem::transmute::<usize, LoadLibraryEx>(find(GetModuleHandleW(wide("kernel32.dll").as_ptr()), c"LoadLibraryExW".as_ptr().cast()) as usize);
             assert!(!load_as_before(f, wide("version.dll").as_ptr(), 0x800).is_null());
             assert!(load_as_before(f, wide("version.dll").as_ptr(), 0x200).is_null(), "System32 に限る指定がなければ、名前だけでは読まない");
             assert!(load_as_before(f, wide("ltv_no_such.dll").as_ptr(), 0x800).is_null());
