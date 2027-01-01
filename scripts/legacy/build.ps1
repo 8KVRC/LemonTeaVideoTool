@@ -114,7 +114,7 @@ try {
         New-Item -ItemType Directory -Force (Join-Path $dist 'fonts') | Out-Null
         $exe | Copy-Item -Destination $dist -Force
         $parts | Copy-Item -Destination $dist -Force
-        Copy-Item (Join-Path $root 'legacy\README.txt') $dist -Force
+        Copy-Item (Join-Path $root 'legacy\package-readme.txt') (Join-Path $dist 'README.txt') -Force
         # 画面のフォント (exe の隣の fonts から読む)
         Copy-Item (Join-Path $root 'assets\fonts\*') (Join-Path $dist 'fonts') -Force
         & py -I (Join-Path $PSScriptRoot 'licenses.py') (Join-Path $dist 'licenses') $target $ffmpeg

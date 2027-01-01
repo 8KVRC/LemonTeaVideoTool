@@ -1,9 +1,9 @@
 ﻿LemonTea Video Tool for Legacy (実験的な版)
 
-Windows 2000 SP4・Windows XP SP3・Windows XP x64 SP2 のための版です。SSE2 のある CPU (Pentium 4・Athlon 64 以降) で動きます。
+Windows 2000 SP4・Windows XP SP3・Windows XP x64 SP2 のための版です。SSE2 のある CPU (Pentium 4・Athlon 64 以降) が要ります。
 32 ビット版 (フォルダの名前が legacy) は、そのどれでも動く見込みです。64 ビット版 (legacy-x64) は、Windows XP x64 のためのものです。
 迷ったら、32 ビット版を使ってください (どちらも、手元で試すために、Windows 11 でも動きます)。
-まだ、古い Windows の実機では、誰も確かめていません。 大切なファイルは、写しを取ってから使ってください。
+まだ、古い Windows の実機では、誰も確かめていません。大切なファイルは、写しを取ってから使ってください。
 
 インストールは要りません。このフォルダごと、古い PC に写してください。消すときは、このフォルダを消すだけです。
 設定などは、ユーザーのフォルダの次の 2 か所に書きます。設定も消すなら、この 2 つも消してください:

@@ -57,10 +57,10 @@ const LEGACY_ONLY: &[Component] = &[
     Component { name: "MinGW-w64", role: nt!("FFmpeg の中のスレッドと C の部品"), license: "MIT / BSD", url: "https://www.mingw-w64.org/" },
 ];
 
-/// その版には入っていないもの (GPU・文字起こし・外部プラグインなどのため。音声編集の GM の音色は、Windows の gm.dls を使う)
+/// その版には入っていないもの (GPU・文字起こしなどのため。外部プラグインは、画面に出さないだけで、定義は入っている。音声編集の GM の音色は、Windows の gm.dls を使う)
 const NOT_IN_LEGACY: &[&str] = &[
     "whisper.cpp / ggml", "OpenAI Whisper (large-v3-turbo モデル)", "Silero VAD", "whisper-rs", "wgpu", "winit", "pollster", "cpal", "windows", "alsa", "libc", "MuseScore_General (SoundFont)", "rfd", "ureq / sha2", "ron",
-    "OpenFX (ヘッダーの定義)", "CLAP (ヘッダーの定義)", "VST3 SDK pluginterfaces (定義)", "ARA API (ヘッダーの定義)", "rustls / ring / webpki-roots", "SVT-AV1 ほか FFmpeg に組み込まれたライブラリ", "NVIDIA CUDA / NVENC / NVDEC",
+    "rustls / ring / webpki-roots", "SVT-AV1 ほか FFmpeg に組み込まれたライブラリ", "NVIDIA CUDA / NVENC / NVDEC",
     "Vulkan-Headers / Vulkan-Hpp (Khronos)", "Microsoft Visual C++ ランタイム", "ASIO® SDK (Steinberg)", "egui の既定のフォント (Ubuntu、Hack、Noto Emoji ほか)",
 ];
 

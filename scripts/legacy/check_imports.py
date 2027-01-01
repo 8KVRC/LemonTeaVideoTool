@@ -37,6 +37,7 @@ msvfw32 hid cfgmgr32 ddraw dsound dinput8 urlmon""".split())
 DIRECTX9 = {"d3d9", "d3dx9_43"}  # DirectX 9.0c を入れると入る (2000 も)
 WHOLE = {"kernel32", "advapi32", "msvcrt"}  # api_since.txt が、全部の版の一覧から作ったもの
 REDIST = {"vcruntime140", "vcruntime140_1", "msvcp140", "ucrtbase"}  # 14.27 までの再頒布パッケージなら XP SP3 でも入る。2000 には入らない
+WINSOCK = {*range(1, 24), *range(51, 58), *range(101, 117), 151}  # ws2_32.dll の、昔から決まっている番号 (間の番号は、Windows の版で変わる)
 
 
 def load_since():
@@ -52,7 +53,8 @@ def load_since():
                 key = (dll, int(v))
                 sections.add(dll)
             else:
-                since[(key[0], line)] = key[1]
+                # 番号だけで指す関数は、表では @135、ここでは #135 (表の # は、コメント)
+                since[(key[0], "#" + line[1:] if line.startswith("@") else line)] = key[1]
     return since, sections
 
 
@@ -222,8 +224,8 @@ def main(argv):
         if listing:
             for d, f, late in pairs:
                 print(f"    {d} {f}{' (遅延)' if late else ''}")
-        # 番号だけで指す関数は、名前が分からない。ws2_32.dll の 151 までは、昔から同じ
-        numbered = sorted({f"{d} {f}" for d, f, _ in pairs if d not in here and f.startswith("#") and not (stem(d) == "ws2_32" and int(f[1:]) <= 151)})
+        # 番号だけで指す関数は、名前が分からない
+        numbered = sorted({f"{d} {f}" for d, f, _ in pairs if d not in here and f.startswith("#") and (stem(d), f) not in since and not (stem(d) == "ws2_32" and int(f[1:]) in WINSOCK)})
         # 遅延読み込みは、呼ぶまで探さないので、足りなくても始まる。呼んだ所で落ちるので、知らせておく
         lazy = sorted({f"{d} {f}" for d, f, late in pairs if late and have is None and any(verdict(d, f, OSES[o], since, here, sdk) for o in want)})
         if lazy:

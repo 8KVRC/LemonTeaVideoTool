@@ -218,7 +218,7 @@ pub fn functions(o: &mut Vec<String>) {
         (c"shell32.dll", &[c"SHGetKnownFolderPath"]),
         (c"advapi32.dll", &[c"RegGetValueW"]),
         (c"user32.dll", &[c"GetDpiForWindow", c"PrintWindow", c"UpdateLayeredWindow", c"GetRawInputData"]),
-        (c"ntdll.dll", &[c"RtlGetVersion", c"NtCreateKeyedEvent"]),
+        (c"ntdll.dll", &[c"RtlGetVersion"]),
         (c"cfgmgr32.dll", &[c"CM_Register_Notification"]),
         (c"d3d9.dll", &[c"Direct3DCreate9Ex"]),
     ];

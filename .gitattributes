@@ -1,4 +1,4 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
-legacy/README.txt text eol=crlf
+legacy/package-readme.txt text eol=crlf

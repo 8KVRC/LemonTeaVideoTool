@@ -24,7 +24,7 @@
 - **FFmpeg は LGPL 2.1** で、ソースから組んだものです。**古い Windows 向けに、何か所か直しています**。元のソース・直した所・組み方は [legacy/ffmpeg/build.sh](legacy/ffmpeg/build.sh) に、全部あります。DLL は差し替えられます
 - その DLL の中に、OpenH264 (BSD-2-Clause)・LAME (LGPL 2.0)・libopus・libvorbis・libogg (BSD-3-Clause)・libvpx (BSD-3-Clause)・libaom (BSD-2-Clause)・dav1d (BSD-2-Clause)・Kvazaar (BSD-3-Clause)・zlib (Zlib)・MinGW-w64 のランタイムが入っています
 - This software is based in part on the work of the Independent JPEG Group.
-- whisper.cpp / ggml・wgpu・MuseScore_General・NVIDIA CUDA・Microsoft Visual C++ の DLL・`asio` フォルダのプログラム・プラグインのホストは、入っていません
+- whisper.cpp / ggml・wgpu・MuseScore_General・NVIDIA CUDA・Microsoft Visual C++ の DLL・`asio` フォルダのプログラムは、入っていません
 
 ## English
 

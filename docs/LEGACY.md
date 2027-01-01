@@ -272,6 +272,8 @@ deps\legacy\download\ffmpeg-src.tar.gz ほか            (FFmpeg などのソー
 pwsh scripts/legacy/build.ps1 -Package check
 ```
 
+できるのは `legacy\target\i686-rust9x-windows-msvc\release\legacy-check.exe` です。これ 1 つを古い PC に写せば、動かせます。
+
 **1. FFmpeg を組む** (作者の PC で、約 8 分)。要るソースの入手元・置く名前と、ほかの道具 (NASM・CMake・Ninja) は、[legacy/ffmpeg/build.sh](../legacy/ffmpeg/build.sh) の初めに書いてあります (ソースは、確かめた版と同じかを SHA-256 で調べてから使います)。Git Bash で:
 
 ```sh
@@ -334,14 +336,14 @@ $env:LEMONTEAVIDEO_WAIT = '2000'; .\lemonteavideo.exe
 
 - **本体の試験**: 共通のクレート (`crates/`) を直したら、本体の試験も全部通してください ([CONTRIBUTING.md](../CONTRIBUTING.md))
 
-関数の一覧は `scripts/legacy/api_since.txt` です。「どの版で入ったか」だけを表にしたもので、kernel32・advapi32 は Geoff Chappell 氏の一覧、msvcrt は mingw-w64 の定義、ほかは Windows SDK のヘッダーの版の指定から作りました。この表で見落とさないように、検査のたびに、その PC の SDK の全部のヘッダーとも突き合わせます。どちらにもない関数と、番号だけで指す関数は「未確認」と出して、組み立てを止めます (資料で確かめて、表に足してください)。
+関数の一覧は `scripts/legacy/api_since.txt` です。「どの版で入ったか」だけを表にしたもので、kernel32・advapi32 は Geoff Chappell 氏の一覧、msvcrt は mingw-w64 の定義、ほかは Windows SDK のヘッダーの版の指定から作りました。この表で見落とさないように、検査のたびに、その PC の SDK の全部のヘッダーとも突き合わせます。どちらにもない関数と、番号だけで指す関数は「未確認」と出して、組み立てを止めます (資料で確かめて、表に足してください)。 番号だけで指す関数は、`@135` のように書きます。
 サービスパックごとの違いまでは分からないので、実機で「読み込めるはず」と違う結果になったら、そのまま知らせてください。表を直します。
 
 ## 協力者への引き継ぎ
 
 番号を選んで、[issue](https://github.com/8KVRC/LemonTeaVideoTool/issues) で「これをやります」と知らせてください。重ならないようにするためです。
 
-**exe がほしいとき**: 組み立て済みのものは、まだ GitHub に置いていません。自分で組むか (Windows 11 の PC が要ります。「[組み立て方](#組み立て方)」)、issue で知らせてください。
+**exe がほしいとき**: 組み立て済みのものは、まだ GitHub に置いていません。自分で組むか (Windows 11 の PC が要ります。「[組み立て方](#組み立て方)」)、issue で相談してください (渡せるかは、そのときに決めます)。
 
 報告には、いつも次のことを書いてください: Windows の版とサービスパック、CPU、メモリ、GPU とドライバーの版、音の機器、拡張カーネルと非公式の更新パックの有無と版。**エラーの文は、そのまま** (写真でもかまいません)。アプリが落ちたときは、クラッシュレポート (ユーザーのフォルダの `Local Settings\Application Data\lemonteavideo-legacy\lemonteavideo\crash` にできるテキスト) も付けてください。**クラッシュレポートには、ファイルの場所が入ることがあり、そこにユーザー名やファイルの名前が含まれます。付ける前に中を見て、見せたくない所は消してください** (`legacy-check.exe` のテキストには、入りません)。
 

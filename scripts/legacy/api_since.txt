@@ -1,5 +1,6 @@
 # Windows NT の、どの版で入った関数か (2000 = 500、XP = 510、Server 2003 と XP x64 = 520、Vista = 600、7 = 610、8 = 620、8.1 = 630、10 から = 1000)。
 # check_imports.py が読む。2000 より前からある関数は書かない。サービスパックごとの違いは入っていない。
+# 番号だけで指す関数は、@135 のように書く。
 # 元にした事実: kernel32 and advapi32 = Geoff Chappell's export history, msvcrt = mingw-w64 msvcrt.def.in, others = version guards in the Windows SDK headers.
 [advapi32 510]
 A_SHAFinal

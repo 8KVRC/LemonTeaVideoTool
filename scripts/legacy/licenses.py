@@ -49,6 +49,8 @@ def main():
     shutil.copy(rust.parent / "share" / "doc" / "rust" / "COPYRIGHT-library.html", out / "Rust-std.html")
     shutil.copy(ROOT / "assets" / "licenses" / "ITA_corpus" / "LICENCE.txt", out / "ITA_corpus.txt")
     shutil.copy(ROOT / "assets" / "fonts" / "NotoSansCJK-LICENSE.txt", out / "NotoSansCJK-OFL.txt")
+    # 外部プラグイン (画面には出さない) の定義の、元のライセンス
+    shutil.copytree(ROOT / "assets" / "licenses" / "plugin-interfaces", out / "plugin-interfaces")
     with open(out / "README.txt", "w", encoding="utf-8-sig", newline="\r\n") as w:
         w.write(f"""ライセンスについて
 
@@ -59,6 +61,7 @@ def main():
 ■ exe に組み込まれた部品
 - Rust のライブラリ {n} 個 … Rust-crates.txt
 - Rust (rust9x) の標準ライブラリ … Rust-std.html
+- OpenFX・CLAP・VST3・ARA の定義 (外部プラグインの規格。この版の画面には出しません) … plugin-interfaces フォルダ
 - ITA コーパスの文章 (録音の「ITA コーパスの収録」): Unlicense (パブリックドメイン) … ITA_corpus.txt
 
 ■ 同梱したファイル
@@ -66,7 +69,7 @@ def main():
   古い Windows 向けに、ソースを何か所か直して組んだものです。元のソースの場所・直した所・組み立て方は FFmpeg/BUILD.txt と FFmpeg/build.sh。
   DLL は、同じ名前の別のビルドに置き換えて使えます
 - その中の LAME (MP3): LGPL v2.0 … FFmpeg/LAME.txt。直していない元のソースは FFmpeg/lame-3.100.tar.gz
-- FFmpeg と LAME のソースは、本ソフトの作者が、求めに応じて提供します (本ソフトを配布してから少なくとも 3 年間)
+- 本ソフトの作者が配布したものについては、FFmpeg と LAME のソースを、求めに応じて提供します (配布してから少なくとも 3 年間)
 - This software is based in part on the work of the Independent JPEG Group.
 - fonts/NotoSansCJK-Regular.ttc (画面のフォント): SIL Open Font License 1.1 … NotoSansCJK-OFL.txt
 
