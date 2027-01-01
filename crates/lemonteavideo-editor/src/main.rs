@@ -584,7 +584,7 @@ struct App {
     /// プレビューを合成する大きさ
     preview_fit: preview_size::Fit,
     /// ドットバイドットで見ている位置
-    preview_dots: preview_size::Dots,
+    preview_dots: lemonteavideo_ui::dots::Dots,
     /// LEMONTEAVIDEO_DEBUG_VIEW で表示した最後のプレビューの大きさ
     debug_view: Option<(u32, u32, bool)>,
     /// プレビューの読み込み方の判定 ((表示の版, プロキシ ON) → (映像の素材すべてをプロキシで読むか, 元素材が見つからずプロキシで代わりに読む素材の数))。
@@ -3069,14 +3069,9 @@ impl App {
         let look = self.look.active(s.vr);
         // ドットバイドット: 動画の 1 画素をモニターの 1 画素に。はみ出す分は、ドラッグかホイールで動かして見る
         let dots = self.prefs.preview_dots && !look;
-        let (whole, by) = preview_size::Dots::size((s.width, s.height));
-        if dots && preview_size::Dots::is_over(area, whole, ppp) {
-            let r = ui.interact(area, egui::Id::unique("preview-dots"), egui::Sense::drag());
-            if r.hovered() || r.dragged() {
-                ui.ctx().set_cursor_icon(if r.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-            }
-            let wheel = if r.contains_pointer() { ui.input(|i| i.smooth_scroll_delta) } else { egui::Vec2::ZERO };
-            self.preview_dots.drag(r.drag_delta() + wheel, ppp);
+        let (whole, by) = lemonteavideo_ui::dots::Dots::size((s.width, s.height));
+        if dots {
+            self.preview_dots.hands(ui, area, whole);
         }
         let (pic, shown) = if look {
             (area, (0, 0))
@@ -3197,14 +3192,7 @@ impl App {
             ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(tip);
         }
         if dots {
-            let galley = painter.layout_no_wrap(format!("1:{by}"), egui::FontId::proportional(13.0), Color32::WHITE);
-            let size = galley.size() + egui::vec2(16.0, 6.0);
-            let badge = egui::Rect::from_min_size(egui::pos2(seen.right() - 8.0 - size.x, seen.top() + 8.0), size);
-            painter.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
-            painter.galley(badge.min + egui::vec2(8.0, 3.0), galley, Color32::WHITE);
-            let px = |v: f32| (v * ppp).round() as u32 * by;
-            let tip = tf!("動画の {}x{} のうち、{}x{} が見えています", s.width, s.height, px(seen.width()).min(s.width), px(seen.height()).min(s.height));
-            ui.interact(badge, egui::Id::unique("dots-badge"), egui::Sense::hover()).on_hover_text(tip);
+            lemonteavideo_ui::dots::badge(ui, seen, (s.width, s.height), by, "");
         }
         // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットでは、ドラッグは見る位置を動かすのに使うので、出さない
         let mut tmsg = None;

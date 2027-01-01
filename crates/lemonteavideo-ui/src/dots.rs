@@ -1,0 +1,127 @@
+//! ドットバイドット: 動画の 1 画素を、モニターの 1 画素にそのまま出す (動画編集と高速編集のプレビュー)。
+//! 画面の拡大率 (Windows の表示の倍率) によらない。枠より大きければ、ドラッグかホイールで動かして見る。
+
+use eframe::egui::{self, Color32, CursorIcon, FontId, Id, Rect, Sense, Vec2, pos2, vec2};
+use lemonteavideo_i18n::tf;
+
+/// 1 枚の幅と高さの上限。これより大きい動画 (16K・32K) は、縦横 1/2・1/4 で出す
+const MAX: u32 = 8192;
+
+/// 見ている位置
+#[derive(Default)]
+pub struct Dots {
+    /// 絵の真ん中の、枠の真ん中からのずれ (モニターの画素)
+    pan: Vec2,
+}
+
+impl Dots {
+    /// 出す大きさ (画素) と、縦横が何分の 1 か
+    pub fn size(video: (u32, u32)) -> ((u32, u32), u32) {
+        let by = video.0.max(video.1).div_ceil(MAX).max(1).next_power_of_two();
+        let even = |v: u32| ((v / by) & !1).max(2);
+        ((even(video.0), even(video.1)), by)
+    }
+
+    /// 置く所。画面の画素にぴったり重ねる。端より先までは動かない
+    pub fn place(&mut self, area: Rect, size: (u32, u32), ppp: f32) -> Rect {
+        let pic = vec2(size.0 as f32, size.1 as f32);
+        let most = ((pic - area.size() * ppp) / 2.0).max(Vec2::ZERO);
+        self.pan = self.pan.clamp(-most, most);
+        let min = (area.center().to_vec2() * ppp - pic / 2.0 + self.pan).round() / ppp;
+        Rect::from_min_size(pos2(min.x, min.y), pic / ppp)
+    }
+
+    /// 枠からはみ出すか (動かせるか)
+    pub fn is_over(area: Rect, size: (u32, u32), ppp: f32) -> bool {
+        size.0 as f32 > area.width() * ppp || size.1 as f32 > area.height() * ppp
+    }
+
+    fn drag(&mut self, by: Vec2, ppp: f32) {
+        self.pan += by * ppp;
+    }
+
+    /// はみ出していれば、ドラッグかホイールで動かす。上に重ねる操作より先に呼ぶ (あとから登録したものが上になる)
+    pub fn hands(&mut self, ui: &egui::Ui, area: Rect, size: (u32, u32)) {
+        let ppp = ui.ctx().pixels_per_point();
+        if !Self::is_over(area, size, ppp) {
+            return;
+        }
+        let r = ui.interact(area, Id::unique("dot-by-dot"), Sense::drag());
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(if r.dragged() { CursorIcon::Grabbing } else { CursorIcon::Grab });
+        }
+        let wheel = if r.contains_pointer() { ui.input(|i| i.smooth_scroll_delta) } else { Vec2::ZERO };
+        self.drag(r.drag_delta() + wheel, ppp);
+    }
+}
+
+/// 絵の右上の「1:1」(`by` 分の 1 なら「1:2」など)。乗せると、動画のうちどれだけが見えているかを出す。`seen` は見えている所
+pub fn badge(ui: &egui::Ui, seen: Rect, video: (u32, u32), by: u32, note: &str) {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(format!("1:{by}"), FontId::proportional(13.0), Color32::WHITE);
+    let size = galley.size() + vec2(16.0, 6.0);
+    let r = Rect::from_min_size(pos2(seen.right() - 8.0 - size.x, seen.top() + 8.0), size);
+    painter.rect_filled(r, 4.0, Color32::from_black_alpha(170));
+    painter.galley(r.min + vec2(8.0, 3.0), galley, Color32::WHITE);
+    let px = |v: f32, most: u32| ((v * ui.ctx().pixels_per_point()).round() as u32 * by).min(most);
+    let mut tip = tf!("動画の {}x{} のうち、{}x{} が見えています", video.0, video.1, px(seen.width(), video.0), px(seen.height(), video.1));
+    if !note.is_empty() {
+        tip = format!("{tip}\n{note}");
+    }
+    ui.interact(r, Id::unique("dot-by-dot-badge"), Sense::hover()).on_hover_text(tip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ドットバイドット: どの拡大率でも、動画の画素とモニターの画素が 1 対 1 で、画素の境目に乗る。端より先へは動かない
+    #[test]
+    fn dots_match_the_monitor() {
+        for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let area = Rect::from_min_size(pos2(13.3, 40.7), vec2(901.4, 377.2));
+            for tl in [(640u32, 360u32), (1920, 1080), (1080, 1920), (7680, 4320)] {
+                let (size, by) = Dots::size(tl);
+                assert_eq!((size, by), (tl, 1));
+                let mut d = Dots::default();
+                for by in [Vec2::ZERO, vec2(33.3, -21.7), vec2(1e5, 1e5), vec2(-1e5, -1e5)] {
+                    d.drag(by, ppp);
+                    let r = d.place(area, size, ppp);
+                    let what = format!("{ppp} {tl:?} {by:?} {r:?}");
+                    assert!((r.width() * ppp - tl.0 as f32).abs() < 0.05 && (r.height() * ppp - tl.1 as f32).abs() < 0.05, "{what}");
+                    assert!([r.min.x * ppp, r.min.y * ppp].iter().all(|v| (v - v.round()).abs() < 0.05), "{what}");
+                    for (wide, lo, hi, a, b) in [(r.width() > area.width(), r.left(), r.right(), area.left(), area.right()), (r.height() > area.height(), r.top(), r.bottom(), area.top(), area.bottom())] {
+                        // はみ出す向きは枠を埋めたまま、収まる向きは真ん中
+                        assert!(if wide { lo <= a + 1.0 / ppp && hi >= b - 1.0 / ppp } else { ((lo + hi) - (a + b)).abs() <= 2.1 / ppp }, "{what}");
+                    }
+                }
+                assert_eq!(Dots::is_over(area, size, ppp), tl.0 as f32 > 901.4 * ppp || tl.1 as f32 > 377.2 * ppp);
+            }
+        }
+        // 1 枚の合成が重すぎる大きさは、縦横 1/2・1/4 で
+        assert_eq!((Dots::size((8192, 4096)), Dots::size((15360, 8640)), Dots::size((30720, 17280))), (((8192, 4096), 1), ((7680, 4320), 2), ((7680, 4320), 4)));
+    }
+
+    /// つかんで引いた分と、ホイールを回した分だけ動く。収まっていれば動かない
+    #[test]
+    fn it_is_moved_by_hand() {
+        let ctx = egui::Context::default();
+        let (area, m) = (Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)), egui::Modifiers::NONE);
+        let mut time = 0.0;
+        let mut frame = |d: &mut Dots, size: (u32, u32), events: Vec<egui::Event>| {
+            time += 0.02;
+            let input = egui::RawInput { screen_rect: Some(area), time: Some(time), events, focused: true, ..Default::default() };
+            ctx.run_ui(input, |ui| d.hands(ui, area, size)).textures_delta.clear();
+            d.place(area, size, 1.0).min
+        };
+        let (at, to) = (pos2(200.0, 150.0), pos2(150.0, 130.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+        for (size, first, last) in [((1920, 1080), pos2(-760.0, -390.0), pos2(-810.0, -410.0)), ((320, 180), pos2(40.0, 60.0), pos2(40.0, 60.0))] {
+            let mut d = Dots::default();
+            frame(&mut d, size, vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(frame(&mut d, size, vec![button(at, true)]), first);
+            frame(&mut d, size, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(frame(&mut d, size, vec![button(to, false)]), last);
+        }
+    }
+}

@@ -12,7 +12,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// 見回す表示で、再生に使う絵の横の大きさの上限 (画素)
-pub const PLAY_W: f32 = 3072.0;
+/// (古い Windows 向けの版は、CPU だけで読んで描くので、その頃の画面の幅まで)
+pub const PLAY_W: f32 = if lemonteavideo_core::edition::LEGACY { 1024.0 } else { 3072.0 };
 /// 位置が動かなくなってから読み始めるまで (シークバーを動かしている間は読まない)
 const WAIT: Duration = Duration::from_millis(250);
 
