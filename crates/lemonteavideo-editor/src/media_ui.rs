@@ -940,11 +940,16 @@ impl MediaUi {
                 if p.media.len() >= 2 {
                     sort_menu(ui, &mut self.sort[2], true);
                 }
-                // 選んでいる素材の数 (見出しの右端)
+                // 選んでいる素材の数 (見出しの右端。欄が狭くて、ボタンと重なるときは出さない)
                 if !p.media.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(tf!("{} 個の素材を選択中", sel_media.len())).small());
-                    });
+                    let text = egui::WidgetText::from(RichText::new(tf!("{} 個の素材を選択中", sel_media.len())).small());
+                    let text = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
+                    if text.size().x <= ui.available_width() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
+                    } else {
+                        // 見出しへのドロップの範囲を、右の端までにする
+                        ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
+                    }
                 }
             });
             // 見出しへのドロップ: フォルダの外 (一番上) へ出す

@@ -1247,6 +1247,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// カスタムで選んだ Kvazaar でも、幅か高さが 8 の倍数でない動画を、近い大きさにして作れる
+    #[test]
+    fn a_picked_kvazaar_takes_any_size() {
+        use crate::look::look;
+        use crate::make::{decide, Custom, Fix, Kind, Purpose, VideoMode, Want};
+        if !lemonteavideo_core::testsupport::codec_or_skip("libkvazaar") {
+            return;
+        }
+        let ff = lemonteavideo_media::builder::find_ffmpeg();
+        let dir = std::env::temp_dir().join(format!("ltv-convert-kvazaar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("a.mkv"), dir.join("b.mkv"));
+        assert!(quiet(&ff).args(v("-v error -y -f lavfi -i testsrc2=s=854x476:r=30:d=1 -c:v mpeg4 -q:v 3")).arg(&src).status().unwrap().success());
+        let l = look(&src).unwrap();
+        let container = crate::plan::VIDEO_FORMATS.iter().position(|f| f.ext == "mkv").unwrap();
+        let w = Want { purpose: Purpose::Custom, custom: Custom { container, video: VideoMode::Raw("libkvazaar"), ..Want::default().custom }, ..Default::default() };
+        let d = decide(&l, &l.first_choice(), Fix::AUTO, &w, crate::plan::AacEncoder::Ffmpeg);
+        assert_eq!(d.kind, Kind::Raw("libkvazaar", (856, 480)));
+        run_marked(&ff, None, &src, &out, &plan::fill(&d.plan.outputs[0].args, &src, &out), 1.0, d.vr, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let o = lemonteavideo_media::probe::probe(&out).unwrap().video.unwrap();
+        assert_eq!((o.width, o.height, o.codec.as_str()), (856, 480, "hevc"));
+        assert!(o.sample_aspect.is_none(), "画素の比率が残った: {:?}", o.sample_aspect);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// マルチパス: 2 回通して、1 回だけのときと違うものができる。決めたビットレートに近づき、記録は残らない。
     /// 対応しないエンコーダーと、画質を固定した設定では、選んでも何も変わらない
     #[test]
