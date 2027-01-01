@@ -36,7 +36,9 @@ mod window {
 
     pub fn open() {
         let v = egui::ViewportBuilder::default().with_title("latency").with_inner_size([300.0, 40.0]).with_decorations(false).with_always_on_top().with_active(false).with_taskbar(false).with_resizable(false);
-        let mut options = eframe::NativeOptions { viewport: v, persist_window: false, ..Default::default() };
+        // 決めないと、eframe が %APPDATA% にフォルダを作る
+        let keep = std::env::temp_dir().join("lemonteavideo-latency.ron");
+        let mut options = eframe::NativeOptions { viewport: v, persist_window: false, persistence_path: Some(keep), ..Default::default() };
         lemonteavideo_ui::wgpu_backend(&mut options);
         let made = eframe::run_native(
             "latency",
@@ -117,7 +119,12 @@ mod probe {
                         let dup = o.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev)?;
                         let t = D3D11_TEXTURE2D_DESC { Width: W as u32, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0 };
                         dev.CreateTexture2D(&t, None, Some(&mut line))?;
-                        let m = dup.GetDesc().ModeDesc;
+                        let d = dup.GetDesc();
+                        if d.Rotation.0 > DXGI_MODE_ROTATION_IDENTITY.0 {
+                            // 回した画面では、回す前の向きの絵が来る
+                            return Err(windows::core::Error::new(E_NOTIMPL, "回した画面"));
+                        }
+                        let m = d.ModeDesc;
                         println!("画面: {}x{} {:.2} Hz", m.Width, m.Height, m.RefreshRate.Numerator as f64 / m.RefreshRate.Denominator.max(1) as f64);
                         return Ok(Eye { dup, ctx, line: line.ok_or(E_FAIL)?, at: ((x - r.left) as u32, (y - r.top + H / 2) as u32), hz: m.RefreshRate.Numerator as f64 / m.RefreshRate.Denominator.max(1) as f64 });
                     }
@@ -184,11 +191,13 @@ mod probe {
             if x == last.1 {
                 continue;
             }
+            // はじめの 0.3 秒は、描く順が決まるまでの分
+            let counted = (at - t0) as f64 / f > 0.3;
             // 更新 1 回半より長く変わらなかった
-            gaps += (last.0 != 0 && (at - last.0) as f64 / f > 1.5 / eye.hz) as usize;
+            gaps += (counted && last.0 != 0 && (at - last.0) as f64 / f > 1.5 / eye.hz) as usize;
             last = (at, x);
-            // はじめの 0.3 秒は、描く順が決まるまでの分。同じ位置は 1 秒ごとに来るので、0.5 秒より前のものとは比べない
-            if let Some((t, _)) = sent.iter().rev().find(|(t, s)| *t <= at && (*s as f64 - x).abs() < 1.0).filter(|(t, _)| (at - t0) as f64 / f > 0.3 && ((at - t) as f64) / f < 0.5) {
+            // 同じ位置は 1 秒ごとに来るので、0.5 秒より前のものとは比べない
+            if let Some((t, _)) = sent.iter().rev().find(|(t, s)| *t <= at && (*s as f64 - x).abs() < 1.0).filter(|(t, _)| counted && ((at - t) as f64) / f < 0.5) {
                 lag.push((at - t) as f64 / f * 1000.0);
             }
         }
@@ -228,6 +237,8 @@ mod probe {
                 c.env("LEMONTEAVIDEO_PACE", "0");
             }
             let mut c = c.spawn().unwrap();
+            // 途中で止められたら、窓も一緒に閉じる
+            lemonteavideo_media::child::tie(&c);
             let mut said = String::new();
             let _ = BufReader::new(c.stdout.take().unwrap()).read_line(&mut said);
             let (h, gpu) = said.trim().split_once(' ').unwrap_or(("", ""));
