@@ -798,11 +798,17 @@ impl Drop for Player {
 }
 
 fn work(rx: Receiver<Cmd>, shared: Arc<Shared>, bank: Bank, link: Arc<Link>, song: Arc<Song>, ahead: Ahead) {
+    use lemonteavideo_media::cpu::{Priority, set_priority, this_thread};
+    // 映像の読み込み（スライサーの 8K の動画など）が CPU を使い切っても、音が途切れないように
+    let first = || set_priority(this_thread(), Priority::High);
     // 波形の下ごしらえ（共通の並列処理）に待たされないように、専用のスレッドの組で作る
     let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 12);
-    match rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("sound-engine-{i}")).build() {
+    match rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("sound-engine-{i}")).start_handler(move |_| first()).build() {
         Ok(p) => p.install(|| Maker::new(shared, bank, link, song, ahead).run(rx)),
-        Err(_) => Maker::new(shared, bank, link, song, ahead).run(rx),
+        Err(_) => {
+            first();
+            Maker::new(shared, bank, link, song, ahead).run(rx)
+        }
     }
 }
 
