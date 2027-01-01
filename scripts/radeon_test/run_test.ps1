@@ -445,6 +445,7 @@ for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     $runs[$way]++
     foreach ($m in $found) { $k = "$($m.Groups[3].Value) $($m.Groups[2].Value)"; $seen[$way][$k] = 1 + $seen[$way][$k] }
 }
+if ($fails -gt 0 -and $fails -lt 3 -and $runs.new -eq 0) { Log "   $fails 回とも、DirectX 12 では読めませんでした" }
 if ($fails -gt 0 -and $runs.new -gt 0) { Mark 'DirectX 12 で何度も読む' "$($runs.new + $fails) 回のうち $fails 回、DirectX 12 で読めずに CPU に切り替わりました" }
 foreach ($way in @('new', 'old')) {
     $name = if ($way -eq 'new') { '今の読み方' } else { '前の読み方 (1.0.0。比べる用)' }

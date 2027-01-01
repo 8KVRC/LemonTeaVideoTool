@@ -55,12 +55,13 @@ impl Dots {
     }
 }
 
-/// 絵の右上の「1:1」(`by` 分の 1 なら「1:2」など)。乗せると、動画のうちどれだけが見えているかを出す。`seen` は見えている所
-pub fn badge(ui: &egui::Ui, seen: Rect, video: (u32, u32), by: u32, note: &str) {
+/// 絵の右上の「1:1」(`by` 分の 1 なら「1:2」など)。乗せると、動画のうちどれだけが見えているかを出す。`seen` は見えている所。
+/// `vr` なら、右上にある「見回す」の選択 (`look`) の下に
+pub fn badge(ui: &egui::Ui, seen: Rect, video: (u32, u32), by: u32, vr: bool, note: &str) {
     let painter = ui.painter();
     let galley = painter.layout_no_wrap(format!("1:{by}"), FontId::proportional(13.0), Color32::WHITE);
     let size = galley.size() + vec2(16.0, 6.0);
-    let r = Rect::from_min_size(pos2(seen.right() - 8.0 - size.x, seen.top() + 8.0), size);
+    let r = Rect::from_min_size(pos2(seen.right() - 8.0 - size.x, seen.top() + if vr { 46.0 } else { 8.0 }), size);
     painter.rect_filled(r, 4.0, Color32::from_black_alpha(170));
     painter.galley(r.min + vec2(8.0, 3.0), galley, Color32::WHITE);
     let px = |v: f32, most: u32| ((v * ui.ctx().pixels_per_point()).round() as u32 * by).min(most);

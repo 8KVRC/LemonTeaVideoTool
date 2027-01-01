@@ -1595,6 +1595,21 @@ mod tests {
         try_it(&mut s, a2, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 4.0), ("Am", 10.0, 6.0)]);
         let b = at(&s, 30.0);
         try_it(&mut s, a2, b, NONE, &[("C", 0.0, 4.0), ("G", 4.0, 4.0), ("Am", 15.0, 1.0)]);
+        // 間隔が広いと、内側へ少し引いたときに近い線が外側にあることがある。そのときは伸びない（隣のコードを消さない）
+        s.cx.view.snap = Snap::Bar;
+        s.cx.doc.apply(Op::SetChords { chords: vec![lemonteavideo_song::ChordAt { len: 2 * TICKS, ..chord(4, "G") }, lemonteavideo_song::ChordAt { len: 2 * TICKS, ..chord(6, "F") }], from: Some(4 * TICKS), to: Some(8 * TICKS) });
+        s.frame(vec![], NONE);
+        let two = list(&s);
+        for (a, by) in [(at(&s, 6.0) - px, -0.3), (at(&s, 6.0) + px, 0.3)] {
+            let b = pos2(a.x + by * s.cx.view.span.px as f32, a.y);
+            s.drag(a, b, NONE, 1);
+            assert_eq!(list(&s), two, "{by}");
+            s.cx.doc.end_drag();
+        }
+        while list(&s) != first {
+            s.cx.doc.undo(false).unwrap();
+        }
+        s.frame(vec![], NONE);
         // 「合わせる」のとおりに。Ctrl で、好きな所に
         s.cx.view.snap = Snap::Len(TICKS * 2);
         let b = at(&s, 8.3);
@@ -1654,6 +1669,17 @@ mod tests {
         s.drag(a, b, NONE, 1);
         assert_eq!(starts(&s), [0, 13, 32]);
         s.cx.doc.undo(false);
+        // 隣が小節の途中にあっても、「自動」なら小節の頭に
+        let all = s.cx.doc.song().sections.clone();
+        let mut odd = all.clone();
+        odd[0].at = 13 * TICKS;
+        s.cx.doc.apply(Op::SetSections { sections: odd });
+        (s.cx.view.snap, _) = (Snap::Auto, s.frame(vec![], NONE));
+        let (a2, b) = (at(&s, 18.0), at(&s, 10.0));
+        s.drag(a2, b, NONE, 1);
+        assert_eq!(starts(&s), [13, 16, 32]);
+        s.cx.doc.apply(Op::SetSections { sections: all });
+        s.frame(vec![], NONE);
         // ダブルクリックで名前を変える。種類は、名前から分かれば合わせる
         s.drag(a, a, NONE, 2);
         assert_eq!(s.cx.view.rename.take(), Some((format!("section:{}", 16 * TICKS), "A メロ".into())));
