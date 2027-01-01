@@ -1,5 +1,5 @@
 #!/bin/sh
-# FFmpeg (本体と同じ n9.1) と OpenH264 を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
+# FFmpeg (本体と同じ n9.1) と、OpenH264 (H.264)・zlib (PNG など)・LAME (MP3) を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
 #
 #   sh legacy/ffmpeg/build.sh            Git Bash か MSYS2 で。できたものは deps/legacy/ffmpeg
 #
@@ -7,6 +7,8 @@
 #   deps/legacy/w64devkit/w64devkit     w64devkit の x86 版 (GCC。XP 以降・SSE2 向け) https://github.com/skeeto/w64devkit/releases
 #   deps/legacy/download/ffmpeg-src.tar.gz  FFmpeg のソース (本体のリリース deps-ffmpeg-n9.1-20261210 にあるもの)
 #   deps/legacy/download/openh264.tar.gz    OpenH264 のソース https://github.com/cisco/openh264/archive/refs/tags/v2.7.0.tar.gz
+#   deps/legacy/download/zlib.tar.gz        zlib 1.4 https://github.com/madler/zlib/releases
+#   deps/legacy/download/lame.tar.gz        LAME 3.100 https://sourceforge.net/projects/lame/files/lame/3.100/
 #   nasm (PATH か C:\Program Files\NASM)
 #
 # FFmpeg のソースは、組む前に 3 か所だけ直す (下の「直す所」)。写しは持たない。
@@ -27,9 +29,40 @@ command -v nasm >/dev/null || die "nasm がありません"
 case $("$dev/gcc.exe" -dumpmachine) in i686-*) ;; *) die "32 ビット用の GCC ではありません (w64devkit の x86 版を使ってください)" ;; esac
 
 rm -rf "$work"
-mkdir -p "$work/ffmpeg" "$work/openh264" "$TMPDIR"
+mkdir -p "$work/ffmpeg" "$work/openh264" "$work/zlib" "$work/lame" "$work/ext/lib" "$work/ext/include/lame" "$TMPDIR"
 tar -xzf "$L/download/ffmpeg-src.tar.gz" -C "$work/ffmpeg" --strip-components=1
 tar -xzf "$L/download/openh264.tar.gz" -C "$work/openh264" --strip-components=1 --exclude='*/res/*' --exclude='*/testbin/*'
+
+tar -xzf "$L/download/zlib.tar.gz" -C "$work/zlib" --strip-components=1
+tar -xzf "$L/download/lame.tar.gz" -C "$work/lame" --strip-components=1
+
+echo "== zlib・LAME"
+cd "$work/zlib"
+make -f win32/Makefile.gcc -j"$jobs" LOC=-mstackrealign libz.a > "$work/zlib.log" 2>&1 || { tail -20 "$work/zlib.log"; die "zlib"; }
+cp libz.a "$work/ext/lib/" && cp zlib.h zconf.h "$work/ext/include/"
+cd "$work/lame"
+# configure は通さず (遅い)、要る設定だけを書く。エンコーダーだけで、アセンブリは使わない (SSE の部分は C の組み込み関数)
+cat > config.h <<CFG
+#define STDC_HEADERS 1
+#define HAVE_ERRNO_H 1
+#define HAVE_FCNTL_H 1
+#define HAVE_LIMITS_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_MEMCPY 1
+#define HAVE_STRCHR 1
+#define HAVE_XMMINTRIN_H 1
+#define LAME_LIBRARY_BUILD 1
+#define PACKAGE "lame"
+#define VERSION "3.100"
+#include <stdint.h>
+typedef float ieee754_float32_t;
+typedef double ieee754_float64_t;
+typedef long double ieee854_float80_t;
+CFG
+mkdir -p obj
+for c in libmp3lame/*.c libmp3lame/vector/*.c; do echo "$c"; done | xargs -P "$jobs" -I{} sh -c 'gcc -O3 -mstackrealign -w -DHAVE_CONFIG_H -DNDEBUG -I. -Iinclude -Impglib -Ilibmp3lame -c "$1" -o "obj/$(basename "$1" .c).o"' _ {} > "$work/lame.log" 2>&1 || { tail -20 "$work/lame.log"; die "LAME"; }
+ar rcs "$work/ext/lib/libmp3lame.a" obj/*.o
+cp include/lame.h "$work/ext/include/lame/"
 
 echo "== OpenH264 (H.264 のエンコーダー)"
 cd "$work/openh264"
@@ -68,8 +101,9 @@ PKG_CONFIG_PATH="$work/h264/lib/pkgconfig" ./configure \
     --disable-debug --disable-doc --disable-ffplay --disable-network --disable-autodetect \
     --disable-w32threads --enable-pthreads \
     --disable-indevs --enable-indev=lavfi --disable-outdevs \
-    --enable-libopenh264 --pkg-config=pkg-config --pkg-config-flags=--static \
-    --extra-cflags="-D_WIN32_WINNT=0x0500 -DPSAPI_VERSION=1 -DWC_ERR_INVALID_CHARS=0 -mstackrealign" \
+    --enable-libopenh264 --enable-zlib --enable-libmp3lame --pkg-config=pkg-config --pkg-config-flags=--static \
+    --extra-ldflags="-L$(cd "$work/ext" && { pwd -W 2>/dev/null || pwd; })/lib" \
+    --extra-cflags="-I$(cd "$work/ext" && { pwd -W 2>/dev/null || pwd; })/include -D_WIN32_WINNT=0x0500 -DPSAPI_VERSION=1 -DWC_ERR_INVALID_CHARS=0 -mstackrealign" \
     > "$work/configure.log" 2>&1 || { tail -20 "$work/configure.log"; die "configure (くわしくは $work/ffmpeg/ffbuild/config.log)"; }
 make V=1 -j"$jobs" > "$work/make.log" 2>&1 || { grep -E 'error|\*\*\*' "$work/make.log" | head -20; die "make"; }
 rm -rf "$out"
@@ -80,8 +114,15 @@ llvmlib=$(command -v llvm-lib || echo "/c/Program Files/LLVM/bin/llvm-lib.exe")
 rm -f "$out"/bin/*.lib
 # (DLL の名前は、.def の LIBRARY の行に書く。/name: では入らず、空の名前になる)
 (cd "$out/lib" && for d in *.def; do n=${d%.def}; sed -i "1i LIBRARY $n.dll" "$d"; MSYS2_ARG_CONV_EXCL='*' "$llvmlib" /nologo "/def:$d" /machine:x86 "/out:${n%-*}.lib" || exit 1; done) || die "llvm-lib"
+# 配るときに一緒に入れる、ライセンスの文
+mkdir -p "$out/licenses"
+cp "$work/ffmpeg/COPYING.LGPLv2.1" "$out/licenses/FFmpeg.txt"
+cp "$work/openh264/LICENSE" "$out/licenses/OpenH264.txt"
+cp "$work/zlib/LICENSE" "$out/licenses/zlib.txt"
+cp "$work/lame/COPYING" "$out/licenses/LAME.txt"
+cp "$L/w64devkit/w64devkit/COPYING.MinGW-w64-runtime.txt" "$out/licenses/"
 # LGPL の決まりで、使ったソースと設定が分かるようにしておく
-{ echo "FFmpeg と OpenH264 の組み立て (legacy/ffmpeg/build.sh)"; sha256sum "$L/download/ffmpeg-src.tar.gz" "$L/download/openh264.tar.gz" | sed 's#  .*/#  #'; "$out/bin/ffmpeg.exe" -hide_banner -version | grep configuration; } > "$out/BUILD.txt"
+{ echo "FFmpeg・OpenH264・zlib・LAME の組み立て (legacy/ffmpeg/build.sh)"; sha256sum "$L/download/ffmpeg-src.tar.gz" "$L/download/openh264.tar.gz" "$L/download/zlib.tar.gz" "$L/download/lame.tar.gz" | sed 's#  .*/#  #'; "$out/bin/ffmpeg.exe" -hide_banner -version | grep configuration; } > "$out/BUILD.txt"
 py=$(command -v py || command -v python3 || true)
 [ -z "$py" ] || "$py" "$root/scripts/legacy/check_imports.py" "$out"/bin/*.exe "$out"/bin/*.dll || die "古い Windows で読み込めないものがあります"
 echo "できました: $out"
