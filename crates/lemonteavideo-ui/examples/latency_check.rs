@@ -157,8 +157,17 @@ mod probe {
         }
     }
 
-    /// 1 回分: 動かし続けている間の遅れ (ミリ秒) と、更新を飛ばした回数
-    fn measure(eye: &Eye, h: isize) -> (Vec<f64>, usize) {
+    /// 測ったもの: 遅れ (ミリ秒)・更新を飛ばした回数・送った時刻より先に出たことになった枚数・送った位置と合わなかった枚数
+    #[derive(Default)]
+    struct Seen {
+        lag: Vec<f64>,
+        gaps: usize,
+        early: usize,
+        lost: usize,
+    }
+
+    /// 1 回分: 動かし続けている間
+    fn measure(eye: &Eye, h: isize) -> Seen {
         let post = |x: i32| {
             // SAFETY: 自分で起動した窓へ、知らせを送るだけ
             let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_MOUSEMOVE, WPARAM(0), LPARAM(((H / 2) << 16 | x) as isize)) };
@@ -186,7 +195,7 @@ mod probe {
             v
         });
         let sent = sent.into_inner().unwrap();
-        let (mut lag, mut gaps, mut last) = (Vec::new(), 0, (0i64, f64::NAN));
+        let (mut out, mut last) = (Seen::default(), (0i64, f64::NAN));
         for (at, x) in seen {
             if x == last.1 {
                 continue;
@@ -194,14 +203,23 @@ mod probe {
             // はじめの 0.3 秒は、描く順が決まるまでの分
             let counted = (at - t0) as f64 / f > 0.3;
             // 更新 1 回半より長く変わらなかった
-            gaps += (counted && last.0 != 0 && (at - last.0) as f64 / f > 1.5 / eye.hz) as usize;
+            out.gaps += (counted && last.0 != 0 && (at - last.0) as f64 / f > 1.5 / eye.hz) as usize;
             last = (at, x);
-            // 同じ位置は 1 秒ごとに来るので、0.5 秒より前のものとは比べない
-            if let Some((t, _)) = sent.iter().rev().find(|(t, s)| *t <= at && (*s as f64 - x).abs() < 1.0).filter(|(t, _)| counted && ((at - t) as f64) / f < 0.5) {
-                lag.push((at - t) as f64 / f * 1000.0);
+            if !counted {
+                continue;
+            }
+            // 同じ位置は 1 秒ごとに来るので、前は 0.5 秒・先は 0.2 秒までのものと比べる
+            let here = |s: i32| (s as f64 - x).abs() < 1.0;
+            let ms = |d: i64| d as f64 / f * 1000.0;
+            let past = sent.iter().rev().find(|(t, s)| *t <= at && here(*s)).map(|(t, _)| ms(at - t)).filter(|v| *v < 500.0);
+            let next = sent.iter().find(|(t, s)| *t > at && here(*s)).map(|(t, _)| ms(t - at)).filter(|v| *v < 200.0);
+            match (past, next) {
+                (Some(p), n) if n.is_none_or(|n| p <= n) => out.lag.push(p),
+                (_, Some(_)) => out.early += 1,
+                _ => out.lost += 1,
             }
         }
-        (lag, gaps)
+        out
     }
 
     fn close(mut c: Child, h: isize) {
@@ -229,7 +247,7 @@ mod probe {
             Ok(e) => e,
             Err(e) => return println!("この画面では測れません ({})", e.message()),
         };
-        let mut all: [(Vec<f64>, usize); 2] = Default::default();
+        let mut all: [Seen; 2] = Default::default();
         for k in 0..4 {
             let mut c = Command::new(std::env::current_exe().unwrap());
             c.arg("--window").stdout(Stdio::piped());
@@ -253,15 +271,18 @@ mod probe {
             // SAFETY: 自分で起動した窓を動かすだけ
             let _ = unsafe { SetWindowPos(HWND(h as _), Some(HWND_TOPMOST), x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
             std::thread::sleep(Duration::from_millis(600));
-            let (lag, gaps) = measure(&eye, h);
-            all[k % 2].0.extend(lag);
-            all[k % 2].1 += gaps;
+            let (s, a) = (measure(&eye, h), &mut all[k % 2]);
+            a.lag.extend(s.lag);
+            (a.gaps, a.early, a.lost) = (a.gaps + s.gaps, a.early + s.early, a.lost + s.lost);
             close(c, h);
         }
-        for (name, (mut v, gaps)) in ["前の順", "新しい順"].into_iter().zip(all) {
+        for (name, Seen { lag: mut v, gaps, early, lost }) in ["前の順", "新しい順"].into_iter().zip(all) {
             v.sort_by(f64::total_cmp);
             let q = |p: f64| v.get(((v.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(f64::NAN);
             println!("{name}: 真ん中 {:.1} ms (1 割 {:.1} 〜 9 割 {:.1})、{} 枚、更新を飛ばした回数 {gaps}", q(0.5), q(0.1), q(0.9), v.len());
+            if early + lost > 0 {
+                println!("   数えなかったもの: 送った時刻より先に出たもの {early} 枚、送った位置と合わないもの {lost} 枚");
+            }
         }
     }
 }
