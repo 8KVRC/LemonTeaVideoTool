@@ -101,6 +101,9 @@ impl Karaoke {
             }
         };
         let playing = cx.player.playing();
+        if playing {
+            lemonteavideo_ui::playing(true);
+        }
         let level = if set.top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
         let b = egui::ViewportBuilder::default().with_title(format!("{} - {}", tr!("カラオケ表示"), lemonteavideo_ui::APP_TITLE)).with_inner_size([1100.0, 560.0]).with_min_inner_size([320.0, 160.0]).with_window_level(level).with_icon(Arc::new(lemonteavideo_ui::app_icon()));
         let name = track.map(|t| t.name.clone()).unwrap_or_default();

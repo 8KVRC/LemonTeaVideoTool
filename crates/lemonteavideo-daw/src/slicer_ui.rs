@@ -1082,6 +1082,9 @@ impl Look {
             (m, t) = (x, Some(if s.reverse { s.end() - at } else { s.from + at }));
             ui.ctx().request_repaint();
         }
+        if t.is_some() {
+            lemonteavideo_ui::playing(true);
+        }
         let edge = if let Drag::Edge { id, right, .. } = self.drag { p.slice(id).map(|s| if right { s.end() - 0.02 } else { s.from }) } else { None };
         let t = t.or(edge).or_else(|| picked.filter(|s| s.media == m.id).map(|s| if s.reverse { s.end() - 0.02 } else { s.from })).unwrap_or(self.range.map_or(self.cursor, |r| r.0));
         let path: Arc<str> = m.path.as_str().into();

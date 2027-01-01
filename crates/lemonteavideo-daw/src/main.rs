@@ -1287,6 +1287,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.export.poll();
         self.poll_ai(ctx);
+        // 映像やカラオケ表示を動かしているときは、それを描く所で知らせ直す (音だけなら、再生しながらの操作も速く見えるように)
+        lemonteavideo_ui::playing(false);
         voice::poll(ctx, &mut self.cx);
         compose::poll(&mut self.cx);
         ara_ui::poll(ctx, &mut self.cx);

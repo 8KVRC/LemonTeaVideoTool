@@ -149,6 +149,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 機能 | Linux | macOS | 触る所と、足すもの |
 |---|---|---|---|
 | デコードした映像を GPU の上のまま合成へ渡す | × | × | `media/src/gpu_share.rs` (渡す側) と `render/src/share.rs` (受ける側)。Windows は CUDA と DirectX 12。Linux の NVIDIA なら CUDA と Vulkan の外部メモリ。macOS は VideoToolbox の CVPixelBuffer と Metal のテクスチャ。ない間は CPU のメモリを通すだけで、結果は同じ |
+| 操作してから画面に出るまでの遅れを減らす | × | × | `ui/src/pace.rs`。Windows の DirectX 12 だけ。ほかの OS では eframe の順のまま描くので、動きは正しいが、更新 1 回分ほど遅れて見える。画面の空きを先に待つ方法が、Vulkan と Metal では違う |
 | GPU のメモリの空き | × | × | `media/src/vram.rs`。分からないときは、控えめに使う |
 | 8K より大きい書き出し (タイル) | △ | × | `render/src/tile_pipes.rs`。パイプは作ってある。使う NVENC が Linux で動くかは確かめていない |
 | CPU の構成 (コアの種類) の読み取り | × | × | `media/src/cpu.rs`。測るための機能で、既定では載せ分けをしない。スレッドの優先度 (`set_priority`) もここ |

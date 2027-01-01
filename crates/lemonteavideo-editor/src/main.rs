@@ -12364,6 +12364,7 @@ impl eframe::App for App {
         }
         self.front = front;
         self.poll_ai(ctx);
+        lemonteavideo_ui::playing(self.doc.as_ref().is_some_and(|d| d.playing));
         // 素材の映像の処理（向き・クロップなど）は、サムネイルなどを読み始める前に登録する（開いてすぐの 1 つ目が、処理なしの絵で残らないように）
         if let Some(d) = self.doc.as_ref() {
             lemonteavideo_media::source_fx::sync_project(&d.editor.project);

@@ -28,6 +28,8 @@ pub mod midi;
 pub mod os_pointer;
 pub mod os_shell;
 pub mod outputs;
+#[cfg(windows)]
+mod pace;
 pub mod plugin_trust;
 pub mod plugins;
 pub mod range_bar;
@@ -140,6 +142,14 @@ mod window_tests {
     }
 }
 
+/// 映像を再生しているか。再生するアプリが、画面を作るたびに知らせる (再生中は、画面を描く順を変えない。`pace`)
+pub fn playing(on: bool) {
+    #[cfg(windows)]
+    pace::playing(on);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// 画面の描画（wgpu）の API をデコードの経路の設定にそろえる: Vulkan を選んでいるときは Vulkan、それ以外（自動・CUDA・
 /// D3D12VA・CPU）は DirectX 12。その API で使える GPU がなければ、ほかの API で起動する（同じ API の中では単体の GPU を先に）。
 /// 設定を変えたら、次に起動したときから効く。
@@ -148,6 +158,9 @@ mod window_tests {
 pub fn wgpu_backend(options: &mut eframe::NativeOptions) {
     use eframe::egui_wgpu::{WgpuSetup, wgpu};
     window_size_override(options);
+    // 入力してから画面に出るまでの遅れを減らす
+    #[cfg(windows)]
+    pace::install(options);
     // 画面のサーフェスを設定する間は、合成が GPU に仕事を出すのを待たせる
     let _ = eframe::egui_wgpu::winit::CONFIGURE_GUARD.set(lemonteavideo_media::submit_gate::exclusive);
     let want = if lemonteavideo_media::hw::path() == lemonteavideo_media::hw::DecodePath::Vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Dx12 };

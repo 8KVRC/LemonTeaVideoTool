@@ -49,6 +49,7 @@ pub const OTHERS: &[Component] = &[
     Component { name: "whisper-rs", role: nt!("whisper.cpp を Rust から使う"), license: "Unlicense", url: "https://github.com/tazz4843/whisper-rs" },
     Component { name: "ffmpeg-next", role: nt!("FFmpeg を Rust から使う"), license: "WTFPL", url: "https://github.com/zmwangx/rust-ffmpeg" },
     Component { name: "wgpu", role: nt!("画面の描画 (eframe 経由)、プレビューの GPU での合成"), license: "MIT / Apache-2.0", url: "https://wgpu.rs/" },
+    Component { name: "winit", role: nt!("ウィンドウと、マウス・キーボード・ペンの入力 (eframe 経由)"), license: "Apache-2.0", url: "https://github.com/rust-windowing/winit" },
     Component { name: "pollster", role: nt!("GPU の準備・確認の完了を待つ"), license: "MIT / Apache-2.0", url: "https://github.com/zesterer/pollster" },
     Component { name: "cpal", role: nt!("音声の再生 (WASAPI 共有モード)"), license: "Apache-2.0", url: "https://github.com/RustAudio/cpal" },
     #[cfg(windows)]
