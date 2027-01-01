@@ -2,7 +2,7 @@
 # FFmpeg (本体と同じ n9.1) と、OpenH264 (H.264)・zlib (PNG など)・LAME (MP3)・Opus・Vorbis・VP9・AV1・H.265 を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
 #
 #   sh legacy/ffmpeg/build.sh            Git Bash か MSYS2 で。できたものは deps/legacy/ffmpeg
-#   sh legacy/ffmpeg/build.sh x64        XP x64 向けの 64 ビット版 (仮のもの)。できたものは deps/legacy/ffmpeg-x64。w64devkit の x64 版を deps/legacy/w64devkit-x64 に
+#   sh legacy/ffmpeg/build.sh x64        XP x64 向けの 64 ビット版。できたものは deps/legacy/ffmpeg-x64。w64devkit の x64 版を deps/legacy/w64devkit-x64 に
 #
 # 先に置いておくもの (どれもインストールはしない。展開するだけ):
 #   deps/legacy/w64devkit/w64devkit     w64devkit の x86 版 (GCC。XP 以降・SSE2 向け) https://github.com/skeeto/w64devkit/releases
@@ -40,6 +40,7 @@ PATH="/usr/bin:$dev:$PATH:/c/Program Files/NASM"
 export PATH TMPDIR="$L/build/tmp"
 
 # 長い組み立ての前に、要るものがそろっているかを見る
+case $root in *[!A-Za-z0-9/._:-]*) die "フォルダの場所に、空白や日本語などがあります ($root)。C:\\src\\ltv のような短い場所に置いてください" ;; esac
 [ -x "$dev/gcc.exe" ] || die "w64devkit の $bits ビット版がありません ($dev)"
 [ "$(gcc -dumpmachine)" = "$machine-w64-mingw32" ] || die "$bits ビット用の GCC ではありません: $(command -v gcc)"
 for c in nasm perl cmake ninja; do command -v $c >/dev/null || die "$c がありません"; done
@@ -239,7 +240,7 @@ PC
 echo "== FFmpeg"
 cd "$work/ffmpeg"
 # ---- 直す所 ----
-# 1. configure が Windows 7 に固定している版を、2000 まで下げる (3 か所)。新しい関数は、見出しに出なくなるので、使われない
+# 1. configure が Windows 7 に固定している版を、2000 まで下げる (3 か所)。新しい関数は、ヘッダーに出なくなるので、使われない
 sed -i 's/_WIN32_WINNT < 0x0601/_WIN32_WINNT < 0x0500/; s/-D_WIN32_WINNT=0x0601/-D_WIN32_WINNT=0x0500/' configure
 [ "$(grep -c 'D_WIN32_WINNT=0x0500' configure)" = 3 ] || die "configure の版の指定が変わっています"
 # 2. 乱数の bcrypt.dll は Vista から。「外す」と書かないと、あとの段 (avutil_suggest) で自動で戻る
@@ -275,6 +276,7 @@ rm -f "$new"/bin/*.lib
 (cd "$new/lib" && for d in *.def; do n=${d%.def}; sed -i "1i LIBRARY $n.dll" "$d"; MSYS2_ARG_CONV_EXCL='*' "$llvmlib" /nologo "/def:$d" /machine:"$([ "$bits" = 32 ] && echo x86 || echo x64)" "/out:${n%-*}.lib" || exit 1; done) || die "llvm-lib"
 # 配るときに一緒に入れる、ライセンスの文
 mkdir -p "$new/licenses"
+cp "$work/ffmpeg/LICENSE.md" "$new/licenses/FFmpeg-LICENSE.md"
 cp "$work/ffmpeg/COPYING.LGPLv2.1" "$new/licenses/FFmpeg.txt"
 cp "$work/openh264/LICENSE" "$new/licenses/OpenH264.txt"
 cp "$work/zlib/LICENSE" "$new/licenses/zlib.txt"
@@ -284,8 +286,13 @@ cp "$work/vorbis/COPYING" "$new/licenses/Vorbis.txt"
 cp "$work/ogg/COPYING" "$new/licenses/Ogg.txt"
 cp "$work/dav1d/COPYING" "$new/licenses/dav1d.txt"
 cp "$work/kvazaar/LICENSE" "$new/licenses/Kvazaar.txt"
+# libvpx と libaom は、中に含むほかの人の部品 (fastfeat・vector・x86inc など) の文も一緒に
 cat "$work/libvpx/LICENSE" "$work/libvpx/PATENTS" > "$new/licenses/libvpx.txt"
 cat "$work/libaom/LICENSE" "$work/libaom/PATENTS" > "$new/licenses/libaom.txt"
+for n in libvpx libaom; do
+    for f in "$work/$n"/third_party/*/LICENSE*; do [ -f "$f" ] && { echo; echo "======== third_party/$(basename "$(dirname "$f")")"; cat "$f"; } >> "$new/licenses/$n.txt"; done
+done
+grep -q 'third_party/fastfeat' "$new/licenses/libaom.txt" && grep -q 'third_party/x86inc' "$new/licenses/libvpx.txt" || die "libaom・libvpx の部品のライセンスの文が見つかりません"
 cp "$dev/../COPYING.MinGW-w64-runtime.txt" "$new/licenses/"
 # LGPL の決まりで、使ったソースと、直した所と、設定が分かるようにしておく
 cp "$root/legacy/ffmpeg/build.sh" "$new/licenses/build.sh"

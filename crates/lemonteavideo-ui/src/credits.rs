@@ -20,7 +20,7 @@ pub const ESSENTIAL: &[Component] = &[
     Component {
         name: "FFmpeg",
         role: nt!("動画・音声の読み込み (デコード)、書き出し (エンコード)、プロキシ作成、無劣化カット"),
-        license: nt!("LGPL 3.0 (同梱版)"),
+        license: if edition::LEGACY { nt!("LGPL 2.1 (同梱版)") } else { nt!("LGPL 3.0 (同梱版)") },
         url: "https://ffmpeg.org/",
     },
     Component {
@@ -59,9 +59,9 @@ const LEGACY_ONLY: &[Component] = &[
 
 /// その版には入っていないもの (GPU・文字起こし・外部プラグインなどのため。音声編集の GM の音色は、Windows の gm.dls を使う)
 const NOT_IN_LEGACY: &[&str] = &[
-    "whisper.cpp / ggml", "OpenAI Whisper (large-v3-turbo モデル)", "Silero VAD", "whisper-rs", "wgpu", "pollster", "cpal", "windows", "alsa", "libc", "MuseScore_General (SoundFont)", "rfd", "ureq / sha2", "ron",
+    "whisper.cpp / ggml", "OpenAI Whisper (large-v3-turbo モデル)", "Silero VAD", "whisper-rs", "wgpu", "winit", "pollster", "cpal", "windows", "alsa", "libc", "MuseScore_General (SoundFont)", "rfd", "ureq / sha2", "ron",
     "OpenFX (ヘッダーの定義)", "CLAP (ヘッダーの定義)", "VST3 SDK pluginterfaces (定義)", "ARA API (ヘッダーの定義)", "rustls / ring / webpki-roots", "SVT-AV1 ほか FFmpeg に組み込まれたライブラリ", "NVIDIA CUDA / NVENC / NVDEC",
-    "Vulkan-Headers / Vulkan-Hpp (Khronos)", "Microsoft Visual C++ ランタイム", "ASIO® SDK (Steinberg)",
+    "Vulkan-Headers / Vulkan-Hpp (Khronos)", "Microsoft Visual C++ ランタイム", "ASIO® SDK (Steinberg)", "egui の既定のフォント (Ubuntu、Hack、Noto Emoji ほか)",
 ];
 
 /// この版で使っているもの

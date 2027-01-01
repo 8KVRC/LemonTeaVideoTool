@@ -323,6 +323,7 @@
   "HEVC: 長期の参照の番号が不正です": "HEVC: invalid long-term reference number",
   "HLG は 1000 nits のディスプレイを基準に信号にするので、明るい所は 1000 nits になめらかに収めます": "HLG is encoded relative to a 1000-nit display, so bright areas are smoothly rolled off to 1000 nits",
   "JSON として読めません: {0}": "Cannot read as JSON: {0}",
+  "LGPL 2.1 (同梱版)": "LGPL 2.1 (bundled build)",
   "LGPL 3.0 (同梱版)": "LGPL 3.0 (bundled build)",
   "LOCALAPPDATA がありません": "LOCALAPPDATA is not set",
   "LRA: ラウドネスレンジ (LU。音の大きさの幅)、TP: トゥルーピークの最大 (dBTP。-1 を超えると橙、0 を超えると赤)。どちらも測り始めてから": "LRA: loudness range (LU). TP: maximum true peak (dBTP; orange above -1, red above 0). Both since measuring started",

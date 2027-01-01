@@ -17,6 +17,15 @@
 
 すべての一覧と全文は、配布物の `licenses` フォルダと、アプリの「ヘルプ > ライセンスと謝辞」にあります。
 
+### 古い Windows 向けの版 (このブランチ。LemonTea Video Tool for Legacy)
+
+上とは、次が違います。
+
+- **FFmpeg は LGPL 2.1** で、ソースから組んだものです。**古い Windows 向けに、何か所か直しています**。元のソース・直した所・組み方は [legacy/ffmpeg/build.sh](legacy/ffmpeg/build.sh) に、全部あります。DLL は差し替えられます
+- その DLL の中に、OpenH264 (BSD-2-Clause)・LAME (LGPL 2.0)・libopus・libvorbis・libogg (BSD-3-Clause)・libvpx (BSD-3-Clause)・libaom (BSD-2-Clause)・dav1d (BSD-2-Clause)・Kvazaar (BSD-3-Clause)・zlib (Zlib)・MinGW-w64 のランタイムが入っています
+- This software is based in part on the work of the Independent JPEG Group.
+- whisper.cpp / ggml・wgpu・MuseScore_General・NVIDIA CUDA・Microsoft Visual C++ の DLL・`asio` フォルダのプログラム・プラグインのホストは、入っていません
+
 ## English
 
 The license in [LICENSE](LICENSE) applies only to the source code of this project, except the `asio` folder (GNU GPL v3). Third-party components keep their own licenses, for example:
@@ -28,5 +37,7 @@ The license in [LICENSE](LICENSE) applies only to the source code of this projec
 
 - ASIO® SDK by Steinberg Media Technologies GmbH, used under the GNU GPL v3 only by the separate helper program in the [asio](asio) folder. That folder as a whole is licensed under the GNU GPL v3 ([asio/LICENSE](asio/LICENSE)).
   <br><img src="asio/logo/ASIO-compatible-logo-Steinberg-TM-BW.png" alt="ASIO Compatible" width="100"> ASIO is a registered trademark of Steinberg Media Technologies GmbH.
+
+The edition for old versions of Windows (this branch) is different: its FFmpeg is **LGPL 2.1, built from modified source** (sources, changes and build steps: [legacy/ffmpeg/build.sh](legacy/ffmpeg/build.sh)), with OpenH264, LAME, libopus, libvorbis, libogg, libvpx, libaom, dav1d, Kvazaar, zlib and the MinGW-w64 runtime linked into its DLLs. This software is based in part on the work of the Independent JPEG Group.
 
 See the `licenses` folder in the release packages, or "Help > Licenses and credits" in the application, for the full list.

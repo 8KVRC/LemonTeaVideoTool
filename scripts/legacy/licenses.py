@@ -40,6 +40,8 @@ def main():
     if out.exists():
         shutil.rmtree(out)
     shutil.copytree(ffmpeg / "licenses", out / "FFmpeg")
+    # LGPL の LAME は DLL の中に入っているので、元のソースも一緒に渡す (FFmpeg のソースは大きいので、場所を書く)
+    shutil.copy(ROOT / "deps" / "legacy" / "download" / "lame.tar.gz", out / "FFmpeg" / "lame-3.100.tar.gz")
     shutil.copy(ROOT / "LICENSE", out / "LemonTeaVideoTool.txt")
     n, _, missing = main_tool.rust_crates(out)
     if missing:
@@ -61,7 +63,11 @@ def main():
 
 ■ 同梱したファイル
 - FFmpeg (ffmpeg.exe、ffprobe.exe、av*.dll、sw*.dll): LGPL v2.1 … FFmpeg フォルダ
-  元のソースの場所・直した所・組み立て方は FFmpeg/BUILD.txt。DLL は、同じ名前の別のビルドに置き換えて使えます
+  古い Windows 向けに、ソースを何か所か直して組んだものです。元のソースの場所・直した所・組み立て方は FFmpeg/BUILD.txt と FFmpeg/build.sh。
+  DLL は、同じ名前の別のビルドに置き換えて使えます
+- その中の LAME (MP3): LGPL v2.0 … FFmpeg/LAME.txt。直していない元のソースは FFmpeg/lame-3.100.tar.gz
+- FFmpeg と LAME のソースは、本ソフトの作者が、求めに応じて提供します (本ソフトを配布してから少なくとも 3 年間)
+- This software is based in part on the work of the Independent JPEG Group.
 - fonts/NotoSansCJK-Regular.ttc (画面のフォント): SIL Open Font License 1.1 … NotoSansCJK-OFL.txt
 
 ■ 特許について
