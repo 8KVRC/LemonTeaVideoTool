@@ -197,7 +197,7 @@ pub fn drag_chord(ui: &egui::Ui, cx: &mut Cx, map: &TimeMap, t: f64, free: bool,
         return;
     }
     let (by, end) = (t - grab, home.at + home.len);
-    if end <= LEAST {
+    if end <= 0 {
         return; // 曲の頭より前にあるもの（壊れたファイルなど）
     }
     let on = |v: f64| {
@@ -342,7 +342,7 @@ pub fn scenes(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, r: Rec
             rename(cx, song, x.at);
         }
         let at = menu_at(ui, "section-at", &e, bar);
-        e.on_hover_text(tr!("クリックで、ここへ移る。ドラッグで、始まりを動かす\nダブルクリックで、名前を変える")).context_menu(|ui| menu(ui, cx, song, map, at, Some(x)));
+        e.on_hover_text(tr!("クリックで、ここへ移る。ドラッグで、始まりを動かす\nダブルクリックで、名前を変える")).context_menu(|ui| menu(ui, cx, song, map, at.max(x.at), Some(x)));
     }
     if song.sections.is_empty() && all.hovered() {
         hint(ui, r, tr!("ダブルクリックで、場面に名前を付ける (右クリックで、イントロ・サビなどから選ぶ)"));
@@ -356,7 +356,7 @@ pub fn scenes(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, r: Rec
     all.context_menu(|ui| menu(ui, cx, song, map, at, None));
 }
 
-/// 右クリックのメニュー。`at` は、右クリックした小節の頭。`on` は、右クリックした場面（小節の途中から始まるものもあるので、`at` では決めない）
+/// 右クリックのメニュー。`at` は、右クリックした小節の頭（`on` がそれより後から始まるなら、その始まり）。`on` は、右クリックした場面
 fn menu(ui: &mut egui::Ui, cx: &mut Cx, song: &Song, map: &TimeMap, at: Tick, on: Option<&Section>) {
     if let Some(x) = on {
         if ui.button(tf!("「{}」の名前を変える...", x.label())).clicked() {

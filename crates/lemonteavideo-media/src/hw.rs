@@ -334,7 +334,8 @@ pub fn probe(kind: HwKind, force: bool) -> std::result::Result<(), String> {
     let r = (|| {
         let mut d = crate::video::VideoDecoder::open_kinds(&clip, 320, 180, crate::video::OutFormat::Yuv420p, false, &[kind]).map_err(|e| e.to_string())?;
         if d.hw_kind() != Some(kind) {
-            return Err(tr!("装置を作れません").to_string());
+            let avoided = crashes(ffi::AVCodecID::AV_CODEC_ID_H264, kind, gpu_name(kind).as_deref());
+            return Err(if avoided { tr!("この GPU では、絵が壊れたり止まったりするので使いません") } else { tr!("装置を作れません") }.to_string());
         }
         let mut n = 0;
         while let Some(f) = d.next_frame().map_err(|e| e.to_string())? {

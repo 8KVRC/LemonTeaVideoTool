@@ -1610,6 +1610,17 @@ mod tests {
             s.cx.doc.undo(false).unwrap();
         }
         s.frame(vec![], NONE);
+        // 曲の頭の、いちばん短いコードも、もう一度伸ばせる
+        s.cx.view.snap = Snap::Len(TICKS);
+        s.cx.doc.apply(Op::SetChords { chords: vec![lemonteavideo_song::ChordAt { len: TICKS / 8, ..chord(0, "C") }], from: Some(0), to: Some(4 * TICKS) });
+        s.frame(vec![], NONE);
+        let (a2, b) = (at(&s, 0.125) - vec2(0.8, 0.0), at(&s, 3.0));
+        s.drag(a2, b, NONE, 1);
+        assert_eq!(list(&s)[0], ("C".to_string(), 0.0, 3.0));
+        while list(&s) != first {
+            s.cx.doc.undo(false).unwrap();
+        }
+        s.frame(vec![], NONE);
         // 「合わせる」のとおりに。Ctrl で、好きな所に
         s.cx.view.snap = Snap::Len(TICKS * 2);
         let b = at(&s, 8.3);
