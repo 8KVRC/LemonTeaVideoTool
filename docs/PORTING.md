@@ -96,7 +96,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | 今の日時 (現地の時刻)、世界標準時との差、音と MIDI の位置を突き合わせる時計 (`ticks`) | `lemonteavideo_media::clock` |
 | つながっている MIDI の機器と、その入力 | `lemonteavideo_media::midi` |
 | ffmpeg の実行ファイル (名前・探し方) | `lemonteavideo_media::ffmpeg_exe` |
-| 子のプロセスを、別のスレッドから止める・アプリと一緒に終わらせる | `lemonteavideo_media::child` |
+| 子のプロセスを、別のスレッドから止める・アプリと一緒に終わらせる・メモリと時間の上限を付けて試す (メモリの上限は Windows だけ) | `lemonteavideo_media::child` |
 | 書き出しの間、スリープを止める | `lemonteavideo_media::awake` |
 | ほかから開けないロックのファイル | `lemonteavideo_core::io::lock_file` |
 | ほかのプロセスが動いているか・いつ始まったか | `lemonteavideo_link::process` |

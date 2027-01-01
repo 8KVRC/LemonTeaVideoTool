@@ -1,4 +1,4 @@
-//! 作業用に起動した ffmpeg などを、このアプリと一緒に終わらせる（`tie`）・別のスレッドから止める（`Killer`）。
+//! 作業用に起動した ffmpeg などを、このアプリと一緒に終わらせる（`tie`）・別のスレッドから止める（`Killer`）・メモリと時間の上限を付けて試す（`succeeds_within`）。
 //!
 //! Windows では親が終わっても子のプロセスは残るので、作業中にアプリを閉じる・アプリが落ちると、見えない ffmpeg が GPU を使って動き続けた。
 //! 「親が終わったら中のプロセスも終わらせる」ジョブを 1 つ作り、起動した子を入れる。
@@ -64,6 +64,115 @@ pub fn end_all() {}
 pub fn end_all() {
     if let Ok(k) = KIDS.try_lock() {
         k.iter().for_each(Killer::kill);
+    }
+}
+
+/// `cmd` を動かして、成功して終わるかを見る。終わらなければ `limit` で止め、メモリは `memory` バイトより多く使わせない（それより多い分は確保できず、
+/// たいていは落ちる）。どちらも失敗で、`Err` はその理由と、標準エラーのはじめの行（記録用。画面には出さない）。`Ok` は、いちばん多く使った
+/// メモリの量（バイト。分からなければ 0）。
+///
+/// 使えるかどうかを試すだけのときに。GPU のドライバーの中で止まったり、メモリを使い切るまでふくらみ続けたりするものがある（`master::fit`）。
+/// メモリの上限は Windows だけ（コミットの量）。Linux・macOS では、時間だけを見る
+pub fn succeeds_within(cmd: &mut std::process::Command, memory: u64, limit: std::time::Duration) -> Result<u64, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("起動できない ({e})"))?;
+    #[cfg(windows)]
+    let fence = Fence::new(&child, memory);
+    #[cfg(not(windows))]
+    let fence: Option<()> = None;
+    if fence.is_none() {
+        tie(&child);
+    }
+    let (tell, said) = std::sync::mpsc::channel();
+    if let Some(mut e) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let (mut all, mut buf) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = e.read(&mut buf) {
+                // 残すのははじめだけでも、最後まで読む（読まないと、相手が書けずに止まる）
+                if all.len() < 16 << 10 {
+                    all.extend_from_slice(&buf[..n]);
+                }
+            }
+            let _ = tell.send(all);
+        });
+    }
+    let begin = Instant::now();
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if begin.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => break None,
+        }
+    };
+    #[cfg(windows)]
+    let used = fence.as_ref().map_or(0, Fence::peak);
+    #[cfg(not(windows))]
+    let used = 0;
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let spent = if used > 0 { format!("。メモリ {:.1} GB (上限 {:.1} GB)", gb(used), gb(memory)) } else { String::new() };
+    let words = || {
+        let all = said.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+        let all = String::from_utf8_lossy(&all);
+        all.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).map(|l| format!(" / {}", l.chars().take(200).collect::<String>())).collect::<String>()
+    };
+    let Some(status) = ended else {
+        let _ = child.kill();
+        // ドライバーの中で止まっていると、止めても終わらないことがあるので、いつまでも待たない
+        let asked = Instant::now();
+        while matches!(child.try_wait(), Ok(None)) && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        return Err(format!("{} 秒で終わらなかった{spent}{}", limit.as_secs(), words()));
+    };
+    // 上限に当たっても、足りないまま進んで「成功」で終わるものがありえる。本番には上限がないので、使えるとはみなさない
+    if status.success() && used < memory / 100 * 95 { Ok(used) } else { Err(format!("{status}{spent}{}", words())) }
+}
+
+/// 子のプロセスを 1 つだけ入れる、メモリの上限の付いたジョブ。上限を超える分は確保できずに失敗する（落ちても、エラーの窓は出さない）。
+/// 閉じると、中のプロセスも終わる
+#[cfg(windows)]
+struct Fence(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Fence {
+    fn new(child: &std::process::Child, memory: u64) -> Option<Fence> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: info は呼んでいる間生きていて、大きさも合っている。子のハンドルも生きている
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let job = Fence(job);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            info.ProcessMemoryLimit = memory as usize;
+            let set = SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32);
+            (set != 0 && AssignProcessToJobObject(job.0, child.as_raw_handle() as _) != 0).then_some(job)
+        }
+    }
+
+    /// 中のプロセスが、いちばん多く使った量（バイト）。終わったあとでも読める
+    fn peak(&self) -> u64 {
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: info は書き込めて、大きさも合っている。ジョブのハンドルは開いている
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let size = std::mem::size_of_val(&info) as u32;
+            let got = QueryInformationJobObject(self.0, JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut _, size, std::ptr::null_mut());
+            if got != 0 { info.PeakProcessMemoryUsed as u64 } else { 0 }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // SAFETY: `new` で作った、まだ閉じていないハンドル
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
 }
 
@@ -140,6 +249,46 @@ mod tests {
         }
         assert!(!c.wait().unwrap().success());
         k.kill();
+    }
+
+    /// 試すだけのものは、終わらなければ時間で、ふくらみ続ければメモリの上限で止まり、どちらも失敗になる。
+    /// この試験のプログラムをもう 1 つ動かして、試すものの代わりにする
+    #[test]
+    fn a_trial_is_fenced_in() {
+        const ROLE: &str = "LTV_TEST_TRIAL";
+        if let Ok(role) = std::env::var(ROLE) {
+            match role.as_str() {
+                "fine" => {}
+                "hangs" => std::thread::sleep(std::time::Duration::from_secs(60)),
+                "says" => {
+                    eprintln!("\n  だめな理由\n{}", "あ".repeat(100_000));
+                    std::process::exit(3);
+                }
+                // 32 MB ずつ、768 MB まで
+                _ => drop((0..24).map(|i| std::hint::black_box(vec![i as u8 + 1; 32 << 20])).collect::<Vec<_>>()),
+            }
+            return;
+        }
+        let run = |role: &str, memory: u64, secs: u64| {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "child::tests::a_trial_is_fenced_in", "--nocapture"]).env(ROLE, role);
+            succeeds_within(&mut c, memory, std::time::Duration::from_secs(secs))
+        };
+        let used = run("fine", 1 << 30, 30).unwrap();
+        assert!(used < 1 << 30 && (used > 0) == cfg!(windows), "{used}");
+        let began = std::time::Instant::now();
+        let why = run("hangs", 1 << 30, 1).unwrap_err();
+        assert!(why.starts_with("1 秒で終わらなかった") && began.elapsed().as_secs() < 20, "{why}");
+        let used = run("grows", 4 << 30, 60).expect("上限より少なければ、止めない");
+        assert!(used > 768 << 20 || !cfg!(windows), "{used}");
+        // たくさん書くものでも止まらず、はじめの行が残る
+        let why = run("says", 1 << 30, 30).unwrap_err();
+        assert!(why.contains(" / だめな理由 / ああ") && why.chars().count() < 400, "{why}");
+        if cfg!(windows) {
+            let why = run("grows", 384 << 20, 60).unwrap_err();
+            assert!(why.contains("(上限 0.4 GB)"), "{why}");
+        }
+        assert!(succeeds_within(&mut Command::new("ltv_no_such_program"), 1 << 30, std::time::Duration::from_secs(1)).is_err());
     }
 
     /// アプリが終わると、入れた子も終わる。この試験のプログラムをもう 1 つ動かして、アプリの代わりにする
