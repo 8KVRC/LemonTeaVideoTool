@@ -940,11 +940,13 @@ impl MediaUi {
                 if p.media.len() >= 2 {
                     sort_menu(ui, &mut self.sort[2], true);
                 }
-                // 選んでいる素材の数 (見出しの右端)
+                // 選んでいる素材の数 (見出しの右端。欄が狭くて、ボタンと重なるときは出さない)
                 if !p.media.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(tf!("{} 個の素材を選択中", sel_media.len())).small());
-                    });
+                    let text = egui::WidgetText::from(RichText::new(tf!("{} 個の素材を選択中", sel_media.len())).small());
+                    let text = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
+                    if text.size().x <= ui.available_width() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
+                    }
                 }
             });
             // 見出しへのドロップ: フォルダの外 (一番上) へ出す
@@ -1223,10 +1225,11 @@ impl MediaUi {
                     let many = self.selected.len() >= 2 && self.selected.contains(&m.id);
                     if many || is_video {
                         let label = if many { tf!("プロキシを作成 ({})", targets.len()) } else { tr!("プロキシを作成").to_string() };
+                        let codec = lemonteavideo_media::proxy::CODEC;
                         let hover = if many {
-                            tr!("選んでいる素材のうち、プロキシのない動画をまとめて作る (素材のフォルダの Proxies に H.265/HEVC で。解像度・音声は環境設定)")
+                            tf!("選んでいる素材のうち、プロキシのない動画をまとめて作る (素材のフォルダの Proxies に {codec} で。解像度・音声は環境設定)")
                         } else {
-                            tr!("素材のフォルダの Proxies に作る (H.265/HEVC。解像度・音声は環境設定)")
+                            tf!("素材のフォルダの Proxies に作る ({codec}。解像度・音声は環境設定)")
                         };
                         let b = ui.add_enabled(!targets.is_empty(), egui::Button::new(label)).on_hover_text(hover).on_disabled_hover_text(tr!("プロキシのない動画がありません"));
                         self.last_proxy_button = Some(b.rect);
