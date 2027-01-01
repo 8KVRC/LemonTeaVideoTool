@@ -230,11 +230,12 @@ fn name_lang() -> u16 {
         Lang::ZhHans => 0x0804,
         Lang::ZhHant => 0x0404,
         Lang::Ko => 0x0412,
+        Lang::Th => 0x041E,
     }
 }
 
-/// 新しく作る文字のクリップのフォントの指定。画面の言語が中国語・韓国語なら、その言語の字がある Windows のフォント
-/// （空 = 既定のフォントは日本語用で、簡体字・ハングルがない。Windows のほかでは、同梱のフォントの、その言語の書体）。
+/// 新しく作る文字のクリップのフォントの指定。画面の言語が中国語・韓国語・タイ語なら、その言語の字がある Windows のフォント
+/// （空 = 既定のフォントは日本語用で、簡体字・ハングル・タイ文字がない。Windows のほかでは、同梱のフォントの、その言語の書体）。
 /// ほかの言語とフォントがない PC では空。
 /// 指定としてプロジェクトに書くので、ほかの言語の画面で開いても同じに見える
 pub fn new_text_spec() -> String {
@@ -244,6 +245,11 @@ pub fn new_text_spec() -> String {
         Lang::ZhHans => if cfg!(windows) { "msyhbd.ttc" } else { "NotoSansCJK-Regular.ttc#2" },
         Lang::ZhHant => if cfg!(windows) { "msjhbd.ttc" } else { "NotoSansCJK-Regular.ttc#3" },
         Lang::Ko => if cfg!(windows) { "malgunbd.ttf" } else { "NotoSansCJK-Regular.ttc#1" },
+        // 同梱のフォントにはタイ文字がない。太字がなければ、画面に使うもの
+        Lang::Th => {
+            let bold = if cfg!(windows) { "LeelaUIb.ttf" } else { "NotoSansThai-Bold.ttf" };
+            return if locate(bold).is_some() { bold.into() } else { lemonteavideo_core::dirs::thai_font().map_or_else(String::new, |p| spec_of(&p, 0)) };
+        }
     };
     if locate(split_spec(name).0).is_some() { name.into() } else { String::new() }
 }

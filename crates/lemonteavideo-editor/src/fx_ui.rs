@@ -429,7 +429,8 @@ pub fn matches(fx: Fx, query: &str) -> bool {
         _ => "",
     };
     // やさしい日本語の画面では、ふつうの名前でも探せる
-    let hay = format!("{} {} {} {common}", fx.label(), lemonteavideo_i18n::original(fx.label()), fx.words()).to_lowercase();
+    let hay = format!("{} {} {} {common}", fx.label(), lemonteavideo_i18n::original(fx.label()), fx.words());
+    let hay = lemonteavideo_i18n::flat(&hay).to_lowercase();
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }
 

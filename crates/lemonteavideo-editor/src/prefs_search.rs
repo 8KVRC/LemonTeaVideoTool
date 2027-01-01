@@ -4,7 +4,7 @@
 
 /// (ページの番号, 項目の名前, 説明・関連する言葉)
 pub const INDEX: &[(usize, &str, &str)] = &[
-    (0, nt!("言語"), nt!("言語 日本語 英語 中国語 韓国語 Language English 中文 한국어 表示")),
+    (0, nt!("言語"), nt!("言語 日本語 英語 中国語 韓国語 タイ語 Language English 中文 한국어 ไทย 表示")),
     (0, nt!("テーマ"), nt!("ライト ダーク 配色 明るい 暗い 色")),
     (0, nt!("プレビューと書き出しを GPU で合成する"), nt!("GPU CPU 合成 重ね合わせ 色の変換 速さ グラフィック")),
     (0, nt!("プレビューの背景"), nt!("市松模様 黒 透明 背景 プレビュー タイムライン グループ マルチカメラ")),
@@ -72,7 +72,8 @@ pub fn search(query: &str, pages: &[&str]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, (page, name, desc))| {
-            let hay = norm(&format!("{} {} {} {name} {desc}", lemonteavideo_i18n::tr(pages.get(*page).copied().unwrap_or("")), lemonteavideo_i18n::tr(name), lemonteavideo_i18n::tr(desc)));
+            let hay = format!("{} {} {} {name} {desc}", lemonteavideo_i18n::tr(pages.get(*page).copied().unwrap_or("")), lemonteavideo_i18n::tr(name), lemonteavideo_i18n::tr(desc));
+            let hay = norm(&lemonteavideo_i18n::flat(&hay));
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .map(|(i, _)| i)

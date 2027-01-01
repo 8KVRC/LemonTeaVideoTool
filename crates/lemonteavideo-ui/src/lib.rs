@@ -34,6 +34,7 @@ pub mod plugin_trust;
 pub mod plugins;
 pub mod range_bar;
 pub mod scroll;
+mod thai;
 pub mod theme;
 pub mod vr;
 pub mod wave;
@@ -247,11 +248,11 @@ use std::sync::Arc;
 pub const UI_FONT_FILE: &str = lemonteavideo_core::dirs::BUNDLED_FONT;
 
 /// Noto Sans CJK の OTC の中の書体の番号（0 JP・1 KR・2 SC・3 TC・4 HK）。漢字の字形が言語ごとに違うので、画面の言語に合わせる
-/// （英語は日本語と同じ。素材・クリップの名前の漢字が日本の字形で出る）
-fn ui_font_face() -> u32 {
+/// （英語・タイ語は日本語と同じ。素材・クリップの名前の漢字が日本の字形で出る）
+fn ui_font_face(lang: lemonteavideo_i18n::Lang) -> u32 {
     use lemonteavideo_i18n::Lang;
-    match lemonteavideo_i18n::lang() {
-        Lang::Ja | Lang::JaEasy | Lang::En => 0,
+    match lang {
+        Lang::Ja | Lang::JaEasy | Lang::En | Lang::Th => 0,
         Lang::Ko => 1,
         Lang::ZhHans => 2,
         Lang::ZhHant => 3,
@@ -263,19 +264,31 @@ pub fn ui_font_path() -> Option<std::path::PathBuf> {
     lemonteavideo_core::dirs::bundled_fonts().map(|d| d.join(UI_FONT_FILE))
 }
 
-/// GUI のフォントを読み込む。同梱の Noto Sans CJK（Windows・Mac・Linux で同じ見た目。英数字もこれ）。
+/// GUI のフォントを読み込む。同梱の Noto Sans CJK（Windows・Mac・Linux で同じ見た目。英数字もこれ）と、タイ文字のフォント。
 /// 見つからなければ Windows の日本語フォント（游ゴシック → メイリオ → MS ゴシック）を英数字の後ろに足す（今までの動き）
 pub fn install_ui_font(ctx: &egui::Context) {
+    ctx.add_plugin(lang::Flatten);
+    let lang = lemonteavideo_i18n::lang();
+    if let Some(f) = ui_fonts(lang) {
+        if let Some(r) = thai::sara_am(&f) {
+            ctx.add_glyph_rasterizer(r);
+        }
+        ctx.set_fonts(f);
+    }
+}
+
+/// `lang` の画面のフォントの並び（使えるフォントがなければ None）
+fn ui_fonts(lang: lemonteavideo_i18n::Lang) -> Option<egui::FontDefinitions> {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = ui_font_path().and_then(|p| std::fs::read(p).ok()) {
         let mut data = egui::FontData::from_owned(bytes);
-        data.index = ui_font_face();
+        data.index = ui_font_face(lang);
         fonts.font_data.insert("ui".into(), Arc::new(data));
         // 文章は Noto Sans CJK を先頭に (英数字も同じ書体)。等幅は英数字を egui の等幅のまま、かなと漢字を Noto Sans CJK で
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().push("ui".into());
-        ctx.set_fonts(fonts);
-        return;
+        thai::add_font(&mut fonts, lang);
+        return Some(fonts);
     }
     for c in ["C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"] {
         if let Ok(bytes) = std::fs::read(c) {
@@ -283,10 +296,11 @@ pub fn install_ui_font(ctx: &egui::Context) {
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts.families.entry(fam).or_default().push("jp".into());
             }
-            ctx.set_fonts(fonts);
-            return;
+            thai::add_font(&mut fonts, lang);
+            return Some(fonts);
         }
     }
+    None
 }
 
 /// コマンドプロンプトなどから起動されたとき、その画面に標準出力・標準エラーを出す（コンソールの窓を出さない

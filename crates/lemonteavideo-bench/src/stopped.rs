@@ -104,7 +104,7 @@ pub fn finish(report: Option<PathBuf>) -> ! {
         let text = message(gpu, now, report.as_deref());
         eprintln!("{text}");
         if dialog {
-            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(lemonteavideo_ui::APP_TITLE).set_description(text).show();
+            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(lemonteavideo_ui::APP_TITLE).set_description(lemonteavideo_i18n::flat(&text)).show();
         }
         clean(&work);
     }

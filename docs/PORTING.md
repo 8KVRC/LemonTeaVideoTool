@@ -92,6 +92,7 @@ OS ごとの違いは、次の部品の中に入れてあります。同じこ�
 | したいこと | 部品 |
 |---|---|
 | 設定・作業用のデータの場所、同梱のフォントの場所 | `lemonteavideo_core::dirs` |
+| 画面と楽譜のタイ文字のフォント (同梱のフォントにないので、OS のもの) | `lemonteavideo_core::dirs::thai_font` |
 | ビデオ・ミュージック・ドキュメントの場所、ドライブの空き | `lemonteavideo_media::folders` |
 | 今の日時 (現地の時刻)、世界標準時との差、音と MIDI の位置を突き合わせる時計 (`ticks`) | `lemonteavideo_media::clock` |
 | つながっている MIDI の機器と、その入力 | `lemonteavideo_media::midi` |

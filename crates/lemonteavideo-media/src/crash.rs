@@ -165,7 +165,7 @@ fn write_now(kind: &str, body: &str) -> Option<PathBuf> {
     let path = (1..10).map(|k| dir.join(format!("crash-{stamp}-{exe_name}-{pid}{}.txt", if k == 1 { String::new() } else { format!("-{k}") }))).find(|p| !p.exists())?;
     let mut t = String::new();
     let _ = writeln!(t, "LemonTea Video Tool クラッシュレポート");
-    let _ = writeln!(t, "{}", tr!("バグを報告するときは、このファイルを添えてください (プロジェクトや素材のパスが入っていることがあるので、渡す前に中を見てください)"));
+    let _ = writeln!(t, "{}", lemonteavideo_i18n::flat(tr!("バグを報告するときは、このファイルを添えてください (プロジェクトや素材のパスが入っていることがあるので、渡す前に中を見てください)")));
     let _ = writeln!(t, "報告先: {}", lemonteavideo_core::ISSUES_URL);
     let _ = writeln!(t);
     let _ = writeln!(t, "種類: {kind}");

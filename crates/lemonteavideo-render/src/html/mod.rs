@@ -683,7 +683,7 @@ fn write_all(p: &Project, spec: &HtmlSpec, tmp: &Path, old: &[String], progress:
                 d["loop"] = true.into();
             }
             if films {
-                d["failed"] = tr!("このブラウザーでは、動画を表示できません").into();
+                d["failed"] = lemonteavideo_i18n::flat(tr!("このブラウザーでは、動画を表示できません")).into();
             }
             (d, s.name.clone())
         }

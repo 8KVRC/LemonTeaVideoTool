@@ -40,7 +40,7 @@ unsafe extern "C" fn host_language(_h: *const ltv_host) -> *const c_char {
 }
 
 /// 言語の名前（並びは `lemonteavideo_i18n::Lang`。やさしい日本語は、プラグインには日本語と伝える）
-const LANGUAGES: [&std::ffi::CStr; 5] = [c"ja", c"en", c"zh-Hans", c"zh-Hant", c"ko"];
+const LANGUAGES: [&std::ffi::CStr; 6] = [c"ja", c"en", c"zh-Hans", c"zh-Hant", c"ko", c"th"];
 
 struct HostBox(ltv_host);
 unsafe impl Sync for HostBox {}

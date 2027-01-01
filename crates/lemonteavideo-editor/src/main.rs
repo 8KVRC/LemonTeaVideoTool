@@ -2760,7 +2760,7 @@ impl App {
                         }
                     }
                     media_ui::MediaAction::ImportAnimation => {
-                        let d = rfd::FileDialog::new().set_title(tr!("アニメーションに取り込むファイル"));
+                        let d = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("アニメーションに取り込むファイル")));
                         if let Some(files) = d.add_filter(tr!("SVG・アニメーション・トランジション"), &animation_ui::FILES).pick_files() {
                             *msg = Some(match animation_ui::import(&files, doc.fps(), &doc.seq_id).and_then(|(c, say)| doc.apply_batch(c).map(|_| say)) {
                                 Ok(say) | Err(say) => say,
@@ -11352,7 +11352,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                                 ui.add(egui::Label::new(RichText::new(&name).monospace().small()).truncate()).on_hover_text(&name);
                                 ui.horizontal(|ui| {
                                     if ui.button(tr!("フォルダを選ぶ...")).clicked() {
-                                        let mut dlg = rfd::FileDialog::new().set_title(tr!("プロキシを作るフォルダ"));
+                                        let mut dlg = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("プロキシを作るフォルダ")));
                                         if dir.is_dir() {
                                             dlg = dlg.set_directory(&dir);
                                         }

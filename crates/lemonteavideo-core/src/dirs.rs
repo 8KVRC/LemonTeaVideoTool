@@ -52,6 +52,27 @@ pub fn bundled_fonts() -> Option<PathBuf> {
     exe.into_iter().chain([repo]).find(|d| d.join(BUNDLED_FONT).is_file())
 }
 
+/// タイ文字のあるフォント（画面と楽譜）。同梱のフォントにはタイ文字がないので、OS のものを使う。
+/// Windows 10 / 11 には、どの言語の版にも、画面用の Leelawadee UI が入っている（なければ Tahoma）。ほかの OS では、よく入っているもの
+pub fn thai_font() -> Option<PathBuf> {
+    let list: Vec<PathBuf> = match OS {
+        Os::Windows => {
+            let dir = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), PathBuf::from).join("Fonts");
+            ["LeelawUI.ttf", "tahoma.ttf"].map(|f| dir.join(f)).into()
+        }
+        Os::Mac => ["/System/Library/Fonts/ThonburiUI.ttc", "/System/Library/Fonts/Thonburi.ttc", "/System/Library/Fonts/Supplemental/Thonburi.ttc"].map(Into::into).into(),
+        Os::Other => [
+            "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/opentype/tlwg/Loma.otf",
+            "/usr/share/fonts/truetype/tlwg/Loma.ttf",
+        ]
+        .map(Into::into)
+        .into(),
+    };
+    list.into_iter().find(|p| p.is_file())
+}
+
 /// 設定の置き場所。分からなければ None (設定を保存しない)
 pub fn config() -> Option<PathBuf> {
     base(OS, "APPDATA", "XDG_CONFIG_HOME", ".config", |k| std::env::var_os(k))

@@ -3435,7 +3435,7 @@
   "解除・比率の設定をせずに使います。素材の右クリックの「映像の設定」からいつでも変えられます": "Uses it without deinterlacing or setting the aspect ratio. You can change it at any time with \"Video settings\" in the right-click menu of the media",
   "解除・比率・クロップをしない": "Does not deinterlace, change the aspect ratio or crop",
   "言語": "Language",
-  "言語 日本語 英語 中国語 韓国語 Language English 中文 한국어 表示": "language Language Japanese English Chinese Korean 日本語 中文 한국어 display interface",
+  "言語 日本語 英語 中国語 韓国語 タイ語 Language English 中文 한국어 ไทย 表示": "language Language Japanese English Chinese Korean 日本語 中文 한국어 ไทย Thai display interface",
   "言語: {}": "Language: {}",
   "設定だけ合わせる (配置はそのまま)": "Match settings only (keep placement)",
   "設定を検索": "Search settings",

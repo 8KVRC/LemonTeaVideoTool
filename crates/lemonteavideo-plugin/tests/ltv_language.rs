@@ -89,7 +89,7 @@ fn texts_follow_the_ui_language() {
     let ko = ["이름", "Description", "Value", "Choice 1", "s"];
     // 元の言語が分からなければ、英語は代わりに使わない
     let ko_only = ["이름", "説明", "値", "選択 1", "秒"];
-    for (lang, new, unknown) in [(Lang::Ja, ja, ja), (Lang::En, en, en), (Lang::Ko, ko, ko_only), (Lang::ZhHant, en, ja)] {
+    for (lang, new, unknown) in [(Lang::Ja, ja, ja), (Lang::En, en, en), (Lang::Ko, ko, ko_only), (Lang::ZhHant, en, ja), (Lang::Th, en, ja)] {
         lemonteavideo_i18n::set(lang);
         assert_eq!(shown("ltv:t.new"), new, "{lang:?}");
         assert_eq!(shown("ltv:t.unknown"), unknown, "{lang:?}");

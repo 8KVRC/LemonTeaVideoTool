@@ -307,7 +307,7 @@ impl RecApp {
             ui.label(tr!("保存先"));
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr!("変更...")).clicked()
-                    && let Some(d) = rfd::FileDialog::new().set_title(tr!("保存先のフォルダを選ぶ")).set_directory(first_existing(&set.dir)).pick_folder()
+                    && let Some(d) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("保存先のフォルダを選ぶ"))).set_directory(first_existing(&set.dir)).pick_folder()
                 {
                     set.dir = d;
                     self.room = None;
@@ -596,7 +596,7 @@ impl RecApp {
             .collect();
         let name = tf!("{} の録音", b.path.file_stem().unwrap_or_default().to_string_lossy());
         let ext = lemonteavideo_song::io::EXT;
-        let Some(to) = rfd::FileDialog::new().set_title(tr!("作曲プロジェクトとして保存")).add_filter(tr!("作曲プロジェクト"), &[ext]).set_directory(first_existing(&self.gear.set.dir)).set_file_name(format!("{name}.{ext}")).save_file() else { return };
+        let Some(to) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(tr!("作曲プロジェクトとして保存"))).add_filter(tr!("作曲プロジェクト"), &[ext]).set_directory(first_existing(&self.gear.set.dir)).set_file_name(format!("{name}.{ext}")).save_file() else { return };
         self.message = takes::song(&name, &b.path, &takes).and_then(|s| lemonteavideo_song::io::save(&s, &to)).err().map(|e| tf!("保存できません: {e}"));
         if self.message.is_none() {
             lemonteavideo_ui::os_shell::show_file(&to);

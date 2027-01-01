@@ -3,6 +3,10 @@
 //! `tf!("{n} 個のクリップ", 値…)` を、今の言語に合わせた `format!` に置き換える。訳は `lemonteavideo-i18n/lang/*.json`
 //! （日本語の原文 → 訳）からコンパイル時に引くので、差し込みの名前や書式の間違いはコンパイルエラーになる。
 //! 訳がなければ英語、英語もなければ日本語のまま。やさしい日本語は、言い換えがなければ日本語のまま。
+//! タイ語の長い文には、折り返すための幅のない空白を入れる（`lemonteavideo-i18n/src/thai.rs`）。
+
+#[path = "../../lemonteavideo-i18n/src/thai.rs"]
+mod thai;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream as Ts, TokenTree as Tt};
@@ -10,18 +14,20 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// 言語ごとの表（`lemonteavideo_i18n::Lang` の並びから日本語を除いたもの）
-const FILES: [&str; 5] = [
+const FILES: [&str; 6] = [
     include_str!("../../lemonteavideo-i18n/lang/en.json"),
     include_str!("../../lemonteavideo-i18n/lang/zh-Hans.json"),
     include_str!("../../lemonteavideo-i18n/lang/zh-Hant.json"),
     include_str!("../../lemonteavideo-i18n/lang/ko.json"),
+    include_str!("../../lemonteavideo-i18n/lang/th.json"),
     include_str!("../../lemonteavideo-i18n/lang/ja-easy.json"),
 ];
-/// `FILES` の、やさしい日本語の番号
-const EASY: usize = 4;
+/// `FILES` の、タイ語とやさしい日本語の番号
+const TH: usize = 4;
+const EASY: usize = 5;
 
-fn tables() -> &'static [HashMap<String, String>; 5] {
-    static T: OnceLock<[HashMap<String, String>; 5]> = OnceLock::new();
+fn tables() -> &'static [HashMap<String, String>; 6] {
+    static T: OnceLock<[HashMap<String, String>; 6]> = OnceLock::new();
     T.get_or_init(|| FILES.map(|f| serde_json::from_str(f).expect("lang/*.json を読めません")))
 }
 
@@ -75,7 +81,8 @@ pub fn tf(input: TokenStream) -> TokenStream {
     let mut arms: Vec<Tt> = Vec::new();
     for (i, table) in t.iter().enumerate() {
         if let Some(s) = table.get(&ja).or_else(|| t[0].get(&ja).filter(|_| i != EASY)) {
-            arms.extend(arm(Tt::Literal(Literal::usize_unsuffixed(i + 1)), format(s)));
+            let s = if i == TH { thai::with_breaks(s) } else { s.clone() };
+            arms.extend(arm(Tt::Literal(Literal::usize_unsuffixed(i + 1)), format(&s)));
         }
     }
     arms.extend(arm(Tt::Ident(Ident::new("_", Span::call_site())), format(&ja)));
