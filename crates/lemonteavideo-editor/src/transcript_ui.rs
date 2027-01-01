@@ -15,6 +15,7 @@ use eframe::egui::{self, RichText};
 use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_core::command::Command;
 use lemonteavideo_core::lyrics::{self, LyricLine};
+use lemonteavideo_core::script::{is_han, is_hangul, is_kana};
 use lemonteavideo_core::transcript::{self, Filter, PlacedSegment};
 use lemonteavideo_core::{ClipSource, Rational, TextStyle, TrackKind, TranscriptSegment};
 use lemonteavideo_render::text::TextRenderer;
@@ -924,9 +925,9 @@ fn place_text_clips(doc: &mut Doc, rows: Vec<TextRow>, name: &str) -> Result<usi
 /// 1 行では画面からはみ出す）。折り返しても、いちばん下の行の高さは変えない。日本語の文は今までどおり 1 行のまま
 fn fit_text(r: &mut TextRenderer, style: &TextStyle, text: String, language: &str, max: f64) -> (String, TextStyle) {
     let mut style = style.clone();
-    style.font = r.covering(&text, &lemonteavideo_render::fonts::specs_for_speech(language));
-    // 自動で見分けた文字起こしでは、日本語の中に英語の行があることもあるので、かな・漢字のない行は折り返す
-    if matches!(language, "" | "ja") && text.chars().any(|c| matches!(c, '\u{3005}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')) {
+    style.font = r.covering(&text, &lemonteavideo_render::fonts::specs_for_line(&text, language));
+    // 自動で見分けた文字起こしには、ほかの言葉の行も混ざるので、日本語かは、行にかながあるかで決める
+    if text.chars().any(is_kana) {
         return (text, style);
     }
     let mut width = |t: &str| r.measure(t, &style).map_or(0.0, |m| m.0 as f64);
@@ -936,7 +937,7 @@ fn fit_text(r: &mut TextRenderer, style: &TextStyle, text: String, language: &st
     // 折り返せる所のいちばん粗い分け方で。1 つでも収まらない部分があれば、細かい方で
     let edge = width(""); // 縁取りの分
     let mut parts = Vec::new();
-    for p in breaks(&text, language) {
+    for p in breaks(&text) {
         parts = p.into_iter().map(|t| (t, width(t) - edge)).collect();
         if parts.iter().all(|p| p.1 + edge <= max) {
             break;
@@ -979,8 +980,9 @@ fn wrap(parts: &[(&str, f64)], max: f64) -> String {
     rows.collect::<Vec<_>>().join("\n")
 }
 
-/// 文を、折り返してよい所で分けたもの（空白は前に付ける）。先のものから試す: 中国語は句読点のあと → 字の間、ほかは語の間の空白
-fn breaks<'a>(text: &'a str, language: &str) -> Vec<Vec<&'a str>> {
+/// 文を、折り返してよい所で分けたもの（空白は前に付ける）。先のものから試す: 中国語（漢字があって、ハングルのない行）は
+/// 句読点のあと → 字の間、ほかは語の間の空白
+fn breaks(text: &str) -> Vec<Vec<&str>> {
     let cut = |ok: &dyn Fn(char, char) -> bool| {
         let mut v = Vec::new();
         let mut from = 0;
@@ -993,7 +995,7 @@ fn breaks<'a>(text: &'a str, language: &str) -> Vec<Vec<&'a str>> {
         v.push(&text[from..]);
         v
     };
-    if !matches!(language, "zh" | "yue") {
+    if !text.chars().any(is_han) || text.chars().any(is_hangul) {
         return vec![cut(&|p, c| p.is_whitespace() && !c.is_whitespace())];
     }
     // 句読点と閉じる括弧は行の頭に、開く括弧は行の終わりに置かない。英数字の途中（3.5・Beyoncé・It’s なども）では分けない
@@ -1012,24 +1014,30 @@ impl TranscriptUi {
     /// 話している言葉を選ぶ行
     fn language_row(&mut self, ui: &mut egui::Ui) {
         let now = self.spoken().to_string();
-        let mut pick = now.clone();
+        // 表示中と同じものを選んでも、選んだことにする（画面の言語を変えても替わらないように）
+        let mut pick = None;
         ui.horizontal(|ui| {
             ui.label(tr!("話している言葉"));
             let font = egui::TextStyle::Button.resolve(ui.style());
             let r = egui::ComboBox::from_id_salt("tr-lang").selected_text(language_label(&now)).height(400.0).show_ui(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0; // 開いた窓の高さは 400 までなので、詰めて全部を見せる
-                ui.selectable_value(&mut pick, AUTO.into(), language_label(AUTO));
+                let mut item = |ui: &mut egui::Ui, code: &'static str| {
+                    if ui.selectable_label(now == code, language_label(code)).clicked() {
+                        pick = Some(code);
+                    }
+                };
+                item(ui, AUTO);
                 for (code, name) in LANGUAGES {
                     // 画面のフォントに字がない言葉は、文字にしても読めないので出さない
                     if ui.fonts_mut(|f| f.has_glyphs(&font, name)) {
-                        ui.selectable_value(&mut pick, code.into(), name);
+                        item(ui, code);
                     }
                 }
             });
             r.response.on_hover_text(tr!("声を、選んだ言葉の文字にします (翻訳はしません)。違う言葉を選ぶと、でたらめな文になります。\n「自動で見分ける」は、約 5 分ごとに、そこで話している言葉を調べます。音楽や短い声だけの所では間違えることがあるので、分かっているときは選んでください"));
         });
-        if pick != now {
-            self.language = pick;
+        if let Some(p) = pick {
+            self.language = p.into();
         }
     }
 
@@ -1345,6 +1353,46 @@ mod tests {
         assert_eq!([AUTO, "ko", "sv"].map(language_label), ["自動で見分ける", "한국어", "Swedish"]);
     }
 
+    /// 表示中と同じ言葉を選び直しても、選んだことになる（選ばずに閉じただけなら、まだ選んでいない）
+    #[test]
+    fn picking_the_shown_language_is_remembered() {
+        /// 描かれた文字と、その真ん中
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().into(), t.visual_bounding_rect().center())),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        lemonteavideo_ui::install_ui_font(&ctx);
+        let mut st = TranscriptUi::default();
+        let mut now = 0.0;
+        // 何枚か描いて、最後に描いた「日本語」の場所を返す
+        let mut frames = |st: &mut TranscriptUi, click: Option<egui::Pos2>| {
+            let mut found = Vec::new();
+            for step in 0..4 {
+                let events = match click {
+                    Some(pos) if step < 2 => vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: step == 0, modifiers: Default::default() }],
+                    _ => Vec::new(),
+                };
+                now += 0.1;
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 800.0))), time: Some(now), events, focused: true, ..Default::default() };
+                let out = ctx.run_ui(input, |ui| st.language_row(ui));
+                found.clear();
+                out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+                out.drop_without_applying_deltas();
+            }
+            found.into_iter().filter(|t| t.0 == "日本語").map(|t| t.1).collect::<Vec<_>>()
+        };
+        let closed = frames(&mut st, None);
+        assert_eq!(closed.len(), 1);
+        let open = frames(&mut st, Some(closed[0]));
+        assert_eq!((open.len(), st.language.as_str()), (2, ""), "開いただけ");
+        assert_eq!(frames(&mut st, Some(open[1])).len(), 1);
+        assert_eq!(st.language, "ja");
+    }
+
     /// 覚えてある言葉は、パネルを描く前に始めた文字起こしにも届く
     #[test]
     fn remembered_language_is_used() {
@@ -1431,9 +1479,16 @@ mod tests {
         assert!(st.y < base.y);
         let t = fit(&"今天晚上的月亮很圆".repeat(5), "zh").0;
         assert!(t.lines().count() == 2 && t.lines().all(|l| l.chars().count() <= 24), "{t}");
-        // 日本語の文字起こしの中の、英語だけの行
+        // 自動で見分けた文字起こしの中の、ほかの言葉の行: 折り返しもフォントも、行の文字で決める
         let (t, st) = fit(long, "ja");
         assert_eq!((t.lines().count(), st.font.as_str()), (2, ""), "{t}");
+        let (t, st) = fit(zh, "ja");
+        assert_eq!((t.lines().count(), &st.font), (2, &fit(zh, "zh").1.font), "{t}");
+        let (t, st) = fit(ja, "zh");
+        assert_eq!((t.as_str(), st.font.as_str()), (ja, ""));
+        let ko = "오늘 와주셔서 정말 감사합니다 여러분을 만나서 너무 기뻐요 다음 곡 전에 밴드 멤버를 소개하고 싶습니다 大韓民國";
+        let t = fit(ko, "en").0;
+        assert_eq!((t.replace('\n', " ").as_str(), t.lines().count()), (ko, 2), "{t}");
         // 1 語で収まらないもの（URL など）があっても、ほかの語は折り返しすぎない
         let t = fit(&format!("Please visit {} for more about the show", "https://example.invalid/".repeat(5)), "en").0;
         assert_eq!(t.lines().count(), 3, "{t}");
@@ -1447,7 +1502,7 @@ mod tests {
     #[test]
     fn lines_are_balanced() {
         // 1 字の幅が 1 のフォントで
-        let w = |t: &str, max: f64| wrap(&breaks(t, "en")[0].iter().map(|p| (*p, p.chars().count() as f64)).collect::<Vec<_>>(), max);
+        let w = |t: &str, max: f64| wrap(&breaks(t)[0].iter().map(|p| (*p, p.chars().count() as f64)).collect::<Vec<_>>(), max);
         assert_eq!(w("one two three four five six", 20.0), "one two three\nfour five six");
         assert_eq!(w("one two three four five six", 12.0), "one two\nthree four\nfive six");
         // 1 つで収まらない語は、それだけの行。ほかの語は、その分だけ折り返す
@@ -1459,7 +1514,7 @@ mod tests {
     /// 中国語は、まず句読点で、収まらなければ字の間で折り返す
     #[test]
     fn chinese_breaks() {
-        let zh = |t| breaks(t, "zh");
+        let zh = breaks;
         assert_eq!(zh("今天晚上，我们一起看月亮。")[0], ["今天晚上，", "我们一起看月亮。"]);
         assert_eq!(zh("他说：“你好！”然后走了")[0], ["他说：", "“你好！”", "然后走了"]);
         assert_eq!(zh("用iPhone 17拍的（真的）3.5倍")[1], ["用", "iPhone ", "17", "拍", "的", "（真", "的）", "3.5", "倍"]);

@@ -417,7 +417,9 @@ impl Transcriber {
                 r.map_err(|e| TranscribeError::Whisper(e.to_string()))?;
                 let n = state.full_n_segments();
                 let first_new = segments.len();
-                // 日本語のほかで、声の所だけを渡していないとき: 無音や音楽の所の決まり文句らしい行は、そこに声が入っているかも見て決める
+                // 無音や音楽の所の決まり文句らしい行の除き方は、日本語のほかでは、そこに声が入っているかで決める: 声の所だけを渡していれば、
+                // 短いだけの行は疑わない（「谢谢大家」「Yes.」など）。渡していなければ、声を調べる
+                let voiced = only_voice && vad.is_some() && lang != "ja";
                 let mut by_voice = vad.as_mut().filter(|_| !only_voice && lang != "ja");
                 for i in 0..n {
                     let Some(seg) = state.get_segment(i) else { continue };
@@ -452,17 +454,18 @@ impl Transcriber {
                     }
                     let mean = |p: &[f32]| if p.is_empty() { 0.0 } else { p.iter().sum::<f32>() / p.len() as f32 };
                     let whole = || vec![Part { t0, t1, text: text.clone(), p: mean(&tokens.iter().map(|t| t.p).collect::<Vec<_>>()) }];
-                    let parts = split_at_gaps(&tokens, &map, t0, t1, language::spaces_words(lang)).unwrap_or_else(whole);
+                    let parts = split_at_gaps(&tokens, &map, t0, t1, lang).unwrap_or_else(whole);
                     let piece_end = pending_start + piece.len() as f64 / rate;
                     for q in parts {
                         // タイムスタンプは 10ms 単位（つなげた音声上の位置 → 元の位置へ戻す）
                         let to_orig = |cs: i64, end: bool| pending_start + map_back(&map, cs.max(0) as usize * CS, end) as f64 / rate;
                         let (s, e) = (to_orig(q.t0, false), to_orig(q.t1, true));
                         let (s, e) = (s.min(piece_end), e.clamp(s.min(piece_end), piece_end));
+                        let (s, e) = if lang == "ja" { (s, e) } else { at_least(s, e, piece_end) };
                         if debug {
                             eprintln!("    dbg {s:.2}-{e:.2} ns={no_speech:.2} conf={:.2} {}", q.p, q.text);
                         }
-                        doubtful.push(if by_voice.is_some() { alone } else { is_short(&q.text) });
+                        doubtful.push(if by_voice.is_some() { alone } else { !voiced && is_short(&q.text) });
                         segments.push(Segment { start: s, end: e, text: q.text, no_speech, confidence: q.p });
                     }
                 }
@@ -548,11 +551,8 @@ fn has_voice(v: &mut whisper_rs::WhisperVadContext, x: &[f32]) -> bool {
 ///
 /// 字の数は日本語の長さに直して数える（アルファベットなどは 3 字で 1 字ぶん。ハングルは、「감사합니다」の 5 字までを短い一言とみる）
 fn stock_phrase(text: &str, dur: f64, voice: impl FnOnce() -> bool) -> (bool, bool) {
-    let weight = |c: char| match c {
-        '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' => 1.0,
-        '\u{ac00}'..='\u{d7af}' => 0.8,
-        _ => 1.0 / 3.0,
-    };
+    use lemonteavideo_core::script::{is_han, is_hangul, is_kana};
+    let weight = |c: char| if is_kana(c) || is_han(c) { 1.0 } else if is_hangul(c) { 0.8 } else { 1.0 / 3.0 };
     let len: f64 = text.chars().filter(|c| c.is_alphanumeric()).map(weight).sum();
     let fills = is_sparse_hallucination(text, dur) || dur >= 25.0 && len / dur < 0.8;
     let unvoiced = (fills || len < 4.5) && !voice();
@@ -652,38 +652,76 @@ struct Part {
     p: f32,
 }
 
+/// 短い行の下限（秒）
+const SHORTEST: f64 = 0.1;
+
+/// 行の時刻（秒）を、`end` を越えずに、`SHORTEST` 以上にする（長さのない行は、字幕に出ない。時刻が、挟んだ無音の中に落ちたときなど）
+fn at_least(s: f64, e: f64, end: f64) -> (f64, f64) {
+    if e - s >= SHORTEST {
+        return (s, e);
+    }
+    let e = (s + SHORTEST).min(end);
+    (s.min(e - SHORTEST).max(0.0), e)
+}
+
 /// 詰めた長い無音をまたぐ行を、語の時刻でその無音の所で分ける。またいでいない・分けられないときは None（1 行のまま）。
-/// `spaced` = 語の間に空白を書く言葉（1 つの語が、空白で始まるトークンと、その続きに分かれていることがある）
-fn split_at_gaps(tokens: &[Token], map: &[MapPiece], t0: i64, t1: i64, spaced: bool) -> Option<Vec<Part>> {
-    // 長い無音のすぐ後の区間の始まり（つなげた音声の上）
-    let cuts: Vec<usize> = map.windows(2).filter(|w| w[1].orig.saturating_sub(w[0].orig + w[0].len) > SPLIT_GAP).map(|w| w[1].cat).collect();
+/// 日本語のほかでは（日本語の結果は、前から変えない）:
+/// - 語の間に空白を書く言葉は、1 つの語が、空白で始まるトークンと、その続き・句読点に分かれているので、語ごとにまとめてから分ける
+/// - 行の始まりと終わりを、その行の語のある区間の中に収める。語の時刻は大まかで、無音の向こう側にはみ出すことがあり、そのまま元の時刻に
+///   戻すと、字幕が無音の間ずっと出たままになる
+fn split_at_gaps(tokens: &[Token], map: &[MapPiece], t0: i64, t1: i64, lang: &str) -> Option<Vec<Part>> {
+    // 長い無音の、前の区間の終わりと、後の区間の始まり（つなげた音声の上）
+    let gaps: Vec<(usize, usize)> = map.windows(2).filter(|w| w[1].orig.saturating_sub(w[0].orig + w[0].len) > SPLIT_GAP).map(|w| (w[0].cat + w[0].len, w[1].cat)).collect();
     let (a, b) = (t0.max(0) as usize * CS, t1.max(0) as usize * CS);
-    if !cuts.iter().any(|c| a + GAP < *c && *c + CS < b) {
+    if !gaps.iter().any(|(_, c)| a + GAP < *c && *c + CS < b) {
         return None;
     }
-    // 語の真ん中の時刻が、いくつ目の区間か（挟んだ無音は半分で分ける）
-    let group = |t: &Token| cuts.iter().filter(|c| (t.t0 + t.t1).max(0) as usize * CS / 2 + GAP / 2 >= **c).count();
-    let mut out: Vec<(usize, Vec<u8>, i64, i64, Vec<f32>)> = Vec::new();
+    let spaced = language::spaces_words(lang);
+    let mut words: Vec<(Vec<u8>, i64, i64, Vec<f32>)> = Vec::new();
     for t in tokens {
-        let g = group(t);
-        match out.last_mut() {
-            // 文字・語の途中では分けない
-            Some(l) if l.0 >= g || std::str::from_utf8(&l.1).is_err() || spaced && !t.bytes.starts_with(b" ") => {
-                l.1.extend_from_slice(&t.bytes);
-                l.3 = l.3.max(t.t1);
-                l.4.push(t.p);
+        match words.last_mut() {
+            Some(w) if spaced && !t.bytes.starts_with(b" ") => {
+                w.0.extend_from_slice(&t.bytes);
+                w.2 = w.2.max(t.t1);
+                w.3.push(t.p);
             }
-            _ => out.push((g, t.bytes.clone(), t.t0, t.t1, vec![t.p])),
+            _ => words.push((t.bytes.clone(), t.t0, t.t1, vec![t.p])),
+        }
+    }
+    // 真ん中の時刻が、いくつ目の区間か（挟んだ無音は半分で分ける）
+    let group = |t0: i64, t1: i64| gaps.iter().filter(|(_, c)| (t0 + t1).max(0) as usize * CS / 2 + GAP / 2 >= *c).count();
+    let mut out: Vec<(usize, Vec<u8>, i64, i64, Vec<f32>)> = Vec::new();
+    for (bytes, s, e, p) in words {
+        let g = group(s, e);
+        match out.last_mut() {
+            // 文字の途中では分けない
+            Some(l) if l.0 >= g || std::str::from_utf8(&l.1).is_err() => {
+                l.1.extend(bytes);
+                l.3 = l.3.max(e);
+                l.4.extend(p);
+            }
+            _ => out.push((g, bytes, s, e, p)),
         }
     }
     let n = out.len();
     let parts: Vec<Part> = out
         .into_iter()
         .enumerate()
-        .map(|(i, (_, b, s, e, p))| Part { t0: if i == 0 { t0 } else { s }, t1: if i + 1 == n { t1 } else { e }, text: String::from_utf8_lossy(&b).trim().to_string(), p: p.iter().sum::<f32>() / p.len() as f32 })
+        .map(|(i, (g, b, s, e, p))| {
+            let (mut s, mut e) = (if i == 0 { t0 } else { s }, if i + 1 == n { t1 } else { e });
+            if lang != "ja" {
+                // その行の区間（10ms 単位）。区間の終わりぎわの行も、短くても残す
+                const LEAST: i64 = (SHORTEST * 100.0) as i64;
+                let (from, to) = (g.checked_sub(1).map_or(0, |k| gaps[k].1 / CS) as i64, gaps.get(g).map_or(i64::MAX, |x| (x.0 / CS) as i64));
+                s = s.min(to - LEAST).max(from);
+                e = e.max(s + LEAST).min(to);
+            }
+            Part { t0: s, t1: e, text: String::from_utf8_lossy(&b).trim().to_string(), p: p.iter().sum::<f32>() / p.len() as f32 }
+        })
         .filter(|p| !p.text.is_empty() && !is_noise(&p.text))
         .collect();
-    (parts.len() > 1).then_some(parts)
+    // 分かれなくても、日本語のほかでは、時刻を区間の中に収めたものを使う
+    (parts.len() > if lang == "ja" { 1 } else { 0 }).then_some(parts)
 }
 
 /// つなげた音声上の位置 → 元の位置。区間の間（挟んだ無音）にある場合、`is_end` なら直前の区間の終わり、
@@ -747,16 +785,42 @@ mod tests {
         let tok = |b: &[u8], t0: i64, t1: i64| Token { bytes: b.to_vec(), t0, t1, p: 0.5 };
         let iku = "行".as_bytes();
         let tokens = [tok("はい".as_bytes(), 0, 90), tok(&iku[..2], after, after + 20), tok(&iku[2..], after + 20, after + 40), tok("こう".as_bytes(), after + 40, after + 190)];
-        let p = split_at_gaps(&tokens, &map, 0, after + 195, false).unwrap();
+        let secs = |p: &Part| (map_back(&map, p.t0 as usize * CS, false) as f64 / s as f64, map_back(&map, p.t1 as usize * CS, true) as f64 / s as f64);
+        let p = split_at_gaps(&tokens, &map, 0, after + 195, "ja").unwrap();
         assert_eq!(p.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["はい", "行こう"]);
-        assert_eq!((map_back(&map, p[0].t1 as usize * CS, true), map_back(&map, p[1].t0 as usize * CS, false)), (10 * s + 90 * CS, 30 * s));
+        assert_eq!(p.iter().map(secs).collect::<Vec<_>>(), [(10.0, 10.9), (30.0, 31.95)]);
         let near = [MapPiece { cat: 0, orig: 10 * s, len: s }, MapPiece { cat: s + GAP, orig: 11 * s + s / 2, len: 2 * s }];
-        assert!(split_at_gaps(&tokens, &near, 0, after + 195, false).is_none());
-        // 語の間に空白を書く言葉では、語の続きのトークンの時刻が無音の後ろでも、語の途中で分けない
+        assert!(split_at_gaps(&tokens, &near, 0, after + 195, "ja").is_none() && split_at_gaps(&tokens, &near, 0, after + 195, "en").is_none());
+
+        // 語の間に空白を書く言葉では、語の途中で分けない。行は、語のある区間の中に収める（無音の間、字幕を出したままにしない）
+        let en = |tokens: &[Token], t1: i64| split_at_gaps(tokens, &map, 0, t1, "en").unwrap().iter().map(|p| (p.text.clone(), secs(p))).collect::<Vec<_>>();
+        // 語の長い方が無音の後ろ
         let tokens = [tok(b" talk", 0, 50), tok(b" enthusi", 50, 95), tok(b"astically", after, after + 60), tok(b",", after + 60, after + 62), tok(b" about", after + 62, after + 190)];
-        let text = |spaced| split_at_gaps(&tokens, &map, 0, after + 195, spaced).unwrap().into_iter().map(|p| p.text).collect::<Vec<_>>();
-        assert_eq!(text(true), ["talk enthusiastically,", "about"]);
-        assert_eq!(text(false), ["talk enthusi", "astically, about"]);
+        assert_eq!(en(&tokens, after + 195), [("talk".to_string(), (10.0, 10.5)), ("enthusiastically, about".to_string(), (30.0, 31.95))]);
+        // 語の終わりと句読点だけが無音の後ろ
+        let tokens = [tok(b" Hello", 0, 40), tok(b" every", 40, 95), tok(b"one", after, after + 5), tok(b".", after + 5, after + 8), tok(b" Today", after + 10, after + 190)];
+        assert_eq!(en(&tokens, after + 195), [("Hello everyone.".to_string(), (10.0, 11.0)), ("Today".to_string(), (30.1, 31.95))]);
+        // 語は全部無音の前にあり、行の終わりの時刻だけが後ろにはみ出している
+        assert_eq!(en(&tokens[..2], after + 20), [("Hello every".to_string(), (10.0, 11.0))]);
+        // 語は全部無音の後ろにあり、行の始まりの時刻だけが前にある。中国語も同じ
+        assert_eq!(en(&tokens[4..], after + 195), [("Today".to_string(), (30.0, 31.95))]);
+        let zh = split_at_gaps(&[tok("谢谢".as_bytes(), 60, 90), tok("大家".as_bytes(), after, after + 60)], &map, 0, after + 100, "zh").unwrap();
+        assert_eq!(zh.iter().map(|p| (p.text.as_str(), secs(p))).collect::<Vec<_>>(), [("谢谢", (10.0, 10.9)), ("大家", (30.0, 31.0))]);
+        // 真ん中の区間の語の時刻が、すぐ後に挟んだ無音の中: その区間の終わりに、短くても残す
+        let (b, c) = (after, after + 130);
+        let map = [map[0], MapPiece { len: s, ..map[1] }, MapPiece { cat: c as usize * CS, orig: 60 * s, len: s }];
+        let p = split_at_gaps(&[tok(b" One", 0, 90), tok(b" two", b + 102, b + 108), tok(b" three", c, c + 90)], &map, 0, c + 95, "en").unwrap();
+        let secs = |p: &Part| (map_back(&map, p.t0 as usize * CS, false) as f64 / s as f64, map_back(&map, p.t1 as usize * CS, true) as f64 / s as f64);
+        assert_eq!(p.iter().map(|p| (p.text.as_str(), secs(p))).collect::<Vec<_>>(), [("One", (10.0, 10.9)), ("two", (30.9, 31.0)), ("three", (60.0, 60.95))]);
+    }
+
+    #[test]
+    fn lines_have_length() {
+        assert_eq!(at_least(3.0, 3.5, 9.0), (3.0, 3.5));
+        assert_eq!(at_least(3.0, 3.0, 9.0), (3.0, 3.1));
+        let (s, e) = at_least(9.0, 9.0, 9.0);
+        assert!(e == 9.0 && (e - s - SHORTEST).abs() < 1e-9);
+        assert_eq!(at_least(0.0, 0.0, 0.05), (0.0, 0.05));
     }
 
     /// 言葉の見分け: 前と同じなら 1 か所、2 か所が同じなら 2 か所で決め、ばらばらなら全部を合わせる

@@ -9,6 +9,7 @@
 //!    アルファベットなどは、関係のない話の中にも同じ文字が多いので、まとまって当たった所だけを数える（`solid`）
 //! 5. 行が重ならないようにし、次の行までの隙間が短ければ次の行まで出しておく
 
+use crate::script::{is_han, is_hangul, is_kana};
 use serde::Serialize;
 
 /// 文字起こしの 1 行（タイムラインの時刻。秒）
@@ -149,13 +150,13 @@ const RUN: usize = 4;
 
 /// 行の文字 `line` の当たり方 `hit` から、確かに同じ所だけを選ぶ: (行の中の番号, 文字起こしの文字の番号)。
 /// アルファベットなど、少ない種類の文字で書く言葉では、関係のない話の中にも同じ文字が多く、英語ではほとんどの行が `min_score` を超える。
-/// そこで、行の 6 割以上が、行と同じくらいの長さの所にまとまって当たっていなければ、`RUN` 文字以上続けて当たった所だけにする
-/// （かな・漢字・ハングルは 1 文字でもよい）
+/// そこで、行の 6 割以上が、行と同じくらいの長さの所（3 割と 2 文字まで長くてよい。「I'm gonna」と「I am going to」など）にまとまって
+/// 当たっていなければ、`RUN` 文字以上続けて当たった所だけにする（かな・漢字・ハングルは 1 文字でもよい）
 fn solid(line: &[char], hit: &[Option<(usize, bool)>]) -> Vec<(usize, usize)> {
-    let wide = |c: &char| matches!(c, '\u{3005}'..='\u{3007}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}');
+    let wide = |c: &char| is_kana(*c) || is_han(*c) || is_hangul(*c);
     let all: Vec<(usize, usize)> = hit.iter().enumerate().filter_map(|(p, h)| h.filter(|h| h.1).map(|h| (p, h.0))).collect();
     let span = all.first().zip(all.last()).map_or(0, |(a, b)| b.1 - a.1 + 1);
-    if all.len() * 10 >= line.len() * 6 && span * 10 <= line.len() * 13 {
+    if all.len() * 10 >= line.len() * 6 && span * 10 <= line.len() * 13 + 20 {
         return all;
     }
     // 行でも文字起こしでも隣り合う当たりを、ひとまとまりに
@@ -390,6 +391,7 @@ mod tests {
             (["Oh!", "Go", "So cool"], "Oh\nGo!\nSo good"),
             (["Don't go", "I knew you", "Say my name"], "Don't let go\nI need you\nSave my name"),
             (["Babe、愛", "My life、君へ", "So cool、最高"], "Baby 愛\nMy love 君へ\nSo good 最高"),
+            (["I am going to be", "I do not want to go", "It is over"], "I'm gonna be\nI don't wanna go\nIt's over"),
         ] {
             let rec: Vec<Recognized> = rec.iter().enumerate().map(|(i, t)| r(10.0 + 30.0 * i as f64, 13.0 + 30.0 * i as f64, t)).collect();
             let out = align(lyrics, &rec, &Options::default()).unwrap();

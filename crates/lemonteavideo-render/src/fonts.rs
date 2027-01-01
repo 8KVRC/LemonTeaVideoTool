@@ -256,27 +256,42 @@ fn thai_spec() -> String {
     if locate(bold).is_some() { bold.into() } else { lemonteavideo_core::dirs::thai_font().map_or_else(String::new, |p| spec_of(&p, 0)) }
 }
 
-/// 話している言葉 `spoken`（whisper の名前）を文字にしたもの（字幕など）の、フォントの指定の候補（先のものほどよい。空 = 既定のフォント）。
+/// 文字起こしの 1 行 `text`（字幕など。`spoken` は話している言葉の whisper の名前）の、フォントの指定の候補（先のものほどよい。空 = 既定のフォント）。
 /// この PC にあるものだけ。文の字がそろっているものを `TextRenderer::covering` で選ぶ。
-/// 画面の言語でなく話している言葉で決める（日本語の画面でも、韓国語の声を文字にすることがある。既定のフォントにハングルはない）
-pub fn specs_for_speech(spoken: &str) -> Vec<String> {
+/// 画面の言語では決めない（日本語の画面でも、韓国語の声を文字にすることがある。既定のフォントにハングルはない）。
+/// 自動で見分けた文字起こしには、`spoken` と違う言葉の行も混ざるので、文字で分かるものは行の文字で決め、英字だけの行などを `spoken` で決める
+pub fn specs_for_line(text: &str, spoken: &str) -> Vec<String> {
+    use lemonteavideo_core::script::*;
     let (screen, th) = (new_text_spec(), thai_spec());
     let (sc, tc, ko, latin) = if cfg!(windows) {
         ("msyhbd.ttc", "msjhbd.ttc", "malgunbd.ttf", "segoeuib.ttf")
     } else {
         ("NotoSansCJK-Regular.ttc#2", "NotoSansCJK-Regular.ttc#3", "NotoSansCJK-Regular.ttc#1", "NotoSansCJK-Regular.ttc")
     };
-    let own = match spoken {
-        "ja" => "",
-        // 中国語の画面では、その字体（簡体字・繁体字）のフォント。簡体字のフォントには、繁体字もある
-        "zh" if screen == tc => tc,
-        "zh" => sc,
-        "yue" => tc,
-        "ko" => ko,
-        "th" => th.as_str(),
-        // 日本語・中国語・韓国語のフォントには、声調の記号の付いた字の一部がなく、行ごとに違うフォントになってしまう
-        "vi" => latin,
-        _ => screen.as_str(),
+    // 中国語の画面では、その字体（簡体字・繁体字）のフォント。簡体字のフォントには、繁体字もある
+    let zh = if spoken == "yue" || screen == tc { tc } else { sc };
+    let has = |f: fn(char) -> bool| text.chars().any(f);
+    let own = if has(is_kana) {
+        ""
+    } else if has(is_hangul) {
+        ko
+    } else if has(is_thai) {
+        th.as_str()
+    } else if has(is_cyrillic_or_greek) {
+        // 日本語・繁体字のフォントのキリル文字・ギリシャ文字は全角の幅で、間のびする
+        latin
+    } else if has(is_han) {
+        if spoken == "ja" { "" } else { zh }
+    } else {
+        match spoken {
+            "ja" => "",
+            "zh" | "yue" => zh,
+            "ko" => ko,
+            "th" => th.as_str(),
+            // 日本語・中国語・韓国語のフォントには、声調の記号の付いた字の一部がなく、行ごとに違うフォントになってしまう
+            "vi" => latin,
+            _ => screen.as_str(),
+        }
     };
     let mut v: Vec<String> = Vec::new();
     for s in [own, screen.as_str(), "", latin, sc, ko, th.as_str()] {
@@ -428,7 +443,10 @@ mod tests {
             ("ja", "今日は晴れていて、とても気持ちのいい一日です。", ""),
             ("en", "Don't worry — it's “fine” ♪", ""),
             ("fr", "Ça va être très long, cœur à cœur", ""),
-            ("ru", "Спасибо за просмотр", ""),
+            // キリル文字・ギリシャ文字は、日本語のフォントでは全角の幅なので使わない
+            ("ru", "Спасибо за просмотр", "segoeuib.ttf"),
+            ("uk", "Дякую за перегляд", "segoeuib.ttf"),
+            ("el", "Ευχαριστώ πολύ", "segoeuib.ttf"),
             ("ko", "오늘 와주셔서 정말 감사합니다", "malgunbd.ttf"),
             ("zh", "这个夜晚为什么这么长", "msyhbd.ttc"),
             ("yue", "我哋今晚好開心", "msjhbd.ttc"),
@@ -437,10 +455,16 @@ mod tests {
             ("vi", "Xin chào", "segoeuib.ttf"),
             // 見えない字・壊れた字では、フォントを替えない
             ("ja", "ありがとう\u{200b}\u{fffd}", ""),
-            // 選んだ言葉と違う文でも、字のあるものを探す
+            // 自動で見分けた文字起こしには、ほかの言葉の行も混ざる
             ("ja", "안녕하세요", "malgunbd.ttf"),
+            ("ja", "谢谢大家，我们明天见", "msyhbd.ttc"),
+            ("ja", "乾杯", ""),
+            ("zh", "ありがとうございます", ""),
+            ("en", "谢谢大家", "msyhbd.ttc"),
+            // 英字だけの行は、まわりの行とそろえる
+            ("ko", "OK", "malgunbd.ttf"),
         ] {
-            let specs = specs_for_speech(lang);
+            let specs = specs_for_line(text, lang);
             let chosen = r.covering(text, &specs);
             if cfg!(windows) && font_available(font) {
                 assert_eq!(chosen, font, "{lang}: {text}");
@@ -450,7 +474,7 @@ mod tests {
             assert!(cfg!(windows) || lang == "th" || r.covers(&seen, &chosen).unwrap(), "{lang}: {text} → {chosen}");
         }
         // どのフォントにも字がなければ、その言葉のもの
-        assert_eq!(r.covering("\u{10ffff}", &specs_for_speech("ja")), "");
+        assert_eq!(r.covering("\u{10ffff}", &specs_for_line("\u{10ffff}", "ja")), "");
     }
 
     #[test]
