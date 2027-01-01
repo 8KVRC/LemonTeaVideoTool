@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-core"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "crc32fast",
  "lemonteavideo-i18n",
@@ -1520,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-i18n"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "lemonteavideo-i18n-macros",
  "serde_json",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-i18n-macros"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "proc-macro2",
  "serde_json",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-link"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "lemonteavideo-core",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-media"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "alsa",
  "ffmpeg-next",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-playback"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-plugin"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "lemonteavideo-core",
@@ -1613,14 +1613,14 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-plugin-testkit"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "lemonteavideo-render"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-song"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "lemonteavideo-core",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-sound"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "ebur128",
  "flate2",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-sync"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "lemonteavideo-i18n",
  "rustfft",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "lemonteavideo-ui"
-version = "1.1.2"
+version = "1.1.1"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1785,7 +1785,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "ltv-samples"
-version = "1.1.2"
+version = "1.1.1"
 
 [[package]]
 name = "memchr"

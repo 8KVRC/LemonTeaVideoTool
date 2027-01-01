@@ -3073,7 +3073,7 @@ impl App {
         let free = self.prefs.dots_unlimited.then(|| ui.input(|i| i.max_texture_side));
         let (whole, by) = lemonteavideo_ui::dots::Dots::size((s.width, s.height), free);
         // その間は、プロキシを使わない (やめたら元に戻す)。大きな素材があると 32 ビット版ではメモリが足りずに終わるので、そのときは自動では OFF にしない
-        let heavy = doc.editor.project.media.iter().filter_map(|m| m.info.as_ref()?.video.as_ref()).any(|v| lemonteavideo_ui::dots::too_big(v.width.max(v.height)));
+        let heavy = doc.editor.project.media.iter().filter_map(|m| m.info.as_ref()?.video.as_ref()).any(|v| !v.still && lemonteavideo_ui::dots::too_big(v.width.max(v.height)));
         let use_proxy = doc.dots_proxy.update(dots && !heavy, doc.use_proxy);
         if use_proxy != doc.use_proxy {
             doc.use_proxy = use_proxy;
@@ -3210,7 +3210,7 @@ impl App {
             ui.interact(badge, egui::Id::unique("proxy-badge"), egui::Sense::hover()).on_hover_text(tip);
         }
         if dots {
-            let note = lemonteavideo_ui::dots::hint(by, false, free.is_some());
+            let note = if heavy && doc.use_proxy { tr!("長い辺が 4096 を超える動画があるので、メモリが足りなくならないように、プロキシのままにしています") } else { lemonteavideo_ui::dots::hint(by, false, free.is_some()) };
             lemonteavideo_ui::dots::badge(ui, seen, (s.width, s.height), by, s.vr.is_vr(), note);
         }
         // 選択中のクリップの位置・サイズ（ドラッグで調整）。ドットバイドットで絵がはみ出している間は、ドラッグは見る位置を動かすのに使うので、出さない

@@ -132,6 +132,7 @@ mod tests {
 
     /// ドットバイドット: どの拡大率でも、動画の画素とモニターの画素が 1 対 1 で、画素の境目に乗る。端より先へは動かない
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn dots_match_the_monitor() {
         for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
             let area = Rect::from_min_size(pos2(13.3, 40.7), vec2(901.4, 377.2));

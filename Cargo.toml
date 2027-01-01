@@ -29,7 +29,8 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "1.1.2"
+# 公開した本体の、いちばん新しい版と同じにする (まだ公開していない番号だと、この版で保存したファイルを、公開中の本体で開けない)
+version = "1.1.1"
 edition = "2024"
 license = "Unlicense"
 authors = ["LemonKaju"]

@@ -2540,7 +2540,7 @@ impl eframe::App for App {
                 if let (Some(v), Some((size, by))) = (video, whole) {
                     // 大きな動画は、再生中だけ粗く読む (`still`)
                     let rough = !d.texture_proxy && (w as u32) < size.0;
-                    let mut note = if rough { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" }.to_string();
+                    let mut note = if rough && by == 1 { tr!("再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します") } else { "" }.to_string();
                     let more = lemonteavideo_ui::dots::hint(by, rough, free.is_some());
                     if !more.is_empty() {
                         note = format!("{note}\n{more}").trim_start().to_string();
