@@ -399,9 +399,9 @@ fn real() -> bool {
 
 /// つながっている機器の名前
 pub fn list() -> Vec<String> {
-    let mut v = if real() { os::list() } else { Vec::new() };
+    let v = if real() { os::list() } else { Vec::new() };
     #[cfg(debug_assertions)]
-    v.extend(fake::list());
+    let v = [v, fake::list()].concat();
     v
 }
 
