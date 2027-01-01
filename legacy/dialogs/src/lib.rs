@@ -52,8 +52,9 @@ impl FileDialog {
         self.dir = Some(p.as_ref().to_path_buf());
         self
     }
+    /// 名前に使えない文字があると、窓は出ずに失敗するので、「_」に替える (タイムラインの名前などが、そのまま来る)
     pub fn set_file_name(mut self, n: impl Into<String>) -> Self {
-        self.name = Some(n.into());
+        self.name = Some(n.into().replace(|c: char| c < ' ' || r#"\/:*?"<>|"#.contains(c), "_"));
         self
     }
     /// 持ち主は、いつも今の窓
@@ -94,8 +95,17 @@ impl FileDialog {
             o.lpstrInitialDir = dir.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
             o.lpstrDefExt = ext.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
             o.Flags = OFN_EXPLORER | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST } | if many { OFN_ALLOWMULTISELECT } else { 0 };
-            if (if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) }) == 0 {
-                return None;
+            let show = |o: &mut OPENFILENAMEW| (if save { GetSaveFileNameW(o) } else { GetOpenFileNameW(o) }) != 0;
+            if !show(&mut o) {
+                // 「やめた」のではなく、初めの名前が受け付けられなかったときは、名前なしで出し直す
+                if CommDlgExtendedError() == 0 {
+                    return None;
+                }
+                buf[0] = 0;
+                o.lpstrFile = buf.as_mut_ptr();
+                if !show(&mut o) {
+                    return None;
+                }
             }
         }
         // 1 つなら、そのパス。いくつもなら「フォルダ\0名前\0名前\0\0」
@@ -318,6 +328,15 @@ mod tests {
         assert_eq!(FileDialog::new().add_filter("動画", &["avi"]).uncut(Path::new("a.avi")), None);
         // 3 文字の方も選べる種類なら、打ったとおりにする
         assert_eq!(FileDialog::new().add_filter("画像", &["jpeg", "jpe"]).uncut(Path::new("a.jpe")), None);
+    }
+
+    /// タイムラインの名前に使えても、ファイルの名前に使えない文字がある
+    #[test]
+    fn names_are_made_usable() {
+        let n = |s: &str| FileDialog::new().set_file_name(s).name.unwrap();
+        assert_eq!(n("第 1 話: 本当?.chapters.txt"), "第 1 話_ 本当_.chapters.txt");
+        assert_eq!(n(r#"a\b/c*d"e<f>g|h"#), "a_b_c_d_e_f_g_h");
+        assert_eq!(n("ふつうの名前 (1).mov"), "ふつうの名前 (1).mov");
     }
 
     #[test]
