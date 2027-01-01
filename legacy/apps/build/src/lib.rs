@@ -9,9 +9,10 @@ pub fn app(gui: bool) {
     link(gui);
 }
 
-/// サブシステムの版を 5.0 にする。これより新しいと、Windows 2000 は「有効な Win32 アプリケーションではありません」と断る
+/// サブシステムの版を 5.0 (64 ビット版は、XP x64 の 5.2) にする。これより新しいと、Windows 2000 は「有効な Win32 アプリケーションではありません」と断る
 pub fn link(gui: bool) {
     if std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|f| f.split(',').any(|x| x == "rust9x")) {
-        println!("cargo:rustc-link-arg-bins=/SUBSYSTEM:{},5.0", if gui { "WINDOWS" } else { "CONSOLE" });
+        let version = if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "x86_64") { "5.2" } else { "5.0" };
+        println!("cargo:rustc-link-arg-bins=/SUBSYSTEM:{},{version}", if gui { "WINDOWS" } else { "CONSOLE" });
     }
 }

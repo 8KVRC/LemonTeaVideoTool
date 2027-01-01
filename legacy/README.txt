@@ -1,6 +1,7 @@
 ﻿LemonTea Video Tool for Legacy (実験的な版)
 
-Windows 2000 SP4・Windows XP SP3・Windows XP x64 SP2 のための版です。32 ビットで、SSE2 のある CPU (Pentium 4・Athlon 64 以降) で動きます。
+Windows 2000 SP4・Windows XP SP3・Windows XP x64 SP2 のための版です。SSE2 のある CPU (Pentium 4・Athlon 64 以降) で動きます。
+32 ビット版 (フォルダの名前が legacy) は、どの Windows でも動きます。64 ビット版 (legacy-x64) は、Windows XP x64 でだけ動きます。
 まだ実機で確かめていません。大切なファイルは、写しを取ってから使ってください。
 
 インストールは要りません。このフォルダごと、古い PC に写してください。消すときは、フォルダを消すだけです
@@ -23,4 +24,8 @@ Windows 2000 SP4・Windows XP SP3・Windows XP x64 SP2 のための版です。3
   出たエラーの文をそのまま (写真でもかまいません)、次のことと一緒に知らせてください:
   Windows の版とサービスパック、CPU、メモリ、GPU とドライバーの版、音の機器、拡張カーネルや非公式の更新パックの有無と版
 
-  手引き・報告先: https://github.com/8KVRC/LemonTeaVideoTool の docs/LEGACY.md
+  手引き: https://github.com/8KVRC/LemonTeaVideoTool/blob/legacy-win2000-xp/docs/LEGACY.md
+  報告先: https://github.com/8KVRC/LemonTeaVideoTool/issues
+
+■ ライセンス
+  本ソフトは Unlicense (パブリックドメイン) です。同梱の FFmpeg などのライセンスと、ソースの場所は licenses フォルダにあります

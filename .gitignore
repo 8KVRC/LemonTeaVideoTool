@@ -5,3 +5,4 @@
 /.mcp.json
 /dist/
 /legacy/target/
+__pycache__/
