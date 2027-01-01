@@ -2,6 +2,8 @@
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+
+use lemonteavideo_i18n::{tf, tr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -17,6 +19,13 @@ fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 fn owner() -> HWND {
     // SAFETY: 引数のない Win32 の呼び出し
     unsafe { GetActiveWindow() }
+}
+
+/// もうあるファイルに上書きしてよいか
+fn replace(p: &Path) -> bool {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let d = MessageDialog::new().set_title(tr!("上書きの確認")).set_description(tf!("「{name}」は、もうあります。上書きしますか?"));
+    d.set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show() == MessageDialogResult::Yes
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,15 +111,25 @@ impl FileDialog {
     pub fn pick_files(self) -> Option<Vec<PathBuf>> {
         self.ask(false, true)
     }
-    pub fn save_file(self) -> Option<PathBuf> {
-        let p = self.ask(true, false)?.into_iter().next()?;
-        // 付けてもらう拡張子は、3 文字までと決まっている (資料)。切れていたら、付け直す
-        let want = self.filters.first().and_then(|f| f.1.first()).filter(|e| e.len() > 3);
-        let cut = |w: &&String| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(&w[..3])) && !self.filters.iter().any(|f| f.1.iter().any(|x| x.eq_ignore_ascii_case(&w[..3])));
-        match want.filter(cut).map(|w| p.with_extension(w)) {
-            Some(fixed) if !fixed.exists() => Some(fixed),
-            _ => Some(p),
+    pub fn save_file(mut self) -> Option<PathBuf> {
+        loop {
+            let p = self.ask(true, false)?.into_iter().next()?;
+            let Some(fixed) = self.uncut(&p) else { return Some(p) };
+            // 窓が「上書きしますか」と確かめたのは、切れた名前の方なので、付け直した名前は、ここで確かめる
+            if !fixed.exists() || replace(&fixed) {
+                return Some(fixed);
+            }
+            self.name = fixed.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.dir = fixed.parent().map(Path::to_path_buf);
         }
+    }
+
+    /// 窓が付ける拡張子は、3 文字までと決まっている (資料)。切れていたら (「作品.ltv」)、付け直したもの (「作品.ltvproj」)
+    fn uncut(&self, p: &Path) -> Option<PathBuf> {
+        let want = self.filters.first().and_then(|f| f.1.first()).filter(|e| e.len() > 3)?;
+        let short = &want[..3];
+        let cut = p.extension().is_some_and(|e| e.eq_ignore_ascii_case(short)) && !self.filters.iter().any(|f| f.1.iter().any(|x| x.eq_ignore_ascii_case(short)));
+        cut.then(|| p.with_extension(want))
     }
 
     pub fn pick_folder(self) -> Option<PathBuf> {
@@ -287,6 +306,18 @@ mod tests {
         assert_eq!(press(|| FileDialog::new().set_directory(&dir).pick_folder()).map(|p| p.canonicalize().unwrap()), Some(dir.canonicalize().unwrap()));
         assert_eq!(press(|| MessageDialog::new().set_title("試験").set_description("文").set_level(MessageLevel::Error).show()), MessageDialogResult::Ok);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 名前だけを打つと、窓は「.ltv」を付けて返す。本当の拡張子に直す
+    #[test]
+    fn a_cut_extension_is_put_back() {
+        let d = FileDialog::new().add_filter("プロジェクト", &["ltvproj"]);
+        assert_eq!(d.uncut(Path::new("C:/a/作品.ltv")), Some("C:/a/作品.ltvproj".into()));
+        assert_eq!(d.uncut(Path::new("C:/a/v1.5.LTV")), Some("C:/a/v1.5.ltvproj".into()));
+        assert_eq!(d.uncut(Path::new("C:/a/作品.ltvproj")), None);
+        assert_eq!(FileDialog::new().add_filter("動画", &["avi"]).uncut(Path::new("a.avi")), None);
+        // 3 文字の方も選べる種類なら、打ったとおりにする
+        assert_eq!(FileDialog::new().add_filter("画像", &["jpeg", "jpe"]).uncut(Path::new("a.jpe")), None);
     }
 
     #[test]

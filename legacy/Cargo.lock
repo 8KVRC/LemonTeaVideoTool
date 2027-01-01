@@ -2125,6 +2125,7 @@ dependencies = [
 name = "rfd"
 version = "0.18.0"
 dependencies = [
+ "lemonteavideo-i18n",
  "windows-sys",
 ]
 
