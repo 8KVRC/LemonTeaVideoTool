@@ -11315,7 +11315,7 @@ HDD は複数のファイルを同時に読むとヘッドが行き来して何�
                             ui.radio_value(&mut r, k, tf!("{}{def}: 長辺 {} px", k.as_str(), k.long_side()));
                         }
                         self.prefs.proxy_resolution = r.as_str().to_string();
-                        note(ui, tr!("短辺は縦横比に合わせます (16:9 なら 640x360 / 854x480 / 1280x720)。縦長の素材も長辺で決めます。元より大きくはしません"));
+                        note(ui, tr!("短辺は縦横比に合わせます (16:9 なら 426x240 / 640x360 / 854x480 / 1280x720)。縦長の素材も長辺で決めます。元より大きくはしません"));
                         ui.add_space(12.0);
                         ui.label(RichText::new(tr!("音声")).strong());
                         let mut a = ProxyAudio::from_str(&self.prefs.proxy_audio);

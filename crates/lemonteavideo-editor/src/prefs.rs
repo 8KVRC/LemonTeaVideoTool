@@ -73,7 +73,7 @@ pub struct Prefs {
     pub audio_output_mode: String,
     /// 音声の出力デバイス（WASAPI のエンドポイントの ID。空なら Windows の既定のデバイス。"audio_output_device"）
     pub audio_output_device: String,
-    /// プロキシの解像度（`lemonteavideo_media::proxy::ProxyResolution::as_str`: 360 / 480 / 720。全機能共通の設定ファイルの "proxy_resolution"）
+    /// プロキシの解像度（`lemonteavideo_media::proxy::ProxyResolution::as_str`: 240 / 360 / 480 / 720。全機能共通の設定ファイルの "proxy_resolution"）
     pub proxy_resolution: String,
     /// プロキシの音声（`ProxyAudio::as_str`: compressed / lossless。"proxy_audio"）
     pub proxy_audio: String,

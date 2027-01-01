@@ -1,6 +1,6 @@
 //! プロキシ作成（外部 ffmpeg.exe を呼ぶ）。
 //!
-//! - 映像: H.265。長辺を 640 / 854 / 1280 に縮小する（環境設定の解像度 360 / 480 / 720。短辺は縦横比に合わせて偶数に。
+//! - 映像: H.265。長辺を 426 / 640 / 854 / 1280 に縮小する（環境設定の解像度 240 / 360 / 480 / 720。短辺は縦横比に合わせて偶数に。
 //!   拡大はしない）。スクラブの応答のため GOP は 0.5 秒。8 ビット 4:2:0
 //! - 音声: 全部のトラックを同じ並びで残す。環境設定の「圧縮」(既定) / 「ロスレス」と元の形式で決める（`audio_plan`）
 //! - 透過付きの素材: 透明（アルファマット）も H.265 で、隣の `<名前>_Proxy.alpha.mkv` に作る（`matte`。`AlphaSrc`）
@@ -38,6 +38,7 @@ pub const FX_TAG: &str = "LEMONTEAVIDEO_PROXY_FX";
 /// プロキシの解像度（短辺の目安。実際は長辺を決め、短辺は縦横比に合わせる）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyResolution {
+    R240,
     #[default]
     R360,
     R480,
@@ -45,11 +46,12 @@ pub enum ProxyResolution {
 }
 
 impl ProxyResolution {
-    pub const ALL: [ProxyResolution; 3] = [ProxyResolution::R360, ProxyResolution::R480, ProxyResolution::R720];
+    pub const ALL: [ProxyResolution; 4] = [ProxyResolution::R240, ProxyResolution::R360, ProxyResolution::R480, ProxyResolution::R720];
 
     /// 長辺の画素数
     pub fn long_side(self) -> u32 {
         match self {
+            ProxyResolution::R240 => 426,
             ProxyResolution::R360 => 640,
             ProxyResolution::R480 => 854,
             ProxyResolution::R720 => 1280,
@@ -58,6 +60,7 @@ impl ProxyResolution {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            ProxyResolution::R240 => "240",
             ProxyResolution::R360 => "360",
             ProxyResolution::R480 => "480",
             ProxyResolution::R720 => "720",
@@ -2052,6 +2055,9 @@ mod tests {
 
     #[test]
     fn sizes() {
+        // 240 = 長辺 426 (16:9 なら 426x240)
+        assert_eq!(proxy_size(7680, 4320, ProxyResolution::R240.long_side()), (426, 240));
+        assert_eq!(proxy_size(2160, 3840, ProxyResolution::R240.long_side()), (240, 426));
         // 360 = 長辺 640
         assert_eq!(proxy_size(7680, 4320, 640), (640, 360));
         assert_eq!(proxy_size(1080, 1920, 640), (360, 640));
@@ -2376,7 +2382,7 @@ mod tests {
         }
         let cancel = AtomicBool::new(false);
         for b in &backends {
-            for (res, audio) in [(ProxyResolution::R480, ProxyAudio::Compressed), (ProxyResolution::R360, ProxyAudio::Lossless)] {
+            for (res, audio) in [(ProxyResolution::R480, ProxyAudio::Compressed), (ProxyResolution::R360, ProxyAudio::Lossless), (ProxyResolution::R240, ProxyAudio::Compressed)] {
                 let s = ProxySettings { resolution: res, audio, ..Default::default() };
                 let r = create_on(&ff, &src, &s, true, b, &cancel, &mut |_| {}).unwrap();
                 let Created::Made(p) = r else { panic!("{r:?}") };

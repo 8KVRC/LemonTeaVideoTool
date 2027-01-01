@@ -84,7 +84,7 @@ enum Cmd {
         /// 既存のプロキシも作り直す（.mkv を作る。以前の .mov などは消さない）
         #[arg(long)]
         force: bool,
-        /// 解像度（360 / 480 / 720。長辺 640 / 854 / 1280）。省略時は環境設定
+        /// 解像度（240 / 360 / 480 / 720。長辺 426 / 640 / 854 / 1280）。省略時は環境設定
         #[arg(long)]
         resolution: Option<String>,
         /// 音声（compressed / lossless）。省略時は環境設定
@@ -405,7 +405,7 @@ fn main() -> Result<()> {
             }
             let mut settings = ProxySettings::load();
             if let Some(r) = resolution {
-                settings.resolution = ProxyResolution::ALL.into_iter().find(|x| x.as_str() == r).with_context(|| format!("解像度は 360 / 480 / 720: {r}"))?;
+                settings.resolution = ProxyResolution::ALL.into_iter().find(|x| x.as_str() == r).with_context(|| format!("解像度は 240 / 360 / 480 / 720: {r}"))?;
             }
             if let Some(a) = audio {
                 settings.audio = ProxyAudio::ALL.into_iter().find(|x| x.as_str() == a).with_context(|| format!("音声は compressed / lossless: {a}"))?;
