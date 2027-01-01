@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// 環境設定（全機能共通の設定ファイル）の項目名: 解像度（"360" / "480" / "720"）
+/// 環境設定（全機能共通の設定ファイル）の項目名: 解像度（"240" / "360" / "480" / "720"）
 pub const SETTING_RESOLUTION: &str = "proxy_resolution";
 /// 環境設定の項目名: 音声（"compressed" / "lossless"）
 pub const SETTING_AUDIO: &str = "proxy_audio";
@@ -147,9 +147,10 @@ pub fn load_spare_dir() {
 }
 
 /// プロキシの解像度: 長辺を `long_side` に縮小し、短辺は縦横比に合わせる（縦長の素材も長辺で決める）。
+/// とても細長い素材（32:9 など）は、短辺が `hw::SMALLEST` を下回らない大きさにする（それより小さい H.265 は、GPU で読めない）。
 /// どちらも偶数に丸める。元より大きくはしない
 pub fn proxy_size(w: u32, h: u32, long_side: u32) -> (u32, u32) {
-    let s = (long_side as f64 / w.max(h).max(1) as f64).min(1.0);
+    let s = (long_side as f64 / w.max(h).max(1) as f64).max(crate::hw::SMALLEST as f64 / w.min(h).max(1) as f64).min(1.0);
     let even = |x: u32| {
         let v = ((x as f64 * s / 2.0).round() as u32) * 2;
         v.min(x / 2 * 2).max(2)
@@ -2058,6 +2059,10 @@ mod tests {
         // 240 = 長辺 426 (16:9 なら 426x240)
         assert_eq!(proxy_size(7680, 4320, ProxyResolution::R240.long_side()), (426, 240));
         assert_eq!(proxy_size(2160, 3840, ProxyResolution::R240.long_side()), (240, 426));
+        // 32:9 など: 短辺は 144 まで
+        assert_eq!(proxy_size(3840, 1080, ProxyResolution::R240.long_side()), (512, 144));
+        assert_eq!(proxy_size(1080, 5760, ProxyResolution::R360.long_side()), (144, 768));
+        assert_eq!(proxy_size(1000, 100, ProxyResolution::R360.long_side()), (1000, 100));
         // 360 = 長辺 640
         assert_eq!(proxy_size(7680, 4320, 640), (640, 360));
         assert_eq!(proxy_size(1080, 1920, 640), (360, 640));

@@ -964,6 +964,10 @@ mod lean {
     }
 }
 
+/// HEVC・VP9・AV1 の GPU のデコーダーが読める、いちばん小さい縦横（画素。HEVC は 144、ほかは 128）。
+/// RTX 5090 では、CUDA・DirectX 12・Vulkan のどれも、高さ 120 を断った
+pub const SMALLEST: u32 = 144;
+
 impl HwPipe {
     /// その経路の装置を作り、デコーダーのコンテキスト（open 前）に設定する。
     /// 付けられなければ、その理由（`NoHw`）
@@ -979,13 +983,19 @@ impl HwPipe {
         if (w % 2 != 0 || h % 2 != 0) && !(kind == HwKind::Cuda && src.yuv444) {
             return Err(NoHw::Unfit);
         }
+        // とても小さいものも、CPU で読む。デコーダーが断ると「この形式は読めない」と覚えて、ほかの素材にも使われなくなる
+        // SAFETY: 開く前のコーデックの文脈の、種類を読むだけ
+        let id = unsafe { (*ctx.as_ptr()).codec_id };
+        let narrow = (1..SMALLEST as i32).contains(&w.min(h));
+        if narrow && matches!(id, ffi::AVCodecID::AV_CODEC_ID_HEVC | ffi::AVCodecID::AV_CODEC_ID_VP9 | ffi::AVCodecID::AV_CODEC_ID_AV1) {
+            return Err(NoHw::Unfit);
+        }
         if kind != HwKind::Cuda && !has_room(w, h) {
             return Err(NoHw::Full);
         }
         unsafe {
             // その経路に対応しているデコーダーを探す（AV1 は、既定の libdav1d が GPU に対応していないので、FFmpeg 自身の av1 を使う）
-            let codec = hw_decoder((*ctx.as_ptr()).codec_id, kind).ok_or(NoHw::Unfit)?;
-            let id = (*ctx.as_ptr()).codec_id;
+            let codec = hw_decoder(id, kind).ok_or(NoHw::Unfit)?;
             // 前に作った装置の名前で分かれば、装置を作らずに断る（作るのに 1 秒近くかかる）
             if crashes(id, kind, gpu_name(kind).as_deref()) {
                 return Err(NoHw::Unfit);
