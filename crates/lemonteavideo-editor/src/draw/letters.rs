@@ -67,7 +67,7 @@ pub fn guide(a: &Animation) -> Node {
     let at = [1.0, 0.0, 0.0, 1.0, a.width as f64 / 2.0, a.height as f64 / 2.0];
     let v: Items = vec![Item::new(Shape::Input { which: InputKind::Text })].into();
     let node = Node::Draw(lemonteavideo_core::animation::Draw { item: lemonteavideo_core::animation::Drawn::Shared(v, 0), m: at, opacity: 1.0, moving: false });
-    Node::Group(Group { nodes: samples(vec![node], a.width, a.height), opacity: GUIDE, blend: BlendMode::Normal, mask: None, mask_invert: false, erase: false })
+    Node::Group(Group { nodes: samples(vec![node], a.width, a.height, crate::animation_ui::sample_font()), opacity: GUIDE, blend: BlendMode::Normal, mask: None, mask_invert: false, erase: false })
 }
 
 /// 使い道の名前

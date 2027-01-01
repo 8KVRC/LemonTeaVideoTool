@@ -12,10 +12,15 @@ const NAME: &str = "thai";
 /// 英数字（Noto Sans CJK）の小文字と、高さをそろえる倍率
 const SCALE: f32 = 1.08;
 
+/// 使えるフォントか。空のものや壊れたものを egui に渡すと、読めずにアプリごと止まる（どの言語でも起動できなくなる）
+fn usable(bytes: &[u8]) -> bool {
+    ttf_parser::Face::parse(bytes, 0).is_ok_and(|f| f.glyph_index('ก').is_some())
+}
+
 /// タイ文字のフォントを後ろに足す（どの言語の画面でも。言語の一覧の「ไทย」と、タイ語の名前の素材のため）。
 /// 英数字と記号は今までのフォントのままなので、タイ文字だけの並びになって、声調などの記号が正しい位置に付く
 pub(crate) fn add_font(fonts: &mut egui::FontDefinitions, lang: Lang) {
-    if let Some(bytes) = lemonteavideo_core::dirs::thai_font().and_then(|p| std::fs::read(p).ok()) {
+    if let Some(bytes) = lemonteavideo_core::dirs::thai_fonts().iter().filter_map(|p| std::fs::read(p).ok()).find(|b| usable(b)) {
         let mut data = egui::FontData::from_owned(bytes);
         data.tweak.scale = SCALE;
         fonts.font_data.insert(NAME.into(), Arc::new(data));
@@ -84,6 +89,17 @@ mod tests {
             return None;
         }
         Some(crate::ui_fonts(Lang::Th).expect("同梱のフォント"))
+    }
+
+    /// 空・別のもの・途中で切れたフォントは使わない（egui に渡すと、読めずに止まる）
+    #[test]
+    fn broken_fonts_are_not_used() {
+        assert!(!usable(b"") && !usable(b"not a font") && !usable(&[0; 4096]));
+        for p in lemonteavideo_core::dirs::thai_fonts() {
+            let bytes = std::fs::read(p).unwrap();
+            assert!(usable(&bytes), "{}", p.display());
+            assert!(!usable(&bytes[..bytes.len().min(600)]), "{}", p.display());
+        }
     }
 
     /// どの言語の画面でも、言語の一覧の名前（「한국어」「ไทย」など）が読める

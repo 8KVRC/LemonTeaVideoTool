@@ -70,8 +70,9 @@ impl OutlineBuilder for Pen<'_> {
 /// 並べた字形 1 つ: (タイ文字のフォントのものか, 字形, 右・上へのずれ, 送り)
 type Glyph = (bool, GlyphId, f32, f32, f32);
 
+/// 同梱のフォントになく、タイ文字のフォントで描く字（数字の「๑」・通貨の「฿」なども）
 fn is_thai(c: char) -> bool {
-    matches!(c, '\u{0e01}'..='\u{0e3a}' | '\u{0e40}'..='\u{0e4e}')
+    matches!(c, '\u{0e01}'..='\u{0e3a}' | '\u{0e3f}'..='\u{0e5b}')
 }
 
 /// タイ文字だけの並びを字形にする（`k` はフォントの中の長さの倍率）
@@ -103,7 +104,7 @@ impl Ink {
         let unit = face.units_per_em() as f32;
         // タイ文字のあるページだけ、そのフォントを読む
         let thai = page.items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains(is_thai)));
-        let thai = thai.then(|| std::fs::read(lemonteavideo_core::dirs::thai_font()?).ok()).flatten();
+        let thai = thai.then(|| lemonteavideo_core::dirs::thai_fonts().iter().filter_map(|p| std::fs::read(p).ok()).find(|d| Face::parse(d, 0).is_ok())).flatten();
         let thai = thai.as_ref().and_then(|d| Some((Face::parse(d, 0).ok()?, harfrust::Font::new(harfrust::font::Blob::from(d.clone()), 0)?)));
         page.items
             .iter()
@@ -341,6 +342,10 @@ mod tests {
         assert!(plain.0 < vowel.0 && vowel.0 < both.0, "{plain:?} {vowel:?} {both:?}");
         assert!(both.1 + 2.0 < vowel.1 && vowel.1 < plain.1, "声調が母音の上にない: {plain:?} {vowel:?} {both:?}");
         assert_ne!(plain, unknown);
+        // タイの数字と通貨の記号も、別の字になる
+        for c in ["๑", "฿"] {
+            assert_ne!(look(c), unknown, "{c}");
+        }
         // 英数字と混ざっても、続きの場所に並ぶ
         assert!(look("A นี้ B").2 > look("A นี้").2 && look("A นี้").2 > look("A").2 + 5.0);
     }

@@ -369,7 +369,7 @@ impl Look {
         let Some(id) = self.track.clone() else { return };
         let Some(t) = cx.doc.song().track(&id).filter(|t| t.slicer().is_some()).cloned() else { return self.close(cx, reels) };
         let title = tf!("スライサー: {} - {}", crate::doc::track_name(&t), lemonteavideo_ui::APP_TITLE);
-        let b = egui::ViewportBuilder::default().with_title(title).with_inner_size([1180.0, 720.0]).with_min_inner_size([760.0, 480.0]).with_icon(Arc::new(lemonteavideo_ui::app_icon()));
+        let b = egui::ViewportBuilder::default().with_title(lemonteavideo_i18n::flat(&title)).with_inner_size([1180.0, 720.0]).with_min_inner_size([760.0, 480.0]).with_icon(Arc::new(lemonteavideo_ui::app_icon()));
         let mut open = true;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daw-slicer"), b, |ui, _class| {
             let v = ui.ctx().clone();

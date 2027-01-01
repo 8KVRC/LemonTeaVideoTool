@@ -229,7 +229,7 @@ pub fn avoid_kvazaar_crash(cmd: &mut std::process::Command) -> &mut std::process
 /// winget で FFmpeg を入れるコマンド（コマンドプロンプトの画面を出して実行する。利用者が内容を見て進められるように）
 pub fn winget_install() -> std::io::Result<()> {
     std::process::Command::new("cmd")
-        .args(["/c", "start", tr!("FFmpeg のインストール"), "cmd", "/k", &tf!("winget install --id {WINGET_ID} -e --source winget && echo. && echo 完了しました。lemonteavideo の環境設定で「再検出」を押してください。")])
+        .args(["/c", "start", &lemonteavideo_i18n::flat(tr!("FFmpeg のインストール")), "cmd", "/k", &lemonteavideo_i18n::flat(&tf!("winget install --id {WINGET_ID} -e --source winget && echo. && echo 完了しました。lemonteavideo の環境設定で「再検出」を押してください。"))])
         .spawn()
         .map(|_| ())
 }

@@ -595,7 +595,7 @@ impl FxUi {
                     Sort::Transition => (tr!("一覧に加えるトランジション"), tr!("自作のトランジション (.ltvtrans)")),
                     Sort::Text => (tr!("一覧に加える文字の出し方・消し方"), tr!("自作の文字の出し方・消し方 (.ltvtext)")),
                 };
-                let Some(files) = rfd::FileDialog::new().set_title(title).add_filter(what, &[s.extension()]).pick_files() else { return Ok(()) };
+                let Some(files) = rfd::FileDialog::new().set_title(lemonteavideo_i18n::flat(title)).add_filter(lemonteavideo_i18n::flat(what), &[s.extension()]).pick_files() else { return Ok(()) };
                 *msg = Some(import(&files)?);
             }
             Act::Folder(s) => {

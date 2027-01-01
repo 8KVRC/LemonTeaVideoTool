@@ -15,6 +15,8 @@ eframe = { version = "0.38", features = ["persistence"] }
 png = "0.18"
 # 映像のフレームを画素ごとに作らずまとめて写す (rgba_image)。egui の Color32 を bytemuck で扱えるようにする
 bytemuck = "1"
+# OS のタイ文字のフォントが読めるかを、egui に渡す前に確かめる (thai.rs。lemonteavideo-render と同じ版)
+ttf-parser = "0.25"
 egui = { version = "0.38", default-features = false, features = ["bytemuck"] }
 lemonteavideo-media.workspace = true
 lemonteavideo-core.workspace = true

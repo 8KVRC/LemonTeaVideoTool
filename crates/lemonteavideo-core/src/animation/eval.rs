@@ -502,7 +502,8 @@ pub fn moved(mut nodes: Vec<Node>, m: &Mat) -> Vec<Node> {
 }
 
 /// 前・次の映像の代わりに見本の絵（色と、「前の映像」「次の映像」の文字）を、文字の代わりに見本の字を描くようにする（作画の画面・一覧・AI に見せる絵）
-pub fn samples(nodes: Vec<Node>, width: u32, height: u32) -> Vec<Node> {
+/// `font` は、見本の字のフォントの指定（`TextStyle::font`。空なら既定のフォント。既定のものは日本語用で、韓国語・タイ語などの字がない）
+pub fn samples(nodes: Vec<Node>, width: u32, height: u32, font: &str) -> Vec<Node> {
     if !has_input(&nodes) {
         return nodes;
     }
@@ -512,7 +513,7 @@ pub fn samples(nodes: Vec<Node>, width: u32, height: u32) -> Vec<Node> {
             InputKind::From => (tr!("前の映像"), Rgba([0x31, 0x50, 0x7a, 255]), Rgba([0x8a, 0xb6, 0xd6, 255])),
             InputKind::To => (tr!("次の映像"), Rgba([0x7a, 0x3d, 0x5c, 255]), Rgba([0xf0, 0xb7, 0xa4, 255])),
             InputKind::Text => {
-                let style = TextStyle { size: w.min(h) / 2.0, color: "#2B3A67".into(), outline_width: 0.0, ..Default::default() };
+                let style = TextStyle { font: font.into(), size: w.min(h) / 2.0, color: "#2B3A67".into(), outline_width: 0.0, ..Default::default() };
                 return vec![Item::new(Shape::Text(Box::new(TextShape { text: tr!("あ").into(), style })))].into();
             }
         };
@@ -526,7 +527,7 @@ pub fn samples(nodes: Vec<Node>, width: u32, height: u32) -> Vec<Node> {
             let (x, y) = ((w * (0.08 + i as f64 * 0.115)).clamp(r, w - r), (h * (0.2 + (i * 137 % 330) as f64 / 540.0)).clamp(r, h - r));
             v.push(path(format!("M {} {y} a {r} {r} 0 1 0 {} 0 a {r} {r} 0 1 0 {} 0 Z", x - r, 2.0 * r, -2.0 * r), Paint::Color(Rgba([255, 255, 255, 34]))));
         }
-        let mut text = Item::new(Shape::Text(Box::new(TextShape { text: name.into(), style: TextStyle { size: w.min(h) * 0.14, color: "#FFFFFF".into(), outline_width: 0.0, ..Default::default() } })));
+        let mut text = Item::new(Shape::Text(Box::new(TextShape { text: name.into(), style: TextStyle { font: font.into(), size: w.min(h) * 0.14, color: "#FFFFFF".into(), outline_width: 0.0, ..Default::default() } })));
         (text.x, text.y) = (w / 2.0, h / 2.0);
         v.push(text);
         v.into()

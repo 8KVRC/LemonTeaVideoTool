@@ -2648,6 +2648,7 @@ dependencies = [
  "png",
  "pollster",
  "rfd",
+ "ttf-parser",
  "windows",
  "windows-sys 0.61.2",
  "winit",

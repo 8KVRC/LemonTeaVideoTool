@@ -556,7 +556,7 @@ fn a_symbol_inside_itself_is_not_drawn() {
 #[test]
 fn samples_stand_in_for_the_videos() {
     let a = window();
-    let n = samples(a.nodes("s", 0.0), 1920, 1080);
+    let n = samples(a.nodes("s", 0.0), 1920, 1080, "");
     fn count(n: &[Node]) -> (usize, usize) {
         n.iter().fold((0, 0), |(i, t), n| match n {
             Node::Draw(d) => (i + matches!(d.item.shape, Shape::Input { .. }) as usize, t + matches!(d.item.shape, Shape::Text(_)) as usize),
@@ -566,7 +566,7 @@ fn samples_stand_in_for_the_videos() {
     assert_eq!((count(&a.nodes("s", 0.0)).0, count(&n)), (2, (0, 2)), "映像 2 つの代わりに、文字の入った見本が 2 つ");
     let mut p = window();
     p.symbols[0].layers.retain(|l| l.id == "drops");
-    assert_eq!(samples(p.nodes("s", 20.0), 1920, 1080).len(), 1, "映像がなければ、そのまま");
+    assert_eq!(samples(p.nodes("s", 20.0), 1920, 1080, "").len(), 1, "映像がなければ、そのまま");
 }
 
 #[test]
@@ -654,7 +654,7 @@ fn text_layers_are_found_and_evaluated() {
     assert!(g.opacity == 0.5 && matches!(d.item.shape, Shape::Input { which: InputKind::Text }));
     assert_eq!(d.m, [4.0, 0.0, 0.0, 2.0, 410.0, 400.0]);
     // 作画の画面では、見本の字になる
-    let v = samples(a.nodes("s", 23.0), 400, 400);
+    let v = samples(a.nodes("s", 23.0), 400, 400, "");
     let Node::Group(g) = &v[1] else { panic!() };
     assert!(matches!(&g.nodes[0], Node::Draw(d) if matches!(&d.item.shape, Shape::Text(t) if t.style.size == 200.0)));
     // ほかの使い道に置いた文字は、知らせる

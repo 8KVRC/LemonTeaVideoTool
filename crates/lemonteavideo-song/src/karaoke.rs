@@ -59,11 +59,16 @@ impl Line {
 /// 行の頭に置かない文字（前の文字と一緒に読むもの）
 const TAIL: &str = "ーっッんンゃゅょャュョぁぃぅぇぉァィゥェォ、。,.!?！？";
 
-/// 1 行の文字の数の目安（全角は 1、半角は 0.5）
+/// 1 行の文字の数の目安（全角は 1、半角とタイ文字は 0.5。タイ文字の、上下に付く記号は数えない）
 const LONG: f64 = 16.0;
 
 fn width(s: &str) -> f64 {
-    s.chars().map(|c| if c.is_ascii() { 0.5 } else { 1.0 }).sum()
+    let one = |c: char| match c {
+        c if crate::score::no_width(c) => 0.0,
+        '\0'..='\u{7f}' | '\u{0e00}'..='\u{0e7f}' => 0.5,
+        _ => 1.0,
+    };
+    s.chars().map(one).sum()
 }
 
 /// 歌詞が付いた音符のあるトラック（多い順）
@@ -146,6 +151,13 @@ mod tests {
     use super::*;
     use crate::{Clip, Editor, Note as N, Op, TICKS};
     use std::sync::Arc;
+
+    /// 行の長さの目安。タイ文字の上下に付く記号は数えないので、タイ語の行も、英語と同じくらいの長さで分かれる
+    #[test]
+    fn line_length_counts_what_takes_space() {
+        assert_eq!((width("あい"), width("love"), width("")), (2.0, 2.0, 0.0));
+        assert_eq!((width("น้ำตา"), width("ที่นี่")), (2.0, 1.0));
+    }
 
     fn song(list: &[(f64, f64, u8, &str)]) -> (Song, Track) {
         let t = |b: f64| (b * TICKS as f64) as Tick;

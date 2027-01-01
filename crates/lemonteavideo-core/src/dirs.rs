@@ -52,25 +52,56 @@ pub fn bundled_fonts() -> Option<PathBuf> {
     exe.into_iter().chain([repo]).find(|d| d.join(BUNDLED_FONT).is_file())
 }
 
-/// タイ文字のあるフォント（画面と楽譜）。同梱のフォントにはタイ文字がないので、OS のものを使う。
-/// Windows 10 / 11 には、どの言語の版にも、画面用の Leelawadee UI が入っている（なければ Tahoma）。ほかの OS では、よく入っているもの
-pub fn thai_font() -> Option<PathBuf> {
-    let list: Vec<PathBuf> = match OS {
-        Os::Windows => {
-            let dir = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), PathBuf::from).join("Fonts");
-            ["LeelawUI.ttf", "tahoma.ttf"].map(|f| dir.join(f)).into()
+/// タイ文字のあるフォント（画面と楽譜）のファイル。使いたい順で、この PC にあるものだけ。同梱のフォントにはタイ文字がないので、OS のものを使う。
+/// Windows 10 / 11 には、どの言語の版にも、画面用の Leelawadee UI が入っている（なければ Tahoma）。ほかの OS では、よく入っているものを名前で探す
+pub fn thai_fonts() -> &'static [PathBuf] {
+    static FOUND: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let home = |p: &str| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(p));
+        match OS {
+            Os::Windows => {
+                let dir = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), PathBuf::from).join("Fonts");
+                ["LeelawUI.ttf", "tahoma.ttf"].map(|f| dir.join(f)).into_iter().filter(|p| p.is_file()).collect()
+            }
+            Os::Mac => {
+                let dirs = ["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from).into_iter().chain(home("Library/Fonts"));
+                named(dirs, &["ThonburiUI.ttc", "Thonburi.ttc", "SukhumvitSet.ttc"])
+            }
+            // 置き場所のフォルダの分け方は、ディストリビューションごとに違う
+            Os::Other => {
+                let dirs = ["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from).into_iter().chain(local().map(|d| d.join("fonts"))).chain(home(".fonts"));
+                named(
+                    dirs,
+                    &[
+                        "NotoSansThai-Regular.ttf", "NotoSansThai-Regular.otf", "NotoSansThai[wght].ttf", "NotoSansThai[wdth,wght].ttf", "NotoSansThai-VF.ttf", "NotoSansThaiUI-Regular.ttf",
+                        "NotoSansThaiLooped-Regular.ttf", "Loma.otf", "Loma.ttf", "Garuda.otf", "Garuda.ttf", "Waree.otf", "Waree.ttf",
+                    ],
+                )
+            }
         }
-        Os::Mac => ["/System/Library/Fonts/ThonburiUI.ttc", "/System/Library/Fonts/Thonburi.ttc", "/System/Library/Fonts/Supplemental/Thonburi.ttc"].map(Into::into).into(),
-        Os::Other => [
-            "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
-            "/usr/share/fonts/opentype/tlwg/Loma.otf",
-            "/usr/share/fonts/truetype/tlwg/Loma.ttf",
-        ]
-        .map(Into::into)
-        .into(),
-    };
-    list.into_iter().find(|p| p.is_file())
+    })
+}
+
+/// `thai_fonts` の最初のもの
+pub fn thai_font() -> Option<PathBuf> {
+    thai_fonts().first().cloned()
+}
+
+/// フォルダの中（下のフォルダも。シンボリックリンクのフォルダはたどらない）から、`names` の名前のファイルを、`names` の順に
+fn named(dirs: impl IntoIterator<Item = PathBuf>, names: &[&str]) -> Vec<PathBuf> {
+    fn walk(d: &std::path::Path, depth: usize, names: &[&str], out: &mut Vec<(usize, PathBuf)>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth < 6 => walk(&e.path(), depth + 1, names, out),
+                Ok(t) if !t.is_dir() => out.extend(names.iter().position(|n| e.file_name().to_str() == Some(n)).filter(|_| e.path().is_file()).map(|i| (i, e.path()))),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    dirs.into_iter().for_each(|d| walk(&d, 0, names, &mut out));
+    out.sort();
+    out.into_iter().map(|f| f.1).collect()
 }
 
 /// 設定の置き場所。分からなければ None (設定を保存しない)
@@ -95,6 +126,24 @@ mod tests {
     fn at(os: Os, vars: &[(&str, &str)]) -> (Option<PathBuf>, Option<PathBuf>) {
         let env = |k: &str| vars.iter().find(|v| v.0 == k).map(|v| OsString::from(v.1));
         (base(os, "APPDATA", "XDG_CONFIG_HOME", ".config", env), base(os, "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share", env))
+    }
+
+    /// フォントは、下のフォルダのどこにあっても、使いたい順に見つかる（置き場所は Linux の種類ごとに違う）
+    #[test]
+    fn fonts_are_found_by_name_in_any_folder() {
+        let root = std::env::temp_dir().join(format!("ltv-dirs-fonts-{}", std::process::id()));
+        let (suse, tlwg) = (root.join("a/truetype/NotoSansThai-Regular.ttf"), root.join("b/opentype/tlwg/Loma.otf"));
+        for p in [&suse, &tlwg, &root.join("b/Other.ttf")] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let dirs = || [root.join("b"), root.join("ない"), root.join("a")];
+        assert_eq!(named(dirs(), &["NotoSansThai-Regular.ttf", "Loma.otf"]), [suse.clone(), tlwg.clone()]);
+        assert_eq!(named(dirs(), &["Loma.otf", "NotoSansThai-Regular.ttf"]), [tlwg, suse]);
+        assert!(named(dirs(), &["None.ttf"]).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+        // この PC の並びは、あるものだけ
+        assert!(thai_fonts().iter().all(|p| p.is_file()) && thai_font().as_ref() == thai_fonts().first());
     }
 
     #[test]
