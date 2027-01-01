@@ -6814,5 +6814,6 @@
   "途中までしか写せませんでした": "Only part of the file could be copied",
   "フォントを指定しない (その PC の標準のフォント)": "Do not specify a font (the standard font of each PC)",
   "再生位置が、開いているクリップより後ろです。クリップの中に置いてください": "The playhead is past the open clip. Place it inside the clip",
-  "ウィンドウと、マウス・キーボード・ペンの入力 (eframe 経由)": "Windows, and mouse, keyboard, and pen input (via eframe)"
+  "ウィンドウと、マウス・キーボード・ペンの入力 (eframe 経由)": "Windows, and mouse, keyboard, and pen input (via eframe)",
+  "タイ文字の形づくり (声調・母音の記号を正しい位置に付ける)": "Thai text shaping (puts tone marks and vowels in the right place)"
 }

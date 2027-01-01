@@ -67,6 +67,7 @@ pub const OTHERS: &[Component] = &[
     Component { name: "MuseScore_General (SoundFont)", role: nt!("音声編集の GM の音色 (同梱)。Frank Wen、Michael Cowgill、S. Christian Collins ほか"), license: "MIT", url: "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/" },
     Component { name: nt!("ITA コーパス"), role: nt!("録音の「ITA コーパスの収録」の文章 (同梱)"), license: nt!("Unlicense (パブリックドメイン)"), url: "https://github.com/mmorise/ita-corpus" },
     Component { name: "ab_glyph", role: nt!("文字 (テロップ・字幕) の描画"), license: "Apache-2.0", url: "https://github.com/alexheretic/ab-glyph" },
+    Component { name: "HarfRust", role: nt!("タイ文字の形づくり (声調・母音の記号を正しい位置に付ける)"), license: "MIT", url: "https://github.com/harfbuzz/harfrust" },
     Component { name: "resvg", role: nt!("SVG の描画 (表示する大きさで描き直す)"), license: "Apache-2.0 / MIT", url: "https://github.com/linebender/resvg" },
     Component { name: "tiny-skia", role: nt!("楽譜を絵にする"), license: "BSD-3-Clause", url: "https://github.com/linebender/tiny-skia" },
     Component { name: "fontdb / ttf-parser", role: nt!("PC のフォントの一覧と名前 (日本語・英語) の読み取り"), license: nt!("MIT (fontdb) / MIT・Apache-2.0 (ttf-parser)"), url: "https://github.com/RazrFalcon/fontdb" },

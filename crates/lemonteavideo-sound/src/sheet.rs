@@ -1,6 +1,7 @@
 //! 楽譜の書き出し: `song::score` の並びを、SVG・PDF・絵にする。
 //!
 //! 文字は、どの環境でも同じに見えるように、同梱のフォントの字の形（線）にして入れる。太字は、同じ形に細い縁を付けて太らせる。
+//! タイ文字は同梱のフォントにないので、OS のフォントで、形づくり（声調の記号を母音に重ねるなど）を通して入れる。
 
 use crate::Result;
 use lemonteavideo_song::Song;
@@ -66,6 +67,23 @@ impl OutlineBuilder for Pen<'_> {
     }
 }
 
+/// 並べた字形 1 つ: (タイ文字のフォントのものか, 字形, 右・上へのずれ, 送り)
+type Glyph = (bool, GlyphId, f32, f32, f32);
+
+fn is_thai(c: char) -> bool {
+    matches!(c, '\u{0e01}'..='\u{0e3a}' | '\u{0e40}'..='\u{0e4e}')
+}
+
+/// タイ文字だけの並びを字形にする（`k` はフォントの中の長さの倍率）
+fn shape_thai(font: &harfrust::Font, run: &str, k: f32, out: &mut Vec<Glyph>) {
+    let mut b = harfrust::Buffer::new();
+    b.push_str(run);
+    b.guess_segment_properties();
+    if harfrust::shape(&harfrust::ShaperFont::new(font), &mut b, harfrust::ShapeOptions::new()).is_ok() {
+        out.extend(b.glyph_infos().iter().zip(b.glyph_positions()).map(|(g, p)| (true, GlyphId(g.glyph_id as u16), p.x_offset as f32 * k, p.y_offset as f32 * k, p.x_advance as f32 * k)));
+    }
+}
+
 impl Ink {
     /// 同梱のフォント（配布物では exe の横の `fonts`、開発中は `assets/fonts`）。なければ Windows の日本語のフォント
     pub fn find() -> Result<Ink> {
@@ -83,6 +101,10 @@ impl Ink {
     pub fn draw(&self, page: &Page) -> Vec<Draw> {
         let Ok(face) = Face::parse(&self.data, 0) else { return vec![] };
         let unit = face.units_per_em() as f32;
+        // タイ文字のあるページだけ、そのフォントを読む
+        let thai = page.items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains(is_thai)));
+        let thai = thai.then(|| std::fs::read(lemonteavideo_core::dirs::thai_font()?).ok()).flatten();
+        let thai = thai.as_ref().and_then(|d| Some((Face::parse(d, 0).ok()?, harfrust::Font::new(harfrust::font::Blob::from(d.clone()), 0)?)));
         page.items
             .iter()
             .filter_map(|i| {
@@ -91,12 +113,24 @@ impl Ink {
                     Item::Path(v) => Draw::Fill { path: v.clone(), even: true, bold: 0.0 },
                     Item::Text { at, size, align, bold, text } => {
                         let k = size / unit;
-                        let glyphs: Vec<(GlyphId, f32)> = text.chars().filter_map(|c| face.glyph_index(c).or(face.glyph_index('?'))).map(|g| (g, face.glyph_hor_advance(g).unwrap_or(0) as f32 * k)).collect();
-                        let wide: f32 = glyphs.iter().map(|g| g.1).sum();
+                        let mut glyphs: Vec<Glyph> = Vec::new();
+                        let mut rest = text.as_str();
+                        while let Some(c) = rest.chars().next() {
+                            if let Some((f, shaper)) = thai.as_ref().filter(|_| is_thai(c)) {
+                                let (run, after) = rest.split_at(rest.find(|c| !is_thai(c)).unwrap_or(rest.len()));
+                                shape_thai(shaper, run, size / f.units_per_em() as f32, &mut glyphs);
+                                rest = after;
+                                continue;
+                            }
+                            glyphs.extend(face.glyph_index(c).or(face.glyph_index('?')).map(|g| (false, g, 0.0, 0.0, face.glyph_hor_advance(g).unwrap_or(0) as f32 * k)));
+                            rest = &rest[c.len_utf8()..];
+                        }
+                        let wide: f32 = glyphs.iter().map(|g| g.4).sum();
                         let mut x = at[0] - match align { Align::Left => 0.0, Align::Center => wide / 2.0, Align::Right => wide };
                         let mut path = Vec::new();
-                        for (g, w) in glyphs {
-                            face.outline_glyph(g, &mut Pen { out: &mut path, at: (x, at[1]), k, last: (0.0, 0.0) });
+                        for (own, g, dx, up, w) in glyphs {
+                            let f = thai.as_ref().filter(|_| own).map_or(&face, |t| &t.0);
+                            f.outline_glyph(g, &mut Pen { out: &mut path, at: (x + dx, at[1] - up), k: size / f.units_per_em() as f32, last: (0.0, 0.0) });
                             x += w;
                         }
                         if path.is_empty() {
@@ -287,6 +321,28 @@ mod tests {
         let v: Vec<Note> = (0..bars * 4).map(|i| Note { lyric: Some("ら".into()), ..Note::new(i * TICKS, TICKS, 60 + (i * 5 % 13) as u8, 96) }).collect();
         e.apply(Op::AddTrack { track: Track { name: "メロディー".into(), clips: vec![Arc::new(Clip::notes(0, bars * 4 * TICKS, v))], ..Default::default() }, index: None }).unwrap();
         e.song().as_ref().clone()
+    }
+
+    /// タイ語の曲名・歌詞: 「?」にならず、声調の記号は母音の記号の上に重なる
+    #[test]
+    fn thai_text_is_shaped() {
+        if lemonteavideo_core::dirs::thai_font().is_none() {
+            return lemonteavideo_core::testsupport::skip_optional("タイ文字のフォント");
+        }
+        let ink = Ink::find().unwrap();
+        // (形の数, 一番上, 右端)
+        let look = |text: &str| {
+            let page = Page { w: 200.0, h: 100.0, items: vec![Item::Text { at: [10.0, 60.0], size: 40.0, align: Align::Left, bold: false, text: text.into() }] };
+            let Some(Draw::Fill { path, .. }) = ink.draw(&page).into_iter().next() else { panic!("{text}: 何も描かない") };
+            let ends = || path.iter().filter_map(|s| match s { Seg::M(x, y) | Seg::L(x, y) | Seg::C(_, _, _, _, x, y) => Some((*x, *y)), Seg::Z => None });
+            (path.iter().filter(|s| matches!(s, Seg::Z)).count(), ends().fold(f32::MAX, |m, p| m.min(p.1)), ends().fold(f32::MIN, |m, p| m.max(p.0)))
+        };
+        let (plain, vowel, both, unknown) = (look("น"), look("นี"), look("นี้"), look("?"));
+        assert!(plain.0 < vowel.0 && vowel.0 < both.0, "{plain:?} {vowel:?} {both:?}");
+        assert!(both.1 + 2.0 < vowel.1 && vowel.1 < plain.1, "声調が母音の上にない: {plain:?} {vowel:?} {both:?}");
+        assert_ne!(plain, unknown);
+        // 英数字と混ざっても、続きの場所に並ぶ
+        assert!(look("A นี้ B").2 > look("A นี้").2 && look("A นี้").2 > look("A").2 + 5.0);
     }
 
     #[test]

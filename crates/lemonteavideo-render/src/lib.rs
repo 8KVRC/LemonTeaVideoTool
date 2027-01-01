@@ -79,6 +79,7 @@ pub mod svg;
 pub mod svg_import;
 pub mod tap;
 pub mod text;
+mod text_row;
 pub mod textfx;
 pub mod textown;
 pub mod textshow;
