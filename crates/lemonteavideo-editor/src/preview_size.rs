@@ -6,7 +6,7 @@
 //! 上限は、ふつうはタイムライン設定の解像度 (書き出した動画と同じ細かさ)。環境設定の「プレビューを、タイムライン設定を超えた
 //! 高解像度で表示する」がオンなら、それを超えて表示の大きさまで。
 
-use eframe::egui::{Rect, Vec2, pos2, vec2};
+use eframe::egui::{Rect, pos2, vec2};
 
 /// 大きさが変わると読み込みを開き直す。表示の大きさが変わっている間は、この画素数ごとの大きさを使う
 const STEP: u32 = 128;
@@ -37,41 +37,6 @@ pub fn proxy_limit(fast: bool) -> u32 {
 /// 上限の幅。`over` = タイムライン設定を超えてよい (環境設定)、`limit` = 速さのための上限 (`proxy_limit`。なければ `u32::MAX`)
 pub fn cap(timeline_w: u32, over: bool, limit: u32) -> u32 {
     if over { timeline_w.max(MAX) } else { timeline_w.min(limit) }
-}
-
-/// ドットバイドット: 動画 (タイムライン) の 1 画素を、モニターの 1 画素にそのまま出す。画面の拡大率 (Windows の表示の倍率) によらない。
-/// 枠より大きければ、動かして見る
-#[derive(Default)]
-pub struct Dots {
-    /// 絵の真ん中の、枠の真ん中からのずれ (モニターの画素)
-    pan: Vec2,
-}
-
-impl Dots {
-    /// 出す大きさ (画素) と、縦横が何分の 1 か。1 枚の合成が重くなりすぎる 16K・32K のタイムラインだけは、8K に収まる 1/2・1/4 に
-    pub fn size(timeline: (u32, u32)) -> ((u32, u32), u32) {
-        let by = timeline.0.max(timeline.1).div_ceil(MAX).max(1).next_power_of_two();
-        let even = |v: u32| ((v / by) & !1).max(2);
-        ((even(timeline.0), even(timeline.1)), by)
-    }
-
-    /// 置く所。画面の画素にぴったり重ねる。端より先までは動かない
-    pub fn place(&mut self, area: Rect, size: (u32, u32), ppp: f32) -> Rect {
-        let pic = vec2(size.0 as f32, size.1 as f32);
-        let most = ((pic - area.size() * ppp) / 2.0).max(Vec2::ZERO);
-        self.pan = self.pan.clamp(-most, most);
-        let min = (area.center().to_vec2() * ppp - pic / 2.0 + self.pan).round() / ppp;
-        Rect::from_min_size(pos2(min.x, min.y), pic / ppp)
-    }
-
-    /// 枠からはみ出すか (動かせるか)
-    pub fn is_over(area: Rect, size: (u32, u32), ppp: f32) -> bool {
-        size.0 as f32 > area.width() * ppp || size.1 as f32 > area.height() * ppp
-    }
-
-    pub fn drag(&mut self, by: Vec2, ppp: f32) {
-        self.pan += by * ppp;
-    }
 }
 
 /// 合成する大きさ
@@ -142,33 +107,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// ドットバイドット: どの拡大率でも、動画の画素とモニターの画素が 1 対 1 で、画素の境目に乗る。端より先へは動かない
-    #[test]
-    fn dots_match_the_monitor() {
-        for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
-            let area = Rect::from_min_size(pos2(13.3, 40.7), vec2(901.4, 377.2));
-            for tl in [(640u32, 360u32), (1920, 1080), (1080, 1920), (7680, 4320)] {
-                let (size, by) = Dots::size(tl);
-                assert_eq!((size, by), (tl, 1));
-                let mut d = Dots::default();
-                for by in [Vec2::ZERO, vec2(33.3, -21.7), vec2(1e5, 1e5), vec2(-1e5, -1e5)] {
-                    d.drag(by, ppp);
-                    let r = d.place(area, size, ppp);
-                    let what = format!("{ppp} {tl:?} {by:?} {r:?}");
-                    assert!((r.width() * ppp - tl.0 as f32).abs() < 0.05 && (r.height() * ppp - tl.1 as f32).abs() < 0.05, "{what}");
-                    assert!([r.min.x * ppp, r.min.y * ppp].iter().all(|v| (v - v.round()).abs() < 0.05), "{what}");
-                    for (wide, lo, hi, a, b) in [(r.width() > area.width(), r.left(), r.right(), area.left(), area.right()), (r.height() > area.height(), r.top(), r.bottom(), area.top(), area.bottom())] {
-                        // はみ出す向きは枠を埋めたまま、収まる向きは真ん中
-                        assert!(if wide { lo <= a + 1.0 / ppp && hi >= b - 1.0 / ppp } else { ((lo + hi) - (a + b)).abs() <= 2.1 / ppp }, "{what}");
-                    }
-                }
-                assert_eq!(Dots::is_over(area, size, ppp), tl.0 as f32 > 901.4 * ppp || tl.1 as f32 > 377.2 * ppp);
-            }
-        }
-        // 1 枚の合成が重すぎる大きさは、縦横 1/2・1/4 で
-        assert_eq!((Dots::size((8192, 4096)), Dots::size((15360, 8640)), Dots::size((30720, 17280))), (((8192, 4096), 1), ((7680, 4320), 2), ((7680, 4320), 4)));
     }
 
     #[test]
