@@ -207,6 +207,9 @@ package aom 3.15.3 -laom ""
 
 echo "== Kvazaar (H.265 の書き出し)"
 cd "$work/kvazaar"
+# XSAVE のある CPU なら、OS が使っているかを見ずに xgetbv を実行するので、素の 2000・XP では落ちる。OS が使っているとき (OSXSAVE) だけにする
+sed -i 's/cpuid1\.ecx & (CPUID1_ECX_XSAVE | CPUID1_ECX_OSXSAVE)/cpuid1.ecx \& CPUID1_ECX_OSXSAVE/' src/strategyselector.c
+grep -q 'if (cpuid1.ecx & CPUID1_ECX_OSXSAVE) {' src/strategyselector.c || die "Kvazaar の CPU の調べ方が変わっています"
 # configure は通さず、ライブラリーのソースだけを組む。AVX2・SSE4.1 の部分は、CPU と OS が対応しているときだけ使われる
 k="-std=gnu99 -DKVZ_DLL_EXPORTS -Isrc -Isrc/extras"
 { ls src/*.c | grep -vE '/(encmain|cli|yuv_io)\.c$'; find src/strategies -name '*.c'; echo src/extras/libmd5.c; } > sources
