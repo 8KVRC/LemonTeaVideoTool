@@ -1,0 +1,95 @@
+Animation {
+    id: "",
+    name: "自作の文字の出し方",
+    kind: TextIn,
+    width: 800,
+    height: 800,
+    frame_rate: 24,
+    timeline_id: None,
+    root: "stage",
+    symbols: [
+        Symbol {
+            id: "stage",
+            name: "ステージ",
+            length: 12,
+            layers: [
+                AnimLayer {
+                    id: "text",
+                    name: "文字",
+                    cels: [
+                        Cel {
+                            at: 0,
+                            tween: Some(
+                                Tween {
+                                    ease: Out,
+                                    spin: 0.0,
+                                },
+                            ),
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "t",
+                                    ),
+                                    shape: Input {
+                                        which: Text,
+                                    },
+                                    x: 400.0,
+                                    y: 700.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 0.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                        Cel {
+                            at: 11,
+                            tween: None,
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "t",
+                                    ),
+                                    shape: Input {
+                                        which: Text,
+                                    },
+                                    x: 400.0,
+                                    y: 400.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                    ],
+                    opacity: 1.0,
+                    blend: Normal,
+                    mask: None,
+                    mask_invert: false,
+                    hidden: false,
+                    locked: false,
+                    extra: {},
+                },
+            ],
+            extra: {},
+        },
+    ],
+    extra: {},
+}
