@@ -16,7 +16,10 @@
 #[cfg(all(windows, not(ltv_legacy)))]
 #[path = "windows.rs"]
 mod imp;
-#[cfg(any(not(windows), ltv_legacy))]
+#[cfg(ltv_legacy)]
+#[path = "dmo.rs"]
+mod imp;
+#[cfg(not(windows))]
 #[path = "none.rs"]
 mod imp;
 

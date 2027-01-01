@@ -13,6 +13,17 @@ fn raw(args: &[&str]) -> Vec<u8> {
     o.stdout
 }
 
+/// この PC にエンコーダーがあるか。古い Windows 向けの版では、ないと「作れない」のか「壊れた」のか分からないので、失敗にする
+#[cfg(windows)]
+fn here(kind: Kind) -> bool {
+    let found = available(kind);
+    assert!(found || cfg!(not(ltv_legacy)), "{kind:?} のエンコーダーを開けない (Windows Media Player が要る)");
+    if !found {
+        println!("{kind:?} のエンコーダーがない");
+    }
+    found
+}
+
 fn encode_all(frames: &[u8], s: &Settings, out: &Path) -> Result<u64, String> {
     let mut chunks = frames.chunks_exact(s.width as usize * s.height as usize * 3 / 2);
     let mut next = |b: &mut [u8]| Ok(chunks.next().map(|c| b.copy_from_slice(c)).is_some());
@@ -22,13 +33,12 @@ fn encode_all(frames: &[u8], s: &Settings, out: &Path) -> Result<u64, String> {
 /// 作ったものを FFmpeg で読むと、同じコマが同じ順に、同じ色で出る。はじめはキーフレームで、時刻は 0 から。
 /// 16 の倍数でない大きさ・分数のコマの数でも
 #[test]
-#[cfg(all(windows, not(ltv_legacy)))]
+#[cfg(windows)]
 fn frames_come_back() {
     let dir = std::env::temp_dir().join(format!("ltv-wmv-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (kind, codec) in [(Kind::Wmv9, "wmv3"), (Kind::Vc1, "vc1")] {
-        if !available(kind) {
-            println!("{kind:?} のエンコーダーがない");
+        if !here(kind) {
             continue;
         }
         let (w, h) = (854u32, 482u32);
@@ -57,11 +67,32 @@ fn frames_come_back() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 絵が止まっていても、コマの数と長さは変わらない
+#[test]
+#[cfg(windows)]
+fn still_pictures_keep_their_frames() {
+    let out = std::env::temp_dir().join(format!("ltv-wmv-still-{}.mkv", std::process::id()));
+    // はじめの 1 秒だけ動いて、あとの 3 秒は止まっている
+    let moving = raw(&["-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1"]);
+    let mut src = moving.clone();
+    for _ in 0..90 {
+        src.extend_from_slice(&moving[moving.len() - 320 * 240 * 3 / 2..]);
+    }
+    for kind in Kind::ALL.into_iter().filter(|k| here(*k)) {
+        for rate in [Rate::Quality(80), Rate::Average { bps: 600_000, buffer_ms: 2000 }] {
+            let s = Settings { kind, width: 320, height: 240, fps: Rational::integer(30), rate, key_seconds: 4.0, color: ColorSpace::Bt601, primaries: ColorSpace::Bt601 };
+            assert_eq!(encode_all(&src, &s, &out), Ok(120));
+            assert_eq!(crate::probe::packet_sizes(&out, 0).unwrap().len(), 120, "{kind:?}");
+        }
+    }
+    let _ = std::fs::remove_file(&out);
+}
+
 /// 平均ビットレートの指定が効く。中止すると止まる
 #[test]
-#[cfg(all(windows, not(ltv_legacy)))]
+#[cfg(windows)]
 fn average_and_cancel() {
-    if !available(Kind::Vc1) {
+    if !here(Kind::Vc1) {
         return;
     }
     let out = std::env::temp_dir().join(format!("ltv-wmv-average-{}.mkv", std::process::id()));

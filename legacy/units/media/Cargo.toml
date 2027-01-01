@@ -1,0 +1,29 @@
+# 本体の media の単体試験のうち、この版だけの部品 (DMO で使う WMV 9・VC-1 のエンコーダーなど) のものを、32 ビットで流す。
+#   cargo test -p legacy-units-media wmv        (--release では、本体の試験の一部が組めない)
+# (GPU や H.265 の試験は、この版には当たらないので、名前で選んで流す)
+[package]
+name = "legacy-units-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../../crates/lemonteavideo-media/src/lib.rs"
+# (文書の中の例の試験は、印 ltv_legacy が渡らないので流さない)
+doctest = false
+
+[dependencies]
+lemonteavideo-i18n = { path = "../../../crates/lemonteavideo-i18n" }
+lemonteavideo-core = { path = "../../../crates/lemonteavideo-core" }
+lemonteavideo-sync = { path = "../../../crates/lemonteavideo-sync" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "filter", "software-resampling", "software-scaling"] }
+thiserror = "2"
+rustfft = "6"
+usvg = { version = "0.51", default-features = false, features = ["svgz", "text", "system-fonts", "memmap-fonts"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Performance", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Media", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Time", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ltv_legacy)'] }
