@@ -2777,10 +2777,11 @@ impl App {
             }
             Panel::Transcript => {
                 let doc = self.doc.as_mut().unwrap();
-                self.transcript.from_original = self.prefs.transcribe_from_original;
+                self.transcript.take_prefs(&self.prefs);
                 self.transcript.ui(ui, doc, self.timeline.area_w);
-                if self.transcript.from_original != self.prefs.transcribe_from_original {
+                if self.transcript.from_original != self.prefs.transcribe_from_original || self.transcript.language != self.prefs.transcribe_language {
                     self.prefs.transcribe_from_original = self.transcript.from_original;
+                    self.prefs.transcribe_language.clone_from(&self.transcript.language);
                     self.prefs.save();
                 }
             }
@@ -6823,6 +6824,7 @@ impl App {
                 0 => {
                     doc.set_playing(false);
                     self.layout.pending_focus = Some(layout::Panel::Transcript);
+                    self.transcript.take_prefs(&self.prefs);
                     self.transcript.test_queue(doc, &[(at.at, at.at + 20.0), (at.at + 60.0, at.at + 80.0)]);
                     println!("autotest: {}", self.transcript.status);
                     at.stage = 1;
@@ -6861,6 +6863,7 @@ impl App {
                     doc.set_playing(false);
                     let r = (at.at, at.at + 30.0);
                     self.layout.pending_focus = Some(layout::Panel::Transcript);
+                    self.transcript.take_prefs(&self.prefs);
                     self.transcript.test_start(doc, r);
                     println!("autotest: 文字起こし開始 {}", self.transcript.status);
                     at.stage = 1;

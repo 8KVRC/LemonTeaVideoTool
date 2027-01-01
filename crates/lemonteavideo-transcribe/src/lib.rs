@@ -4,6 +4,7 @@
 //! - 長い範囲は数分ごとのチャンクに分けて処理する。チャンクの境目は発話を切らないよう、
 //!   境目付近で最も静かな位置を選ぶ。
 //! - 結果の時刻は素材内の時刻（`lemonteavideo_core::Transcript` にそのまま入れられる）。
+//! - 話している言葉は選ぶか、チャンクごとに自動で見分ける（[`language`]）。
 //!
 //! GPU: 既定のビルドは CUDA（`cuda` 機能）と Vulkan（`vulkan` 機能）の両方を入れ、実行時に選ぶ（[`device`]）。
 //! NVIDIA の対応世代は CUDA、ほかの GPU（AMD・Intel・対象外の NVIDIA）は Vulkan、どちらもなければ CPU。
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 pub mod device;
+pub mod language;
 pub mod models;
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -30,6 +32,8 @@ pub enum TranscribeError {
     Whisper(String),
     #[error("{0}")]
     Cpu(String),
+    #[error("{}", tf!("文字起こしのモデルが対応していない言葉です: {0}", _0))]
+    Language(String),
     #[error("{}", tr!("中止しました"))]
     Cancelled,
 }
@@ -38,8 +42,10 @@ pub type Result<T> = std::result::Result<T, TranscribeError>;
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// `None` なら自動判定
+    /// 話している言葉（whisper の名前。[`language::LANGUAGES`] など）。`None` ならチャンクごとに自動で見分ける
     pub language: Option<String>,
+    /// 自動で見分けるとき、はっきりしない所はこの言葉とみる（途中を切った素材を区間ごとに文字起こしするときの、前の区間の言葉）
+    pub previous: Option<String>,
     /// 固有名詞などの認識を助ける文（例: 出演者名やワールド名）
     pub initial_prompt: Option<String>,
     /// 1 チャンクの長さ（秒）
@@ -54,7 +60,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { language: Some("ja".into()), initial_prompt: None, chunk_secs: 300.0, beam_size: 0, vad_threshold: 0.5, cancel: None }
+        Options { language: Some("ja".into()), previous: None, initial_prompt: None, chunk_secs: 300.0, beam_size: 0, vad_threshold: 0.5, cancel: None }
     }
 }
 
@@ -72,6 +78,7 @@ pub struct Segment {
 
 #[derive(Clone, Debug)]
 pub struct Output {
+    /// 話していた言葉（whisper の短い名前）。自動で見分けたときは、いちばん長く話していたもの
     pub language: String,
     pub segments: Vec<Segment>,
 }
@@ -175,6 +182,8 @@ pub struct Transcriber {
     pub vad_model: Option<PathBuf>,
     /// これ以上のトークン ID は特殊トークン（タイムスタンプなど）
     eot: i32,
+    /// モデルの知っている言葉の数（whisper の番号がこれより小さいもの）。広東語は large-v3 の仲間だけ。0 は英語だけのモデル
+    languages: usize,
 }
 
 /// 既定のモデル。環境変数 `LEMONTEAVIDEO_WHISPER_MODEL` → ダウンロード済みの large-v3-turbo →
@@ -265,7 +274,28 @@ impl Transcriber {
             .unwrap_or_default();
         let vad_model = models::locate(&models::SILERO_VAD);
         let eot = ctx.token_eot();
-        Ok(Transcriber { ctx, model_name, on_gpu: use_gpu, device: choice.label(), vad_model, eot })
+        // 言葉のトークンの分だけ、語彙が多い（whisper.cpp の num_languages と同じ数え方）
+        let languages = if ctx.is_multilingual() { (ctx.n_vocab() - 51766).max(0) as usize } else { 0 };
+        Ok(Transcriber { ctx, model_name, on_gpu: use_gpu, device: choice.label(), vad_model, eot, languages })
+    }
+
+    /// 音 `x` で話している言葉。30 秒ずつ、真ん中・始め・終わりの順に見て決める（`choose_language`）。`prev` は前の所の言葉
+    fn detect(&self, state: &mut whisper_rs::WhisperState, x: &[f32], prev: Option<&'static str>, cancel: &dyn Fn() -> bool) -> Result<&'static str> {
+        const WINDOW: usize = 30 * SAMPLE_RATE as usize;
+        let err = |e: whisper_rs::WhisperError| TranscribeError::Whisper(e.to_string());
+        let threads = lemonteavideo_media::cpu::transcribe_threads();
+        state.pcm_to_mel(x, threads).map_err(err)?;
+        let last = x.len().saturating_sub(WINDOW);
+        let places: &[usize] = if last < WINDOW { &[0] } else { &[last / 2, 0, last] };
+        let i = choose_language(prev.and_then(whisper_rs::get_lang_id).map(|i| i as usize), places.len(), |k| {
+            if cancel() {
+                return Err(TranscribeError::Cancelled);
+            }
+            let (_, mut p) = state.lang_detect(places[k] * 1000 / SAMPLE_RATE as usize, threads).map_err(err)?;
+            p.truncate(self.languages);
+            Ok(p)
+        })?;
+        Ok(whisper_rs::get_lang_str(i as i32).unwrap_or("en"))
     }
 
     /// `path` の音声ストリーム `stream_index`（`None` なら既定の音声）の [from, to) 秒を文字起こしする。
@@ -278,6 +308,8 @@ impl Transcriber {
         opts: &Options,
         progress: &mut dyn Progress,
     ) -> Result<Output> {
+        let chosen = chosen(self.languages, opts.language.as_deref())?;
+        let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         let total = (to - from).max(0.0);
         // HDD では同じドライブのファイルを読むほかの処理と順番に読む（待つ間も中止できるように）
         let mut stopped = false;
@@ -291,16 +323,17 @@ impl Transcriber {
         let (mut reader, _turn) = opened?;
         reader.seek(from)?;
         let mut state = self.ctx.create_state().map_err(|e| TranscribeError::Whisper(e.to_string()))?;
-        let mut vad = match self.vad_model.as_deref().filter(|_| opts.vad_threshold > 0.0) {
-            Some(p) => {
-                let p = &*whisper_path(p)?;
-                let mut vp = whisper_rs::WhisperVadContextParams::new();
-                vp.set_n_threads(4);
-                vp.set_use_gpu(false); // 小さいモデルなので CPU で十分
-                Some(whisper_rs::WhisperVadContext::new(p, vp).map_err(|e| TranscribeError::Model(p.into(), e.to_string()))?)
-            }
-            None => None,
-        };
+        // 声の所だけを文字にするか。しないとき（歌も文字にする）も、日本語のほかでは、言葉を見分けるのと、声のない所の誤認識を除くのに
+        // 声の検出を使う（使えなければ、使わずに続ける）
+        let only_voice = opts.vad_threshold > 0.0;
+        let vad = self.vad_model.as_deref().filter(|_| only_voice || chosen != Some("ja")).map(|p| -> Result<_> {
+            let p = &*whisper_path(p)?;
+            let mut vp = whisper_rs::WhisperVadContextParams::new();
+            vp.set_n_threads(4);
+            vp.set_use_gpu(false); // 小さいモデルなので CPU で十分
+            whisper_rs::WhisperVadContext::new(p, vp).map_err(|e| TranscribeError::Model(p.into(), e.to_string()))
+        });
+        let mut vad = if only_voice { vad.transpose()? } else { vad.and_then(Result::ok) };
 
         let rate = SAMPLE_RATE as f64;
         let chunk = (opts.chunk_secs.max(30.0) * rate) as usize;
@@ -311,8 +344,11 @@ impl Transcriber {
         let mut pending: Vec<f32> = Vec::new(); // 前のチャンクの残り
         let mut pending_start = from; // pending[0] の素材時刻
         let mut read_total = 0usize;
+        let debug = std::env::var_os("LEMONTEAVIDEO_TR_DEBUG").is_some();
         let mut segments = Vec::new();
-        let mut language = opts.language.clone().unwrap_or_default();
+        let mut doubtful: Vec<bool> = Vec::new(); // `segments` の行ごとに、前後に何もなければ除くか
+        // チャンクごとの言葉と、文字にした長さ（秒）
+        let mut spoken: Vec<(&'static str, f64)> = Vec::new();
 
         while read_total < total_samples || !pending.is_empty() {
             // チャンク分になるまで読み足す
@@ -327,18 +363,31 @@ impl Transcriber {
             let piece = &pending[..cut];
 
             // 音声区間検出で発話部分だけをつなげる（無音・BGM のみの区間で起きる幻覚を防ぎ、速くなる）
-            let (speech, map) = match vad.as_mut() {
+            let (speech, map) = match vad.as_mut().filter(|_| only_voice) {
                 Some(v) => speech_only(v, piece, opts.vad_threshold)?,
                 None => (piece.to_vec(), vec![MapPiece { cat: 0, orig: 0, len: piece.len() }]),
             };
 
             if speech.len() as f64 / rate >= 0.3 {
+                let lang = match chosen {
+                    Some(l) => l,
+                    None => {
+                        // 音楽や無音で始まる所は、別の言葉と間違えやすいので、声の所だけで見分ける（はっきりした声が 1 秒もなければ、埋もれた声も）
+                        let voice = vad.as_mut().filter(|_| !only_voice).and_then(|v| [0.5, FAINT].into_iter().find_map(|t| speech_only(v, piece, t).ok().map(|s| s.0).filter(|x| x.len() >= SAMPLE_RATE as usize)));
+                        // 前の言葉として引き継ぐのは、行ができた所のものだけ（音楽だけの所で間違えたものを、あとへ伝えない）
+                        let prev = spoken.iter().rev().find(|s| s.1 > 0.0).map(|s| s.0).or_else(|| language::code(opts.previous.as_deref()?));
+                        self.detect(&mut state, voice.as_ref().unwrap_or(&speech), prev, &cancelled)?
+                    }
+                };
+                if debug {
+                    eprintln!("    dbg {pending_start:.2} からの言葉: {lang}");
+                }
                 let mut params = FullParams::new(if opts.beam_size > 1 {
                     SamplingStrategy::BeamSearch { beam_size: opts.beam_size, patience: -1.0 }
                 } else {
                     SamplingStrategy::Greedy { best_of: 1 }
                 });
-                params.set_language(Some(opts.language.as_deref().unwrap_or("auto")));
+                params.set_language(Some(lang));
                 params.set_print_progress(false);
                 params.set_print_realtime(false);
                 params.set_print_timestamps(false);
@@ -347,9 +396,11 @@ impl Transcriber {
                 params.set_token_timestamps(map.len() > 1);
                 params.set_suppress_blank(true);
                 params.set_suppress_nst(true);
-                params.set_no_context(false);
+                // 前のチャンクの文を、続きの手がかりにする。言葉が替わったときは、前の言葉に引っ張られないように使わない
+                params.set_no_context(spoken.last().is_some_and(|s| s.0 != lang));
                 params.set_n_threads(lemonteavideo_media::cpu::transcribe_threads() as i32);
-                if let Some(p) = &opts.initial_prompt {
+                let hint = language::prompt(lang, lemonteavideo_i18n::lang()).filter(|_| opts.initial_prompt.is_none());
+                if let Some(p) = opts.initial_prompt.as_deref().or(hint) {
                     params.set_initial_prompt(p);
                 }
                 if let Some(c) = &opts.cancel {
@@ -360,19 +411,19 @@ impl Transcriber {
                     }
                 }
                 let r = state.full(params, &speech);
-                if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                if cancelled() {
                     return Err(TranscribeError::Cancelled);
                 }
                 r.map_err(|e| TranscribeError::Whisper(e.to_string()))?;
-                if language.is_empty() {
-                    language = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("").to_string();
-                }
                 let n = state.full_n_segments();
                 let first_new = segments.len();
+                // 日本語のほかで、声の所だけを渡していないとき: 無音や音楽の所の決まり文句らしい行は、そこに声が入っているかも見て決める
+                let mut by_voice = vad.as_mut().filter(|_| !only_voice && lang != "ja");
                 for i in 0..n {
                     let Some(seg) = state.get_segment(i) else { continue };
                     let text = seg.to_str_lossy().map(|s| s.trim().to_string()).unwrap_or_default();
-                    if text.is_empty() || is_noise(&text) {
+                    // 無音の所では、始めに見せた文をそのまま書くことがある
+                    if text.is_empty() || is_noise(&text) || hint.is_some_and(|h| text.trim_end_matches('。') == h.trim_end_matches('。')) {
                         continue;
                     }
                     let nt = seg.n_tokens();
@@ -388,24 +439,35 @@ impl Transcriber {
                     let (t0, t1) = (seg.start_timestamp(), seg.end_timestamp());
                     // 長い区間に短い文だけの行（幻覚）かは、つなげた音声の上の長さで見る（元の位置に戻すと、詰めた無音の分だけ
                     // 長くなり、離れた短い発言をまとめた行を捨てていた）
-                    if is_sparse_hallucination(&text, (t1 - t0).max(0) as f64 / 100.0) {
+                    let dur = (t1 - t0).max(0) as f64 / 100.0;
+                    let (made_up, alone) = match by_voice.as_deref_mut() {
+                        Some(v) => {
+                            let at = |cs: i64| (cs.max(0) as usize * CS).min(piece.len());
+                            stock_phrase(&text, dur, || has_voice(v, &piece[at(t0).min(at(t1))..at(t1)]))
+                        }
+                        None => (is_sparse_hallucination(&text, dur), false),
+                    };
+                    if made_up {
                         continue;
                     }
                     let mean = |p: &[f32]| if p.is_empty() { 0.0 } else { p.iter().sum::<f32>() / p.len() as f32 };
                     let whole = || vec![Part { t0, t1, text: text.clone(), p: mean(&tokens.iter().map(|t| t.p).collect::<Vec<_>>()) }];
-                    let parts = split_at_gaps(&tokens, &map, t0, t1).unwrap_or_else(whole);
+                    let parts = split_at_gaps(&tokens, &map, t0, t1, language::spaces_words(lang)).unwrap_or_else(whole);
                     let piece_end = pending_start + piece.len() as f64 / rate;
                     for q in parts {
                         // タイムスタンプは 10ms 単位（つなげた音声上の位置 → 元の位置へ戻す）
                         let to_orig = |cs: i64, end: bool| pending_start + map_back(&map, cs.max(0) as usize * CS, end) as f64 / rate;
                         let (s, e) = (to_orig(q.t0, false), to_orig(q.t1, true));
                         let (s, e) = (s.min(piece_end), e.clamp(s.min(piece_end), piece_end));
-                        if std::env::var_os("LEMONTEAVIDEO_TR_DEBUG").is_some() {
+                        if debug {
                             eprintln!("    dbg {s:.2}-{e:.2} ns={no_speech:.2} conf={:.2} {}", q.p, q.text);
                         }
+                        doubtful.push(if by_voice.is_some() { alone } else { is_short(&q.text) });
                         segments.push(Segment { start: s, end: e, text: q.text, no_speech, confidence: q.p });
                     }
                 }
+                // 話した長さ（音楽の所の決まり文句かもしれない行は数えない）
+                spoken.push((lang, segments[first_new..].iter().zip(&doubtful[first_new..]).filter(|s| !s.1).map(|s| s.0.end - s.0.start).sum()));
                 let done = (pending_start - from) + piece.len() as f64 / rate;
                 if !progress.update(done.min(total), total, &segments[first_new..]) {
                     return Err(TranscribeError::Cancelled);
@@ -421,21 +483,96 @@ impl Transcriber {
                 break;
             }
         }
-        drop_isolated_short(&mut segments);
+        drop_isolated_short(&mut segments, &doubtful);
+        let language = most_spoken(&spoken).or(chosen).unwrap_or_default().to_string();
         Ok(Output { language, segments })
     }
 }
 
-/// 前後 20 秒以上何もない短い一言（「はい」など）を除く。
+/// 選んだ言葉の、whisper の短い名前。None は自動で見分ける。`languages` はモデルの知っている言葉の数で、英語だけのモデル (0) では何を選んでも英語
+fn chosen(languages: usize, name: Option<&str>) -> Result<Option<&'static str>> {
+    if languages == 0 {
+        return Ok(Some("en"));
+    }
+    let Some(name) = name.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(language::AUTO)) else { return Ok(None) };
+    // 知らない言葉をそのまま渡すと、whisper は黙ってでたらめな文を作る
+    let code = language::code(name);
+    match code.filter(|c| whisper_rs::get_lang_id(c).is_some_and(|i| (i as usize) < languages)) {
+        Some(c) => Ok(Some(c)),
+        None => Err(TranscribeError::Language(code.map_or_else(|| name.to_string(), language::name))),
+    }
+}
+
+/// 言葉を見分ける: `look(0)`〜`look(n - 1)` の所（言葉の番号ごとの確からしさを返す）を順に見て、初めの所が前の言葉 `prev` と同じか、
+/// 同じ言葉の所が 2 つあれば決める（あいさつや曲の出だしだけが、ほかの言葉のことがある。CPU では 1 か所に何秒もかかるので、要る分だけ見る）。
+/// 決まらなければ全部を合わせ、それでもはっきりしなければ（声がほとんどない所など）`prev` と同じとみる
+fn choose_language(prev: Option<usize>, n: usize, mut look: impl FnMut(usize) -> Result<Vec<f32>>) -> Result<usize> {
+    const SURE: f32 = 0.5;
+    let best = |p: &[f32]| p.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default();
+    let mut sum: Vec<f32> = Vec::new();
+    let mut seen = Vec::new();
+    for k in 0..n {
+        let p = look(k)?;
+        let (i, sure) = best(&p);
+        if sure >= SURE {
+            if k == 0 && prev == Some(i) || seen.contains(&i) {
+                return Ok(i);
+            }
+            seen.push(i);
+        }
+        sum.resize(p.len(), 0.0);
+        sum.iter_mut().zip(p).for_each(|(s, p)| *s += p);
+    }
+    let (i, total) = best(&sum);
+    Ok(prev.filter(|_| total < SURE * n as f32).unwrap_or(i))
+}
+
+/// いちばん長く話していた言葉（同じなら先のもの。文字にした行がなければ、初めに見分けたもの）
+fn most_spoken(spoken: &[(&'static str, f64)]) -> Option<&'static str> {
+    let secs = |l: &str| spoken.iter().filter(|s| s.0 == l).map(|s| s.1).sum::<f64>();
+    spoken.iter().map(|s| s.0).reduce(|a, b| if secs(b) > secs(a) { b } else { a })
+}
+
+/// 音楽に埋もれた声や歌も拾うときの、声の検出のしきい値。文字にする所を選ぶとき (0.5) より低くする
+/// （0.2 なら、音楽・雑音・無音だけの音を声と間違えなかった。0.1 では音楽を間違えた）
+const FAINT: f32 = 0.2;
+
+/// 音 `x` に声が入っているか（調べられなければ、入っているとみる）
+fn has_voice(v: &mut whisper_rs::WhisperVadContext, x: &[f32]) -> bool {
+    x.len() >= SAMPLE_RATE as usize / 10 && speech_only(v, x, FAINT).map_or(true, |s| !s.0.is_empty())
+}
+
+/// 日本語のほかの言葉で、歌も文字にするとき: 無音や音楽の所に Whisper が出した決まり文句か。(除く, 前後に何もなければ除く)
+/// - 除く: 30 秒の窓いっぱいに 1 つだけ（「Untertitelung des ZDF, 2020」など）。前後に何もなければ除く: 短い一言（「Gracias.」など）
+/// - 本物の声も同じ形になるので、そこに声が入っていれば（`voice`）、どちらでもない
+///
+/// 字の数は日本語の長さに直して数える（アルファベットなどは 3 字で 1 字ぶん。ハングルは、「감사합니다」の 5 字までを短い一言とみる）
+fn stock_phrase(text: &str, dur: f64, voice: impl FnOnce() -> bool) -> (bool, bool) {
+    let weight = |c: char| match c {
+        '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' => 1.0,
+        '\u{ac00}'..='\u{d7af}' => 0.8,
+        _ => 1.0 / 3.0,
+    };
+    let len: f64 = text.chars().filter(|c| c.is_alphanumeric()).map(weight).sum();
+    let fills = is_sparse_hallucination(text, dur) || dur >= 25.0 && len / dur < 0.8;
+    let unvoiced = (fills || len < 4.5) && !voice();
+    (unvoiced && fills, unvoiced)
+}
+
+/// 短い一言（「はい」など）
+fn is_short(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() <= 4
+}
+
+/// 前後 20 秒以上何もない短い一言（`doubtful` の行）を除く。
 /// 音声区間検出を使わないとき、無音・BGM の 30 秒窓の終わりに Whisper が出す幻覚。
-fn drop_isolated_short(segs: &mut Vec<Segment>) {
+fn drop_isolated_short(segs: &mut Vec<Segment>, doubtful: &[bool]) {
     const ISOLATION: f64 = 20.0;
     let keep: Vec<bool> = (0..segs.len())
         .map(|i| {
-            let chars = segs[i].text.chars().filter(|c| c.is_alphanumeric()).count();
             let prev_gap = if i == 0 { f64::INFINITY } else { segs[i].start - segs[i - 1].end };
             let next_gap = segs.get(i + 1).map_or(f64::INFINITY, |n| n.start - segs[i].end);
-            !(chars <= 4 && prev_gap >= ISOLATION && next_gap >= ISOLATION)
+            !(doubtful[i] && prev_gap >= ISOLATION && next_gap >= ISOLATION)
         })
         .collect();
     let mut k = keep.into_iter();
@@ -515,8 +652,9 @@ struct Part {
     p: f32,
 }
 
-/// 詰めた長い無音をまたぐ行を、語の時刻でその無音の所で分ける。またいでいない・分けられないときは None（1 行のまま）
-fn split_at_gaps(tokens: &[Token], map: &[MapPiece], t0: i64, t1: i64) -> Option<Vec<Part>> {
+/// 詰めた長い無音をまたぐ行を、語の時刻でその無音の所で分ける。またいでいない・分けられないときは None（1 行のまま）。
+/// `spaced` = 語の間に空白を書く言葉（1 つの語が、空白で始まるトークンと、その続きに分かれていることがある）
+fn split_at_gaps(tokens: &[Token], map: &[MapPiece], t0: i64, t1: i64, spaced: bool) -> Option<Vec<Part>> {
     // 長い無音のすぐ後の区間の始まり（つなげた音声の上）
     let cuts: Vec<usize> = map.windows(2).filter(|w| w[1].orig.saturating_sub(w[0].orig + w[0].len) > SPLIT_GAP).map(|w| w[1].cat).collect();
     let (a, b) = (t0.max(0) as usize * CS, t1.max(0) as usize * CS);
@@ -529,8 +667,8 @@ fn split_at_gaps(tokens: &[Token], map: &[MapPiece], t0: i64, t1: i64) -> Option
     for t in tokens {
         let g = group(t);
         match out.last_mut() {
-            // 文字の途中では分けない
-            Some(l) if l.0 >= g || std::str::from_utf8(&l.1).is_err() => {
+            // 文字・語の途中では分けない
+            Some(l) if l.0 >= g || std::str::from_utf8(&l.1).is_err() || spaced && !t.bytes.starts_with(b" ") => {
                 l.1.extend_from_slice(&t.bytes);
                 l.3 = l.3.max(t.t1);
                 l.4.push(t.p);
@@ -609,11 +747,75 @@ mod tests {
         let tok = |b: &[u8], t0: i64, t1: i64| Token { bytes: b.to_vec(), t0, t1, p: 0.5 };
         let iku = "行".as_bytes();
         let tokens = [tok("はい".as_bytes(), 0, 90), tok(&iku[..2], after, after + 20), tok(&iku[2..], after + 20, after + 40), tok("こう".as_bytes(), after + 40, after + 190)];
-        let p = split_at_gaps(&tokens, &map, 0, after + 195).unwrap();
+        let p = split_at_gaps(&tokens, &map, 0, after + 195, false).unwrap();
         assert_eq!(p.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["はい", "行こう"]);
         assert_eq!((map_back(&map, p[0].t1 as usize * CS, true), map_back(&map, p[1].t0 as usize * CS, false)), (10 * s + 90 * CS, 30 * s));
         let near = [MapPiece { cat: 0, orig: 10 * s, len: s }, MapPiece { cat: s + GAP, orig: 11 * s + s / 2, len: 2 * s }];
-        assert!(split_at_gaps(&tokens, &near, 0, after + 195).is_none());
+        assert!(split_at_gaps(&tokens, &near, 0, after + 195, false).is_none());
+        // 語の間に空白を書く言葉では、語の続きのトークンの時刻が無音の後ろでも、語の途中で分けない
+        let tokens = [tok(b" talk", 0, 50), tok(b" enthusi", 50, 95), tok(b"astically", after, after + 60), tok(b",", after + 60, after + 62), tok(b" about", after + 62, after + 190)];
+        let text = |spaced| split_at_gaps(&tokens, &map, 0, after + 195, spaced).unwrap().into_iter().map(|p| p.text).collect::<Vec<_>>();
+        assert_eq!(text(true), ["talk enthusiastically,", "about"]);
+        assert_eq!(text(false), ["talk enthusi", "astically, about"]);
+    }
+
+    /// 言葉の見分け: 前と同じなら 1 か所、2 か所が同じなら 2 か所で決め、ばらばらなら全部を合わせる
+    #[test]
+    fn language_is_chosen_from_few_places() {
+        let run = |prev, places: &[[f32; 3]]| {
+            let mut looked = 0;
+            let i = choose_language(prev, places.len(), |k| {
+                looked += 1;
+                Ok(places[k].to_vec())
+            });
+            (i.unwrap(), looked)
+        };
+        let (a, b, unclear) = ([0.9, 0.1, 0.0], [0.05, 0.9, 0.05], [0.4, 0.3, 0.3]);
+        assert_eq!(run(Some(0), &[a, b, b]), (0, 1)); // 前と同じ
+        assert_eq!(run(None, &[a, a, b]), (0, 2));
+        assert_eq!(run(None, &[a, b, b]), (1, 3)); // 真ん中だけが違う
+        assert_eq!(run(Some(0), &[b, b, a]), (1, 2)); // 言葉が替わった
+        assert_eq!(run(Some(0), &[b, [0.52, 0.48, 0.0], b]), (1, 3)); // 始めの所だけに、前の言葉が残っている
+        assert_eq!(run(Some(2), &[unclear, unclear, unclear]), (2, 3)); // はっきりしなければ、前と同じ
+        assert_eq!(run(None, &[unclear, unclear, unclear]), (0, 3));
+        assert_eq!((run(None, &[b]), run(Some(2), &[unclear])), ((1, 1), (2, 1)));
+        assert!(choose_language(None, 2, |_| Err(TranscribeError::Cancelled)).is_err());
+    }
+
+    /// 自動で見分けたときの結果の言葉は、いちばん長く話していたもの
+    #[test]
+    fn most_spoken_language() {
+        assert_eq!(most_spoken(&[("en", 4.0), ("ja", 120.0), ("en", 30.0), ("ja", 0.0)]), Some("ja"));
+        assert_eq!(most_spoken(&[("en", 40.0), ("ja", 60.0), ("en", 30.0)]), Some("en"));
+        assert_eq!((most_spoken(&[("ko", 0.0), ("en", 0.0)]), most_spoken(&[])), (Some("ko"), None));
+    }
+
+    /// 無音・音楽の所に出る決まり文句（large-v3-turbo に、声のない 90 秒の音を渡して出たもの）は除き、同じ形でも声の入った所のものは残す
+    #[test]
+    fn stock_phrases() {
+        for t in ["Untertitelung des ZDF, 2020", "Sous-titrage Société Radio-Canada", "Субтитры создавал DimaTorzok", "优优独播剧场——YoYo Television Series Exclusive", "Terima kasih telah menonton", "Hãy subscribe cho kênh Ghiền Mì Gõ Để không bỏ lỡ những video hấp dẫn"] {
+            assert_eq!((stock_phrase(t, 29.98, || false), stock_phrase(t, 29.98, || true)), ((true, true), (false, false)), "{t}");
+            assert!(!is_sparse_hallucination(t, 29.98), "{t}: 日本語の数え方では除けない");
+        }
+        for t in ["Gracias.", "Thank you.", "감사합니다.", "E aí", "ขอบคุณครับ"] {
+            assert_eq!((stock_phrase(t, 2.0, || false), stock_phrase(t, 2.0, || true)), ((false, true), (false, false)), "{t}");
+        }
+        // ゆっくり歌う行は、声が入っていれば残す
+        assert_eq!((stock_phrase("I love you", 15.0, || true), stock_phrase("I love you", 15.0, || false)), ((false, false), (true, true)));
+        // ふつうの話・歌詞の行は、声を調べるまでもない
+        for (t, d) in [("Hello everyone, and welcome to the show.", 17.4), ("I will always love you", 12.0), ("오늘 와주셔서 정말 감사합니다", 3.0), ("今天晚上的月亮很圆", 4.0), ("Today we are going to talk about how to edit a live concert that was recorded with four cameras.", 29.98)] {
+            assert_eq!(stock_phrase(t, d, || panic!("{t}")), (false, false));
+        }
+    }
+
+    /// 選んだ言葉: 99 の言葉のモデルには広東語がなく、英語だけのモデルはいつも英語。知らない名前は断る
+    #[test]
+    fn chosen_language() {
+        for (languages, name, want) in [(100, Some("ja"), Some("ja")), (100, Some("yue"), Some("yue")), (100, Some("en-US"), Some("en")), (100, None, None), (100, Some("auto"), None), (99, Some("AUTO"), None), (99, Some(""), None), (99, Some("th"), Some("th")), (0, Some("ja"), Some("en")), (0, None, Some("en"))] {
+            assert_eq!(chosen(languages, name).unwrap(), want, "{languages} {name:?}");
+        }
+        let why = |languages, name| chosen(languages, Some(name)).unwrap_err().to_string();
+        assert_eq!((why(99, "yue").as_str(), why(100, "jp").as_str()), ("文字起こしのモデルが対応していない言葉です: 粵語", "文字起こしのモデルが対応していない言葉です: jp"));
     }
 
     /// 入れてある世代 (75・86・89・120) と、その機械語・PTX で動く世代だけ
@@ -674,7 +876,9 @@ mod tests {
         assert!(!is_sparse_hallucination("初めて二人で話した放課後のことを覚えている", 15.8));
         let mk = |s: f64, e: f64, t: &str| Segment { start: s, end: e, text: t.into(), no_speech: 0.0, confidence: 1.0 };
         let mut v = vec![mk(0.0, 5.0, "こんにちは皆さん"), mk(28.0, 30.0, "はい"), mk(58.0, 60.0, "はい"), mk(61.0, 62.0, "はい"), mk(63.0, 70.0, "歌が始まります")];
-        drop_isolated_short(&mut v);
+        let short: Vec<bool> = v.iter().map(|s| is_short(&s.text)).collect();
+        assert_eq!(short, [false, true, true, true, false]);
+        drop_isolated_short(&mut v, &short);
         let t: Vec<_> = v.iter().map(|s| s.start).collect();
         assert_eq!(t, [0.0, 58.0, 61.0, 63.0]);
     }

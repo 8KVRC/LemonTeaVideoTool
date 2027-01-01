@@ -497,6 +497,13 @@ impl TextRenderer {
         Ok(text.chars().filter(|c| !c.is_whitespace()).all(|c| f.glyph_id(c).0 != 0))
     }
 
+    /// フォントの指定の候補 `specs` のうち、文字の字形がすべてある最初のもの。どれにもなければ先頭。見えない字と壊れた字 (U+FFFD) は数えない
+    pub fn covering(&mut self, text: &str, specs: &[String]) -> String {
+        let text: String = text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{fffd}')).collect();
+        let hit = specs.iter().find(|s| self.covers(&text, s).unwrap_or(false));
+        hit.or(specs.first()).cloned().unwrap_or_default()
+    }
+
     /// 描いたときの画像の大きさ（幅, 高さ。縁取りを含む）。描かずに求めるので速い（`render` の画像と同じ大きさ）
     pub fn measure(&mut self, text: &str, style: &TextStyle) -> Result<(u32, u32)> {
         let l = self.layout(text, style)?;

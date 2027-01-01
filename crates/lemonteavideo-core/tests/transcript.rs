@@ -211,3 +211,10 @@ fn speed_changed_clips_map_times() {
     assert_eq!(transcript::media_mapping_at(p, seq, &m1, r(30.0)), Some(m));
     assert_eq!(transcript::media_mapping_at(p, seq, &m2, r(9.0)), None);
 }
+
+#[test]
+fn search_ignores_case() {
+    for (text, query, hit) in [("Hello everyone, and welcome", "hello EVERY", true), ("Привет всем", "привет", true), ("今日はいい天気", "天気", true), ("Hello", "help", false), ("何か", "", true)] {
+        assert_eq!(transcript::matches(text, query), hit, "{text} / {query}");
+    }
+}

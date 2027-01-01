@@ -943,7 +943,7 @@ pub fn get_transcript(p: &Project, a: &Value) -> Result<String> {
     let hits: Vec<_> = segs
         .iter()
         .filter(|g| from.is_none_or(|f| g.end > f) && to.is_none_or(|t| g.start < t))
-        .filter(|g| q.is_empty() || g.text.contains(q))
+        .filter(|g| q.is_empty() || transcript::matches(&g.text, q))
         .collect();
     if hits.is_empty() {
         return Ok(if p.transcripts.is_empty() { "文字起こしがありません。transcribe で作成してください".into() } else { "該当する行はありません".into() });
