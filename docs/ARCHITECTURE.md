@@ -296,7 +296,7 @@ plugins/
 ハードウェアデコード: `lemonteavideo-media/src/hw.rs`。経路は CUDA (NVDEC + scale_cuda)・D3D12VA (+ `d3d12_read.rs`)・Vulkan (+ scale_vulkan)。
 全機能共通の設定 `decode_path` (自動・各経路・CPU。環境変数 `LEMONTEAVIDEO_DECODE_PATH` で上書き)。自動は CUDA → D3D12VA → Vulkan の順に、
 素材ごとに装置を作れた経路を使う (どの会社の GPU でも同じ順。1.0.1〜1.1.0 では、AMD の GPU だけ Vulkan が先だった。理由は `DecodePath::order`)。D3D12VA・Vulkan は 4:2:0 (8〜10 ビット) だけ (縮小した nv12 / p010 のまま取り出して、出力の形式へは CPU で)。
-幅か高さが奇数のもの (VP9・AV1 の画面の録画など) は、どの経路も使わずに CPU で読む (CUDA は端の 1 列が壊れ、DirectX 12 は作れない。CUDA の 4:4:4 を除く。変換とプロキシの ffmpeg でも)。Windows の Intel の GPU の Vulkan では、AV1 も読まない (FFmpeg の中で落ちる。`hw::crashes`)。
+幅か高さが奇数のもの (VP9・AV1 の画面の録画など) は、どの経路も使わずに CPU で読む (CUDA は端の 1 列が壊れ、DirectX 12 は作れない。CUDA の 4:4:4 を除く。変換とプロキシの ffmpeg でも)。短いほうの辺が 144 画素より小さい HEVC・VP9・AV1 も CPU で読む (GPU のデコーダーが断る。`hw::SMALLEST`)。Windows の Intel の GPU の Vulkan では、AV1 も読まない (FFmpeg の中で落ちる。`hw::crashes`)。
 GPU から取り出す読み方では、取り出している間に次のコマのデコードを始める (`VideoDecoder::fetch`。1 枚ずつ交互にすると、その間デコーダーが休む。シークの直後の 1 枚と、720 より小さい出力・8K より大きい
 素材は交互のまま。`LEMONTEAVIDEO_DECODE_OVERLAP=0` で止められる (比べるとき))。10 ビットの素材を 8 ビットで読むときの丸めは `narrow.rs` (swscale と同じ 8x8 の網の目で、画素ごとの計算なので軽い)。
 CUDA から YUV で取り出すときは、FFmpeg の `hwdownload` でなく、page-locked のメモリーで受ける (`HwPipe::take_pinned`。普通のメモリーへ写すと、ドライバーの中でもう一度写すので遅い。`LEMONTEAVIDEO_NO_PINNED=1` で前の読み方)。
