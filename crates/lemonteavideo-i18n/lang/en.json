@@ -6842,9 +6842,14 @@
   "コード・場面の段のダブルクリック": "Double-click the chord or section row",
   "書く・書き直す・名前を付ける": "Write or edit a chord, name a section",
   "プレビューをドットバイドットで表示": "Show preview at actual pixels (1:1)",
-  "ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください": "1:1 pixels: one pixel of the video is shown on one pixel of the monitor (whatever the display scale in Windows)\nDrag or use the wheel to see the parts that do not fit\nTurn the proxy OFF to check fine details",
+  "ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\nこの表示の間は、プロキシを OFF にします (やめると、元に戻します)": "1:1 pixels: one pixel of the video is shown on one pixel of the monitor (whatever the display scale in Windows)\nDrag or use the wheel to see the parts that do not fit\nProxies are OFF while this is on, and go back to how they were when you turn it off",
   "動画の {}x{} のうち、{}x{} が見えています": "Video {}x{}, showing {}x{}",
   "再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します": "Shown a little coarse while playing so that it moves smoothly. Stop to see the actual pixels",
   "絵がはみ出している間は、クリップを動かす枠は出ません": "While the picture does not fit, the frame for moving clips is not shown",
-  "この GPU では、絵が壊れたり止まったりするので使いません": "Not used on this GPU, because pictures can break or playback can stop"
+  "この GPU では、絵が壊れたり止まったりするので使いません": "Not used on this GPU, because pictures can break or playback can stop",
+  "ドットバイドット表示の、解像度の制限をなくす": "Remove the resolution limit of the 1:1 pixel view",
+  "ふだんは、なめらかに動くように、横か縦が 8192 を超える動画を縦横 1/2 か 1/4 で、高速編集の再生中は粗めに表示します。オンにすると、いつも動画の画素のとおりに表示します。メモリを多く使い、再生が遅くなることがあります。GPU が扱える大きさ (多くは 16384) を超える動画は、オンでも縮めます。高速編集では、次にファイルを開いたときから効きます": "Normally, to keep playback smooth, videos wider or taller than 8192 are shown at 1/2 or 1/4 size, and Fast Edit shows a coarser picture while playing. When on, the actual pixels are always shown. This uses a lot of memory and can make playback slow. Videos larger than the GPU can handle (usually 16384) are still reduced. In Fast Edit, it takes effect the next time you open a file",
+  "動画編集の「環境設定」で、解像度の制限をなくせます": "You can remove the resolution limit in \"Preferences\" of Video Editor",
+  "ふだんは、なめらかに動くように、高速編集の再生中は粗めに表示します。オンにすると、長い辺 4096 までの細かさで読みます。メモリを多く使い、再生が遅くなることがあります。横か縦が 8192 を超える動画は、メモリが足りなくならないように、オンでも縮めます。高速編集では、次にファイルを開いたときから効きます": "Normally, to keep playback smooth, Fast Edit shows a coarser picture while playing. When on, it reads up to 4096 on the long side. This uses a lot of memory and can make playback slow. Videos wider or taller than 8192 are still reduced so that memory does not run out. In Fast Edit, it takes effect the next time you open a file",
+  "ドットバイドット 1:1 等倍 画素 ピクセル 解像度 制限 16K 32K 8K 粗い": "dot by dot 1:1 actual pixels resolution limit 16K 32K 8K coarse"
 }

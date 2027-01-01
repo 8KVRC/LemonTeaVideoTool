@@ -309,6 +309,10 @@ pub struct Doc {
     pub drawing: Option<String>,
     /// プレビューにプロキシを使う（オフでオリジナル画質を確認。起動のたびにオンに戻る）
     pub use_proxy: bool,
+    /// ドットバイドットの間だけ、プロキシを OFF にする
+    pub dots_proxy: lemonteavideo_ui::dots::NoProxy,
+    /// ドットバイドットで、8192 を超える大きさを合成した（GPU で失敗していたら、ふつうの大きさで試し直す）
+    pub big_preview: bool,
     /// コピーしたクリップ（Ctrl+C。別のタイムラインへも Ctrl+V で貼り付けられる）
     pub clipboard: Vec<lemonteavideo_core::command::PastedClip>,
     /// タブで開いているシーケンス（並び順）
@@ -626,6 +630,8 @@ impl Doc {
             open_html: None,
             drawing: None,
             use_proxy: true,
+            dots_proxy: Default::default(),
+            big_preview: false,
             open_seqs,
             seq_views: Default::default(),
             last_seq: None,
