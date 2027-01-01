@@ -1265,6 +1265,8 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
     if let (Purpose::Custom, VideoMode::Raw(enc)) = (w.purpose, w.custom.fitting()) {
         let f = &VIDEO_FORMATS[w.custom.container];
         let size = w.custom.size.class().map_or(even((sw, sh)), |c| lemonteavideo_media::codecs::fit(c, (sw, sh), 2));
+        // Kvazaar は、幅と高さが 8 の倍数のものだけ。ここで合わせる (標準の引数に合わせるフィルターが付くと、下の -vf の直しが効かなくなる)
+        let size = if enc == "libkvazaar" { lemonteavideo_media::proxy::kvazaar_size(size) } else { size };
         // コンテナに入れられるかは、ffmpeg に任せる (音声・字幕の扱いは、いつもの映像を入れるつもりで決める)
         // (H.265 を写すつもりにすると、その印まで付いてしまうので、H.264 か、入れられるもの)
         let codec = if VideoMode::Make(Codec::H264).fits(w.custom.container) { "h264" } else { f.usual_video().map_or("h264", Codec::id) };
@@ -2062,6 +2064,22 @@ mod tests {
         }
         l.video.as_mut().unwrap().stereo = false;
         assert!(!go(&l, w).plan.outputs[0].args.contains(&"-bsf:v".to_string()));
+    }
+
+    /// Kvazaar の大きさ (8 の倍数) は、ほかの直しと同じ 1 つの -vf で合わせる。2 つ書くと、ffmpeg は後ろの 1 つしか使わない
+    #[test]
+    fn kvazaar_keeps_the_other_fixes() {
+        let mut l = file("avi", "dvvideo", (720, 486), 30, &[], 60.0, 200.0);
+        l.video.as_mut().unwrap().scan.tag = Some(Scan::Interlaced(Some(lemonteavideo_core::FieldOrder::Bff)));
+        let w = Want { custom: Custom { video: VideoMode::Raw("libkvazaar"), ..Want::default().custom }, ..want(Purpose::Custom) };
+        let d = go(&l, w);
+        let a = &d.plan.outputs[0].args;
+        let vf: Vec<&String> = a.iter().enumerate().filter(|(i, _)| *i > 0 && a[i - 1] == "-vf").map(|(_, x)| x).collect();
+        assert!(vf.len() == 1 && vf[0].contains("bwdif=") && vf[0].contains("scale=w=720:h=488:"), "{a:?}");
+        assert_eq!(d.kind, Kind::Raw("libkvazaar", (720, 488)));
+        // ほかのエンコーダーの大きさは、そのまま
+        let w = Want { custom: Custom { video: VideoMode::Raw("libopenh264"), ..w.custom }, ..w };
+        assert_eq!(go(&l, w).kind, Kind::Raw("libopenh264", (720, 486)));
     }
 
     /// 切り抜きの印のある入れ物: 決めた大きさのとおりに読む指定を、入力の前に付ける
