@@ -11,19 +11,30 @@ use lemonteavideo_core::{AlphaMode, BitDepth, Chroma};
 /// master の種類
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 pub enum Kind {
+    /// 主な形式が H.264 の版 (古い Windows 向け。docs/LEGACY.md) の、はじめのもの
+    #[cfg(ltv_legacy)]
     #[default]
+    H264,
+    #[cfg_attr(not(ltv_legacy), default)]
     Hevc,
     Prores,
     Ffv1,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Hevc, Kind::Prores, Kind::Ffv1];
+    pub const ALL: [Kind; if cfg!(ltv_legacy) { 4 } else { 3 }] = [
+        #[cfg(ltv_legacy)]
+        Kind::H264,
+        Kind::Hevc,
+        Kind::Prores,
+        Kind::Ffv1,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            // (主な形式が H.264 の版では、同じ場所が H.264)
-            Kind::Hevc => if lemonteavideo_core::edition::HEVC { "H.265/HEVC" } else { "H.264/AVC" },
+            #[cfg(ltv_legacy)]
+            Kind::H264 => "H.264/AVC",
+            Kind::Hevc => "H.265/HEVC",
             Kind::Prores => "ProRes",
             Kind::Ffv1 => "FFV1",
         }
@@ -31,6 +42,11 @@ impl Kind {
 
     pub fn hint(self) -> &'static str {
         match self {
+            #[cfg(ltv_legacy)]
+            Kind::H264 => tr!("画質と大きさのつり合いがよい形式です。動画サイトへの投稿にも、保存にも使えます"),
+            #[cfg(ltv_legacy)]
+            Kind::Hevc => tr!("同じ画質なら H.264 より小さくなりますが、CPU だけで作るので、とても時間がかかります"),
+            #[cfg(not(ltv_legacy))]
             Kind::Hevc => tr!("画質と大きさのつり合いがよい形式です。動画サイトへの投稿にも、保存にも使えます"),
             Kind::Prores => tr!("ほかの編集ソフトへ渡すときによく使われる形式です。編集が軽い代わりに、ファイルは大きくなります"),
             Kind::Ffv1 => tr!("まったく劣化しない形式です。長く残す保存用に。ファイルはとても大きくなり、再生できるソフトは限られます"),
@@ -178,7 +194,9 @@ pub struct Master {
 
 impl Master {
     /// コマンドライン・MCP での名前と、その種類
-    const IDS: [(&'static str, Kind, Prores); 8] = [
+    const IDS: [(&'static str, Kind, Prores); if cfg!(ltv_legacy) { 9 } else { 8 }] = [
+        #[cfg(ltv_legacy)]
+        ("h264", Kind::H264, Prores::Hq),
         ("hevc", Kind::Hevc, Prores::Hq),
         ("prores-proxy", Kind::Prores, Prores::Proxy),
         ("prores-lt", Kind::Prores, Prores::Lt),
@@ -227,18 +245,25 @@ impl Master {
 
     /// master の引数 `args` (映像のあとに `-c:a` か `-an` が続く) の映像を、この種類のものに替える。`alpha` は透過を中に入れるか
     pub fn apply(self, args: &[String], alpha: bool) -> Vec<String> {
-        if self.kind == Kind::Hevc {
+        if self.kind == Kind::default() {
             return args.to_vec();
         }
         let sound = args.iter().position(|a| a == "-c:a" || a == "-an").unwrap_or(args.len());
         [self.video_args(alpha), args[sound..].to_vec()].concat()
     }
 
-    /// 映像のエンコーダーの引数（H.265 はプリセットのまま使うので空）
+    /// 映像のエンコーダーの引数（はじめの種類は、プリセットのまま使うので空）
     fn video_args(self, alpha: bool) -> Vec<String> {
-        let gpu = self.place == Place::Auto;
+        // この版の H.265 は、CPU の Kvazaar で。画質は、本体の master と同じくらい
+        #[cfg(ltv_legacy)]
+        if self.kind == Kind::Hevc {
+            return [crate::presets::kvazaar_args(14), ["-tag:v", "hvc1"].map(String::from).to_vec()].concat();
+        }
+        let gpu = self.place == Place::Auto && lemonteavideo_core::edition::GPU;
         let mut a: Vec<&str> = if gpu { UPLOAD.to_vec() } else { Vec::new() };
         match self.kind {
+            #[cfg(ltv_legacy)]
+            Kind::H264 => {}
             Kind::Hevc => {}
             Kind::Prores => {
                 a.extend(["-c:v", if gpu { "prores_ks_vulkan" } else { "prores_ks" }, "-profile:v", self.prores.profile(), "-alpha_bits", if alpha { "16" } else { "0" }]);

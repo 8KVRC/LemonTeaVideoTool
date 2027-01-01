@@ -125,7 +125,7 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 | | 本体 | この版 |
 |---|---|---|
 | 新しいタイムライン | 4K (16:9)・60 fps | **480 の 4:3 (640x480)**・60 fps |
-| 書き出しの master の映像 | H.265 (NVENC など) | **H.264** (CPU) |
+| 書き出しの master の映像 | H.265 (NVENC など) | **H.264** (CPU)。「種類」で H.265 (Kvazaar。とても遅い)・ProRes・FFV1 も選べる |
 | プロキシの映像 | H.265 | **H.262 (MPEG-2)**。シークが速いように、キーフレームは 0.5 秒ごと |
 | プロキシの解像度 | 360 | **240** (4:3 の素材は 320x240) |
 | 書き出しの web、HTML の動画、変換の「小さくして保存」 | AV1 | **VP9** (AV1 も選べるが、CPU だけではとても遅い) |
@@ -146,7 +146,7 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 | CUDA・D3D12VA・Vulkan のデコード | CPU → DXVA 1 (使える PC では DXVA 2 も。T7・D5) | 引き継ぎ |
 | NVENC・QSV・AMF | CPU のエンコーダー | できた |
 | WMV 9・VC-1 の書き出し (Media Foundation) | 同じエンコーダーを、DMO として使う (Windows Media Player 9 以降と一緒に入る) | できた。XP の実機では未確認 |
-| H.265 の書き出し・プロキシ | 主な形式は H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの)。H.265 (Kvazaar) は「カスタム」で選べる | できた |
+| H.265 の書き出し・プロキシ | 主な形式は H.264 (OpenH264)・MPEG-2 (FFmpeg の中のもの)。H.265 (Kvazaar) は、master の「種類」と「カスタム」で選べる | できた |
 | WASAPI (cpal) | DirectSound (再生と録音) | できた |
 | ファイルを選ぶ窓 (rfd。`IFileDialog`) | `GetOpenFileNameW`・`GetSaveFileNameW`・`SHBrowseForFolderW` | できた |
 | `SHGetKnownFolderPath` | `SHGetFolderPathW` | 確かめた |

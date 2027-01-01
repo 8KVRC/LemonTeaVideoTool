@@ -478,9 +478,9 @@ impl ExportUi {
         if self.is_vp9() { PRESETS.len() } else { self.preset }
     }
 
-    /// master の、H.265 でない種類 (ProRes・FFV1) を選んでいれば、その設定
+    /// master の、はじめのものでない種類 (ProRes・FFV1。古い Windows 向けの版では H.265 も) を選んでいれば、その設定
     fn own_master(&self) -> Option<Master> {
-        self.preset_ref().filter(|p| p.id == "master" && self.master.kind != Kind::Hevc).map(|_| self.master)
+        self.preset_ref().filter(|p| p.id == "master" && self.master.kind != Kind::default()).map(|_| self.master)
     }
 
     /// 透過の書き出し方。master で、選んだ種類で書き出せるものだけ
@@ -1867,7 +1867,11 @@ impl ExportUi {
             ui.label(RichText::new(tf!("この大きさでは約 {} (1 分で約 {:.1} GB)", rate_text(mbps), mbps * 60.0 / 8000.0)).small().weak());
             ui.end_row();
         }
-        if m.kind != Kind::Hevc {
+        if m.kind != Kind::default() && !lemonteavideo_core::edition::GPU {
+            ui.label(tr!("エンコーダー"));
+            ui.label(if m.kind == Kind::Hevc { "CPU (libkvazaar)" } else { "CPU" });
+            ui.end_row();
+        } else if m.kind != Kind::default() {
             ui.label(tr!("エンコーダー"));
             egui::ComboBox::from_id_salt("master-place").width(230.0).selected_text(m.place.label()).show_ui(ui, |ui| {
                 for p in Place::ALL {

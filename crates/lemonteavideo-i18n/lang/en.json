@@ -1886,7 +1886,7 @@
   "マスク 楕円 円 四角 切り抜き 窓 ビネット mask ellipse vignette": "mask ellipse circle rectangle cutout window vignette",
   "マスタリングの情報": "Mastering metadata",
   "マスター品質 (H.265/HEVC・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用": "Master quality (H.265/HEVC, ProRes or FFV1 with uncompressed audio). For posting to video sites or storing locally",
-  "マスター品質 (H.264・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用": "Master quality (H.264, ProRes or FFV1 with uncompressed audio). For posting to video sites or storing locally",
+  "マスター品質 (H.264・H.265・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用": "Master quality (H.264, H.265, ProRes or FFV1 with uncompressed audio). For posting to video sites or storing locally",
   "マット": "Matte",
   "マットには映像トラックを指定してください": "Specify a video track as the matte",
   "マルチカメラ": "Multicam",
@@ -6863,5 +6863,6 @@
   "プレビューをドットバイドットで表示": "Show preview at actual pixels (1:1)",
   "ドットバイドット: 動画の 1 画素を、モニターの 1 画素で表示します (Windows の表示の倍率によりません)\nはみ出した所は、ドラッグかホイールで動かして見られます\n細かい所まで見るときは、プロキシを OFF にしてください": "1:1 pixels: one pixel of the video is shown on one pixel of the monitor (whatever the display scale in Windows)\nDrag or use the wheel to see the parts that do not fit\nTurn the proxy OFF to check fine details",
   "動画の {}x{} のうち、{}x{} が見えています": "Video {}x{}, showing {}x{}",
-  "再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します": "Shown a little coarse while playing so that it moves smoothly. Stop to see the actual pixels"
+  "再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します": "Shown a little coarse while playing so that it moves smoothly. Stop to see the actual pixels",
+  "同じ画質なら H.264 より小さくなりますが、CPU だけで作るので、とても時間がかかります": "Smaller than H.264 at the same quality, but it takes a very long time because it is encoded on the CPU only"
 }

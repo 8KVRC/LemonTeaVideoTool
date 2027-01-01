@@ -24,7 +24,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "master",
         #[cfg(ltv_legacy)]
-        description: nt!("マスター品質 (H.264・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用"),
+        description: nt!("マスター品質 (H.264・H.265・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用"),
         #[cfg(not(ltv_legacy))]
         description: nt!("マスター品質 (H.265/HEVC・ProRes・FFV1 と、圧縮しない音声)。動画サイトへの投稿用やローカル保存用"),
         extension: "mov",
@@ -1149,6 +1149,11 @@ pub fn stepped(args: Vec<String>, n: usize) -> Vec<String> {
     (0..n).fold(args, |a, _| step_down(&a).unwrap_or(a))
 }
 
+/// Kvazaar で、画質 `cq` (NVENC の -qp・-cq と同じくらい) にする引数
+pub fn kvazaar_args(cq: u32) -> Vec<String> {
+    vec!["-c:v".into(), "libkvazaar".into(), "-kvazaar-params".into(), format!("preset=medium,qp={}", cq.saturating_sub(2))]
+}
+
 /// Kvazaar に渡す前に、大きさを変えるフィルターを足した引数と、その大きさ。Kvazaar は幅と高さが 8 の倍数でないと開けないので、
 /// いちばん近い大きさにする（`up` が false なら、大きくはしない: 動画サイトの上限）。要らなければ None
 pub fn kvazaar_fit(args: &[String], w: u32, h: u32, up: bool) -> Option<(Vec<String>, (u32, u32))> {
@@ -1192,6 +1197,10 @@ pub fn ensure_encoder(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32,
 /// `ensure_encoder` の、タイルに分けて書く大きさ (`grid`。引数・幅・高さから、横と縦のタイルの数) では、タイルの大きさで確かめるもの
 pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h: u32, pix_fmt: &str, grid: &dyn Fn(&[String], u32, u32) -> Option<(u32, u32)>) -> (Vec<String>, Option<String>) {
     let Some(enc) = args.iter().position(|a| a == "-c:v").and_then(|i| args.get(i + 1)).cloned() else { return (args.to_vec(), None) };
+    // 古い Windows 向けの版の master の H.265: Kvazaar が開ける大きさに合わせる（選んだとおりのエンコーダーなので、知らせない）
+    let sized = args.iter().any(|x| matches!(x.as_str(), "-vf" | "-filter:v" | "-s" | "-s:v"));
+    let fitted = if edition::LEGACY && !sized { kvazaar_fit(args, w, h, true) } else { None };
+    let args = fitted.as_ref().map_or(args, |f| &f.0[..]);
     // OS のエンコーダー (WMV・VC-1) は、大きさとコマの数も合わせて確かめる (`own_video::works`)
     if Codec::from_encoder(&enc).and_then(Codec::os_encoder).is_some_and(|k| k.encoder() == enc) {
         return (args.to_vec(), None);
@@ -1258,7 +1267,7 @@ pub fn ensure_encoder_tiled(ffmpeg: &std::path::Path, args: &[String], w: u32, h
     let kbps = if edition::LEGACY && cq <= 16 { kbps.max(w as u64 * h as u64 / 50) } else { kbps };
     match family {
         "h264" => cands.push(s(&["-c:v", "libopenh264", "-profile:v", "high", "-b:v", &format!("{kbps}k"), "-maxrate", &format!("{}k", kbps * 2)])),
-        "hevc" => cands.push(s(&["-c:v", "libkvazaar", "-kvazaar-params", &format!("preset=medium,qp={}", cq.saturating_sub(2))])),
+        "hevc" => cands.push(kvazaar_args(cq)),
         "vp9" => {}
         _ => cands.push(s(&["-c:v", "libaom-av1", "-cpu-used", "6", "-row-mt", "1", "-crf", &cq.to_string(), "-b:v", "0"])),
     }
