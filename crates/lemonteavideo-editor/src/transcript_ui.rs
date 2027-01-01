@@ -15,7 +15,7 @@ use eframe::egui::{self, RichText};
 use lemonteavideo_ui::theme::Pal;
 use lemonteavideo_core::command::Command;
 use lemonteavideo_core::lyrics::{self, LyricLine};
-use lemonteavideo_core::script::{is_closing, is_han, is_hangul, is_kana, is_opening, thai_joined};
+use lemonteavideo_core::script::{is_closing, is_han, is_hangul, is_kana, is_opening, joins_over_space, thai_joined};
 use lemonteavideo_core::transcript::{self, Filter, PlacedSegment};
 use lemonteavideo_core::{ClipSource, Rational, TextStyle, TrackKind, TranscriptSegment};
 use lemonteavideo_render::text::TextRenderer;
@@ -993,8 +993,7 @@ fn wrap(parts: &[(&str, f64)], max: f64) -> String {
 /// 句読点のあと → 字の間、ほかは語の間の空白
 fn breaks(text: &str) -> Vec<Vec<&str>> {
     if !text.chars().any(is_han) || text.chars().any(is_hangul) {
-        // 前の語に付く記号は、前に空白があっても（フランス語の「Ça va ?」、タイ語の「มาก ๆ」）、行の頭に置かない
-        return vec![cut(text, |p, c, _| p.is_whitespace() && !c.is_whitespace() && !is_closing(c) && !thai_joined(p, c))];
+        return vec![cut(text, |p, c, next| p.is_whitespace() && !c.is_whitespace() && !joins_over_space(c, next))];
     }
     // 英数字の途中（3.5・Beyoncé・It’s なども）では分けない
     let ends = |c: char| c.is_whitespace() || is_closing(c);
@@ -1580,6 +1579,7 @@ mod tests {
         assert_eq!(thai_clusters("https://example.invalid/"), ["https://example.invalid/"]);
         assert_eq!(breaks("อร่อยมาก ๆ เลย 3 จาน"), [["อร่อยมาก ๆ ", "เลย ", "3 ", "จาน"]]);
         assert_eq!(breaks("Ça va ? Oui, à 50 %"), [["Ça ", "va ? ", "Oui, ", "à ", "50 %"]]);
+        assert_eq!(breaks("’Cause .NET ’90s"), [["’Cause ", ".NET ", "’90s"]]);
     }
 
     /// 選べる言葉の名前は、画面のフォントで読める（タイ語は、OS のフォントを足している画面だけ）
