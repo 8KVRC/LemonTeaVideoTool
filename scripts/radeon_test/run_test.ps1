@@ -431,7 +431,7 @@ for ($i = 1; $i -le 40 -and $sw.Elapsed.TotalSeconds -lt 180; $i++) {
     $way = if ($i % 4 -eq 0 -and -not $noOld) { 'old' } else { 'new' }
     $e = @{ LEMONTEAVIDEO_DECODE_PATH = 'd3d12va'; LEMONTEAVIDEO_BENCH_FILES = (($pair | ForEach-Object { Join-Path $media $_ }) -join ';') }
     if ($way -eq 'old') { $e['LEMONTEAVIDEO_D3D12_READ'] = 'ffmpeg' }
-    $r = Run $decode @((Join-Path $media 'cam1.mov'), '3840', '2160', 'yuv', '300', '2') $e
+    $r = Run $decode @((Join-Path $media 'cam1.mov'), '3840', '2160', 'yuv', '300', '2') $e 180
     $found = [regex]::Matches($r.Out, '\d+: (\d+) frames .*経路 DirectX 12 .*要約 ([0-9a-f]{16}) (\S+)')
     if ($r.Code -ne 0 -or $found.Count -ne $pair.Count) {
         if ($way -eq 'old') { $noOld = $true; Log '   前の読み方では読めないので、今の読み方だけで続けます'; continue }

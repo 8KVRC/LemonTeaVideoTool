@@ -1486,9 +1486,10 @@ mod tests {
         assert_eq!(wrapped.0.replace('\n', " "), long);
         assert!(r.measure(long, &wrapped.1).unwrap().0 > w && r.measure(&wrapped.0, &wrapped.1).unwrap().0 as f64 <= w as f64 * 0.9, "{:?}", wrapped.0);
         let lines: Vec<usize> = wrapped.0.lines().map(str::len).collect();
-        assert!(lines.len() == 2 && lines[0].abs_diff(lines[1]) < 12, "{lines:?}");
+        // 何行になるかは、既定のフォントの字の幅による（macOS では 3 行）
+        assert!(lines.len() >= 2 && lines.iter().max().unwrap() - lines.iter().min().unwrap() < 12, "{lines:?}");
         // いちばん下の行は、1 行のときと同じ高さ
-        assert_eq!(wrapped.1.y + wrapped.1.size * wrapped.1.line_height / 2.0, short.1.y);
+        assert!((wrapped.1.y + wrapped.1.size * wrapped.1.line_height * (lines.len() - 1) as f64 / 2.0 - short.1.y).abs() < 1e-6);
         assert_eq!(*japanese, (ja.to_string(), TextStyle { font: String::new(), ..short.1.clone() }));
         assert!(!cfg!(windows) || !lemonteavideo_render::text::font_available("malgunbd.ttf") || korean.1.font == "malgunbd.ttf", "{:?}", korean.1.font);
         // 中国語は、句読点で収まればそこで、なければ字の間で
@@ -1502,7 +1503,7 @@ mod tests {
         assert!(t.lines().count() == 2 && t.lines().all(|l| l.chars().count() <= 28), "{t}");
         // 自動で見分けた文字起こしの中の、ほかの言葉の行: 折り返しもフォントも、行の文字で決める
         let (t, st) = fit(long, "ja");
-        assert_eq!((t.lines().count(), st.font.as_str()), (2, ""), "{t}");
+        assert_eq!((t.lines().count(), st.font.as_str()), (lines.len(), ""), "{t}");
         let (t, st) = fit(zh, "ja");
         // (Windows の日本語のフォントには簡体字がない。ほかの OS の既定のフォントにはある)
         assert!(t.lines().count() == 2 && (!cfg!(windows) || st.font == fit(zh, "zh").1.font), "{t} {}", st.font);
