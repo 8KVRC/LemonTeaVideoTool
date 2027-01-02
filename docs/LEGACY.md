@@ -88,7 +88,7 @@ LemonTea Video Tool (Windows 11 用) を、Windows 2000 と XP でも動かす�
 - n9.1 を見ると、新しい Windows の関数を使うのは、スレッド・乱数・ネットワークと、GPU の部分だけでした。スレッドは GCC の winpthreads に替え、乱数とネットワークと GPU を外せば足ります。`configure` が Windows の版を Windows 7 に固定している所 (3 か所) を、2000 に下げます。実際に組んで、全部の DLL が 2000 で読み込める形になることを確かめました (組み立て方は `legacy/ffmpeg/build.sh`)
 - 直すのはほかに、`ffmpeg.exe` が起動のときに呼ぶ `SetDllDirectory` (2000 にない) と、Vista からの指定 `WC_ERR_INVALID_CHARS` (XP では、渡すと文字の変換に失敗する)
 - MPEG-2 の読み込みだけは、32 ビット用の速い計算の丸めで、本体の絵とごくわずかに違います (平均 100 dB。見て分からない大きさ。`-idct simple` なら同じ)
-- 一緒に組むもの: OpenH264 2.7.0 (H.264 の書き出し)・zlib 1.4 (PNG と、当時の画面録画の TSCC・ZMBV など)・LAME 3.100 (MP3)・libopus 1.6.1 (Opus)・libvorbis 1.3.7 と libogg 1.3.6 (Vorbis)・libvpx 1.17.0 (VP9 の書き出し)・libaom 3.15.3 (AV1 の書き出し)・dav1d 1.6.0 (AV1 の読み込み)・Kvazaar 2.3.2 (H.265 の書き出し)。どれもスレッドは winpthreads を使うように組みます (Windows 用のものは、Vista からの関数を使うため)
+- 一緒に組むもの: OpenH264 2.7.0 (H.264 の書き出し)・zlib 1.4 (PNG と、当時の画面録画の TSCC・ZMBV など)・LAME 3.100 (MP3)・libopus 1.6.1 (Opus)・libvorbis 1.3.7 と libogg 1.3.6 (Vorbis)・libvpx 1.17.0 (VP8・VP9 の書き出し)・libaom 3.15.3 (AV1 の書き出し)・dav1d 1.6.0 (AV1 の読み込み)・Kvazaar 2.3.2 (H.265 の書き出し)。どれもスレッドは winpthreads を使うように組みます (Windows 用のものは、Vista からの関数を使うため)
 - **入れていないもの**: zimg (HDR)、H.266 のエンコーダー、SVT-AV1 (64 ビットだけ)、libwebp・libjxl (HTML の画像の WebP・JPEG XL。AVIF は使える)
 - **32 ビットで組むときは `-mstackrealign` を外さないでください。** 32 ビットの Windows は、関数を呼ぶときのスタックが 4 バイト単位ですが、GCC は 16 バイト単位のつもりで SSE の命令を使います。ないと、`ffmpeg.exe` は動くのに、アプリ (Rust) から呼んだとたんに落ちます (確かめた)。ほかの GCC の DLL を足すときも同じです
 - **H.265 (Kvazaar) は、幅と高さが 8 の倍数の動画だけ**を受け取ります。854x480 などでは、いちばん近い 856x480 にするフィルターを、標準の引数に付けます (変換も、自動で合わせます)

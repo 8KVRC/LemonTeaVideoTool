@@ -1,5 +1,5 @@
 #!/bin/sh
-# FFmpeg (本体と同じ n9.1) と、OpenH264 (H.264)・zlib (PNG など)・LAME (MP3)・Opus・Vorbis・VP9・AV1・H.265 を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
+# FFmpeg (本体と同じ n9.1) と、OpenH264 (H.264)・zlib (PNG など)・LAME (MP3)・Opus・Vorbis・VP8・VP9・AV1・H.265 を、Windows 2000・XP で読み込める 32 ビットの DLL に組む。docs/LEGACY.md
 #
 #   sh legacy/ffmpeg/build.sh            Git Bash か MSYS2 で。できたものは deps/legacy/ffmpeg
 #   sh legacy/ffmpeg/build.sh x64        XP x64 向けの 64 ビット版。できたものは deps/legacy/ffmpeg-x64。w64devkit の x64 版を deps/legacy/w64devkit-x64 に
@@ -16,7 +16,7 @@
 #   deps/legacy/download/dav1d.tar.xz       dav1d 1.6.0 (AV1 の読み込み) https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz
 #   deps/legacy/download/libaom.tar.gz      libaom 3.15.3 (AV1 の書き出し) https://storage.googleapis.com/aom-releases/libaom-3.15.3.tar.gz
 #   deps/legacy/download/kvazaar.tar.gz     Kvazaar 2.3.2 (H.265 の書き出し) https://github.com/ultravideo/kvazaar/releases/download/v2.3.2/kvazaar-2.3.2.tar.gz
-#   deps/legacy/download/libvpx.tar.gz      libvpx 1.17.0 (VP9 の書き出し) https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
+#   deps/legacy/download/libvpx.tar.gz      libvpx 1.17.0 (VP8・VP9 の書き出し) https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
 #   nasm (PATH か C:\Program Files\NASM)、perl (Git Bash に入っている)、cmake と ninja (本体の組み立てにも要る)
 #
 # FFmpeg のソースは、組む前に 4 か所だけ直す (下の「直す所」)。写しは持たない。
@@ -181,13 +181,13 @@ ar rcs ../ext/lib/libdav1d.a obj/*.o
 mkdir -p ../ext/include/dav1d && cp include/dav1d/*.h ../ext/include/dav1d/
 package dav1d 1.6.0 -ldav1d ""
 
-echo "== libvpx (VP9 の書き出し)"
+echo "== libvpx (VP8・VP9 の書き出し)"
 cd "$work/libvpx"
 # ソースの場所を「/c/...」で覚えると、w64devkit の make が読めないので、今のフォルダにする
 sed -i 's/^SRC_PATH="$source_path_mk"$/SRC_PATH="."/; s/^SRC_PATH_BARE=$source_path_mk$/SRC_PATH_BARE=./' build/make/configure.sh
 [ "$(grep -cE '^SRC_PATH(_BARE)?=("\."|\.)$' build/make/configure.sh)" = 2 ] || die "libvpx の configure が変わっています"
 CC=gcc CXX=g++ AR=ar LD=gcc NM=nm STRIP=strip AS=nasm sh ./configure --target="$([ "$bits" = 32 ] && echo x86-win32-gcc || echo x86_64-win64-gcc)" --as=nasm --extra-cflags="-O3 $realign" --enable-static --disable-shared \
-    --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8 --disable-vp9-decoder --disable-avx512 > "$work/libvpx.log" 2>&1 || { tail -20 "$work/libvpx.log"; die "libvpx の configure"; }
+    --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8-decoder --disable-vp9-decoder --disable-avx512 > "$work/libvpx.log" 2>&1 || { tail -20 "$work/libvpx.log"; die "libvpx の configure"; }
 grep -q 'define HAVE_PTHREAD_H 1' vpx_config.h || die "libvpx が winpthreads を見つけていません"
 make -j"$jobs" libvpx.a >> "$work/libvpx.log" 2>&1 || { grep -E 'rror|\*\*\*' "$work/libvpx.log" | head; die "libvpx"; }
 cp libvpx.a ../ext/lib/ && mkdir -p ../ext/include/vpx && cp vpx/*.h ../ext/include/vpx/
