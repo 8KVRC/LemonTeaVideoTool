@@ -868,6 +868,13 @@ fn export_inner(project: &Project, spec: &ExportSpec, part: Part, pass: Option<(
         }
     }
     presets::tag_hevc(&mut spec_owned.encoder_args, &spec.output);
+    // 透過のある VP8 では、見えないコマ（alt-ref）を使えない（切らないと、エンコーダーが断る）
+    if spec.alpha == lemonteavideo_media::master::Alpha::Inside {
+        let a = &mut spec_owned.encoder_args;
+        if let Some(i) = a.windows(2).position(|w| w[0] == "-c:v" && w[1] == "libvpx").filter(|_| !a.iter().any(|x| x == "-auto-alt-ref")) {
+            a.splice(i + 2..i + 2, ["-auto-alt-ref", "0"].map(String::from));
+        }
+    }
     if let Some(f) = &finish {
         let lut = f.tone().map(|t| -> Result<PathBuf> {
             let p = temps.path("hdr", "cube");

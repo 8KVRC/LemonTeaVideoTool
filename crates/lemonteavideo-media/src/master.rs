@@ -176,9 +176,9 @@ pub fn with_alpha(pix_fmt: &str) -> String {
 
 /// 引数 `args` の映像の形式で、透過 `alpha` を書き出せない理由（書き出せるなら None）
 pub fn refuse_alpha(args: &[String], alpha: Alpha) -> Option<String> {
-    let inside = encoder(args).is_some_and(|e| e.starts_with("ffv1") || e == "libvpx-vp9" || fixed_colors(args).is_some_and(|(c, _)| c == Chroma::Yuv444));
+    let inside = encoder(args).is_some_and(|e| e.starts_with("ffv1") || e == "libvpx-vp9" || e == "libvpx" || fixed_colors(args).is_some_and(|(c, _)| c == Chroma::Yuv444));
     match alpha {
-        Alpha::Inside if !inside => Some(tr!("動画の中に透過を入れられるのは、ProRes 4444・4444 XQ・FFV1・VP9 (libvpx-vp9) だけです").into()),
+        Alpha::Inside if !inside => Some(tr!("動画の中に透過を入れられるのは、ProRes 4444・4444 XQ・FFV1・VP9 (libvpx-vp9)・VP8 (libvpx) だけです").into()),
         a if a.is_matte() && encoder(args).is_none() => Some(tr!("この形式では、アルファマットを書き出せません").into()),
         _ => None,
     }

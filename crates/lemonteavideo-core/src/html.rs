@@ -124,10 +124,35 @@ fn is_black(c: &Option<Rgba>) -> bool {
     *c == BLACK
 }
 
+/// VP8 の印（`HtmlSettings::is_vp8`）
+const VP8: &str = "vp8";
+
 impl HtmlSettings {
-    /// まだ決めていないプロジェクトの、はじめの設定。CPU で作る版は、AV1 がとても遅いので VP9
+    /// まだ決めていないプロジェクトの、はじめの設定。CPU だけで作る版は、VP9 の 8 倍ほど速く作れる VP8
     pub fn fresh() -> Self {
-        HtmlSettings { video: if crate::edition::LEGACY { HtmlVideo::Vp9 } else { HtmlVideo::Av1 }, ..Default::default() }
+        let mut s = HtmlSettings::default();
+        if crate::edition::LEGACY {
+            s.set_vp8();
+        }
+        s
+    }
+
+    /// 動画を VP8 で作るか（この版だけの選択肢）。本体の知らない項目で印を付けて、`video` は、本体のはじめの値の AV1 と書く。
+    /// 本体は `video` だけを見て、この版は印を先に見る: 本体で VP9 などに変えて保存しても、この版では VP8 のまま（この版で選び直すと、印が消える）。
+    /// `video` に知らない値を書くと、本体では HTML の設定が丸ごと、はじめの値に戻ってしまう（知らない項目なら、ほかの設定と一緒に残る）
+    pub fn is_vp8(&self) -> bool {
+        self.extra.get(VP8) == Some(&Value::Bool(true))
+    }
+
+    pub fn set_vp8(&mut self) {
+        self.video = HtmlVideo::Av1;
+        self.extra.insert(VP8.into(), true.into());
+    }
+
+    /// VP8 のほかの形式にする
+    pub fn set_video(&mut self, v: HtmlVideo) {
+        self.video = v;
+        self.extra.remove(VP8);
     }
 
     /// 選べる上限（画面に出す名前は、解像度の呼び名）
@@ -177,6 +202,21 @@ impl Default for HtmlSettings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// VP8 は、本体も読める形で書く。本体で形式を変えて保存しても、VP8 に戻る
+    #[test]
+    fn vp8_is_saved_as_something_the_main_edition_can_read() {
+        let mut s = HtmlSettings { repeat: Some(true), ..Default::default() };
+        s.set_vp8();
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!((&v["video"], &v["vp8"], &v["repeat"]), (&json!("av1"), &json!(true), &json!(true)));
+        let back: HtmlSettings = serde_json::from_value(v.clone()).unwrap();
+        assert!(back == s && back.is_vp8());
+        let changed: HtmlSettings = serde_json::from_value({ let mut v = v; v["video"] = json!("vp9"); v }).unwrap();
+        assert!(changed.is_vp8() && changed.video == HtmlVideo::Vp9);
+        s.set_video(HtmlVideo::Av1);
+        assert!(!s.is_vp8() && serde_json::to_value(&s).unwrap().get("vp8").is_none());
+    }
 
     #[test]
     fn settings_have_the_agreed_defaults() {

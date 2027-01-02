@@ -50,7 +50,7 @@ const LEGACY_ONLY: &[Component] = &[
     Component { name: "Kvazaar", role: nt!("H.265 の書き出し"), license: "BSD-3-Clause", url: "https://github.com/ultravideo/kvazaar" },
     Component { name: "LAME", role: nt!("MP3 の書き出し"), license: "LGPL-2.0", url: "https://lame.sourceforge.io/" },
     Component { name: "libopus / libvorbis / libogg", role: nt!("Opus と Vorbis の書き出し"), license: "BSD-3-Clause", url: "https://xiph.org/" },
-    Component { name: "libvpx", role: nt!("VP9 の書き出し"), license: "BSD-3-Clause", url: "https://github.com/webmproject/libvpx" },
+    Component { name: "libvpx", role: nt!("VP8・VP9 の書き出し"), license: "BSD-3-Clause", url: "https://github.com/webmproject/libvpx" },
     Component { name: "libaom", role: nt!("AV1 の書き出し"), license: "BSD-2-Clause", url: "https://aomedia.googlesource.com/aom" },
     Component { name: "dav1d", role: nt!("AV1 の読み込み"), license: "BSD-2-Clause", url: "https://code.videolan.org/videolan/dav1d" },
     Component { name: "zlib", role: nt!("PNG などの圧縮と展開"), license: "Zlib", url: "https://zlib.net/" },

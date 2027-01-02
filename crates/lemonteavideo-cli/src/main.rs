@@ -149,7 +149,7 @@ enum Cmd {
         /// 透過 (何も置いていない所・半透明の所) の書き出し方 (preset master か --args のとき): black（既定。黒い背景に重ねる）/ inside（動画の中に入れる。prores-4444・prores-4444xq・ffv1 だけ）/ matte（黒い背景に白いシルエットの動画「名前.alpha.mov」を同時に書き出す。本体の色は、透過を掛ける前のまま）/ matte-on-black（同じく。本体は、黒い背景に重ねた絵）
         #[arg(long, default_value = "black")]
         alpha: String,
-        #[arg(long, help = format!("master・legacy・web の形式。master: {master}prores-proxy / prores-lt / prores-422 / prores-hq / prores-4444 / prores-4444xq / ffv1（mkv に）。legacy: mp4（既定。H.264 + AAC、2K まで）/ vp8（WebM の VP8 + Vorbis、2K まで。CPU で作る）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm（{av1}AV1 + Opus）/ vp9（{vp9}VP9 + Opus。AV1 を GPU で作れない古い PC 向け。Intel の GPU (QSV) で作り、作れなければ CPU で）/ vp9-cpu（VP9 を CPU だけで作る）", master = if LEGACY { "h264（既定）/ hevc / " } else { "hevc（既定）/ " }, av1 = usual(!LEGACY), vp9 = usual(LEGACY)))]
+        #[arg(long, help = format!("master・legacy・web の形式。master: {master}prores-proxy / prores-lt / prores-422 / prores-hq / prores-4444 / prores-4444xq / ffv1（mkv に）。legacy: mp4（既定。H.264 + AAC、2K まで）/ vp8（WebM の VP8 + Vorbis、2K まで。CPU で作る）/ avi（MPEG-4 Part 2 + MP3、480・30 fps まで）/ mpg（MPEG-1 + MP2、240・30 fps まで）。web: webm（{av1}AV1 + Opus）/ vp8（{vp8}VP8 + Opus。CPU で作る）/ vp9（VP9 + Opus。AV1 を GPU で作れない古い PC 向け。Intel の GPU (QSV) で作り、作れなければ CPU で）/ vp9-cpu（VP9 を CPU だけで作る）", master = if LEGACY { "h264（既定）/ hevc / " } else { "hevc（既定）/ " }, av1 = usual(!LEGACY), vp8 = usual(LEGACY)))]
         format: Option<String>,
         /// プリセットの代わりに使うエンコーダー引数（例: "-c:v hevc_nvenc -cq 20 -c:a pcm_s24le"）
         #[arg(long, allow_hyphen_values = true)]

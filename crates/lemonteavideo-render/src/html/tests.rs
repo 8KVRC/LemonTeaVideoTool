@@ -499,7 +499,8 @@ fn settings_are_merged_and_mistakes_are_told() {
         assert!(e.contains(say), "{e}");
     }
     // 項目の名前の一覧に、漏れがない
-    let all = HtmlSettings { limit_fps: true, repeat: Some(true), empty: None, image_cap: Some(0), video_cap: Some(0), images: [(id.clone(), Default::default())].into(), videos: [(id.clone(), 0)].into(), sounds: [(id, Default::default())].into(), ..Default::default() };
+    let mut all = HtmlSettings { limit_fps: true, repeat: Some(true), empty: None, image_cap: Some(0), video_cap: Some(0), images: [(id.clone(), Default::default())].into(), videos: [(id.clone(), 0)].into(), sounds: [(id, Default::default())].into(), ..Default::default() };
+    all.set_vp8();
     let mut keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
     let mut want = KEYS.map(String::from).to_vec();
     (keys.sort(), want.sort());
@@ -635,6 +636,16 @@ fn a_whole_timeline_becomes_a_page() {
     left.sort();
     assert_eq!((left, sp.dir.join("wavpack.js").exists()), (vec!["1.opus".to_string()], false));
     assert_eq!(lemonteavideo_media::probe::probe(&sp.dir.join("video/1.webm")).unwrap().video.map(|v| v.width), Some(640));
+    // VP8 (色は BT.601)
+    let set = merge_settings(&t.ed.project, &HtmlSettings::default(), &json!({ "video": "vp8", "video_cap": 640 })).unwrap();
+    let with = |base: &HtmlSettings, v: Value| merge_settings(&t.ed.project, base, &v).unwrap();
+    assert!(merge_settings(&t.ed.project, &set, &json!({ "vp8": "true" })).is_err());
+    assert!(set.is_vp8() && with(&set, json!({ "repeat": true })).is_vp8() && !with(&set, json!({ "video": "av1" })).is_vp8() && !with(&set, json!({ "vp8": false })).is_vp8());
+    assert!(with(&HtmlSettings::default(), json!({ "video": "av1", "vp8": true, "video_cap": 640 })) == set && with(&set, json!({ "video": "vp9" })) == HtmlSettings { video: HtmlVideo::Vp9, video_cap: Some(640), ..Default::default() });
+    let sp = HtmlSpec { settings: set, ..sp };
+    assert!(export_html(&t.ed.project, &sp, &mut |_, _| {}).unwrap().notes.is_empty());
+    let v = lemonteavideo_media::probe::probe(&sp.dir.join("video/1.webm")).unwrap();
+    assert_eq!((v.video.map(|v| (v.width, v.codec, v.color_space)), v.audio.len()), (Some((640, "vp8".into(), Some(lemonteavideo_core::ColorSpace::Bt601))), 0));
     let _ = std::fs::remove_dir_all(&t.dir);
 }
 
@@ -661,8 +672,10 @@ fn see_through_videos_stay_see_through() {
     let base = |t: &Table, dir: &str, set: HtmlSettings| HtmlSpec { target: HtmlTarget::Timeline(t.s.clone()), settings: set, ..spec(&t.dir.join(dir)) };
     // 動画の一番左・4 分の 1 と半分の間・右の、透け具合
     let exe = spec(&t.dir).ffmpeg;
+    // 透過の面を読めるのは、libvpx のデコーダーだけ
+    let reader = |f: &Path| if lemonteavideo_media::probe::probe(f).unwrap().video.unwrap().codec == "vp8" { "libvpx" } else { "libvpx-vp9" };
     let alphas = |f: &Path| -> Vec<u8> {
-        let o = std::process::Command::new(&exe).args(["-hide_banner", "-loglevel", "error", "-c:v", "libvpx-vp9", "-i"]).arg(f).args(["-vf", "alphaextract,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap();
+        let o = std::process::Command::new(&exe).args(["-hide_banner", "-loglevel", "error", "-c:v", reader(f), "-i"]).arg(f).args(["-vf", "alphaextract,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap();
         let w = lemonteavideo_media::probe::probe(f).unwrap().video.unwrap().width as usize;
         [w / 8, w * 3 / 8, w * 3 / 4].map(|x| o.stdout[w * 20 + x]).to_vec()
     };
@@ -671,7 +684,7 @@ fn see_through_videos_stay_see_through() {
     let color = |f: &Path| -> Vec<u8> {
         let v = lemonteavideo_media::probe::probe(f).unwrap().video.unwrap();
         assert_eq!(v.color_space, Some(lemonteavideo_core::ColorSpace::Bt601), "行列の印");
-        let o = std::process::Command::new(&exe).args(["-hide_banner", "-loglevel", "error", "-c:v", "libvpx-vp9", "-i"]).arg(f).args(["-vf", "scale=in_color_matrix=bt601,format=rgb24", "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap();
+        let o = std::process::Command::new(&exe).args(["-hide_banner", "-loglevel", "error", "-c:v", reader(f), "-i"]).arg(f).args(["-vf", "scale=in_color_matrix=bt601,format=rgb24", "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap();
         let at = (v.width as usize * 20 + v.width as usize / 8) * 3;
         o.stdout[at..at + 3].to_vec()
     };
@@ -687,6 +700,14 @@ fn see_through_videos_stay_see_through() {
     assert!(r.notes.iter().any(|n| n.contains("VP9")), "{:?}", r.notes);
     assert!(near(alphas(&sp.dir.join("video/1.webm"))), "{:?}", alphas(&sp.dir.join("video/1.webm")));
     assert!(red_ish(color(&sp.dir.join("video/1.webm"))), "{:?}", color(&sp.dir.join("video/1.webm")));
+    // VP8 を選んでいれば、透過も VP8 で (知らせは出さない)
+    let mut set = HtmlSettings { empty: None, video_cap: Some(320), ..Default::default() };
+    set.set_vp8();
+    let sp = base(&t, "open8", set);
+    let r = export_html(&t.ed.project, &sp, &mut |_, _| {}).unwrap();
+    let f = sp.dir.join("video/1.webm");
+    assert!(r.notes.is_empty() && reader(&f) == "libvpx" && data(&sp.dir)["videos"][0]["clear"] == json!(true), "{:?}", r.notes);
+    assert!(near(alphas(&f)) && red_ish(color(&f)), "{:?} {:?}", alphas(&f), color(&f));
     let set = HtmlSettings { video: HtmlVideo::Vp9, video_cap: Some(320), ..Default::default() };
     let q = timeline::without(&t.ed.project, &t.s, |_| false);
     assert!(timeline::shots(&q, t.seq(), &set, false).unwrap().iter().all(|s| !s.clear));

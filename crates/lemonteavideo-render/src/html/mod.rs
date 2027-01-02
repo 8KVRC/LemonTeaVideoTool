@@ -90,7 +90,7 @@ pub struct HtmlSurvey {
     pub fonts: Vec<String>,
     /// 動画に焼き込む素材
     pub videos: Vec<String>,
-    /// そのうち、文字・アニメーションの上に重なるので、透過の動画（VP9）にするもの
+    /// そのうち、文字・アニメーションの上に重なるので、透過の動画（VP9 か VP8）にするもの
     pub floats: Vec<String>,
     /// そのうち、何もない所に透けて見えるもの（何もない所が黒でなければ、透過の動画にする）
     pub open: Vec<String>,
@@ -130,7 +130,7 @@ fn sequence<'a>(p: &'a Project, id: &str) -> Result<&'a lemonteavideo_core::Sequ
 }
 
 /// 設定の項目
-const KEYS: [&str; 13] = ["limit_fps", "repeat", "paper", "around", "empty", "image_cap", "images", "video", "video_cap", "videos", "opus_kbps", "sound", "sounds"];
+const KEYS: [&str; 14] = ["limit_fps", "repeat", "paper", "around", "empty", "image_cap", "images", "video", "video_cap", "videos", "opus_kbps", "sound", "sounds", "vp8"];
 
 /// 設定 `base` に、`change` の項目だけを重ねる（AI とコマンドライン版の書き出し）。`images`・`videos`・`sounds` は素材ごと（null で外す）。
 /// 知らない項目・ない素材は断る（書き間違いに気付けるように）
@@ -140,6 +140,18 @@ pub fn merge_settings(p: &Project, base: &HtmlSettings, change: &Value) -> Resul
     for (k, x) in change {
         if !KEYS.contains(&k.as_str()) {
             bail!("settings に {k} という項目はありません ({})", KEYS.join(" / "));
+        }
+        if k == "vp8" && !x.is_boolean() {
+            bail!("vp8 は true か false で指定してください");
+        }
+        if k == "video" {
+            // 「vp8」は、この版だけの選択肢（`HtmlSettings::is_vp8`。`"vp8": true` と書いても同じ）
+            let vp8 = x == "vp8";
+            v[k] = if vp8 { json!("av1") } else { x.clone() };
+            if !change.contains_key("vp8") {
+                v["vp8"] = vp8.into();
+            }
+            continue;
         }
         if !matches!(k.as_str(), "images" | "videos" | "sounds") {
             v[k] = x.clone();
@@ -158,6 +170,9 @@ pub fn merge_settings(p: &Project, base: &HtmlSettings, change: &Value) -> Resul
                 x => v[k][id] = x.clone(),
             }
         }
+    }
+    if v["vp8"] != true {
+        v.as_object_mut().map(|m| m.remove("vp8"));
     }
     let s: HtmlSettings = serde_json::from_value(v).context("settings の値を読めません")?;
     s.check().map_err(anyhow::Error::msg)?;
@@ -354,8 +369,8 @@ impl Work<'_> {
             decode: s.decode,
             cancel: s.cancel.clone(),
             chroma: Some(lemonteavideo_core::Chroma::Yuv420),
-            // VP9 の 10 ビットは、GPU で再生できない PC が多い（AV1 の 10 ビットは、どの GPU でも再生できる）
-            bit_depth: (clear || s.settings.video == HtmlVideo::Vp9).then_some(lemonteavideo_core::BitDepth::Eight),
+            // VP9 の 10 ビットは、GPU で再生できない PC が多い（AV1 の 10 ビットは、どの GPU でも再生できる）。VP8 は 8 ビットだけ
+            bit_depth: (clear || s.settings.is_vp8() || s.settings.video == HtmlVideo::Vp9).then_some(lemonteavideo_core::BitDepth::Eight),
             chapters: false,
             gpu: s.gpu.clone(),
             frame_rate: None,
@@ -398,11 +413,12 @@ impl Work<'_> {
         let (count, clear) = (all.clone().count(), all.clone().any(|s| s.clear));
         let plain = all.clone().any(|s| !s.clear);
         let web = presets::find("web").context("web")?;
-        // AV1 には透過を入れられないので、透けるものは、どちらを選んでいても VP9 で（透過は CPU のエンコーダーだけ）
-        let mut through = presets::build_with(presets::variant_by_name(web, "vp9-cpu").map_err(anyhow::Error::msg)?, lemonteavideo_media::presets::Backend::Cpu, None, None, &[]);
+        // AV1 には透過を入れられないので、透けるものは VP9 で（VP8 を選んでいれば VP8 で。透過は CPU のエンコーダーだけ）
+        let mut through = presets::build_with(presets::variant_by_name(web, if set.is_vp8() { "vp8" } else { "vp9-cpu" }).map_err(anyhow::Error::msg)?, lemonteavideo_media::presets::Backend::Cpu, None, None, &[]);
         presets::drop_audio(&mut through);
         through.extend(["-colorspace", "smpte170m"].map(String::from));
         let web = match set.video {
+            _ if set.is_vp8() => presets::variant(web, lemonteavideo_media::formats::Combo::WebVp8),
             HtmlVideo::Av1 => web,
             HtmlVideo::Vp9 => presets::variant(web, lemonteavideo_media::formats::Combo::Vp9),
         };
@@ -413,7 +429,7 @@ impl Work<'_> {
             args = presets::build_with(web, backend, None, None, &[]);
             presets::drop_audio(&mut args);
         }
-        if clear && set.video == HtmlVideo::Av1 {
+        if clear && set.video == HtmlVideo::Av1 && !set.is_vp8() {
             self.notes.push(tr!("透過のある動画は、AV1 では透けないので、VP9 で作りました").into());
         }
         let fps = seq.settings.frame_rate.as_f64();

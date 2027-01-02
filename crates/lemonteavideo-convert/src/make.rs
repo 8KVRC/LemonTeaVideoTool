@@ -309,9 +309,9 @@ pub struct Want {
 
 impl Default for Want {
     fn default() -> Self {
-        // 古い Windows 向けの版: 軽い「どこでも再生」から始める。「小さくして保存」は VP9 (AV1 はとても遅い)
+        // 古い Windows 向けの版: 軽い「どこでも再生」から始める。「小さくして保存」は VP8 (VP9 の 8 倍ほど速く作れる)
         let (purpose, any_size, codec) = if edition::LEGACY { (Purpose::Any, Size::P480, Codec::H264) } else { (Purpose::Web, Size::K2, Codec::Hevc) };
-        let web_preset = if edition::LEGACY { Preset::Vp9 } else { Preset::Webm };
+        let web_preset = if edition::LEGACY { Preset::WebVp8 } else { Preset::Webm };
         Want { purpose, site: Default::default(), any_preset: Preset::Mp4, web_preset, vp9_cpu: edition::LEGACY, any_size, web_size: Size::Original, fps: [None, Some(Rational::integer(60)), None, None], quality: Quality::Standard, limits: [None; 4], no_audio: false, multipass: false, keep: true, container: 0, audio: AudioMode::Keep, sound: None,
             custom: Custom { container: 0, video: VideoMode::Make(codec), audio: AudioMode::Keep, size: Size::Original, video_args: None, audio_args: None }, vr: None, adjust: false }
     }
@@ -1978,12 +1978,17 @@ mod tests {
         assert!(ready(&old("webm", "vp8", "vorbis")) && old("mkv", "vp8", "vorbis").kind == Kind::Copy && made(&old("webm", "h264", "vorbis")).codec == Codec::Vp8);
         let d = old("webm", "vp8", "opus");
         assert!(d.kind == Kind::Copy && d.plan.outputs[0].args.join(" ").contains("libvorbis"), "{:?}", d.plan.outputs[0].args);
+        // 小さくして保存の VP8: 大きさはそのまま、音声は Opus
+        let w = Want { web_preset: Preset::WebVp8, ..want(Purpose::Web) };
+        let d = go(&file("mov", "hevc", (3840, 2160), 60, &["pcm_s16le"], 60.0, 900.0), w);
+        assert!((made(&d).codec, made(&d).size, made(&d).ext, made(&d).cq) == (Codec::Vp8, (3840, 2160), "webm", 18) && args(&d).contains("-c:v libvpx -crf 18 -b:v 200M") && args(&d).contains("-c:a:0 libopus"), "{}", args(&d));
+        assert!(ready(&go(&file("webm", "vp8", (1280, 720), 30, &["opus"], 60.0, 20.0), w)) && made(&go(&file("webm", "vp9", (1280, 720), 30, &["opus"], 60.0, 20.0), w)).codec == Codec::Vp8);
     }
 
     /// どこでも再生の MPG (MPEG-1 + MP2): 1990 年代の機器でも再生できるように、選んであった値にかかわらず 352x240 の枠・30 fps まで
     #[test]
     fn anywhere_mpg() {
-        assert_eq!((Purpose::Any.presets(), Purpose::Web.presets(), Purpose::Custom.presets()), (&[Preset::Vp8, Preset::Mp4, Preset::Avi, Preset::Mpg][..], &[Preset::Webm, Preset::Vp9][..], &[][..]));
+        assert_eq!((Purpose::Any.presets(), Purpose::Web.presets(), Purpose::Custom.presets()), (&[Preset::Vp8, Preset::Mp4, Preset::Avi, Preset::Mpg][..], &[Preset::Webm, Preset::Vp9, Preset::WebVp8][..], &[][..]));
         let w = Want { any_preset: Preset::Mpg, ..want(Purpose::Any) };
         let l = file("mov", "hevc", (7680, 4320), 60, &["pcm_s16le"], 60.0, 900.0);
         let args = |d: &Decision| made(d).args(&made(d).video_args(made(d).likely_encoder()).unwrap(), Decode::Cpu, None).join(" ");

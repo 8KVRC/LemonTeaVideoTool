@@ -533,6 +533,9 @@ pub fn vp9_args(crf: u32, most: Option<u64>) -> Vec<String> {
     ["-c:v", "libvpx-vp9", "-crf", &crf.to_string(), "-b:v", &most, "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-tile-columns", "4", "-g", "250"].map(String::from).to_vec()
 }
 
+/// VP8 を作る速さ (`-cpu-used`)。古い PC の CPU だけで作る版は、2.5 倍ほど速い 5 (1〜2 割大きくなる)
+pub const VP8_SPEED: &str = if lemonteavideo_core::edition::LEGACY { "5" } else { "2" };
+
 /// CPU で作る VP8 (libvpx) の引数。`cap` は、大きさを決めるときの (平均, 最大) ビットレート。
 /// VP8 には、画質だけで決める作り方がないので、平均をとても高くしておいて、-crf で「これよりきれいにはしない」ことで決める。
 /// 速さ (`-cpu-used`) は、2 だと、5 より 1〜2 割小さくなる (時間は 2.5 倍ほど)。`-slices` は、大きくなるだけで速くならない
@@ -540,7 +543,7 @@ pub fn vp8_args(crf: u32, cap: Option<(u64, u64)>) -> Vec<String> {
     let k = |b: u64| format!("{}k", (b / 1000).max(1));
     let (mean, most) = cap.map_or(("200M".to_string(), vec![]), |(mean, max)| (k(mean), vec!["-maxrate".to_string(), k(max), "-bufsize".to_string(), k(max * 2)]));
     let v = ["-c:v", "libvpx", "-crf", &crf.to_string(), "-b:v", &mean].map(String::from);
-    [&v[..], &most, &["-deadline", "good", "-cpu-used", "2", "-g", "250"].map(String::from)].concat()
+    [&v[..], &most, &["-deadline", "good", "-cpu-used", VP8_SPEED, "-g", "250"].map(String::from)].concat()
 }
 
 /// `presets` にない形式 (`Codec::on_cpu`) の、エンコーダーの引数を決めるもの

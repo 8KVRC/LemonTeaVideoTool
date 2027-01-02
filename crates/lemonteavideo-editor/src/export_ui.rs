@@ -369,7 +369,7 @@ impl Default for ExportUi {
             use_gpu: false,
             preset: 0,
             legacy: Combo::Mp4,
-            web: if lemonteavideo_core::edition::LEGACY { Combo::Vp9 } else { Combo::Webm },
+            web: if lemonteavideo_core::edition::LEGACY { Combo::WebVp8 } else { Combo::Webm },
             master: Master::default(),
             alpha: Alpha::Black,
             size: Size::Sequence,
@@ -550,6 +550,7 @@ impl ExportUi {
             (Some(c), _) => format!("{id} {}", c.id().to_ascii_uppercase()),
             (_, Some(m)) => format!("{id} {}", m.label()),
             _ if self.is_vp9() => format!("{id} VP9"),
+            _ if self.preset_ref().is_some_and(|p| p.combo == Some(Combo::WebVp8)) => format!("{id} VP8"),
             _ => id.to_string(),
         }
     }
@@ -1129,7 +1130,7 @@ impl ExportUi {
                     self.combo_row(ui);
                     self.master_rows(ui, doc);
                     if self.own_master().is_some() {
-                    } else if let Some(p) = self.preset_ref().filter(|p| presets::old_combo(p).is_some()) {
+                    } else if let Some(p) = self.preset_ref().filter(|p| presets::cpu_only(p)) {
                         ui.label(tr!("エンコーダー"));
                         ui.label(presets::backend_label(p, Backend::Cpu));
                         ui.end_row();
@@ -1620,11 +1621,11 @@ impl ExportUi {
                     if av1_444 && self.is_custom() {
                         ui.colored_label(Pal::of(ui).warn(), tf!("AV1 (NVENC) は {} に対応していません。4:2:0 にするか、ほかのエンコーダーを選んでください", chroma.short()));
                     } else if av1_444 {
-                        ui.colored_label(Pal::of(ui).warn(), tf!("{} (web) は {} に対応していません。4:2:0 にするか master を選んでください", if self.is_vp9() { "VP9" } else { "AV1" }, chroma.short()));
+                        ui.colored_label(Pal::of(ui).warn(), tf!("{} (web) は {} に対応していません。4:2:0 にするか master を選んでください", self.preset_ref().and_then(|p| p.combo).map_or("AV1", |c| c.codec().label()), chroma.short()));
                     } else if chroma != lemonteavideo_core::Chroma::Yuv420 && id == "legacy" && self.old_codec().is_none() {
                         ui.colored_label(Pal::of(ui).warn(), tf!("H.264 の {} は再生できる環境が限られます (レガシー向けなら 4:2:0 を推奨)", chroma.short()));
                     }
-                    let no_encoder = !self.custom && !self.is_custom() && !self.audio_only() && self.own_master().is_none() && self.preset_ref().and_then(presets::old_combo).is_none() && avail.as_ref().is_some_and(|av| !av.contains(&self.encoder()));
+                    let no_encoder = !self.custom && !self.is_custom() && !self.audio_only() && self.own_master().is_none() && !self.preset_ref().is_some_and(presets::cpu_only) && avail.as_ref().is_some_and(|av| !av.contains(&self.encoder()));
                     // custom: 組み合わせを実際に書き出して確かめる（合わなければ書き出さない）
                     let custom_check = self.is_custom().then(|| {
                         let pending = self.cf.video.is_none() && !self.custom;
@@ -1695,7 +1696,7 @@ impl ExportUi {
         let fmt = match self.preset_ref() {
             Some(p) if presets::is_audio_only(p) => tf!("{} (音声のみ)", p.id),
             Some(_) if self.own_master().is_some() => self.format_name(),
-            Some(p) => format!("{}  {}", self.format_name(), presets::backend_label(p, if presets::old_combo(p).is_some() { Backend::Cpu } else { self.encoder() })),
+            Some(p) => format!("{}  {}", self.format_name(), presets::backend_label(p, if presets::cpu_only(p) { Backend::Cpu } else { self.encoder() })),
             None => {
                 let name = self.cf.video.as_deref().unwrap_or("AV1");
                 let video = self.cf.codec().map_or(name.to_string(), |c| format!("{} ({name})", c.label()));

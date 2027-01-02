@@ -108,7 +108,7 @@ static LEGACY_OLD: [Preset; 3] = [
         id: "legacy",
         description: LEGACY_DESC,
         extension: "webm",
-        args: &["-c:v", "libvpx", "-crf", "8", "-b:v", "200M", "-deadline", "good", "-cpu-used", "2", "-g", "250", "-c:a", "libvorbis", "-q:a", "9"],
+        args: &["-c:v", "libvpx", "-crf", "8", "-b:v", "200M", "-deadline", "good", "-cpu-used", crate::codecs::VP8_SPEED, "-g", "250", "-c:a", "libvorbis", "-q:a", "9"],
         split_encode: false,
         default_size: Some((1920, 1080)),
         max_size: Some((1920, 1080)),
@@ -172,9 +172,23 @@ static WEB_VP9: [Preset; 2] = [
     },
 ];
 
-/// プリセット `p` の、はじめに選ぶ組み合わせ。CPU で作る版の web は、AV1 がとても遅いので VP9
+/// web の VP8 (`variant`)。CPU だけの古い PC 向け。画質は、web の VP9 と同じ見た目になる値 (`Combo::quality`)
+static WEB_VP8: [Preset; 1] = [Preset {
+    id: "web",
+    description: WEB_DESC,
+    extension: "webm",
+    args: &[
+        "-c:v", "libvpx", "-crf", "18", "-b:v", "200M", "-deadline", "good", "-cpu-used", crate::codecs::VP8_SPEED, "-g", "250", "-c:a", "libopus", "-b:a", "192k",
+    ],
+    split_encode: false,
+    default_size: None,
+    max_size: None,
+    combo: Some(Combo::WebVp8),
+}];
+
+/// プリセット `p` の、はじめに選ぶ組み合わせ。CPU だけで作る版の web は、VP9 の 8 倍ほど速く作れる VP8
 pub fn usual(p: &'static Preset) -> &'static Preset {
-    if edition::LEGACY { variant(p, Combo::Vp9) } else { p }
+    if edition::LEGACY { variant(p, Combo::WebVp8) } else { p }
 }
 
 /// web の VP9 を CPU だけで作るものの名前 (`variant_by_name`)
@@ -183,7 +197,7 @@ const VP9_CPU: &str = "vp9-cpu";
 /// プリセット `p` で選べる組み合わせ (web・legacy だけ。書き出しの画面の「種類」)
 pub fn combos(p: &Preset) -> &'static [Combo] {
     match p.combo {
-        Some(Combo::Webm | Combo::Vp9) => &Combo::WEB,
+        Some(Combo::Webm | Combo::Vp9 | Combo::WebVp8) => &Combo::WEB,
         Some(_) => &Combo::LEGACY,
         None => &[],
     }
@@ -194,7 +208,7 @@ pub fn variant(p: &'static Preset, c: Combo) -> &'static Preset {
     if !combos(p).contains(&c) {
         return p;
     }
-    PRESETS.iter().chain(&LEGACY_OLD).chain(&WEB_VP9).find(|x| x.id == p.id && x.combo == Some(c)).unwrap_or(p)
+    PRESETS.iter().chain(&LEGACY_OLD).chain(&WEB_VP9).chain(&WEB_VP8).find(|x| x.id == p.id && x.combo == Some(c)).unwrap_or(p)
 }
 
 /// `variant` の、組み合わせを名前 (`vp8`・`mp4`・`avi`・`mpg`・`webm`・`vp9`・`vp9-cpu`) で選ぶもの (コマンドライン・MCP)
@@ -205,7 +219,7 @@ pub fn variant_by_name(p: &'static Preset, name: &str) -> Result<&'static Preset
     }
     match all.iter().find(|c| c.id().eq_ignore_ascii_case(name)) {
         Some(c) => Ok(variant(p, *c)),
-        None if all.is_empty() => Err(format!("プリセット {} では、形式を選べません (legacy は vp8 / mp4 / avi / mpg、web は webm / vp9 / vp9-cpu)", p.id)),
+        None if all.is_empty() => Err(format!("プリセット {} では、形式を選べません (legacy は vp8 / mp4 / avi / mpg、web は webm / vp9 / vp8 / vp9-cpu)", p.id)),
         None => {
             let cpu = all.contains(&Combo::Vp9).then_some(VP9_CPU);
             Err(format!("プリセット {} の形式は {} のどれかです: {name}", p.id, all.iter().map(|c| c.id()).chain(cpu).collect::<Vec<_>>().join(" / ")))
@@ -216,6 +230,11 @@ pub fn variant_by_name(p: &'static Preset, name: &str) -> Result<&'static Preset
 /// legacy の、MP4 のほかのもの (VP8・AVI・MPG) の組み合わせ。CPU だけで作る。AVI・MPG は、昔の機器に合わせて大きさ・コマの数が決まっている
 pub fn old_combo(p: &Preset) -> Option<Combo> {
     p.combo.filter(|c| *c != Combo::Mp4 && Combo::LEGACY.contains(c))
+}
+
+/// CPU だけで作り、引数はプリセットのままのもの (legacy の MP4 のほかと、web の VP8)
+pub fn cpu_only(p: &Preset) -> bool {
+    old_combo(p).is_some() || p.combo == Some(Combo::WebVp8)
 }
 
 /// MOV / MP4 の H.265 に `hvc1` の印を付ける（ffmpeg の既定の `hev1` は、iPhone・Mac の標準の再生ソフトが開かない）。
@@ -428,7 +447,7 @@ pub fn backends(p: &Preset) -> Vec<Backend> {
         // 映像のエンコーダーは使わない (どれを選んでいても同じ)
         return vec![Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Cpu];
     }
-    if old_combo(p).is_some() {
+    if cpu_only(p) {
         return vec![Backend::Cpu];
     }
     backends_for(codec_of(p)).to_vec()
@@ -437,7 +456,7 @@ pub fn backends(p: &Preset) -> Vec<Backend> {
 /// 画面に出すエンコーダーの名前（「CPU (libaom-av1) (非常に遅い)」など）
 pub fn backend_label(p: &Preset, b: Backend) -> String {
     let slow = if b == Backend::CpuAom { tr!(" (非常に遅い)") } else { "" };
-    let spare = Some(codec_of(p)).filter(|c| b == Backend::Cpu && old_combo(p).is_none() && SPARE.lock().unwrap().contains(c)).and_then(spare_encoder);
+    let spare = Some(codec_of(p)).filter(|c| b == Backend::Cpu && !cpu_only(p) && SPARE.lock().unwrap().contains(c)).and_then(spare_encoder);
     format!("{} ({}){slow}", b.label(), spare.unwrap_or_else(|| encoder_name(p, b)))
 }
 
@@ -514,7 +533,7 @@ fn cq_of(p: &Preset) -> u32 {
 
 /// `backend` で使う映像エンコーダーの名前（この ffmpeg で使えるかは `available` で確かめる）
 pub fn encoder_name(p: &Preset, backend: Backend) -> &'static str {
-    if old_combo(p).is_some() {
+    if cpu_only(p) {
         return video_of(p);
     }
     encoder_name_for(codec_of(p), backend)
@@ -811,7 +830,7 @@ pub fn build_with(p: &Preset, backend: Backend, split: Option<u32>, audio_codec:
     let all: Vec<String> = p.args.iter().map(|s| s.to_string()).collect();
     let ca = all.iter().position(|x| x == "-c:a").unwrap_or(all.len());
     let (video, rest) = all.split_at(ca);
-    let mut a: Vec<String> = if backend == Backend::Nvenc || is_audio_only(p) || old_combo(p).is_some() { video.to_vec() } else { video_args(p, backend) };
+    let mut a: Vec<String> = if backend == Backend::Nvenc || is_audio_only(p) || cpu_only(p) { video.to_vec() } else { video_args(p, backend) };
     a.extend(rest.iter().cloned());
     if let Some(ac) = audio_codec {
         if let Some(i) = a.iter().position(|x| x == "-c:a") {
@@ -982,7 +1001,7 @@ pub fn available(ffmpeg: &std::path::Path, p: &Preset) -> Vec<Backend> {
             if one_frame_works(ffmpeg, &device_args(ffmpeg, enc), enc) {
                 return true;
             }
-            let spare = Some(codec_of(p)).filter(|_| *b == Backend::Cpu && old_combo(p).is_none()).and_then(|c| Some((c, spare_encoder(c)?)));
+            let spare = Some(codec_of(p)).filter(|_| *b == Backend::Cpu && !cpu_only(p)).and_then(|c| Some((c, spare_encoder(c)?)));
             let Some((codec, _)) = spare.filter(|(_, e)| one_frame_works(ffmpeg, &[], e)) else { return false };
             let mut v = SPARE.lock().unwrap();
             if !v.contains(&codec) {
@@ -1443,7 +1462,7 @@ mod tests {
         // はじめは AV1 のまま
         assert!(Combo::WEB[0] == Combo::Webm && web.args.contains(&"av1_nvenc") && std::ptr::eq(variant(vp9, Combo::Webm), web));
         assert!(std::ptr::eq(variant_by_name(web, "VP9").unwrap(), vp9) && std::ptr::eq(variant_by_name(web, "webm").unwrap(), web));
-        assert!(variant_by_name(web, "mp4").is_err_and(|e| e.contains("webm / vp9 / vp9-cpu")) && variant_by_name(find("legacy").unwrap(), "vp9-cpu").is_err());
+        assert!(variant_by_name(web, "mp4").is_err_and(|e| e.contains("webm / vp9 / vp8 / vp9-cpu")) && variant_by_name(find("legacy").unwrap(), "vp9-cpu").is_err());
         assert_eq!((backends(vp9), backends(web).len()), (vec![Backend::Qsv, Backend::Cpu], 5));
         assert_eq!([Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Cpu].map(|b| encoder_name(vp9, b)), ["vp9_qsv", "vp9_qsv", "vp9_qsv", "libvpx-vp9"]);
         // 書いてある引数と、画質の値から作る引数が同じ
@@ -1543,6 +1562,21 @@ mod tests {
         // ほかのプリセット・エンコーダーを自分で指定したとき
         assert_eq!((size(legacy, None, k8), size(legacy, Some("480"), k8), parse_size(None, None, k8), parse_size(None, Some("2.5k"), k8)), (Ok(Some((1920, 1080))), Ok(Some((852, 480))), Ok(None), Ok(Some((2560, 1440)))));
         assert!(size(legacy, Some("4k"), k8).is_err() && parse_size(None, Some("4k"), k8).is_ok());
+    }
+
+    /// web の VP8: CPU だけで作り、設定は「変換」の「小さくして保存」と同じ
+    #[test]
+    fn web_has_vp8() {
+        use super::*;
+        use crate::codecs::{CpuJob, Quality};
+        let web = find("web").unwrap();
+        let p = variant(web, Combo::WebVp8);
+        assert!(cpu_only(p) && old_combo(p).is_none() && combos(p) == &Combo::WEB[..] && std::ptr::eq(variant_by_name(web, "vp8").unwrap(), p) && std::ptr::eq(variant(p, Combo::Webm), web));
+        assert_eq!((p.extension, backends(p), encoder_name(p, Backend::Nvenc), backend_label(p, Backend::Cpu).as_str()), ("webm", vec![Backend::Cpu], "libvpx", "CPU (libvpx)"));
+        let job = CpuJob { codec: Combo::WebVp8.codec(), ext: "webm", size: (640, 480), rate: lemonteavideo_core::Rational::integer(30), seconds: 1.0, cq: Combo::WebVp8.quality(Quality::Standard), player: false, cap: None };
+        for b in Backend::ALL {
+            assert_eq!(build_with(p, b, None, None, &[]).join(" "), format!("{} -c:a libopus -b:a 192k", job.args(false).unwrap().join(" ")));
+        }
     }
 
     /// 「音声なし」: 音声のエンコーダーと設定だけを外し、`-an` を音声のエンコーダーのあった所に入れる

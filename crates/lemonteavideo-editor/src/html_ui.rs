@@ -455,8 +455,16 @@ impl Dialog {
         let set = &mut self.set;
         head(ui, tr!("動画"));
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut set.video, HtmlVideo::Av1, tr!("2018 年～: AV1"));
-            ui.radio_value(&mut set.video, HtmlVideo::Vp9, tr!("2013 年～: VP9")).on_hover_text(tr!("AV1 を GPU で作れない古い PC 向けです"));
+            let vp8 = set.is_vp8();
+            if ui.radio(set.video == HtmlVideo::Av1 && !vp8, tr!("2018 年～: AV1")).clicked() {
+                set.set_video(HtmlVideo::Av1);
+            }
+            if ui.radio(set.video == HtmlVideo::Vp9 && !vp8, tr!("2013 年～: VP9")).on_hover_text(tr!("AV1 を GPU で作れない古い PC 向けです")).clicked() {
+                set.set_video(HtmlVideo::Vp9);
+            }
+            if ui.radio(vp8, tr!("2008 年～: VP8")).on_hover_text(tr!("CPU だけの古い PC でも、VP9 の 8 倍ほど速く作れます。透過もできます")).clicked() {
+                set.set_vp8();
+            }
         });
         ui.horizontal(|ui| {
             ui.label(tr!("解像度の上限"));
@@ -469,7 +477,7 @@ impl Dialog {
                 let size = image_size(m).map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
                 let float = s.floats.contains(id);
                 let clear = if float || (!set.black() && s.open.contains(id)) {
-                    tr!("透過のまま、VP9 で作ります (AV1 は透過に対応していないため)")
+                    if set.is_vp8() { tr!("透過のまま、VP8 で作ります") } else { tr!("透過のまま、VP9 で作ります (AV1 は透過に対応していないため)") }
                 } else if s.open.contains(id) && m.has_alpha() {
                     tr!("透けて見える所は、「何もない所の色」の黒になります")
                 } else {
@@ -609,7 +617,8 @@ pub fn autotest_step(ctx: &egui::Context, doc: &mut Doc, ui: &mut HtmlUi, stage:
         2 if is_done => {
             if let Some(d) = &mut ui.dialog {
                 println!("autotest: [HTML] {:?}", d.seen);
-                (d.set.sound, d.set.video, d.set.video_cap) = (HtmlSound::Lossless, HtmlVideo::Vp9, Some(1280));
+                (d.set.sound, d.set.video_cap) = (HtmlSound::Lossless, Some(1280));
+                d.set.set_video(HtmlVideo::Vp9);
                 if let Some((_, Ok(s))) = &d.seen {
                     for (id, format) in s.images.iter().zip([ImageFormat::WebpLossless, ImageFormat::Jxl]) {
                         d.set.images.insert(id.clone(), HtmlImage { format, cap: Some(0) });
