@@ -1,0 +1,562 @@
+Animation {
+    id: "",
+    name: "アニメーション",
+    kind: Animation,
+    width: 1280,
+    height: 720,
+    frame_rate: 24000/1001,
+    timeline_id: None,
+    root: "main",
+    symbols: [
+        Symbol {
+            id: "main",
+            name: "ステージ",
+            length: 30,
+            layers: [
+                AnimLayer {
+                    id: "shape",
+                    name: "窓の形",
+                    cels: [
+                        Cel {
+                            at: 0,
+                            tween: None,
+                            items: [
+                                Item {
+                                    id: None,
+                                    shape: Path {
+                                        d: PathData(
+                                            [
+                                                Move(
+                                                    [
+                                                        0.0,
+                                                        0.0,
+                                                    ],
+                                                ),
+                                                Line(
+                                                    [
+                                                        640.0,
+                                                        0.0,
+                                                    ],
+                                                ),
+                                                Line(
+                                                    [
+                                                        640.0,
+                                                        360.0,
+                                                    ],
+                                                ),
+                                                Close,
+                                            ],
+                                        ),
+                                        fill: Some(
+                                            Color(
+                                                Rgba(
+                                                    [
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        255,
+                                                    ],
+                                                ),
+                                            ),
+                                        ),
+                                        line: None,
+                                        rule: NonZero,
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                    ],
+                    opacity: 1.0,
+                    blend: Normal,
+                    mask: None,
+                    mask_invert: false,
+                    hidden: false,
+                    locked: false,
+                    extra: {},
+                },
+                AnimLayer {
+                    id: "draw",
+                    name: "線と塗り",
+                    cels: [
+                        Cel {
+                            at: 0,
+                            tween: Some(
+                                Tween {
+                                    ease: InOut,
+                                    spin: 1.0,
+                                },
+                            ),
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "fill",
+                                    ),
+                                    shape: Path {
+                                        d: PathData(
+                                            [
+                                                Move(
+                                                    [
+                                                        10.0,
+                                                        20.0,
+                                                    ],
+                                                ),
+                                                Cubic(
+                                                    [
+                                                        30.0,
+                                                        40.0,
+                                                    ],
+                                                    [
+                                                        50.0,
+                                                        60.0,
+                                                    ],
+                                                    [
+                                                        70.0,
+                                                        80.0,
+                                                    ],
+                                                ),
+                                                Quad(
+                                                    [
+                                                        90.0,
+                                                        100.0,
+                                                    ],
+                                                    [
+                                                        110.0,
+                                                        120.0,
+                                                    ],
+                                                ),
+                                                Close,
+                                            ],
+                                        ),
+                                        fill: Some(
+                                            Gradient(
+                                                Gradient {
+                                                    kind: Radial,
+                                                    from: [
+                                                        10.0,
+                                                        20.0,
+                                                    ],
+                                                    to: [
+                                                        30.0,
+                                                        40.0,
+                                                    ],
+                                                    stops: [
+                                                        Stop(
+                                                            0.0,
+                                                            Rgba(
+                                                                [
+                                                                    255,
+                                                                    0,
+                                                                    0,
+                                                                    255,
+                                                                ],
+                                                            ),
+                                                        ),
+                                                        Stop(
+                                                            1.0,
+                                                            Rgba(
+                                                                [
+                                                                    0,
+                                                                    0,
+                                                                    255,
+                                                                    128,
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ],
+                                                    extra: {},
+                                                },
+                                            ),
+                                        ),
+                                        line: Some(
+                                            Line {
+                                                color: Rgba(
+                                                    [
+                                                        17,
+                                                        34,
+                                                        51,
+                                                        255,
+                                                    ],
+                                                ),
+                                                width: 3.0,
+                                            },
+                                        ),
+                                        rule: EvenOdd,
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                                Item {
+                                    id: Some(
+                                        "pen",
+                                    ),
+                                    shape: Stroke {
+                                        points: Points(
+                                            [
+                                                [
+                                                    0.66,
+                                                    6.54,
+                                                    0.043,
+                                                ],
+                                                [
+                                                    3.8,
+                                                    9.68,
+                                                    0.993,
+                                                ],
+                                                [
+                                                    11.88,
+                                                    12.82,
+                                                    0.89,
+                                                ],
+                                            ],
+                                        ),
+                                        size: 12.0,
+                                        color: Rgba(
+                                            [
+                                                68,
+                                                85,
+                                                102,
+                                                255,
+                                            ],
+                                        ),
+                                    },
+                                    x: 5.0,
+                                    y: -5.0,
+                                    scale_x: 1.5,
+                                    scale_y: 0.5,
+                                    rotation: 30.0,
+                                    origin: [
+                                        10.0,
+                                        20.0,
+                                    ],
+                                    opacity: 0.75,
+                                    parent: Some(
+                                        "fill",
+                                    ),
+                                    erase: false,
+                                    extra: {},
+                                },
+                                Item {
+                                    id: None,
+                                    shape: Stroke {
+                                        points: Points(
+                                            [
+                                                [
+                                                    0.66,
+                                                    6.54,
+                                                    0.043,
+                                                ],
+                                                [
+                                                    3.8,
+                                                    9.68,
+                                                    0.993,
+                                                ],
+                                            ],
+                                        ),
+                                        size: 8.0,
+                                        color: Rgba(
+                                            [
+                                                0,
+                                                0,
+                                                0,
+                                                255,
+                                            ],
+                                        ),
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: true,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                        Cel {
+                            at: 12,
+                            tween: Some(
+                                Tween {
+                                    ease: Bezier(
+                                        [
+                                            0.25,
+                                            0.1,
+                                            0.25,
+                                            1.0,
+                                        ],
+                                    ),
+                                    spin: 0.0,
+                                },
+                            ),
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "eye",
+                                    ),
+                                    shape: Symbol {
+                                        symbol: "eye",
+                                        play: Once,
+                                        frame: 1.0,
+                                        speed: 2.0,
+                                    },
+                                    x: 100.0,
+                                    y: 50.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                                Item {
+                                    id: Some(
+                                        "word",
+                                    ),
+                                    shape: Text(
+                                        TextShape {
+                                            text: "文字",
+                                            style: TextStyle {
+                                                font: "YuGothB.ttc",
+                                                size: 90.0,
+                                                color: "#112233",
+                                                outline_color: "#445566",
+                                                outline_width: 3.0,
+                                                align: Right,
+                                                v_center: Line,
+                                                x: 0.25,
+                                                y: 0.75,
+                                                line_height: 1.25,
+                                                shadow: None,
+                                                brightness: None,
+                                                vertical: false,
+                                                parts: [],
+                                                underline: None,
+                                            },
+                                        },
+                                    ),
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                        Cel {
+                            at: 24,
+                            tween: None,
+                            items: [],
+                            extra: {},
+                        },
+                    ],
+                    opacity: 0.5,
+                    blend: Multiply,
+                    mask: Some(
+                        "shape",
+                    ),
+                    mask_invert: true,
+                    hidden: true,
+                    locked: true,
+                    extra: {},
+                },
+            ],
+            extra: {},
+        },
+        Symbol {
+            id: "eye",
+            name: "目",
+            length: 3,
+            layers: [
+                AnimLayer {
+                    id: "la1",
+                    name: "目",
+                    cels: [
+                        Cel {
+                            at: 0,
+                            tween: Some(
+                                Tween {
+                                    ease: In,
+                                    spin: 0.0,
+                                },
+                            ),
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "a",
+                                    ),
+                                    shape: Path {
+                                        d: PathData(
+                                            [
+                                                Move(
+                                                    [
+                                                        0.0,
+                                                        0.0,
+                                                    ],
+                                                ),
+                                                Line(
+                                                    [
+                                                        1.5,
+                                                        0.0,
+                                                    ],
+                                                ),
+                                                Line(
+                                                    [
+                                                        1.5,
+                                                        1.0,
+                                                    ],
+                                                ),
+                                                Close,
+                                            ],
+                                        ),
+                                        fill: Some(
+                                            Gradient(
+                                                Gradient {
+                                                    kind: Linear,
+                                                    from: [
+                                                        0.0,
+                                                        0.5,
+                                                    ],
+                                                    to: [
+                                                        1.5,
+                                                        0.5,
+                                                    ],
+                                                    stops: [
+                                                        Stop(
+                                                            0.25,
+                                                            Rgba(
+                                                                [
+                                                                    255,
+                                                                    255,
+                                                                    255,
+                                                                    255,
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ],
+                                                    extra: {},
+                                                },
+                                            ),
+                                        ),
+                                        line: None,
+                                        rule: NonZero,
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                        Cel {
+                            at: 1,
+                            tween: Some(
+                                Tween {
+                                    ease: Out,
+                                    spin: 0.0,
+                                },
+                            ),
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "a",
+                                    ),
+                                    shape: Symbol {
+                                        symbol: "dot",
+                                        play: Still,
+                                        frame: 2.0,
+                                        speed: 1.0,
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                    ],
+                    opacity: 1.0,
+                    blend: Normal,
+                    mask: None,
+                    mask_invert: false,
+                    hidden: false,
+                    locked: false,
+                    extra: {},
+                },
+            ],
+            extra: {},
+        },
+        Symbol {
+            id: "dot",
+            name: "点",
+            length: 1,
+            layers: [],
+            extra: {},
+        },
+    ],
+    extra: {},
+}

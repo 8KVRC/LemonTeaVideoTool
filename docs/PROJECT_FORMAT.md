@@ -1,7 +1,7 @@
 # プロジェクトファイル形式 (`.ltvproj`, スキーマ v1)
 
 UTF-8 の整形済み JSON です。人間・AI がそのまま読み書きできることを重視しています。
-実例は、公開した版で保存した見本 [crates/lemonteavideo-core/tests/fixtures/v1.1.1/](../crates/lemonteavideo-core/tests/fixtures/v1.1.1) の `compose.ltvproj` (ふつうの編集)・`all_features.ltvproj` (全部の機能) を参照してください。
+実例は、公開した版で保存した見本 [crates/lemonteavideo-core/tests/fixtures/v1.1.2/](../crates/lemonteavideo-core/tests/fixtures/v1.1.2) の `compose.ltvproj` (ふつうの編集)・`all_features.ltvproj` (全部の機能) を参照してください。
 
 ## 互換性のルール
 

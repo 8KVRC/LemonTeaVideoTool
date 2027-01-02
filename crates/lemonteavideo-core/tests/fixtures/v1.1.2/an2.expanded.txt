@@ -1,0 +1,134 @@
+Animation {
+    id: "",
+    name: "自作のトランジション",
+    kind: Transition,
+    width: 1920,
+    height: 1080,
+    frame_rate: 24,
+    timeline_id: None,
+    root: "stage",
+    symbols: [
+        Symbol {
+            id: "stage",
+            name: "ステージ",
+            length: 24,
+            layers: [
+                AnimLayer {
+                    id: "from",
+                    name: "前の映像",
+                    cels: [
+                        Cel {
+                            at: 0,
+                            tween: None,
+                            items: [
+                                Item {
+                                    id: None,
+                                    shape: Input {
+                                        which: From,
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                    ],
+                    opacity: 1.0,
+                    blend: Normal,
+                    mask: None,
+                    mask_invert: false,
+                    hidden: false,
+                    locked: false,
+                    extra: {},
+                },
+                AnimLayer {
+                    id: "to",
+                    name: "次の映像",
+                    cels: [
+                        Cel {
+                            at: 0,
+                            tween: Some(
+                                Tween {
+                                    ease: Linear,
+                                    spin: 0.0,
+                                },
+                            ),
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "v",
+                                    ),
+                                    shape: Input {
+                                        which: To,
+                                    },
+                                    x: 1920.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                        Cel {
+                            at: 24,
+                            tween: None,
+                            items: [
+                                Item {
+                                    id: Some(
+                                        "v",
+                                    ),
+                                    shape: Input {
+                                        which: To,
+                                    },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    scale_x: 1.0,
+                                    scale_y: 1.0,
+                                    rotation: 0.0,
+                                    origin: [
+                                        0.0,
+                                        0.0,
+                                    ],
+                                    opacity: 1.0,
+                                    parent: None,
+                                    erase: false,
+                                    extra: {},
+                                },
+                            ],
+                            extra: {},
+                        },
+                    ],
+                    opacity: 1.0,
+                    blend: Normal,
+                    mask: None,
+                    mask_invert: false,
+                    hidden: false,
+                    locked: false,
+                    extra: {},
+                },
+            ],
+            extra: {},
+        },
+    ],
+    extra: {},
+}
