@@ -889,6 +889,9 @@ mod tests {
             ("surround.mkv", Want { any_preset: Preset::Avi, ..base }, (624, 352), "mpeg4", 90, Some("mp3")),
             ("old.mpg", Want { any_preset: Preset::Avi, ..base }, (720, 400), "mpeg4", 90, None),
             ("noise.mp4", Want { any_preset: Preset::Avi, ..base }, (624, 352), "mpeg4", 240, None),
+            ("a.mov", Want { any_preset: Preset::Vp8, ..base }, (1280, 720), "vp8", 180, Some("vorbis")),
+            ("surround.mkv", Want { any_preset: Preset::Vp8, any_size: Size::P240, ..base }, (426, 240), "vp8", 180, Some("vorbis")),
+            ("noise.mp4", Want { any_preset: Preset::Vp8, limits: [Some(1); 4], ..base }, (0, 0), "vp8", 0, None),
             ("a.mov", Want { purpose: Purpose::Web, web_size: Size::P240, ..base }, (426, 240), "av1", 180, Some("opus")),
             ("a.mov", Want { purpose: Purpose::Web, web_preset: Preset::Vp9, ..base }, (1280, 720), "vp9", 180, Some("opus")),
             ("a.mov", Want { purpose: Purpose::Web, web_preset: Preset::Vp9, vp9_cpu: true, web_size: Size::P360, ..base }, (640, 360), "vp9", 180, Some("opus")),
@@ -937,8 +940,8 @@ mod tests {
                 assert_eq!(cut::streams(&out).unwrap().iter().filter(|s| s.kind == StreamKind::Subtitle).count(), 1, "字幕");
             }
             if name == "surround.mkv" {
-                // 広く再生できるようにステレオに。WebM は 5.1 のまま
-                let ch = if m.ext == "webm" { 6 } else { 2 };
+                // 広く再生できるようにステレオに。web の WebM は 5.1 のまま
+                let ch = if m.ext == "webm" && m.codec != Codec::Vp8 { 6 } else { 2 };
                 assert_eq!(cut::streams(&out).unwrap().iter().find(|s| s.kind == StreamKind::Audio).map(|s| s.channels), Some(ch), "{name} {}", m.ext);
             }
             assert_eq!(lemonteavideo_media::probe::picture_flags(&out, o.stream_index as usize).unwrap(), Default::default(), "{name}: 回す情報が残った");

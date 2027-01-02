@@ -352,7 +352,8 @@ pub fn audio_args(f: AudioFormat, aac: AacEncoder, out_index: usize, src: &Strea
         AudioFormat::Flac => vec![c, s("flac"), s("-compression_level"), s("12")],
         AudioFormat::Wav => vec![c, wav.to_string()],
         // 品質 9 は、44.1・48 kHz のステレオで 320 kbps の設定と同じ。ビットレートで決める形は、ほかの周波数・チャンネルの数では作れないことがある
-        AudioFormat::Vorbis => [vec![c, s("libvorbis"), format!("-q:a:{out_index}"), s("9")], layout].concat(),
+        // (192 kHz より上は作れない)
+        AudioFormat::Vorbis => [vec![c, s("libvorbis"), format!("-q:a:{out_index}"), s("9")], rate_args(out_index, rate, |r| r <= 192_000), layout].concat(),
         // 作れるのは、48 kHz のステレオまで
         AudioFormat::Wma => [vec![c, s("wmav2"), b, s("320k")], rate_args(out_index, rate, |r| r <= 48000), stereo_args(out_index, channels)].concat(),
         AudioFormat::Mp3 => [vec![c, s("libmp3lame"), b, s("320k")], rate_args(out_index, rate, |r| r <= 48000)].concat(),
@@ -427,6 +428,8 @@ pub enum Combo {
     Webm,
     /// WebM の VP9 と Opus。AV1 を GPU で作れない古い PC 向け (QSV か CPU で作る)
     Vp9,
+    /// WebM の VP8 と Vorbis (WebM の最初の組み合わせ)。H.264 の入っていない環境や、昔の Web ブラウザー向け。CPU で作る
+    Vp8,
     /// MP4 の H.264 (High プロファイル) と AAC
     Mp4,
     /// AVI の MPEG-4 Part 2 と MP3
@@ -438,14 +441,15 @@ pub enum Combo {
 impl Combo {
     /// web で選べるもの
     pub const WEB: [Combo; 2] = [Combo::Webm, Combo::Vp9];
-    /// legacy で選べるもの (新しいものから)
-    pub const LEGACY: [Combo; 3] = [Combo::Mp4, Combo::Avi, Combo::Mpg];
+    /// legacy で選べるもの (新しいものから。はじめの値は MP4)
+    pub const LEGACY: [Combo; 4] = [Combo::Vp8, Combo::Mp4, Combo::Avi, Combo::Mpg];
 
     /// 設定ファイル・コマンドラインでの名前 (コンテナの拡張子。同じ拡張子の 2 つ目は、映像の形式の名前)
     pub fn id(self) -> &'static str {
         match self {
             Combo::Webm => "webm",
             Combo::Vp9 => "vp9",
+            Combo::Vp8 => "vp8",
             Combo::Mp4 => "mp4",
             Combo::Avi => "avi",
             Combo::Mpg => "mpg",
@@ -454,7 +458,7 @@ impl Combo {
 
     /// 出力の拡張子
     pub fn ext(self) -> &'static str {
-        if self == Combo::Vp9 { "webm" } else { self.id() }
+        if matches!(self, Combo::Vp9 | Combo::Vp8) { "webm" } else { self.id() }
     }
 
     /// 画面に出す名前。年は、規格が決まったとき (2005 年は、H.264 の High プロファイル)。並べたときにそろうように、先頭に書く
@@ -462,6 +466,7 @@ impl Combo {
         match self {
             Combo::Webm => tr!("2018 年～: WebM (AV1 + Opus)"),
             Combo::Vp9 => tr!("2013 年～: WebM (VP9 + Opus)"),
+            Combo::Vp8 => tr!("2008 年～: WebM (VP8 + Vorbis)"),
             Combo::Mp4 => tr!("2005 年～: MP4 (H.264 + AAC)"),
             Combo::Avi => tr!("1999 年～: AVI (MPEG-4 Part 2 + MP3)"),
             Combo::Mpg => tr!("1993 年～: MPG (MPEG-1 + MP2)"),
@@ -472,7 +477,7 @@ impl Combo {
     pub fn most(self) -> Option<(u32, u32)> {
         match self {
             Combo::Webm | Combo::Vp9 => None,
-            Combo::Mp4 => Some((1920, 1080)),
+            Combo::Vp8 | Combo::Mp4 => Some((1920, 1080)),
             Combo::Avi => Some((854, 480)),
             Combo::Mpg => Some((426, 240)),
         }
@@ -483,7 +488,7 @@ impl Combo {
     /// MPG は、MPEG-1 で、どの機器でも再生できると決められている範囲 (1990 年代の機器やソフトは、ここまでしか再生できないものが多い)
     pub fn frame(self) -> Option<(u32, u32)> {
         match self {
-            Combo::Webm | Combo::Vp9 | Combo::Mp4 => None,
+            Combo::Webm | Combo::Vp9 | Combo::Vp8 | Combo::Mp4 => None,
             Combo::Avi => Some((720, 480)),
             Combo::Mpg => Some((352, 240)),
         }
@@ -520,7 +525,7 @@ impl Combo {
     pub fn over(self, source: (u32, u32)) -> bool {
         match (self, self.frame()) {
             (_, Some(f)) => codecs::fit(f, source, 2) != codecs::even(source),
-            (p, None) => p == Combo::Mp4 && codecs::over_legacy(source),
+            (p, None) => matches!(p, Combo::Vp8 | Combo::Mp4) && codecs::over_legacy(source),
         }
     }
 
@@ -539,6 +544,7 @@ impl Combo {
         match self {
             Combo::Webm => Codec::Av1,
             Combo::Vp9 => Codec::Vp9,
+            Combo::Vp8 => Codec::Vp8,
             Combo::Mp4 => Codec::H264,
             Combo::Avi => Codec::Mpeg4,
             Combo::Mpg => Codec::Mpeg1,
@@ -549,6 +555,7 @@ impl Combo {
     pub fn sound(self) -> (AudioFormat, &'static [&'static str]) {
         match self {
             Combo::Webm | Combo::Vp9 => (AudioFormat::Opus, &["opus", "vorbis"]),
+            Combo::Vp8 => (AudioFormat::Vorbis, &["vorbis"]),
             Combo::Mp4 => (AudioFormat::Aac, &["aac", "mp3"]),
             Combo::Avi => (AudioFormat::Mp3, &["mp3"]),
             Combo::Mpg => (AudioFormat::Mp2, &["mp2"]),
@@ -561,6 +568,7 @@ impl Combo {
             Combo::Avi => Some(tr!("2000 年ごろの機器でも再生できるように、480 の 30 fps までにします")),
             Combo::Mpg => Some(tr!("1990 年代の機器でも再生できるように、240 の 30 fps までにします")),
             Combo::Vp9 => Some(tr!("AV1 を GPU で作れない古い PC 向けです。同じくらいの画質で、AV1 より 1〜3 割ほど大きくなります")),
+            Combo::Vp8 => Some(tr!("H.264 の入っていない環境や、昔の Web ブラウザー向けです。同じくらいの画質で、H.264 より 3〜7 割ほど大きくなります")),
             Combo::Mp4 | Combo::Webm => None,
         }
     }
@@ -570,7 +578,7 @@ impl Combo {
         match self {
             Combo::Avi => tr!("AVI は、2000 年ごろの機器でも再生できるように 480 までです"),
             Combo::Mpg => tr!("MPG は、1990 年代の機器でも再生できるように 240 までです"),
-            Combo::Mp4 | Combo::Webm | Combo::Vp9 => tr!("legacy は、古い機器でも再生できるように 2K までです"),
+            Combo::Mp4 | Combo::Webm | Combo::Vp9 | Combo::Vp8 => tr!("legacy は、古い機器でも再生できるように 2K までです"),
         }
     }
 

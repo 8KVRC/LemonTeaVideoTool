@@ -691,7 +691,7 @@ impl Make {
             _ if self.subtitles && !matches!(self.ext, "mp4" | "mov") => "mkv",
             // MOV には入れられない
             Codec::Vp9 | Codec::Av1 => "mp4",
-            Codec::Wmv | Codec::Vc1 => "mkv",
+            Codec::Vp8 | Codec::Wmv | Codec::Vc1 => "mkv",
             _ => "mov",
         }
     }
@@ -1375,9 +1375,11 @@ fn decide_flat(look: &Look, keep: &[bool], fix: Fix, w: &Want, aac: AacEncoder, 
             }
             // --- 音声: カスタムは、選んだ形式 (大きさを決めるときの無圧縮・可逆は、AAC か Opus に)。上限があれば、全体の 1 割ほどまで
             let secs = look.seconds;
-            let lossy = match VIDEO_FORMATS[format].audio_to {
-                AudioFormat::Flac | AudioFormat::Wav => AudioFormat::Aac,
-                f => f,
+            let lossy = match (preset, VIDEO_FORMATS[format].audio_to) {
+                // 同じ WebM でも、VP8 には Vorbis
+                (Some(p), _) => p.sound().0,
+                (None, AudioFormat::Flac | AudioFormat::Wav) => AudioFormat::Aac,
+                (None, f) => f,
             };
             // 音声に使ってよいビットレート (kbps)
             let room = limit.filter(|_| !audio.is_empty() && secs > 0.0).map(|l| l as f64 * 8.0 / secs * 0.12 / 1000.0);
@@ -1953,10 +1955,26 @@ mod tests {
         assert_eq!(source_size(boxed((240, 240, 0, 0)).video.as_ref().unwrap(), AUTO), (1440, 1080));
     }
 
+    /// どこでも再生の WebM (VP8 + Vorbis): 2K まで・コマの数はそのまま。色は BT.601 に直す。はじめの値は MP4 のまま
+    #[test]
+    fn anywhere_vp8() {
+        assert!(Want::default().any_preset == Preset::Mp4);
+        let w = Want { any_preset: Preset::Vp8, ..want(Purpose::Any) };
+        let args = |d: &Decision| made(d).args(&made(d).video_args(made(d).likely_encoder()).unwrap(), Decode::Cpu, None).join(" ");
+        let d = go(&file("mov", "hevc", (7680, 4320), 60, &["pcm_s16le"], 60.0, 900.0), w);
+        assert!((made(&d).codec, made(&d).size, made(&d).ext, made(&d).fps) == (Codec::Vp8, (1920, 1080), "webm", 60.0) && made(&d).likely_encoder() == Encoder::Cpu, "{:?}", made(&d));
+        assert!(["-c:v libvpx -crf 8 -b:v 200M", "-c:a:0 libvorbis -q:a:0 9", "out_color_matrix=bt601", "colorspace=smpte170m"].iter().all(|x| args(&d).contains(x)), "{}", args(&d));
+        // 合っていれば何もしない・写すだけ。音声が Opus なら、音声だけ作り直す
+        let old = |ext, video, audio| go(&file(ext, video, (1280, 720), 30, &[audio], 60.0, 20.0), w);
+        assert!(ready(&old("webm", "vp8", "vorbis")) && old("mkv", "vp8", "vorbis").kind == Kind::Copy && made(&old("webm", "h264", "vorbis")).codec == Codec::Vp8);
+        let d = old("webm", "vp8", "opus");
+        assert!(d.kind == Kind::Copy && d.plan.outputs[0].args.join(" ").contains("libvorbis"), "{:?}", d.plan.outputs[0].args);
+    }
+
     /// どこでも再生の MPG (MPEG-1 + MP2): 1990 年代の機器でも再生できるように、選んであった値にかかわらず 352x240 の枠・30 fps まで
     #[test]
     fn anywhere_mpg() {
-        assert_eq!((Purpose::Any.presets(), Purpose::Web.presets(), Purpose::Custom.presets()), (&[Preset::Mp4, Preset::Avi, Preset::Mpg][..], &[Preset::Webm, Preset::Vp9][..], &[][..]));
+        assert_eq!((Purpose::Any.presets(), Purpose::Web.presets(), Purpose::Custom.presets()), (&[Preset::Vp8, Preset::Mp4, Preset::Avi, Preset::Mpg][..], &[Preset::Webm, Preset::Vp9][..], &[][..]));
         let w = Want { any_preset: Preset::Mpg, ..want(Purpose::Any) };
         let l = file("mov", "hevc", (7680, 4320), 60, &["pcm_s16le"], 60.0, 900.0);
         let args = |d: &Decision| made(d).args(&made(d).video_args(made(d).likely_encoder()).unwrap(), Decode::Cpu, None).join(" ");
@@ -2157,7 +2175,7 @@ mod tests {
         assert_eq!(ALL.map(|e| c(e, hevc, AudioMode::Keep).custom.fitting().id()), ["hevc", "hevc", "hevc", "av1", "wmv3", "mpeg2video", "h263"]);
         assert_eq!(made(&go(&l, c("webm", hevc, AudioMode::Keep))).codec, Codec::Av1);
         // 一覧は、そのまま → 入れない → 見出しの順
-        assert_eq!(VideoMode::ALL.map(|v| v.id()), ["copy", "none", "av1", "vp9", "vvc", "hevc", "h264", "h263", "mpeg2video", "h261", "vc1", "wmv3", "mpeg4", "svq1", "mpeg1video", "cinepak"]);
+        assert_eq!(VideoMode::ALL.map(|v| v.id()), ["copy", "none", "av1", "vp9", "vp8", "vvc", "hevc", "h264", "h263", "mpeg2video", "h261", "vc1", "wmv3", "mpeg4", "svq1", "mpeg1video", "cinepak"]);
         assert_eq!([Codec::H262, Codec::H264, Codec::Hevc, Codec::Vvc].map(Codec::label), ["H.262/MPEG-2", "H.264/AVC", "H.265/HEVC", "H.266/VVC"]);
         let mut groups: Vec<_> = Codec::ALL.iter().map(|c| c.group()).collect();
         groups.dedup();
@@ -2182,7 +2200,7 @@ mod tests {
         let make = |l: &Look, ext: &str, codec| go(l, c(ext, VideoMode::Make(codec), AudioMode::Keep));
         // 入れられるコンテナ
         let fits = |codec| ALL.into_iter().filter(|e| VideoMode::Make(codec).fits(format_of(e))).collect::<Vec<_>>().join(" ");
-        assert_eq!([Codec::Vvc, Codec::Vp9, Codec::H263, Codec::Wmv, Codec::Vc1].map(fits), ["mp4 mkv", "mp4 mkv webm", "mov mkv avi", "mkv wmv", "mkv wmv"]);
+        assert_eq!([Codec::Vvc, Codec::Vp9, Codec::Vp8, Codec::H263, Codec::Wmv, Codec::Vc1].map(fits), ["mp4 mkv", "mp4 mkv webm", "mkv webm", "mov mkv avi", "mkv wmv", "mkv wmv"]);
         assert_eq!([Codec::H262, Codec::Mpeg1, Codec::H261, Codec::Sorenson, Codec::Cinepak, Codec::Mpeg4].map(fits), ["mkv mpg", "mkv mpg", "mov mkv avi", "mov mkv", "mov mkv avi", "mp4 mov mkv avi"]);
         // H.266 は 10 ビットで、はじめのコマから。8K にはメモリの知らせ
         let d = make(&l, "mp4", Codec::Vvc);
@@ -2244,7 +2262,7 @@ mod tests {
         // どれも GPU では作らない
         assert!(Codec::ALL.iter().filter(|c| c.on_cpu()).all(|x| [Encoder::Nvenc, Encoder::Amf, Encoder::Qsv].iter().all(|e| made(&make(&l, "mkv", *x)).video_args(*e).is_none())));
         // 大きさを決める: 平均ビットレートで。無圧縮の音声は、そのコンテナの圧縮する形式に
-        for (codec, ext, rate, sound) in [(Codec::Vvc, "mp4", "-preset faster -b:v", "aac"), (Codec::Vp9, "webm", "-crf 15 -b:v", "libopus"), (Codec::H263, "avi", "-maxrate", "libmp3lame"), (Codec::H262, "mpg", "-maxrate", "mp2"), (Codec::H261, "avi", "-maxrate", "libmp3lame"), (Codec::Mpeg4, "mp4", "-maxrate", "aac"), (Codec::Wmv, "wmv", "-rate_control cbr -b:v", "wmav2"), (Codec::Vc1, "mkv", "-rate_control cbr -b:v", "aac")] {
+        for (codec, ext, rate, sound) in [(Codec::Vvc, "mp4", "-preset faster -b:v", "aac"), (Codec::Vp9, "webm", "-crf 15 -b:v", "libopus"), (Codec::Vp8, "webm", "-crf 8 -b:v", "libopus"), (Codec::H263, "avi", "-maxrate", "libmp3lame"), (Codec::H262, "mpg", "-maxrate", "mp2"), (Codec::H261, "avi", "-maxrate", "libmp3lame"), (Codec::Mpeg4, "mp4", "-maxrate", "aac"), (Codec::Wmv, "wmv", "-rate_control cbr -b:v", "wmav2"), (Codec::Vc1, "mkv", "-rate_control cbr -b:v", "aac")] {
             let d = go(&file("mov", "hevc", (3840, 2160), 60, &["pcm_s16le"], 180.0, 3000.0), Want { limits: [Some(100); 4], ..c(ext, VideoMode::Make(codec), AudioMode::Keep) });
             let (m, a) = (made(&d), args(made(&d)));
             assert!(a.contains(rate) && a.contains(&format!("-c:a:0 {sound}")) && !a.contains("-quality"), "{a}");
