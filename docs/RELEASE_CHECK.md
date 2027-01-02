@@ -129,7 +129,7 @@
 ## 9. ライセンス・文書
 
 - LICENSE は Unlicense。配布物の `licenses` は `scripts/make_licenses.py` で作る (package.ps1 が呼ぶ)。`deny.toml` に今の依存のライセンスの一覧
-- 直した: README の「LemonKaju が手で書いたコードはありません」を、人の PR も受け付ける書き方に (96ef0d1)。公開用のリポジトリに入らない
+- 直した: README の「LemonKaju が手で書いたコードはありません」を、人の PR も受け付ける書き方に (96ef0d1)。この文は、本人のことで事実なので、2027-01-02 に戻した (点検で消さない)。公開用のリポジトリに入らない
   CLAUDE.md・STATUS.md を AGENTS.md・EFFECTS_PLAN.md・COLOR_GRADING.md から指さないように。HIGH_RES_16K_32K.md から、素材のあった場所を外した
 - 済み (2026-12-22): FFmpeg の LGPL のソースの控え。BtbN の元の ZIP (autobuild-2026-12-10-15-30。中身は deps/ffmpeg と 225 ファイルすべて同じ) と、
   同じ版の FFmpeg のソース (コミット 0cad0744d7) を、GitHub のリリース `deps-ffmpeg-n9.1-20261210` に添付し、`scripts/fetch_ffmpeg.ps1` の

@@ -65,7 +65,7 @@
 
 ## コードについて
 
-LemonTea Video Tool のコードと文書は、主に AI (Anthropic の Claude Code を使用) が書きました。LemonKaju は目標を決め、判断をしました。
+LemonTea Video Tool のコードと文書は、主に AI (Anthropic の Claude Code を使用) が書きました。LemonKaju が手で書いたコードはありません。LemonKaju は目標を決め、判断をしました。
 人が書いた変更の PR も受け付けます ([CONTRIBUTING.md](CONTRIBUTING.md)。変更は Unlicense でパブリックドメインに捧げてもらいます。`asio` フォルダだけは GPL v3 です)。
 
 次のものは、それぞれの作者によるものです。
