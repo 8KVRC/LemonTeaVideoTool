@@ -416,7 +416,7 @@ pub mod tests {
     fn unknown_values_fall_back_to_defaults() {
         let v = serde_json::json!({
             "convert_purpose": "burn", "convert_site": 3, "convert_legacy_size": "4k", "convert_web_fps": "0/0", "convert_legacy_fps": "速く",
-            "convert_quality": null, "convert_web_limit_mb": -5, "convert_custom_limit_mb": "多め", "convert_custom_container": "flv", "convert_custom_video": "vp8", "convert_custom_audio": 1, "convert_custom_size": "huge", "convert_keep": "はい", "convert_container": "flv", "convert_audio": "dts", "convert_sound": "dts",
+            "convert_quality": null, "convert_web_limit_mb": -5, "convert_custom_limit_mb": "多め", "convert_custom_container": "flv", "convert_custom_video": "vp7", "convert_custom_audio": 1, "convert_custom_size": "huge", "convert_keep": "はい", "convert_container": "flv", "convert_audio": "dts", "convert_sound": "dts",
             "convert_aac": "qaac", "convert_custom": 1, "convert_custom_text": ["x"], "convert_use_out_dir": null, "convert_out_dir": 5,
         });
         assert_eq!(Saved::from_json(&v, ALL_AAC), defaults());
