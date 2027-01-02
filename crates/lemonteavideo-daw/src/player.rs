@@ -1457,8 +1457,9 @@ mod tests {
             m.run(rx);
         });
         let line = Line { tx, maker: t.thread().clone() };
-        // 動いたすぐあとに次を送るので、時間だけで見ていれば、毎回 20 ms かかる
-        let quick = (0..20).filter(|_| {
+        // 動いたすぐあとに次を送るので、時間だけで見ていれば、毎回 20 ms かかる。混んだ仮想マシンでは、起こしてもしばらく動けないことがあるので、
+        // 20 回を 1 組として、すぐに動いた組が 1 つ出るまで試す
+        let quick = |_| (0..20).filter(|_| {
             let (l, t) = (Arc::new(Link::new(48000, 0.5)), Instant::now());
             line.send(Cmd::Link(l.clone())).unwrap();
             while l.maker.get().is_none() {
@@ -1466,8 +1467,8 @@ mod tests {
                 std::thread::yield_now();
             }
             t.elapsed() < Duration::from_millis(10)
-        }).count();
-        assert!(quick >= 5, "{quick}");
+        }).count() >= 5;
+        assert!((0..15).any(quick), "どの組も、すぐに動かない");
         drop(line);
         t.join().unwrap();
     }

@@ -6850,9 +6850,9 @@
   "再生中は、なめらかに動くように粗く表示しています。止めると、動画の画素のとおりに表示します": "Shown a little coarse while playing so that it moves smoothly. Stop to see the actual pixels",
   "絵がはみ出している間は、クリップを動かす枠は出ません": "While the picture does not fit, the frame for moving clips is not shown",
   "この GPU では、絵が壊れたり止まったりするので使いません": "Not used on this GPU, because pictures can break or playback can stop",
-  "ドットバイドット表示の、解像度の制限をなくす": "Remove the resolution limit of the 1:1 pixel view",
-  "ふだんは、なめらかに動くように、横か縦が 8192 を超える動画を縦横 1/2 か 1/4 で、高速編集の再生中は粗めに表示します。オンにすると、いつも動画の画素のとおりに表示します。メモリを多く使い、再生が遅くなることがあります。GPU が扱える大きさ (多くは 16384) を超える動画は、オンでも縮めます。高速編集では、次にファイルを開いたときから効きます": "Normally, to keep playback smooth, videos wider or taller than 8192 are shown at 1/2 or 1/4 size, and Fast Edit shows a coarser picture while playing. When on, the actual pixels are always shown. This uses a lot of memory and can make playback slow. Videos larger than the GPU can handle (usually 16384) are still reduced. In Fast Edit, it takes effect the next time you open a file",
-  "動画編集の「環境設定」で、解像度の制限をなくせます": "You can remove the resolution limit in \"Preferences\" of Video Editor",
+  "ドットバイドット表示の、解像度の制限を緩和する": "Relax the resolution limit of the 1:1 pixel view",
+  "ふだんは、なめらかに動くように、横か縦が 8192 を超える動画を縦横 1/2 か 1/4 で、高速編集の再生中は粗めに表示します。オンにすると、縦横とも 16384 までの動画は、いつも画素のとおりに表示します (それより大きい動画は、オンでも縮めます)。メモリを多く使い、再生が遅くなることがあります。高速編集では、次にファイルを開いたときから効きます": "Normally, to keep playback smooth, videos wider or taller than 8192 are shown at 1/2 or 1/4 size, and Fast Edit shows a coarser picture while playing. When on, videos up to 16384 in both width and height are always shown at their actual pixels (larger ones are still reduced). This uses a lot of memory and can make playback slow. In Fast Edit, it takes effect the next time you open a file",
+  "動画編集の「環境設定」で、解像度の制限を緩和できます": "You can relax the resolution limit in \"Preferences\" of Video Editor",
   "ふだんは、なめらかに動くように、高速編集の再生中は粗めに表示します。オンにすると、長い辺 4096 までの細かさで読みます。メモリを多く使い、再生が遅くなることがあります。横か縦が 8192 を超える動画は、メモリが足りなくならないように、オンでも縮めます。高速編集では、次にファイルを開いたときから効きます": "Normally, to keep playback smooth, Fast Edit shows a coarser picture while playing. When on, it reads up to 4096 on the long side. This uses a lot of memory and can make playback slow. Videos wider or taller than 8192 are still reduced so that memory does not run out. In Fast Edit, it takes effect the next time you open a file",
   "ドットバイドット 1:1 等倍 画素 ピクセル 解像度 制限 16K 32K 8K 粗い": "dot by dot 1:1 actual pixels resolution limit 16K 32K 8K coarse"
 }
