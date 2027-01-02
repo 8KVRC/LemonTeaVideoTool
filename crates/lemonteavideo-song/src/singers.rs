@@ -406,6 +406,12 @@ mod tests {
         let m = read("vsqx", x.as_bytes()).unwrap();
         assert_eq!(m.tempo.iter().map(|t| (t.at, t.bpm)).collect::<Vec<_>>(), [(0, 120.0), (TICKS * 4, 90.5)]);
         assert_eq!(flat(&m), [row("初音", 1.0, 0.5, 69, "み")]);
+        // `<?xml` のすぐあとは、改行やタブでもよい (XML を読むクレートの版によっては、半角空白でないと読めない)
+        for c in ["\n", "\t", "\r\n"] {
+            let y = x.replacen("<?xml ", &format!("<?xml{c}"), 1);
+            assert_ne!(x, y);
+            assert_eq!(flat(&read("vsqx", y.as_bytes()).unwrap()), flat(&m), "{c:?}");
+        }
         // 3: 長い名前
         let x = r#"<vsq3><masterTrack><resolution>480</resolution><preMeasure>4</preMeasure><timeSig><posMes>0</posMes><nume>4</nume><denomi>4</denomi></timeSig><tempo><posTick>0</posTick><bpm>10000</bpm></tempo></masterTrack><vsTrack><vsTrackNo>0</vsTrackNo><trackName>A</trackName><musicalPart><posTick>7680</posTick><note><posTick>0</posTick><durTick>480</durTick><noteNum>60</noteNum><velocity>64</velocity><lyric>あ</lyric></note></musicalPart></vsTrack></vsq3>"#;
         assert_eq!(flat(&read("vsqx", x.as_bytes()).unwrap()), [row("A", 0.0, 1.0, 60, "あ")]);
