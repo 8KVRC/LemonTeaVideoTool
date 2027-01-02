@@ -947,7 +947,7 @@ struct App {
     dots: lemonteavideo_ui::dots::Dots,
     /// その間だけ、プロキシを OFF にする
     no_proxy: lemonteavideo_ui::dots::NoProxy,
-    /// 環境設定で、解像度の制限をなくしてあるか (ファイルを開いたときに読む)
+    /// 環境設定で、解像度の制限を緩和してあるか (ファイルを開いたときに読む)
     dots_free: bool,
     /// 区間と開始点の取り消し・やり直し (Ctrl+Z / Ctrl+Y)
     hist: History,
@@ -2483,7 +2483,7 @@ impl eframe::App for App {
             let video = d.main.get(d.cur).and_then(|s| s.src_size).filter(|_| self.dots_on && !look);
             let free = self.dots_free.then(|| ui.input(|i| i.max_texture_side));
             let whole = video.map(|v| lemonteavideo_ui::dots::Dots::size(v, free));
-            // 再生で読む長い辺: 流せる大きさまで (ドットバイドットで制限をなくしてあれば、動画の大きさのまま)
+            // 再生で読む長い辺: 流せる大きさまで (ドットバイドットで制限を緩和してあれば、動画の大きさのまま)
             let play = free.filter(|_| whole.is_some()).map_or(still::PLAY_W, lemonteavideo_ui::dots::play_side);
             dotted = whole.is_some();
             // 見回す表示は絵の一部を広げて見るので、その分だけ大きく読む (縦は横に合わせる)。再生は 60 fps で流せる大きさまで
