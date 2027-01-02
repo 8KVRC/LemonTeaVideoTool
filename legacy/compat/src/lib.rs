@@ -159,7 +159,8 @@ through! {
     OpenProcess / 12 = open_process: OpenProcess;
 }
 
-/// 待ち方の試験用の切り替え: 環境変数 `LEMONTEAVIDEO_WAIT` が `xp` なら Windows 8 からの関数を、`2000` なら XP からのものも、ないことにする
+/// 待ち方の試験用の切り替え: 環境変数 `LEMONTEAVIDEO_WAIT` が `xp` か `2000` なら、Windows 8 からの関数を、ないことにする
+/// (XP からのキー付きイベントは、いつも自分のものを渡すので、2 つに違いはない)
 fn pretend() -> u32 {
     static MODE: AtomicUsize = AtomicUsize::new(0);
     match MODE.load(Ordering::Relaxed) {
@@ -168,8 +169,7 @@ fn pretend() -> u32 {
             // SAFETY: 書き込む先は、渡した大きさまで
             let n = unsafe { GetEnvironmentVariableA(c"LEMONTEAVIDEO_WAIT".as_ptr().cast(), b.as_mut_ptr(), 8) } as usize;
             let m = match b.get(..n) {
-                Some(b"xp") => 2,
-                Some(b"2000") => 3,
+                Some(b"xp" | b"2000") => 2,
                 _ => 1,
             };
             MODE.store(m, Ordering::Relaxed);
@@ -179,7 +179,7 @@ fn pretend() -> u32 {
     }
 }
 
-/// 実行時に探される「待ち方」の関数。egui のロックは、どれもないと落ちるので、2000 では自分のものを渡す (`keyed`)
+/// 実行時に探される「待ち方」の関数。egui のロックは、どれもないと落ちるので、自分のものを渡す (`keyed`)
 unsafe extern "system" fn get_proc(m: P, name: *const u8) -> P {
     const ERROR_PROC_NOT_FOUND: u32 = 127;
     const KEYED: [&CStr; 3] = [c"NtCreateKeyedEvent", c"NtWaitForKeyedEvent", c"NtReleaseKeyedEvent"];
@@ -187,12 +187,8 @@ unsafe extern "system" fn get_proc(m: P, name: *const u8) -> P {
     unsafe {
         let named = if (name as usize) < 0x1_0000 { c"" } else { CStr::from_ptr(name.cast()) };
         let p = if let Some(i) = KEYED.iter().position(|k| *k == named) {
-            // 本物と自分のものを混ぜると、待つ人と起こす人が出会えない。本物は、3 つそろっているときだけ使う
-            if pretend() < 3 && KEYED.iter().all(|k| !find(m, k.as_ptr().cast()).is_null()) {
-                find(m, name)
-            } else {
-                [keyed::create as *const () as P, keyed::wait_for as *const () as P, keyed::release as *const () as P][i]
-            }
+            // XP からは本物もあるが、使わない: 「起こす」が、相手が待ちに入るまで戻らず、まれに止まる (`keyed` の頭の説明)
+            [keyed::create as *const () as P, keyed::wait_for as *const () as P, keyed::release as *const () as P][i]
         } else if matches!(named.to_bytes(), b"WaitOnAddress" | b"WakeByAddressSingle" | b"WakeByAddressAll") && pretend() > 1 {
             core::ptr::null_mut()
         } else {
@@ -396,20 +392,30 @@ mod tests {
             assert!(tick() > 0 && get_proc(k, c"LtvNoSuchFunction".as_ptr().cast()).is_null() && GetLastError() == 127);
             let w = LoadLibraryA(c"ws2_32.dll".as_ptr().cast());
             assert_eq!(get_proc(w, 115 as *const u8), get_proc(w, c"WSAStartup".as_ptr().cast()), "番号でも探せる");
-            // XP からの Windows には、本物がある
+            // XP からの Windows には本物もあるが、どの Windows でも自分のものを渡す
             let n = GetModuleHandleW(wide("ntdll.dll").as_ptr());
-            assert!(!get_proc(n, c"NtCreateKeyedEvent".as_ptr().cast()).is_null() && get_proc(n, c"NtCreateKeyedEvent".as_ptr().cast()) != keyed::create as *const () as P || pretend() == 3);
-            // 2000 のように本物がなければ、自分のもの (名前だけを見るので、ほかの DLL で試せる)
-            assert_eq!(get_proc(k, c"NtReleaseKeyedEvent".as_ptr().cast()), keyed::release as *const () as P);
+            assert_eq!(get_proc(n, c"NtCreateKeyedEvent".as_ptr().cast()), keyed::create as *const () as P);
+            assert_eq!(get_proc(n, c"NtReleaseKeyedEvent".as_ptr().cast()), keyed::release as *const () as P);
         }
     }
 
     /// egui が使うロックが、2000・XP の待ち方でも動く (待ち方は、プロセスごとに初めの 1 回で決まるので、自分をもう 1 度動かす)
     #[test]
     fn locks_wait_as_on_old_windows() {
-        for mode in ["2000", "xp", ""] {
+        // まれに止まるものも見つけられるように、何度も。止まったら、待ち続けずに落とす
+        for mode in ["xp", ""].iter().cycle().take(60) {
             let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-            let out = c.args(["--ignored", "--exact", "tests::contended_locks", "--nocapture"]).env("LEMONTEAVIDEO_WAIT", mode).output().unwrap();
+            c.args(["--ignored", "--exact", "tests::contended_locks", "--nocapture"]).env("LEMONTEAVIDEO_WAIT", mode);
+            let mut c = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let t = std::time::Instant::now();
+            while c.try_wait().unwrap().is_none() {
+                if t.elapsed().as_secs() >= 20 {
+                    c.kill().unwrap();
+                    panic!("{mode}: 止まった");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let out = c.wait_with_output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && text.contains("1 passed"), "{mode}: {text}{}", String::from_utf8_lossy(&out.stderr));
         }
@@ -455,9 +461,12 @@ mod tests {
         assert_eq!((*sum.lock(), *pair.read()), (3200, [1600; 2]));
         // 誰も起こさなければ、決めた時間で戻る
         let t = Instant::now();
-        assert!(turn.wait_for(&mut sum.lock(), Duration::from_millis(30)).timed_out() && t.elapsed() >= Duration::from_millis(25), "{:?}", t.elapsed());
+        // (時計の刻みが 15.6 ms の PC では、1 刻み早く戻ることがある)
+        assert!(turn.wait_for(&mut sum.lock(), Duration::from_millis(30)).timed_out() && t.elapsed() >= Duration::from_millis(14), "{:?}", t.elapsed());
         let own = keyed::USED.load(Ordering::Relaxed);
-        assert_eq!(own > 0, pretend() == 3, "自分で作ったものを通るのは、2000 のときだけ ({own} 回)");
+        // SAFETY: 名前は 0 で終わる。DLL がなければ、関数もないと返る
+        let new = unsafe { !get_proc(GetModuleHandleW(wide("kernelbase.dll").as_ptr()), c"WaitOnAddress".as_ptr().cast()).is_null() };
+        assert_eq!(own > 0, !new, "自分で作ったものを通るのは、Windows 8 からの関数がないときだけ ({own} 回)");
     }
 
     fn wide(s: &str) -> Vec<u16> {

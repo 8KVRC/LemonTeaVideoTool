@@ -4,7 +4,10 @@
 //! Windows 2000 には両方ないので、画面のスレッドと裏のスレッドがロックを取り合った所で、アプリが落ちる。
 //! ここで同じ決まりのものを作り、`GetProcAddress` で探されたときに渡す。
 //!
-//! 決まり: 「待つ」と「起こす」は、同じ番地 (キー) のものどうしが 1 対 1 で出会う。先に来たほうが、相手が来るまで待つ。
+//! 決まり: 「待つ」と「起こす」は、同じ番地 (キー) のものどうしが 1 対 1 で出会う。本物は、先に来たほうが、相手が来るまで待つ。
+//! ここでは、時間を決めない「起こす」だけは待たず、札を残して先へ進む (あとから来た「待つ」が、札を取ってすぐに進む)。
+//! 本物のとおりだと、`parking_lot` の条件変数が、ごくまれに止まる: 待ちに入る途中で知らせが来ると、ロックを外す所で、まだ待っていない自分を起こそうとするため。
+//! 同じ理由で、XP・Vista・7 でも、本物ではなくこちらを渡す。音の出口から、作る側を起こすときに、相手が待ちに入るまで止まることもなくなる。
 
 use super::P;
 use core::cell::UnsafeCell;
@@ -22,6 +25,9 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: P, ms: u32) -> u32;
     fn Sleep(ms: u32);
     fn GetSystemTimeAsFileTime(t: *mut i64);
+    fn GetProcessHeap() -> P;
+    fn HeapAlloc(heap: P, flags: u32, size: usize) -> P;
+    fn HeapFree(heap: P, flags: u32, p: P) -> i32;
 }
 
 type Status = i32;
@@ -29,11 +35,13 @@ const SUCCESS: Status = 0;
 const TIMEOUT: Status = 0x102;
 const INFINITE: u32 = u32::MAX;
 
-/// 相手を待っている 1 人 (待っているスレッドのスタックにある。一覧につながっている間は、`LOCK` を持って触る)
+/// 相手を待っている 1 人 (待っているスレッドのスタックにある。一覧につながっている間は、`LOCK` を持って触る) か、起こすほうの残した札
 struct Node {
     key: usize,
     /// 起こすほうか
     release: bool,
+    /// 札 (ヒープにある。取った人が返す)
+    note: bool,
     event: P,
     met: bool,
     next: *mut Node,
@@ -79,8 +87,12 @@ impl Lock {
                 let n = *at;
                 if (*n).key == key && (*n).release != release {
                     *at = (*n).next;
-                    (*n).met = true;
-                    SetEvent((*n).event);
+                    if (*n).note {
+                        HeapFree(GetProcessHeap(), 0, n.cast());
+                    } else {
+                        (*n).met = true;
+                        SetEvent((*n).event);
+                    }
                     return true;
                 }
                 at = &raw mut (*n).next;
@@ -98,6 +110,19 @@ impl Lock {
                 at = &raw mut (**at).next;
             }
             *at = n;
+        }
+    }
+
+    /// 起こしたことを札にして残す。メモリが足りなければ false (相手が来るまで待つ)
+    fn note(&self, key: usize) -> bool {
+        // SAFETY: 確保した分だけに書く。一覧は、`LOCK` を持って触る
+        unsafe {
+            let n = HeapAlloc(GetProcessHeap(), 0, size_of::<Node>()).cast::<Node>();
+            if !n.is_null() {
+                n.write(Node { key, release: true, note: true, event: null_mut(), met: false, next: *SHARED.first.get() });
+                *SHARED.first.get() = n;
+            }
+            !n.is_null()
         }
     }
 
@@ -149,12 +174,15 @@ unsafe fn wait(key: P, release: bool, timeout: *const i64) -> Status {
     #[cfg(test)]
     USED.fetch_add(1, Ordering::Relaxed);
     let key = key as usize;
-    if Lock::take().meet(key, release) {
-        return SUCCESS;
+    {
+        let lock = Lock::take();
+        if lock.meet(key, release) || release && timeout.is_null() && lock.note(key) {
+            return SUCCESS;
+        }
     }
     // SAFETY: n は、一覧から外れるまで、この関数の中にある。抜ける前に必ず `LOCK` を取るので、起こす側が触り終えてから消える
     unsafe {
-        let mut n = Node { key, release, event: CreateEventW(null_mut(), 0, 0, null()), met: false, next: null_mut() };
+        let mut n = Node { key, release, note: false, event: CreateEventW(null_mut(), 0, 0, null()), met: false, next: null_mut() };
         let p = &raw mut n;
         {
             let lock = Lock::take();
@@ -229,6 +257,19 @@ mod tests {
             }
         });
         assert_eq!(DONE.each_ref().map(|d| d.load(Ordering::Relaxed)), [18_000; 2]);
+    }
+
+    /// 待っていない自分を起こしても止まらず、そのあとの「待つ」が 1 回だけ、すぐに進む (`parking_lot` の条件変数が、まれにこうする)
+    #[test]
+    fn a_thread_can_wake_itself_first() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let slot = 0usize;
+            let key = &raw const slot as P;
+            let r = unsafe { [release(null_mut(), key, 0, null()), wait_for(null_mut(), key, 0, null()), wait_for(null_mut(), key, 0, &-10_000)] };
+            tx.send(r).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).expect("止まっている"), [SUCCESS, SUCCESS, TIMEOUT]);
     }
 
     /// 時間切れになったら、あとから起こされた分を横取りしない
