@@ -22,8 +22,9 @@ use lemonteavideo_sound::team::Team;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 /// 先に作って溜める長さ
@@ -102,7 +103,7 @@ pub struct Link {
     live: AtomicBool,
     /// 少し溜まるまで、鳴らさずに待つ（鳴らし始め・移ったとき。溜まる前に鳴らすと、すぐに途切れる）
     hold: AtomicBool,
-    /// 機器が 1 回に取りに来る長さ
+    /// 機器が 1 回に取りに来る長さ（このところの最大）
     ask: AtomicU64,
     /// 渡した音が聞こえるまで（`Player::latency_frames`）
     late: AtomicU32,
@@ -111,13 +112,15 @@ pub struct Link {
     /// 今、溜めておく長さ（ミリ秒。`Maker::room`）
     room: AtomicU32,
     volume: AtomicU32,
+    /// 音を作るスレッド。機器が取ったら、すぐに起こす
+    maker: OnceLock<Thread>,
 }
 
 const FRAMES: usize = 1 << 16;
 
 impl Link {
     pub fn new(rate: u32, volume: f32) -> Link {
-        Link { rate, ring: (0..FRAMES * LANES).map(|_| AtomicU32::new(0)).collect(), head: 0.into(), tail: 0.into(), skip: 0.into(), stamp: 0.into(), from: 0.into(), started: Instant::now(), out: 0.into(), slip: 0.into(), short: 0.into(), busy: false.into(), live: false.into(), hold: false.into(), ask: 0.into(), late: 0.into(), told: 0.into(), room: (Ahead::Normal.ms() as f32).to_bits().into(), volume: volume.to_bits().into() }
+        Link { rate, ring: (0..FRAMES * LANES).map(|_| AtomicU32::new(0)).collect(), head: 0.into(), tail: 0.into(), skip: 0.into(), stamp: 0.into(), from: 0.into(), started: Instant::now(), maker: OnceLock::new(), out: 0.into(), slip: 0.into(), short: 0.into(), busy: false.into(), live: false.into(), hold: false.into(), ask: 0.into(), late: 0.into(), told: 0.into(), room: (Ahead::Normal.ms() as f32).to_bits().into(), volume: volume.to_bits().into() }
     }
 
     /// 溜めておく長さ。機器が 1 回に取りに来る分より短いと、毎回足りなくなる（バッファの大きな ASIO のドライバーなど）
@@ -198,11 +201,18 @@ struct Reader {
     /// 音が飛ぶ所の段を、なめらかに消していく分
     step: [f32; 2],
     last: [f32; 2],
+    /// 取りに来た回数と、1 回の長さの最大（今の `KEEP` の間と、その前の間）、今の間が始まった時刻
+    times: u32,
+    most: [u64; 2],
+    since: Instant,
 }
+
+/// 機器がまとめて取りに来たことを、覚えておく長さ
+const KEEP: Duration = Duration::from_secs(30);
 
 impl Reader {
     fn new(link: Arc<Link>) -> Reader {
-        Reader { vol: f32::from_bits(link.volume.load(Relaxed)), link, step: [0.0; 2], last: [0.0; 2] }
+        Reader { vol: f32::from_bits(link.volume.load(Relaxed)), link, step: [0.0; 2], last: [0.0; 2], times: 0, most: [0; 2], since: Instant::now() }
     }
 
     fn fill(&mut self, buf: &mut [f32], channels: usize) {
@@ -214,7 +224,17 @@ impl Reader {
         head = head.max(skip);
         let hold = l.hold.load(Acquire);
         let have = if hold { 0 } else { l.tail.load(Acquire).saturating_sub(head).min(n as u64) as usize };
-        l.ask.store(n as u64, Relaxed);
+        // いつもは 10 ms 分ずつでも、ときどき 2 回分をまとめて取りに来る機器がある。しばらく覚えておいて、その分も溜めてもらう
+        // （溜める長さが短いと、そのたびに途切れる）。開いてすぐは、機器のバッファ全部を取りに来ることがあるので、覚えない。
+        // 一度だけとても長く取りに来ても、しばらく遅れが大きいままにならないように、覚えるのは 50 ms 分まで
+        self.times = self.times.saturating_add(1);
+        if self.since.elapsed() > KEEP {
+            (self.most, self.since) = ([0, self.most[0]], Instant::now());
+        }
+        if self.times > 3 {
+            self.most[0] = self.most[0].max((n as u64).min(l.rate as u64 / 20));
+        }
+        l.ask.store(self.most[0].max(self.most[1]).max(n as u64), Relaxed);
         l.from.store(head, Relaxed);
         l.stamp.store(l.started.elapsed().as_nanos() as u64, Release);
         let given = l.out.load(Relaxed);
@@ -252,6 +272,11 @@ impl Reader {
         }
         l.out.store(given + n as u64, Relaxed);
         l.head.store(head + have as u64, Release);
+        // 取った分を、すぐに作ってもらう。時間で見に来るのを待つと、溜める長さが短いときに、次に取りに来るまでに間に合わない
+        // ことがある（機器は 10 ms 分などをまとめて取る）。まだ足りているとき・作るのを休んでいる間は、起こさない
+        if (hold || have > 0 && l.waiting() < l.want().max(STEP as u64)) && let Some(t) = l.maker.get() {
+            t.unpark();
+        }
     }
 }
 
@@ -266,7 +291,22 @@ struct Mark {
 
 /// ほかのスレッド（MIDI の機器）から、音を作るスレッドへ直接渡す。画面の描き直しを待つと、遅れるので
 #[derive(Clone)]
-pub struct Hands(Sender<Cmd>);
+pub struct Hands(Line);
+
+/// 音を作るスレッドへの命令。送ったら、すぐに起こす
+#[derive(Clone)]
+struct Line {
+    tx: Sender<Cmd>,
+    maker: Thread,
+}
+
+impl Line {
+    fn send(&self, c: Cmd) -> Result<(), SendError<Cmd>> {
+        self.tx.send(c)?;
+        self.maker.unpark();
+        Ok(())
+    }
+}
 
 impl Hands {
     pub fn play(&self, track: &str, k: Kind) {
@@ -396,7 +436,7 @@ pub struct Info {
 }
 
 pub struct Player {
-    tx: Sender<Cmd>,
+    tx: Line,
     /// 次の `set_song` は、別の曲
     fresh: bool,
     /// 音源を全部作り直した回数（別の曲を開いた・サンプリングレートなどを変えた）
@@ -436,7 +476,8 @@ impl Player {
         bank.sync(song);
         let link = Arc::new(Link::new(song.settings.sample_rate, volume));
         let (s, b, l, first) = (shared.clone(), bank.clone(), link.clone(), song.clone());
-        std::thread::Builder::new().name("sound-engine".into()).spawn(move || work(rx, s, b, l, first, ahead)).expect("thread");
+        let maker = std::thread::Builder::new().name("sound-engine".into()).spawn(move || work(rx, s, b, l, first, ahead)).expect("thread");
+        let tx = Line { tx, maker: maker.thread().clone() };
         let guard = bank.guard();
         let second = Second::new(if mute { Default::default() } else { second::Set::load() }, link.clone());
         let mut p = Player { tx, fresh: false, renewed: 0, shared, link, output: None, timed: None, timed_name: String::new(), silent: None, bank, _guard: guard, gm, volume, ahead, song: song.clone(), mute, settings: OutputSettings::load(), shut: false, looked: Instant::now(), second, window: 0 };
@@ -885,6 +926,7 @@ impl Maker {
     }
 
     fn relink(&mut self) {
+        self.link.maker.set(std::thread::current()).ok();
         let (a, b) = (self.engine.rate() as u32, self.link.rate);
         self.convert = (a != b).then(|| [Resampler::quick(a, b), Resampler::quick(a, b)]);
         self.shared.marks.lock().unwrap().clear();
@@ -1211,11 +1253,8 @@ impl Maker {
                 continue;
             };
             self.behind = None;
-            match rx.recv_timeout(Duration::from_millis(ms)) {
-                Ok(c) => self.command(c),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => return,
-            }
+            // 機器が取ったとき・命令が来たときは、すぐに起こされる
+            std::thread::park_timeout(Duration::from_millis(ms));
         }
     }
 }
@@ -1294,6 +1333,40 @@ mod tests {
         assert!((4096..4800).contains(&l.want()), "{}", l.want());
     }
 
+    /// ときどき 2 回分をまとめて取りに来る機器でも、途切れるのは、はじめの 1 回だけ。来なくなったら、また短くする
+    #[test]
+    fn a_device_that_takes_two_at_once_breaks_only_once() {
+        let song: Arc<Song> = Arc::default();
+        let l = Arc::new(Link::new(48000, 0.5));
+        let mut m = Maker::new(Arc::default(), Bank::new(48000, song.settings.audio_processing, None), l.clone(), song, Ahead::Quick);
+        let (mut r, mut b) = (Reader::new(l.clone()), vec![0.0; 2112]);
+        let mut take = |r: &mut Reader, m: &mut Maker, n: usize| {
+            while m.turn().is_none() {}
+            r.fill(&mut b[..n * 2], 2);
+            l.want()
+        };
+        // 開いてすぐの、バッファ全部
+        take(&mut r, &mut m, 1056);
+        m.command(Cmd::Play(true, Some(0)));
+        for _ in 0..20 {
+            take(&mut r, &mut m, 480);
+        }
+        assert_eq!((l.want(), l.short.load(Relaxed)), (608, 0));
+        for i in 0..100 {
+            take(&mut r, &mut m, if i % 7 == 0 { 960 } else { 480 });
+        }
+        assert_eq!((l.want(), l.short.load(Relaxed)), (1088, 1));
+        // 覚えておくのは、`KEEP` から、その 2 倍まで
+        r.since -= KEEP + Duration::from_secs(1);
+        assert_eq!(take(&mut r, &mut m, 480), 1088);
+        r.since -= KEEP + Duration::from_secs(1);
+        assert_eq!(take(&mut r, &mut m, 480), 608);
+        // とても長く取りに来ても、覚えるのは 50 ms 分まで
+        r.fill(&mut vec![0.0; 9600 * 2], 2);
+        assert_eq!(l.want(), 9728);
+        assert_eq!(take(&mut r, &mut m, 480), 2528);
+    }
+
     /// MIDI で弾いている間だけ、溜める長さを短くする。足りなくなったら、止まっていても長くする
     #[test]
     fn playing_by_hand_is_quick_but_not_broken() {
@@ -1331,6 +1404,72 @@ mod tests {
         m.calm -= Duration::from_secs(CALM as u64 + 1);
         m.turn();
         assert_eq!(m.more, 26.0);
+    }
+
+    /// 機器が取ったとき・命令を送ったときは、作る側を、時間を待たずに起こす
+    #[test]
+    fn taking_wakes_the_maker() {
+        let l = Arc::new(Link::new(48000, 0.5));
+        let mut r = Reader::new(l.clone());
+        let (tx, rx) = channel();
+        // 起こされるまで待ち、待った長さを返す
+        let doze = {
+            let l = l.clone();
+            std::thread::spawn(move || {
+                l.maker.set(std::thread::current()).ok();
+                let mut out = Vec::new();
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    tx.send(()).unwrap();
+                    std::thread::park_timeout(Duration::from_secs(20));
+                    out.push(t.elapsed().as_secs_f64());
+                }
+                out
+            })
+        };
+        let mut b = vec![0.0; 960];
+        // 溜まる前（`hold`）と、溜めた音を取ったとき
+        rx.recv().unwrap();
+        l.hold.store(true, Release);
+        r.fill(&mut b, 2);
+        rx.recv().unwrap();
+        l.hold.store(false, Release);
+        l.push([&[0.5; 480][..]; LANES]);
+        r.fill(&mut b, 2);
+        // 何も溜まっていなければ（休んでいる間）、起こさない。命令なら起こす
+        rx.recv().unwrap();
+        r.fill(&mut b, 2);
+        std::thread::sleep(Duration::from_millis(100));
+        let (tx, _rx) = channel();
+        Line { tx, maker: doze.thread().clone() }.send(Cmd::Cycle(None)).unwrap();
+        let v = doze.join().unwrap();
+        assert!(v.iter().all(|t| *t < 10.0) && v[2] > 0.05, "{v:?}");
+    }
+
+    /// 休んでいる間（20 ms おきに見るだけ）でも、命令を送れば、すぐに動く。新しい出力にも、起こす相手が伝わる
+    #[test]
+    fn a_command_wakes_the_maker() {
+        let (tx, rx) = channel();
+        let t = std::thread::spawn(move || {
+            let song: Arc<Song> = Arc::default();
+            let mut m = Maker::new(Arc::default(), Bank::new(48000, song.settings.audio_processing, None), Arc::new(Link::new(48000, 0.5)), song, Ahead::Normal);
+            m.quiet = 10.0;
+            m.run(rx);
+        });
+        let line = Line { tx, maker: t.thread().clone() };
+        // 動いたすぐあとに次を送るので、時間だけで見ていれば、毎回 20 ms かかる
+        let quick = (0..20).filter(|_| {
+            let (l, t) = (Arc::new(Link::new(48000, 0.5)), Instant::now());
+            line.send(Cmd::Link(l.clone())).unwrap();
+            while l.maker.get().is_none() {
+                assert!(t.elapsed() < Duration::from_secs(5), "伝わらない");
+                std::thread::yield_now();
+            }
+            t.elapsed() < Duration::from_millis(10)
+        }).count();
+        assert!(quick >= 5, "{quick}");
+        drop(line);
+        t.join().unwrap();
     }
 
     /// 休んでいたところから弾き始めても、足りなくなったことにしない
