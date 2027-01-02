@@ -7,24 +7,24 @@ use lemonteavideo_i18n::{tf, tr};
 /// 1 枚の幅と高さの上限。これより大きい動画 (10K から) は、縦横 1/2・1/4 で出す
 /// (32 ビット版は、1 つのアプリが使えるメモリが少ないので、ずっと小さく)
 const MAX: u32 = if SMALL { 2048 } else { 8192 };
-/// 制限をなくしたときの上限 (GPU の上限がもっと大きくても。32K の 1 枚は、数 GB になる)
+/// 制限を緩和したときの上限 (GPU の上限がもっと大きくても。32K の 1 枚は、数 GB になる)
 const MOST: u32 = if SMALL { 4096 } else { 16384 };
-/// 設定ファイルの項目の名前: 解像度の制限をなくす (動画編集の環境設定で選ぶ。高速編集も読む)
+/// 設定ファイルの項目の名前: 解像度の制限を緩和する (動画編集の環境設定で選ぶ。高速編集も読む)
 pub const UNLIMITED: &str = "dots_unlimited";
-/// 32 ビット版か (1 つのアプリが使えるメモリが 2 GB ほどなので、制限をなくしても、大きすぎるものは出さない)
+/// 32 ビット版か (1 つのアプリが使えるメモリが 2 GB ほどなので、制限を緩和しても、大きすぎるものは出さない)
 const SMALL: bool = cfg!(target_pointer_width = "32");
 
-/// 制限をなくしたときの、高速編集の再生で読む長い辺の上限。`side` は、GPU のテクスチャの上限
+/// 制限を緩和したときの、高速編集の再生で読む長い辺の上限。`side` は、GPU のテクスチャの上限
 pub fn play_side(side: usize) -> f32 {
     (side as u32).min(MOST) as f32
 }
 
-/// 「1:1」に乗せたときに足す案内: 縮めている (`by` 分の 1)・再生中だけ粗い (`rough`) のを、環境設定でなくせるとき
+/// 「1:1」に乗せたときに足す案内: 縮めている (`by` 分の 1)・再生中だけ粗い (`rough`) のを、環境設定で緩和できるとき
 pub fn hint(by: u32, rough: bool, unlimited: bool) -> &'static str {
-    if !unlimited && (rough || by > 1) { tr!("動画編集の「環境設定」で、解像度の制限をなくせます") } else { "" }
+    if !unlimited && (rough || by > 1) { tr!("動画編集の「環境設定」で、解像度の制限を緩和できます") } else { "" }
 }
 
-/// 環境設定で、解像度の制限をなくしてあるか (設定ファイルから)
+/// 環境設定で、解像度の制限を緩和してあるか (設定ファイルから)
 pub fn unlimited() -> bool {
     lemonteavideo_media::ffmpeg_exe::read_setting(UNLIMITED).and_then(|v| v.as_bool()).unwrap_or(false)
 }
@@ -68,7 +68,7 @@ pub struct Dots {
 }
 
 impl Dots {
-    /// 出す大きさ (画素) と、縦横が何分の 1 か。`free` は、制限をなくしたときの、GPU のテクスチャの上限
+    /// 出す大きさ (画素) と、縦横が何分の 1 か。`free` は、制限を緩和したときの、GPU のテクスチャの上限
     pub fn size(video: (u32, u32), free: Option<usize>) -> ((u32, u32), u32) {
         let most = free.map_or(MAX, |side| (side as u32).clamp(MAX, MOST));
         let by = video.0.max(video.1).div_ceil(most).max(1).next_power_of_two();
@@ -157,7 +157,7 @@ mod tests {
         // 1 枚の合成が重すぎる大きさは、縦横 1/2・1/4 で
         #[cfg(target_pointer_width = "64")]
         assert_eq!([(8192, 4096), (15360, 8640), (30720, 17280)].map(|v| Dots::size(v, None)), [((8192, 4096), 1), ((7680, 4320), 2), ((7680, 4320), 4)]);
-        // 制限をなくすと、GPU の上限まで
+        // 制限を緩和すると、GPU の上限 (16384 まで) まで
         #[cfg(target_pointer_width = "64")]
         assert_eq!([(15360, 8640), (30720, 17280)].map(|v| Dots::size(v, Some(16384))), [((15360, 8640), 1), ((15360, 8640), 2)]);
         assert_eq!(Dots::size((7680, 4320), Some(4096)), ((7680, 4320), 1));

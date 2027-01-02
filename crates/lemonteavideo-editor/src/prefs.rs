@@ -104,7 +104,7 @@ pub struct Prefs {
     pub preview_over_timeline: bool,
     /// プレビューをドットバイドットで表示する（動画の 1 画素をモニターの 1 画素に。オフ (既定) なら、全体が入る大きさに）
     pub preview_dots: bool,
-    /// ドットバイドットの解像度の制限をなくす（オフ (既定) なら、8192 を超える動画は縮め、高速編集の再生中は粗めに読む。`lemonteavideo_ui::dots::UNLIMITED`）
+    /// ドットバイドットの解像度の制限を緩和する（オフ (既定) なら、8192 を超える動画は縮め、高速編集の再生中は粗めに読む。`lemonteavideo_ui::dots::UNLIMITED`）
     pub dots_unlimited: bool,
     /// 16K・32K の動画と、その解像度のものがあるプロジェクトを読み込む（ベータ。既定はどちらもオフ。`lemonteavideo_media::large` が設定ファイルから読む）
     pub load_16k: bool,
