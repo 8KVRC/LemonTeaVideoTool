@@ -1,0 +1,95 @@
+{
+ "format": "lemonteavideo.animation",
+ "version": 1,
+ "app_version": "1.1.2",
+ "animation": {
+  "name": "アニメーション",
+  "width": 1280,
+  "height": 720,
+  "frame_rate": "24000/1001",
+  "root": "main",
+  "symbols": [
+   {
+    "id": "main",
+    "name": "ステージ",
+    "length": 30,
+    "layers": [
+     {"id":"shape","name":"窓の形","cels":[{"at":0,"items":[{"type":"path","d":"M 0 0 L 640 0 L 640 360 Z","fill":"#000000"}]}]},
+     {
+      "id": "draw",
+      "name": "線と塗り",
+      "cels": [
+       {
+        "at": 0,
+        "tween": {"ease":"in_out","spin":1},
+        "items": [
+         {
+          "id": "fill",
+          "type": "path",
+          "d": "M 10 20 C 30 40 50 60 70 80 Q 90 100 110 120 Z",
+          "fill": {"type":"radial","from":[10,20],"to":[30,40],"stops":[[0,"#ff0000"],[1,"#0000ff80"]]},
+          "line": {"color":"#112233","width":3},
+          "rule": "evenodd"
+         },
+         {
+          "id": "pen",
+          "type": "stroke",
+          "size": 12,
+          "color": "#445566",
+          "points": [0.66,6.54,0.043,3.8,9.68,0.993,11.88,12.82,0.89],
+          "x": 5,
+          "y": -5,
+          "scale_x": 1.5,
+          "scale_y": 0.5,
+          "rotation": 30,
+          "origin": [10,20],
+          "opacity": 0.75,
+          "parent": "fill"
+         },
+         {"type":"stroke","size":8,"points":[0.66,6.54,0.043,3.8,9.68,0.993],"erase":true}
+        ]
+       },
+       {
+        "at": 12,
+        "tween": {"ease":[0.25,0.1,0.25,1]},
+        "items": [
+         {"id":"eye","type":"symbol","symbol":"eye","play":"once","frame":1,"speed":2,"x":100,"y":50},
+         {
+          "id": "word",
+          "type": "text",
+          "text": "文字",
+          "style": {"font":"YuGothB.ttc","size":90.0,"color":"#112233","outline_color":"#445566","outline_width":3.0,"align":"right","x":0.25,"y":0.75,"line_height":1.25}
+         }
+        ]
+       },
+       {"at":24,"items":[]}
+      ],
+      "opacity": 0.5,
+      "blend": "multiply",
+      "mask": "shape",
+      "mask_invert": true,
+      "hidden": true,
+      "locked": true
+     }
+    ]
+   },
+   {
+    "id": "eye",
+    "name": "目",
+    "length": 3,
+    "layers": [
+     {
+      "id": "la1",
+      "name": "目",
+      "cels": [
+       {"at":0,"tween":{"ease":"in"},"items":[{"id":"a","type":"path","d":"M 0 0 L 1.5 0 L 1.5 1 Z","fill":{"type":"linear","from":[0,0.5],"to":[1.5,0.5],"stops":[[0.25,"#ffffff"]]}}]},
+       {"at":1,"tween":{"ease":"out"},"items":[{"id":"a","type":"symbol","symbol":"dot","play":"still","frame":2}]}
+      ]
+     }
+    ]
+   },
+   {"id":"dot","name":"点","length":1,"layers":[]}
+  ],
+  "sync": true
+ }
+}

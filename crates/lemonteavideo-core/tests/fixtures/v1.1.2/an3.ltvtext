@@ -1,0 +1,26 @@
+{
+ "format": "lemonteavideo.text_in",
+ "version": 1,
+ "app_version": "1.1.2",
+ "animation": {
+  "name": "自作の文字の出し方",
+  "width": 800,
+  "height": 800,
+  "frame_rate": "24",
+  "root": "stage",
+  "symbols": [
+   {
+    "id": "stage",
+    "name": "ステージ",
+    "length": 12,
+    "layers": [
+     {
+      "id": "text",
+      "name": "文字",
+      "cels": [{"at":0,"tween":{"ease":"out"},"items":[{"id":"t","type":"input","which":"text","x":400,"y":700,"opacity":0}]},{"at":11,"items":[{"id":"t","type":"input","which":"text","x":400,"y":400}]}]
+     }
+    ]
+   }
+  ]
+ }
+}
