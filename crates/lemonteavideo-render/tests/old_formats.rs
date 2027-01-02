@@ -1,4 +1,4 @@
-//! 古い形式 (legacy の AVI・MPG と、custom の H.261〜H.263・WMV・VC-1・MPEG-4・Sorenson Video・MPEG-1・Cinepak) への書き出し: 形式・大きさ・
+//! 古い形式 (legacy の VP8・AVI・MPG と、custom の H.261〜H.263・WMV・VC-1・MPEG-4・Sorenson Video・MPEG-1・Cinepak) への書き出し: 形式・大きさ・
 //! コマの数・映像と音声の時刻・色がそろうか。設定は「変換」と共通 (`lemonteavideo_media::codecs`)
 
 use lemonteavideo_core::command::{Command, Editor};
@@ -106,7 +106,7 @@ fn video(codec: Codec, ext: &str, size: (u32, u32), rate: i64) -> Vec<String> {
     CpuJob { codec, ext, size, rate: Rational::integer(rate), seconds: 2.0, cq: codec.quality(Quality::Standard), player: false, cap: None }.args(false).unwrap()
 }
 
-/// legacy の AVI・MPG の引数
+/// legacy の VP8・AVI・MPG の引数
 fn legacy(c: Combo) -> Vec<String> {
     let p = presets::variant(presets::find("legacy").unwrap(), c);
     let (_, sound, extra) = presets::audio_options(p)[0];
@@ -171,6 +171,8 @@ fn exports_every_old_format() {
         case(video(Codec::Cinepak, "mov", (426, 240), 15), "-an", "mov", Some((426, 240)), Some(15), Codec::Cinepak, (424, 240), 15.0, None),
         // その形式にないコマの数 (15 は、同じコマをくり返して 30 に)
         case(video(Codec::H262, "mkv", sd, 30), "-c:a pcm_s16le", "mkv", Some(sd), Some(15), Codec::H262, sd, 30.0, Some("pcm_s16le")),
+        // VP8 は、大きくても BT.601
+        case(legacy(Combo::Vp8), "", "webm", None, None, Codec::Vp8, (1280, 720), 60.0, Some("vorbis")),
     ];
     if Codec::Vc1.available() {
         list.push(case(video(Codec::Vc1, "mkv", sd, 60), aac, "mkv", Some(sd), None, Codec::Vc1, sd, 60.0, Some("aac")));
@@ -197,7 +199,7 @@ fn exports_every_old_format() {
         assert!(shown.windows(2).all(|w| w[1] >= w[0]) && shown.last().is_some_and(|f| *f as f64 >= c.rate.min(sp.frame_rate.map_or(60.0, |r| r.as_f64())) * 2.0 - 0.5), "{what}: {shown:?}");
         // 色: 暗い所も沈まない。色の印を書けないものは、再生するソフトが大きさから決める色
         let old = o.color_space.unwrap_or(untagged(o.width, o.height)) == ColorSpace::Bt601;
-        assert_eq!(old, o.width <= 1024, "{what}: {:?}", o.color_space);
+        assert_eq!(old, o.width <= 1024 || c.codec == Codec::Vp8, "{what}: {:?}", o.color_space);
         let off = colors(&out, if old { "bt601" } else { "bt709" }, (o.width as usize, o.height as usize), BANDS.map(signal));
         let mean = off.iter().flatten().sum::<f64>() / 12.0;
         println!("  平均のずれ {mean:+.2}、帯ごと {off:+.1?}");
@@ -258,6 +260,9 @@ fn makes_hdr_and_surround_fit() {
             ColorSpace::Bt2020Hlg => tone::hdr_to_sdr(lemonteavideo_media::still::Trc::Hlg, c),
             _ => tone::apply(&tone::primaries_matrix(lemonteavideo_media::still::Primaries::Bt2020, lemonteavideo_media::still::Primaries::Bt709), c.map(|v| v.powf(2.4))).map(|v| v.max(0.0).powf(1.0 / 2.4)),
         });
+        // legacy の VP8: SDR の BT.601 に。5.1 の音声は、そのまま入る
+        let (_, o, channels, _) = run("v.webm", "-c:v libvpx -crf 8 -b:v 200M -cpu-used 5 -c:a libvorbis -q:a 9", true, true);
+        assert!(o.color_space == Some(ColorSpace::Bt601) && channels == Some(6), "{:?} {channels:?}", o.color_space);
         // legacy の MP4 (試験では、どの PC でも使えるエンコーダーで)
         let (out, o, ..) = run("a.mp4", &lemonteavideo_core::testsupport::args_here("-c:v libopenh264 -b:v 8M -c:a aac -b:a 320k"), true, true);
         assert_eq!((o.color_space, o.pix_fmt.as_str()), (Some(ColorSpace::Bt709), "yuv420p"));

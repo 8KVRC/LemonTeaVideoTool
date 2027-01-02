@@ -50,6 +50,8 @@ pub enum Codec {
     /// H.266
     Vvc,
     Vp9,
+    /// VP8 (WebM の最初の形式)
+    Vp8,
     /// H.263+ (H.263 そのままでは、決まった 5 つの大きさしか書けない)
     H263,
     /// MPEG-2
@@ -68,7 +70,7 @@ pub enum Codec {
 
 impl Codec {
     /// 画面に並べる順 (見出しごとに、新しいものから。H.26x は先にまとめて、番号の順)
-    pub const ALL: [Codec; 14] = [Codec::Av1, Codec::Vp9, Codec::Vvc, Codec::Hevc, Codec::H264, Codec::H263, Codec::H262, Codec::H261, Codec::Vc1, Codec::Wmv, Codec::Mpeg4, Codec::Sorenson, Codec::Mpeg1, Codec::Cinepak];
+    pub const ALL: [Codec; 15] = [Codec::Av1, Codec::Vp9, Codec::Vp8, Codec::Vvc, Codec::Hevc, Codec::H264, Codec::H263, Codec::H262, Codec::H261, Codec::Vc1, Codec::Wmv, Codec::Mpeg4, Codec::Sorenson, Codec::Mpeg1, Codec::Cinepak];
 
     /// 設定ファイル・コマンドラインでの名前。ffprobe の名前と同じ
     pub fn id(self) -> &'static str {
@@ -78,6 +80,7 @@ impl Codec {
             Codec::Av1 => "av1",
             Codec::Vvc => "vvc",
             Codec::Vp9 => "vp9",
+            Codec::Vp8 => "vp8",
             Codec::H263 => "h263",
             Codec::H262 => "mpeg2video",
             Codec::H261 => "h261",
@@ -103,6 +106,7 @@ impl Codec {
         Some(match name {
             "libvvenc" => Codec::Vvc,
             "libvpx-vp9" | "vp9_qsv" => Codec::Vp9,
+            "libvpx" | "vp8_vaapi" => Codec::Vp8,
             "h263p" | "h263" => Codec::H263,
             "mpeg2video" | "mpeg2_qsv" => Codec::H262,
             "h261" => Codec::H261,
@@ -121,7 +125,7 @@ impl Codec {
     /// 一覧の見出し
     pub fn group(self) -> Group {
         match self {
-            Codec::Av1 | Codec::Vp9 => Group::Open,
+            Codec::Av1 | Codec::Vp9 | Codec::Vp8 => Group::Open,
             Codec::Vvc | Codec::Hevc => Group::Common,
             _ => Group::Legacy,
         }
@@ -134,6 +138,7 @@ impl Codec {
             Codec::Av1 => "AV1",
             Codec::Vvc => "H.266/VVC",
             Codec::Vp9 => "VP9",
+            Codec::Vp8 => "VP8",
             Codec::H263 => "H.263",
             Codec::H262 => "H.262/MPEG-2",
             Codec::H261 => "H.261",
@@ -151,6 +156,7 @@ impl Codec {
         match self {
             Codec::Av1 => tr!("H.265 と同じくらい小さくなる、新しい形式。最近の機器で再生できる"),
             Codec::Vp9 => tr!("AV1 の前の形式。WebM によく使われる。CPU で作るので時間がかかる"),
+            Codec::Vp8 => tr!("WebM の最初の形式。昔の Web ブラウザーでも再生できる。CPU で作るので時間がかかる。同じ画質なら、大きさは H.265 の 3 倍ほど"),
             Codec::Vvc => tr!("H.265 の半分ほどの大きさになる。CPU で作るのでとても時間がかかり、再生できる機器やソフトはまだ少ない"),
             Codec::Hevc => tr!("H.264 の半分ほどの大きさになる。最近のスマートフォンや PC で再生できる"),
             Codec::H264 => tr!("ほとんどの機器で再生できる。同じ画質なら、大きさは H.265 の 2 倍ほど"),
@@ -175,6 +181,8 @@ impl Codec {
             Codec::Av1 => 0.9,
             Codec::Vvc => 0.45,
             Codec::Vp9 => 0.9,
+            // H.264 の 1.3〜1.7 倍 (録画 3 本の 2K)
+            Codec::Vp8 => 3.4,
             Codec::H263 => 3.5,
             Codec::H262 | Codec::Mpeg1 => 3.2,
             Codec::H261 => 2.5,
@@ -195,6 +203,8 @@ impl Codec {
             Codec::Av1 => around(preset_cq("web"), 7),
             Codec::Vvc => [16, 20, 25],
             Codec::Vp9 => [10, 15, 23],
+            // H.264 の値と、見た目 (VMAF) が同じになる値 (録画 3 本の 2K の平均。標準は、どちらも 97.0〜97.1)
+            Codec::Vp8 => [4, 8, 20],
             Codec::H263 | Codec::H262 | Codec::H261 | Codec::Mpeg4 | Codec::Mpeg1 | Codec::Sorenson => [2, 3, 5],
             Codec::Cinepak => [1, 3, 8],
             Codec::Wmv | Codec::Vc1 => [98, 95, 90],
@@ -287,6 +297,8 @@ impl Codec {
         match self {
             c if c.deep() => from,
             Codec::H264 => ColorSpace::Bt709,
+            // 規格で BT.601 と決まっている (再生する側は、コンテナの印や大きさにかかわらず、BT.601 で読む)
+            Codec::Vp8 => ColorSpace::Bt601,
             _ => untagged(size.0, size.1),
         }
     }
@@ -521,6 +533,16 @@ pub fn vp9_args(crf: u32, most: Option<u64>) -> Vec<String> {
     ["-c:v", "libvpx-vp9", "-crf", &crf.to_string(), "-b:v", &most, "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-tile-columns", "4", "-g", "250"].map(String::from).to_vec()
 }
 
+/// CPU で作る VP8 (libvpx) の引数。`cap` は、大きさを決めるときの (平均, 最大) ビットレート。
+/// VP8 には、画質だけで決める作り方がないので、平均をとても高くしておいて、-crf で「これよりきれいにはしない」ことで決める。
+/// 速さ (`-cpu-used`) は、2 だと、5 より 1〜2 割小さくなる (時間は 2.5 倍ほど)。`-slices` は、大きくなるだけで速くならない
+pub fn vp8_args(crf: u32, cap: Option<(u64, u64)>) -> Vec<String> {
+    let k = |b: u64| format!("{}k", (b / 1000).max(1));
+    let (mean, most) = cap.map_or(("200M".to_string(), vec![]), |(mean, max)| (k(mean), vec!["-maxrate".to_string(), k(max), "-bufsize".to_string(), k(max * 2)]));
+    let v = ["-c:v", "libvpx", "-crf", &crf.to_string(), "-b:v", &mean].map(String::from);
+    [&v[..], &most, &["-deadline", "good", "-cpu-used", "2", "-g", "250"].map(String::from)].concat()
+}
+
 /// `presets` にない形式 (`Codec::on_cpu`) の、エンコーダーの引数を決めるもの
 #[derive(Clone, Debug)]
 pub struct CpuJob<'a> {
@@ -584,6 +606,7 @@ impl CpuJob<'_> {
             }
             // 平均は 1〜3 割超えることがあるので、少し低めに
             (Codec::Vp9, false) => Some(vp9_args(self.cq, self.cap.map(|(target, _)| target * 9 / 10))),
+            (Codec::Vp8, false) => Some(vp8_args(self.cq, self.cap)),
             (Codec::H263, false) => Some(old("h263p", &q)),
             (Codec::H261, false) => Some(old("h261", &q)),
             (Codec::Mpeg4, false) => {

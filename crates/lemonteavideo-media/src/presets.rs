@@ -103,7 +103,17 @@ pub const PRESETS: &[Preset] = &[
 const LEGACY_DESC: &str = nt!("古い機器向け。画質が落ちる可能性が高いです");
 
 /// legacy の、MP4 のほかの形式 (`variant`)。設定は「変換」の「どこでも再生」と同じ (`codecs::CpuJob`・`formats::audio_args`)
-static LEGACY_OLD: [Preset; 2] = [
+static LEGACY_OLD: [Preset; 3] = [
+    Preset {
+        id: "legacy",
+        description: LEGACY_DESC,
+        extension: "webm",
+        args: &["-c:v", "libvpx", "-crf", "8", "-b:v", "200M", "-deadline", "good", "-cpu-used", "2", "-g", "250", "-c:a", "libvorbis", "-q:a", "9"],
+        split_encode: false,
+        default_size: Some((1920, 1080)),
+        max_size: Some((1920, 1080)),
+        combo: Some(Combo::Vp8),
+    },
     Preset {
         id: "legacy",
         description: LEGACY_DESC,
@@ -187,7 +197,7 @@ pub fn variant(p: &'static Preset, c: Combo) -> &'static Preset {
     PRESETS.iter().chain(&LEGACY_OLD).chain(&WEB_VP9).find(|x| x.id == p.id && x.combo == Some(c)).unwrap_or(p)
 }
 
-/// `variant` の、組み合わせを名前 (`mp4`・`avi`・`mpg`・`webm`・`vp9`・`vp9-cpu`) で選ぶもの (コマンドライン・MCP)
+/// `variant` の、組み合わせを名前 (`vp8`・`mp4`・`avi`・`mpg`・`webm`・`vp9`・`vp9-cpu`) で選ぶもの (コマンドライン・MCP)
 pub fn variant_by_name(p: &'static Preset, name: &str) -> Result<&'static Preset, String> {
     let all = combos(p);
     if all.contains(&Combo::Vp9) && name.eq_ignore_ascii_case(VP9_CPU) {
@@ -195,7 +205,7 @@ pub fn variant_by_name(p: &'static Preset, name: &str) -> Result<&'static Preset
     }
     match all.iter().find(|c| c.id().eq_ignore_ascii_case(name)) {
         Some(c) => Ok(variant(p, *c)),
-        None if all.is_empty() => Err(format!("プリセット {} では、形式を選べません (legacy は mp4 / avi / mpg、web は webm / vp9 / vp9-cpu)", p.id)),
+        None if all.is_empty() => Err(format!("プリセット {} では、形式を選べません (legacy は vp8 / mp4 / avi / mpg、web は webm / vp9 / vp9-cpu)", p.id)),
         None => {
             let cpu = all.contains(&Combo::Vp9).then_some(VP9_CPU);
             Err(format!("プリセット {} の形式は {} のどれかです: {name}", p.id, all.iter().map(|c| c.id()).chain(cpu).collect::<Vec<_>>().join(" / ")))
@@ -203,9 +213,9 @@ pub fn variant_by_name(p: &'static Preset, name: &str) -> Result<&'static Preset
     }
 }
 
-/// 昔の機器に合わせて大きさ・コマの数の決まっているもの (legacy の AVI・MPG) の組み合わせ
+/// legacy の、MP4 のほかのもの (VP8・AVI・MPG) の組み合わせ。CPU だけで作る。AVI・MPG は、昔の機器に合わせて大きさ・コマの数が決まっている
 pub fn old_combo(p: &Preset) -> Option<Combo> {
-    p.combo.filter(|c| c.frame().is_some())
+    p.combo.filter(|c| *c != Combo::Mp4 && Combo::LEGACY.contains(c))
 }
 
 /// MOV / MP4 の H.265 に `hvc1` の印を付ける（ffmpeg の既定の `hev1` は、iPhone・Mac の標準の再生ソフトが開かない）。
@@ -872,6 +882,7 @@ pub fn audio_options(p: &Preset) -> Vec<(&'static str, &'static str, &'static [&
         "aac" => vec![("AAC", "aac", &[][..])],
         "libmp3lame" => vec![("MP3 320kbps", "libmp3lame", &[][..])],
         "mp2" => vec![("MP2 384kbps", "mp2", &[][..])],
+        "libvorbis" => vec![("Vorbis", "libvorbis", &[][..])],
         _ => vec![(ca, ca, &[][..])],
     }
 }
@@ -1495,7 +1506,7 @@ mod tests {
         }
     }
 
-    /// legacy の AVI・MPG: 設定が「変換」と同じ。CPU だけで、大きさは昔の機器で再生できる範囲に
+    /// legacy の VP8・AVI・MPG: 設定が「変換」と同じ。CPU だけで、大きさは昔の機器で再生できる範囲に
     #[test]
     fn legacy_has_older_formats() {
         use super::*;
@@ -1505,7 +1516,7 @@ mod tests {
         assert_eq!((combos(legacy), combos(find("web").unwrap()), combos(find("master").unwrap())), (&Combo::LEGACY[..], &Combo::WEB[..], &[][..]));
         assert!(std::ptr::eq(variant(legacy, Combo::Mp4), legacy) && std::ptr::eq(variant(legacy, Combo::Webm), legacy) && old_combo(legacy).is_none());
         let rate = lemonteavideo_core::Rational::integer(30);
-        for (c, ext, size, sound) in [(Combo::Avi, "avi", (720, 400), "-c:a libmp3lame -b:a 320k"), (Combo::Mpg, "mpg", (352, 198), "-c:a mp2 -b:a 384k -f mpeg")] {
+        for (c, ext, size, sound) in [(Combo::Vp8, "webm", (1920, 1080), "-c:a libvorbis -q:a 9"), (Combo::Avi, "avi", (720, 400), "-c:a libmp3lame -b:a 320k"), (Combo::Mpg, "mpg", (352, 198), "-c:a mp2 -b:a 384k -f mpeg")] {
             let p = variant(legacy, c);
             assert_eq!((p.id, p.extension, old_combo(p), backends(p)), ("legacy", ext, Some(c), vec![Backend::Cpu]));
             let job = CpuJob { codec: c.codec(), ext, size, rate, seconds: 1.0, cq: c.codec().quality(Quality::Standard), player: c == Combo::Avi, cap: None };
@@ -1519,9 +1530,11 @@ mod tests {
         assert_eq!((variant_by_name(legacy, "AVI").unwrap().extension, variant_by_name(find("web").unwrap(), "webm").unwrap().id), ("avi", "web"));
         assert!(variant_by_name(legacy, "webm").is_err_and(|e| e.contains("mp4 / avi / mpg")) && variant_by_name(find("master").unwrap(), "avi").is_err());
         // 大きさ
-        let (avi, mpg) = (variant(legacy, Combo::Avi), variant(legacy, Combo::Mpg));
+        let (avi, mpg, vp8) = (variant(legacy, Combo::Avi), variant(legacy, Combo::Mpg), variant(legacy, Combo::Vp8));
         let size = |p, text, seq| parse_size(Some(p), text, seq);
         let k8 = (7680, 4320);
+        assert_eq!((size(vp8, None, k8), size(vp8, Some("480"), k8), size(vp8, None, (1080, 1920)), size(vp8, None, (1280, 720))), (Ok(Some((1920, 1080))), Ok(Some((854, 480))), Ok(Some((1080, 1920))), Ok(Some((1280, 720)))));
+        assert!(size(vp8, Some("4k"), k8).is_err_and(|e| e.contains("legacy (vp8)")) && variant_by_name(legacy, "VP8").unwrap().extension == "webm");
         assert_eq!((size(avi, None, k8), size(avi, Some("360"), k8), size(avi, Some("240"), k8)), (Ok(Some((720, 400))), Ok(Some((624, 352))), Ok(Some((400, 224)))));
         assert_eq!((size(mpg, None, k8), size(mpg, None, (1440, 1080)), size(avi, None, (1440, 1080))), (Ok(Some((352, 198))), Ok(Some((320, 240))), Ok(Some((640, 480)))));
         assert_eq!((size(avi, None, (1080, 1920)), size(avi, None, (640, 360)), size(avi, Some("timeline"), (640, 360)), size(avi, Some("640x480"), k8)), (Ok(Some((400, 720))), Ok(Some((624, 352))), Ok(Some((624, 352))), Ok(Some((640, 480)))));

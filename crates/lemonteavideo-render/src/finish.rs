@@ -232,7 +232,7 @@ pub fn result(args: &[String], want: (u32, u32), fps: Rational, st: &SequenceSet
     plan(args, want, fps, st, false).map_or((want, fps), |f| (f.out, f.rate))
 }
 
-/// プリセット `p` (legacy の AVI・MPG) で書ける、1 秒のコマの数 (ほかのプリセットは None)
+/// プリセット `p` (legacy の、MP4 のほかのもの) で書ける、1 秒のコマの数 (ほかのプリセットは None)
 pub fn preset_rate(p: &presets::Preset, fps: Rational) -> Option<Rational> {
     presets::old_combo(p).map(|c| c.rate(fps))
 }

@@ -2280,32 +2280,34 @@ mod tests {
     #[test]
     fn cpu_decode_one_at_a_time() {
         use std::sync::atomic::AtomicI32;
+        use std::sync::mpsc::channel;
         use std::time::Duration;
-        // CPU でデコードするものは重ならず、GPU でデコードするものはその間も動く
-        let (cpu_now, cpu_max, gpu_ran) = (AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0));
+        // CPU でデコードするものは重ならない
+        let (now, most) = (AtomicI32::new(0), AtomicI32::new(0));
         std::thread::scope(|sc| {
             for _ in 0..4 {
                 sc.spawn(|| {
                     with_cpu_decode(false, || {
-                        let n = cpu_now.fetch_add(1, Ordering::SeqCst) + 1;
-                        cpu_max.fetch_max(n, Ordering::SeqCst);
+                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(30));
-                        cpu_now.fetch_sub(1, Ordering::SeqCst);
+                        now.fetch_sub(1, Ordering::SeqCst);
                     })
                 });
             }
-            sc.spawn(|| {
-                std::thread::sleep(Duration::from_millis(10));
-                with_cpu_decode(true, || {
-                    // CPU の 4 本が終わる前に動いていること
-                    if cpu_now.load(Ordering::SeqCst) > 0 || cpu_max.load(Ordering::SeqCst) > 0 {
-                        gpu_ran.store(1, Ordering::SeqCst);
-                    }
-                })
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        // GPU でデコードするものは、その間も動く。ほかの試験も同じ順番を待つので、時間に頼らず、動いている所どうしで待ち合わせる
+        let ((inside, started), (done, ran)) = (channel(), channel());
+        std::thread::scope(|sc| {
+            sc.spawn(move || {
+                started.recv().unwrap();
+                with_cpu_decode(true, || done.send(()).unwrap());
+            });
+            with_cpu_decode(false, || {
+                inside.send(()).unwrap();
+                ran.recv_timeout(Duration::from_secs(20)).expect("CPU で読んでいる間、GPU で読むものが待たされている");
             });
         });
-        assert_eq!(cpu_max.load(Ordering::SeqCst), 1);
-        assert_eq!(gpu_ran.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -457,6 +457,7 @@ mod tests {
         assert_eq!(a(AudioFormat::Vorbis, 2, 96000), "-c:a:1 libvorbis -q:a:1 9");
         assert_eq!(a(AudioFormat::Vorbis, 6, 48000), format!("-c:a:1 libvorbis -q:a:1 9 -filter:a:1 {LAYOUTS}"));
         assert_eq!(a(AudioFormat::Opus, 6, 48000), format!("-c:a:1 libopus -b:a:1 192k -filter:a:1 {LAYOUTS}"));
+        assert_eq!([192000, 352800, 384000].map(|r| a(AudioFormat::Vorbis, 2, r)), ["", " -ar:a:1 44100", " -ar:a:1 48000"].map(|r| format!("-c:a:1 libvorbis -q:a:1 9{r}")));
         assert_eq!((a(AudioFormat::Wma, 2, 44100), a(AudioFormat::Wma, 6, 176400)), ("-c:a:1 wmav2 -b:a:1 320k".into(), "-c:a:1 wmav2 -b:a:1 320k -ar:a:1 44100 -ac:a:1 2".into()));
         let w = |channels, sample_rate| vorbis_within(0, &StreamInfo { channels, sample_rate, ..Default::default() }, 256).join(" ");
         assert_eq!((w(1, 48000), w(6, 96000)), ("-c:a:0 libvorbis -b:a:0 192k -maxrate:a:0 192k".into(), "-c:a:0 libvorbis -b:a:0 256k -maxrate:a:0 256k -ar:a:0 48000 -ac:a:0 2".into()));

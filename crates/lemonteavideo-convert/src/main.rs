@@ -338,7 +338,7 @@ impl Options {
                 "--no-audio" | "--remake" => o.rest.push((a, String::new())),
                 // すること: site / legacy / web / custom / remux / audio
                 "--purpose"
-                // 動画サイト（niconico,premium,hq など）・web と legacy の形式 (webm / vp9 / vp9-cpu / mp4 / avi / mpg)・解像度 (original / 240 / 360 / 480 / 720 / 2k / 2.5k / 4k)・コマの数 (original / 60 / 60000/1001)・
+                // 動画サイト（niconico,premium,hq など）・web と legacy の形式 (webm / vp9 / vp9-cpu / vp8 / mp4 / avi / mpg)・解像度 (original / 240 / 360 / 480 / 720 / 2k / 2.5k / 4k)・コマの数 (original / 60 / 60000/1001)・
                 // 画質 (fine / standard / small)・上限 (MB)・古い映像の直し (auto / manual)・レターボックス (on / off)
                 | "--site" | "--format" | "--size" | "--fps" | "--quality" | "--limit" | "--fix" | "--letterbox" | "--video-args" | "--audio-args" | "--vr"
                 // カスタムのコンテナ (mp4 / mkv など) と映像 (`make::VideoMode::id`。hevc / h264 / copy / none など)

@@ -958,7 +958,7 @@ impl Bench {
         app.cx.doc.end_live();
         let mut v = std::mem::take(&mut self.list);
         v.sort_by(f32::total_cmp);
-        println!("bench: {}: {:.0} コマ/秒・CPU 平均 {:.2} 真ん中 {:.2} 99% {:.2} 最大 {:.2} ms・エンジン {:.0}%・途切れ {}", BENCH[self.stage], v.len() as f64 / t, v.iter().sum::<f32>() / v.len() as f32, v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1], app.cx.player.load() * 100.0, app.cx.player.dropouts());
+        println!("bench: {}: {:.0} コマ/秒・CPU 平均 {:.2} 真ん中 {:.2} 99% {:.2} 最大 {:.2} ms・エンジン {:.0}%・途切れ {}・溜める長さ {:.1} ms", BENCH[self.stage], v.len() as f64 / t, v.iter().sum::<f32>() / v.len() as f32, v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1], app.cx.player.load() * 100.0, app.cx.player.dropouts(), app.cx.player.ahead_ms());
         self.stage += 1;
         self.since = Instant::now();
         match self.stage {

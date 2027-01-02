@@ -28,6 +28,10 @@ updates:
       # 3.6 から暗号の部品が aws-lc (C とアセンブリ) に変わる。3.5 の中だけ上げる (crates/lemonteavideo-transcribe/Cargo.toml)
       - dependency-name: ureq
         versions: ['>=3.6']
+      # 0.21.3 は、`<?xml` のすぐあとが改行やタブの XML (規格では正しい) を読めない。直った版が出たら上げる
+      # (singers.rs の試験で確かめている)
+      - dependency-name: roxmltree
+        versions: ['=0.21.3']
     groups:
       everything-else:
         patterns:
